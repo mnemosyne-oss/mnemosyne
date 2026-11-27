@@ -12177,8 +12177,9 @@ class BeamMemory:
     # 25: Count regular matches toward CJK supplement saturation.
     # 26: Recover eligible Kana substrings alongside episodic FTS hits.
     # 27: Count visible episodic FTS hits toward Kana supplement capacity.
+    # 28: apply temporal scoring when YAML enables polyphonic recall.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 27
+    _ENHANCED_RECALL_CACHE_VERSION = 28
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
