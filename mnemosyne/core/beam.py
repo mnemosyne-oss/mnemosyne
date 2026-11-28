@@ -7896,8 +7896,8 @@ class BeamMemory:
         # A replacement should also be rejected if an ambiguous legacy row
         # could have been derived solely from the source being invalidated.
         possible_legacy_source = (
-            f"({structured_match} IS NULL AND instr(summary_of, ',') > 0 AND (summary_of = :source OR "
-            "(instr(:source, ',') = 0 AND replace(',' || summary_of, ',' || :source, '') = '')))"
+            f"({structured_match} IS NULL AND instr(summary_of, ',') > 0 "
+            "AND replace(',' || summary_of, ',' || :source, '') = '')"
         )
         with _guarded_transaction(self.conn):
             # Lock before checking a replacement so its validity cannot change

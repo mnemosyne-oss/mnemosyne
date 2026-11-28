@@ -436,6 +436,27 @@ def test_comma_id_summary_is_not_a_valid_replacement_for_its_source(memory):
     assert _state(memory, "episodic_memory", dependent) == (None, None)
 
 
+@pytest.mark.parametrize("use_summary_as_replacement", [True, False], ids=["replacement", "no-replacement"])
+def test_legacy_repeated_comma_id_summary_stays_active(memory, use_summary_as_replacement):
+    old = memory.remember(WORKING, source="note", memory_id="atlas,north")
+    summary = _episode(memory, SUMMARY)
+    # Older versions joined repeated source IDs into CSV without structured links.
+    memory.conn.execute(
+        "UPDATE episodic_memory SET summary_of=? WHERE id=?",
+        ("atlas,north,atlas,north", summary),
+    )
+    memory.conn.commit()
+
+    if use_summary_as_replacement:
+        assert not memory.invalidate(old, replacement_id=summary)
+        assert _state(memory, "working_memory", old) == (None, None)
+    else:
+        assert memory.invalidate(old)
+        expiry, successor = _state(memory, "working_memory", old)
+        assert expiry is not None and successor is None
+    assert _state(memory, "episodic_memory", summary) == (None, None)
+
+
 def test_new_mixed_replacement_is_distinct_from_a_comma_bearing_source(memory):
     old = memory.remember(WORKING, source="note", memory_id="atlas,north")
     first = memory.remember("The Atlas garden contact is the groundskeeper.", memory_id="atlas")
