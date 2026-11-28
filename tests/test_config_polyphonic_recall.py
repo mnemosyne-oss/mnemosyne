@@ -118,6 +118,20 @@ for mode in ("false", "true", "false"):
     ]
 
 
+def test_polyphonic_gate_deleted_yaml_falls_back_between_calls(tmp_path: Path):
+    """Deleting config.yaml restores env/default precedence on the next recall."""
+    snippet = _GATE_SETUP + """
+config = root / "config.yaml"
+config.write_text("polyphonic_recall: true\\n")
+print(memory.recall("synthetic query", explain=True)["engine"])
+config.unlink()
+print(memory.recall("synthetic query", explain=True)["engine"])
+"""
+    assert _gate_in_subprocess({"MNEMOSYNE_DATA_DIR": str(tmp_path)}, snippet).splitlines() == [
+        "polyphonic", "linear",
+    ]
+
+
 @pytest.mark.parametrize("change_at", ["cache-key", "cache-lookup"])
 def test_enhanced_recall_keeps_cache_key_and_execution_in_same_mode(
     tmp_path: Path, change_at: str,

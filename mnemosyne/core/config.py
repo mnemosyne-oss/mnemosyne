@@ -577,6 +577,8 @@ class MnemosyneConfig:
         """
         try:
             if not self._config_path.exists():
+                if self._yaml_cache or self._yaml_mtime != 0.0:
+                    self._load_yaml()
                 return
             if self._config_path.stat().st_mtime != self._yaml_mtime:
                 self._load_yaml()
