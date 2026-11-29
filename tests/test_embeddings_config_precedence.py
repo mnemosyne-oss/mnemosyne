@@ -13,11 +13,20 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 
-def _run(tmp_path, config_text: str, env_extra: dict | None = None) -> dict:
+
+def _run(
+    tmp_path,
+    config_text: str | None,
+    env_extra: dict | None = None,
+    *,
+    seed_first: bool = False,
+) -> dict:
     data_dir = tmp_path / "data"
     data_dir.mkdir()
-    (data_dir / "config.yaml").write_text(config_text, encoding="utf-8")
+    if config_text is not None:
+        (data_dir / "config.yaml").write_text(config_text, encoding="utf-8")
     env = {
         key: value
         for key, value in os.environ.items()
@@ -30,6 +39,19 @@ def _run(tmp_path, config_text: str, env_extra: dict | None = None) -> dict:
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     if env_extra:
         env.update(env_extra)
+    if seed_first:
+        subprocess.run(
+            [
+                sys.executable, "-c",
+                "from mnemosyne.cli import cmd_config; cmd_config(['set', 'cross_session', 'true'])",
+            ],
+            env=env,
+            cwd=str(tmp_path),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert (data_dir / "config.yaml").is_file()
     script = (
         "import json\n"
         "from mnemosyne.core import embeddings as E\n"
@@ -41,6 +63,8 @@ def _run(tmp_path, config_text: str, env_extra: dict | None = None) -> dict:
         "  'available': E.available(),\n"
         "  'available_api': E.available_api(),\n"
         "  'base': E._effective_base_url(),\n"
+        "  'credential': E._OPENAI_API_KEY,\n"
+        "  'cleartext_refused': E._cleartext_refusal_applies(E._effective_base_url()),\n"
         "}))\n"
     )
     completed = subprocess.run(
@@ -78,7 +102,70 @@ def test_config_only_embeddings_are_honored(tmp_path):
         "available": True,
         "available_api": True,
         "base": "https://embeddings.example.test/v1",
+        "credential": "test-key",
+        "cleartext_refused": False,
     }
+
+
+@pytest.mark.parametrize(
+    "config, env, credential",
+    [
+        ("", {}, "synthetic-chat-key"),
+        ("", {"MNEMOSYNE_EMBEDDING_INHERIT_OPENAI_KEY": "fales"}, "synthetic-chat-key"),
+        ("embedding_inherit_openai_key: false\n", {}, ""),
+        ("", {"MNEMOSYNE_EMBEDDING_INHERIT_OPENAI_KEY": "false"}, ""),
+        (
+            "embedding_inherit_openai_key: false\n",
+            {"MNEMOSYNE_EMBEDDING_INHERIT_OPENAI_KEY": "true"},
+            "",
+        ),
+        (
+            "embedding_inherit_openai_key: false\nembedding_api_key: synthetic-yaml-key\n",
+            {"MNEMOSYNE_EMBEDDING_API_KEY": "synthetic-env-key"},
+            "synthetic-yaml-key",
+        ),
+        ("", {"MNEMOSYNE_EMBEDDING_API_KEY": "synthetic-env-key"}, "synthetic-env-key"),
+        (
+            "embedding_inherit_openai_key: false\n",
+            {"MNEMOSYNE_EMBEDDING_API_KEY": "synthetic-env-key"},
+            "synthetic-env-key",
+        ),
+    ],
+)
+def test_local_embedding_key_inheritance_is_explicit(tmp_path, config, env, credential):
+    result = _run(
+        tmp_path,
+        "embedding_api_url: http://127.0.0.1:8080/v1\n" + config,
+        env_extra={"OPENAI_API_KEY": "synthetic-chat-key", **env},
+    )
+    assert result["credential"] == credential
+    assert result["cleartext_refused"] is bool(credential)
+
+
+@pytest.mark.parametrize(
+    "env_flag, credential",
+    [
+        ("fales", "synthetic-chat-key"),
+        ("", "synthetic-chat-key"),
+        (" OFF ", ""),
+        ("yes", "synthetic-chat-key"),
+    ],
+)
+def test_config_seed_preserves_embedding_key_inheritance(tmp_path, env_flag, credential):
+    env = {
+        "OPENAI_API_KEY": "synthetic-chat-key",
+        "MNEMOSYNE_EMBEDDING_API_URL": "http://127.0.0.1:8080/v1",
+        "MNEMOSYNE_EMBEDDING_INHERIT_OPENAI_KEY": env_flag,
+    }
+    unseeded = tmp_path / "unseeded"
+    unseeded.mkdir()
+    before = _run(unseeded, None, env_extra=env)
+    assert not (unseeded / "data" / "config.yaml").exists()
+
+    after = _run(tmp_path, None, env_extra=env, seed_first=True)
+
+    assert before["credential"] == after["credential"] == credential
+    assert before["cleartext_refused"] is after["cleartext_refused"] is bool(credential)
 
 
 def test_known_model_dimension_is_not_overridden_by_the_seeded_default(tmp_path):

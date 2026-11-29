@@ -43,6 +43,7 @@ REQUIRES_RESTART: Set[str] = {
     "embedding_model",
     "embedding_dim",
     "embedding_api_url",
+    "embedding_inherit_openai_key",
     "fastembed_cache_dir",
     "vec_type",
     "llm_repo",
@@ -78,6 +79,7 @@ ENV_VAR_MAP: Dict[str, str] = {
     "embedding_dim": "MNEMOSYNE_EMBEDDING_DIM",
     "embedding_api_key": "MNEMOSYNE_EMBEDDING_API_KEY",
     "embedding_api_url": "MNEMOSYNE_EMBEDDING_API_URL",
+    "embedding_inherit_openai_key": "MNEMOSYNE_EMBEDDING_INHERIT_OPENAI_KEY",
     "embeddings_via_api": "MNEMOSYNE_EMBEDDINGS_VIA_API",
     "no_embeddings": "MNEMOSYNE_NO_EMBEDDINGS",
     "skip_embeddings": "MNEMOSYNE_SKIP_EMBEDDINGS",
@@ -224,6 +226,7 @@ DEFAULTS: Dict[str, Any] = {
     "embedding_dim": 384,
     "embedding_api_key": "",
     "embedding_api_url": "",
+    "embedding_inherit_openai_key": True,
     "embeddings_via_api": False,
     "no_embeddings": False,
     "skip_embeddings": False,
@@ -393,6 +396,11 @@ class BeamRuntimeConfig:
     cross_session: bool
 
 
+def embedding_key_inheritance_enabled(value: Any) -> bool:
+    """Preserve chat-key inheritance unless the setting explicitly opts out."""
+    return str(value).strip().lower() not in ("0", "false", "no", "off")
+
+
 class MnemosyneConfig:
     """Central config reader with YAML + env var + defaults precedence.
 
@@ -465,7 +473,9 @@ class MnemosyneConfig:
                 if env_var and env_var in os.environ:
                     env_val = os.environ[env_var]
                     # Type-coerce env vars to match the default type
-                    if isinstance(default_val, bool):
+                    if key == "embedding_inherit_openai_key":
+                        seed_data[key] = embedding_key_inheritance_enabled(env_val)
+                    elif isinstance(default_val, bool):
                         seed_data[key] = env_val.strip().lower() in ("1", "true", "yes", "on")
                     elif isinstance(default_val, int):
                         try:

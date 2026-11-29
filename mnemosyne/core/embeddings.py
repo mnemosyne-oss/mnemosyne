@@ -20,6 +20,7 @@ from functools import lru_cache
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from mnemosyne.core.config import embedding_key_inheritance_enabled
 from mnemosyne.core.user_agent import application_user_agent
 
 
@@ -231,10 +232,13 @@ _FASTEMBED_CACHE_DIR = (
 # --- OpenAI-compatible API ---
 # Mnemosyne embedding config is independent of general OpenRouter/OpenAI settings.
 # Embedding models may use local llama.cpp, OpenAI, Anthropic, or any other provider.
+_INHERIT_OPENAI_KEY = embedding_key_inheritance_enabled(
+    _cfg("embedding_inherit_openai_key", True)
+)
 _OPENAI_API_KEY = (
     _cfg("embedding_api_key")
     or os.environ.get("MNEMOSYNE_EMBEDDING_API_KEY")
-    or os.environ.get("OPENAI_API_KEY", "")
+    or (os.environ.get("OPENAI_API_KEY", "") if _INHERIT_OPENAI_KEY else "")
 )
 _OPENAI_BASE_URL = _configured_api_url() or "https://openrouter.ai/api/v1"
 
