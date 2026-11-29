@@ -12,8 +12,10 @@ had different text lengths.  These tests pin the fixed contracts:
 - ``harmonize()`` degrades gracefully when embeddings are disabled.
 """
 import numpy as np
+import pytest
 
-from mnemosyne.core import shmr
+from mnemosyne import extraction
+from mnemosyne.core import local_llm, shmr
 from mnemosyne.core.beam import BeamMemory
 
 
@@ -103,3 +105,55 @@ def test_harmonize_degrades_gracefully_without_embeddings(tmp_path, monkeypatch)
 
     assert isinstance(result, dict)
     assert "clusters_found" in result
+
+
+@pytest.fixture
+def shmr_llm_disabled(monkeypatch):
+    """Fail immediately if SHMR attempts to dispatch to either LLM backend."""
+    def unexpected_backend(*args, **kwargs):
+        pytest.fail("SHMR reached an LLM backend while disabled")
+
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", False)
+    monkeypatch.setattr(local_llm, "_call_local_llm", unexpected_backend)
+    monkeypatch.setattr(extraction, "ExtractionClient", unexpected_backend)
+
+
+def test_harmonize_skips_llm_when_disabled(tmp_path, monkeypatch, shmr_llm_disabled):
+    _fake_embed_module(monkeypatch)
+    beam = BeamMemory(session_id="shmr-disabled", db_path=str(tmp_path / "shmr.db"))
+    try:
+        beam.conn.executemany(
+            "INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp)"
+            " VALUES (?, 'shmr-disabled', ?, 'likes', ?, datetime('now'))",
+            [("f1", "Alice", "oranges"), ("f2", "Bob", "apples")],
+        )
+        beam.conn.commit()
+
+        result = shmr.harmonize(beam, max_iterations=1)
+    finally:
+        beam.conn.close()
+
+    assert result["clusters_found"] == 1
+    assert result["beliefs_generated"] == 0
+    assert result["status"] == "no_convergence"
+
+
+def test_reflect_skips_llm_when_disabled(shmr_llm_disabled):
+    assert shmr.reflect(None, "Name the color.", facts=[{"content": "The color is blue."}]) is None
+
+
+def test_reflect_keeps_fallback_when_llm_is_enabled(monkeypatch):
+    class StubExtractionClient:
+        def __init__(self, *, model):
+            pass
+
+        def chat(self, messages, *, temperature):
+            return "The recorded color is blue."
+
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
+    monkeypatch.setattr(local_llm, "_call_local_llm", lambda prompt: "")
+    monkeypatch.setattr(extraction, "ExtractionClient", StubExtractionClient)
+
+    result = shmr.reflect(None, "Name the color.", facts=[{"content": "The color is blue."}])
+
+    assert result == "The recorded color is blue."
