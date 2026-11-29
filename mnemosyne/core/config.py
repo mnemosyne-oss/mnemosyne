@@ -878,6 +878,11 @@ def peek_bool(key: str, default: bool = False) -> bool:
     return str(val).strip().lower() in ("1", "true", "yes", "on")
 
 
+def resolve_llm_enabled() -> bool:
+    """Read the global LLM switch without loading or configuring a backend."""
+    return os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
+
+
 def get_int(key: str, default: int = 0) -> int:
     return get_config().get_int(key, default)
 
