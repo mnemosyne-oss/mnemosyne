@@ -219,6 +219,113 @@ def test_invalid_indexes_are_ignored_and_omitted_rows_keep_stock_order(mode):
     assert _rendered_order(provider.prefetch(QUERY)) == ["charlie", "alpha", "bravo"]
 
 
+@MODES
+def test_replacing_the_stage_keeps_the_in_flight_slot(mode):
+    provider = _provider(mode)
+    release = threading.Event()
+    calls = []
+
+    def slow(query, candidates, remaining):
+        calls.append("slow")
+        release.wait(5)
+        return [2, 1, 0]
+
+    provider.set_prefetch_ordering_stage(slow, timeout_seconds=0.2)
+    assert _rendered_order(provider.prefetch(QUERY)) == list(TOPICS)
+
+    provider.set_prefetch_ordering_stage(lambda q, c, r: calls.append("fast") or [2, 1, 0],
+                                         timeout_seconds=0.2)
+    assert _rendered_order(provider.prefetch(QUERY)) == list(TOPICS)
+    provider.set_prefetch_ordering_stage(None, timeout_seconds=0.2)
+    provider.set_prefetch_ordering_stage(lambda q, c, r: calls.append("again") or [2, 1, 0],
+                                         timeout_seconds=0.2)
+    assert _rendered_order(provider.prefetch(QUERY)) == list(TOPICS)
+    assert calls == ["slow"], "a replaced stage must not start while the old call runs"
+
+    release.set()
+    _wait_until_idle(provider)
+    assert _rendered_order(provider.prefetch(QUERY)) == list(reversed(TOPICS))
+
+
+@MODES
+def test_lazy_result_is_consumed_inside_the_deadline(mode):
+    provider = _provider(mode)
+
+    def lazy(query, candidates, remaining):
+        def gen():
+            time.sleep(1.0)
+            yield from (2, 1, 0)
+        return gen()
+
+    provider.set_prefetch_ordering_stage(lazy, timeout_seconds=0.2)
+    started = time.monotonic()
+    block = provider.prefetch(QUERY)
+
+    assert time.monotonic() - started < 0.8
+    assert _rendered_order(block) == list(TOPICS)
+
+
+@MODES
+def test_lazy_result_that_raises_renders_the_stock_order(mode):
+    provider = _provider(mode)
+
+    def broken_lazy(query, candidates, remaining):
+        def gen():
+            yield 2
+            raise RuntimeError("iteration failed")
+        return gen()
+
+    provider.set_prefetch_ordering_stage(broken_lazy, timeout_seconds=2.0)
+
+    assert _rendered_order(provider.prefetch(QUERY)) == list(TOPICS)
+
+
+@MODES
+def test_stage_sees_the_callers_context_variables(mode):
+    import contextvars
+
+    marker = contextvars.ContextVar("prefetch_stage_marker", default="unscoped")
+    provider = _provider(mode)
+    seen = []
+
+    def read_marker(query, candidates, remaining):
+        seen.append(marker.get())
+        return [2, 1, 0]
+
+    provider.set_prefetch_ordering_stage(read_marker, timeout_seconds=2.0)
+    token = marker.set("profile-a")
+    try:
+        block = provider.prefetch(QUERY)
+    finally:
+        marker.reset(token)
+
+    assert seen == ["profile-a"]
+    assert _rendered_order(block) == list(reversed(TOPICS))
+
+
+def test_result_finishing_after_the_deadline_is_discarded():
+    from mnemosyne_hermes import _PrefetchOrderingStage
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def ordering(query, candidates, remaining):
+        started.set()
+        release.wait(5)
+        return [1, 0]
+
+    stage = _PrefetchOrderingStage(ordering, 5.0, threading.Lock())
+    deadline = time.monotonic() + 0.3
+    worker = threading.Thread(target=lambda: setattr(worker, "result", stage.run("q", (), deadline)))
+    worker.start()
+    assert started.wait(2)
+    time.sleep(0.4)
+    release.set()
+    worker.join(5)
+
+    assert worker.result is None
+
+
 def test_canonical_priority_is_preserved():
     from mnemosyne_hermes import _apply_prefetch_ordering
 

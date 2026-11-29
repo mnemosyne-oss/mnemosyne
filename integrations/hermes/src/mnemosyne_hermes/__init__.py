@@ -1283,19 +1283,29 @@ class _PrefetchOrderingStage:
     named.
 
     At most one invocation is in flight per provider: while an earlier call
-    has not returned (even after its prefetch gave up on it), later prefetches
-    skip the stage and render the stock order. A call that misses its deadline
-    keeps running until it returns, and its late result is discarded.
+    has not returned (even after its prefetch gave up on it, and even if the
+    stage was replaced since), later prefetches skip the stage and render the
+    stock order. The in-flight slot belongs to the provider, not the stage. A
+    call that misses its deadline keeps running until it returns, and its late
+    result is discarded.
+
+    The callable runs in a copy of the caller's context, so context variables
+    such as the active profile scope stay visible to it.
     """
 
-    def __init__(self, ordering, timeout_seconds: float) -> None:
+    def __init__(self, ordering, timeout_seconds: float, in_flight) -> None:
         self._ordering = ordering
         self.timeout_seconds = timeout_seconds
-        self._in_flight = threading.Lock()
+        self._in_flight = in_flight
 
-    def run(self, query: str, candidates, remaining_seconds: float):
-        """Return the callable's order, or ``None`` to keep the stock order."""
-        if remaining_seconds <= 0:
+    def run(self, query: str, candidates, deadline: float):
+        """Return the callable's index list, or ``None`` to keep the stock order.
+
+        ``deadline`` is an absolute ``time.monotonic()`` value. A result that
+        completes after it is discarded.
+        """
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             logger.debug("Mnemosyne prefetch ordering skipped: budget exhausted")
             return None
         if not self._in_flight.acquire(blocking=False):
@@ -1303,29 +1313,41 @@ class _PrefetchOrderingStage:
             return None
         outcome: Dict[str, Any] = {}
         finished = threading.Event()
+        ordering = self._ordering
+        in_flight = self._in_flight
 
         def _invoke() -> None:
             try:
-                outcome["order"] = self._ordering(query, candidates, remaining_seconds)
+                order = ordering(query, candidates, max(deadline - time.monotonic(), 0.0))
+                # Materialize inside the worker, so a lazy sequence cannot run
+                # on the prefetch thread after the deadline.
+                outcome["order"] = None if order is None else list(order)
+                outcome["finished_at"] = time.monotonic()
             except Exception as exc:  # noqa: BLE001 - a stage error must not fail prefetch
                 outcome["error"] = exc
             finally:
                 finished.set()
-                self._in_flight.release()
+                in_flight.release()
 
         try:
             threading.Thread(
-                target=_invoke, name="mnemosyne-prefetch-ordering", daemon=True
+                target=contextvars.copy_context().run,
+                args=(_invoke,),
+                name="mnemosyne-prefetch-ordering",
+                daemon=True,
             ).start()
         except Exception as exc:  # noqa: BLE001 - e.g. thread limits at shutdown
-            self._in_flight.release()
+            in_flight.release()
             logger.debug("Mnemosyne prefetch ordering could not start: %s", exc)
             return None
-        if not finished.wait(remaining_seconds):
-            logger.debug("Mnemosyne prefetch ordering timed out after %.3fs", remaining_seconds)
+        if not finished.wait(max(deadline - time.monotonic(), 0.0)):
+            logger.debug("Mnemosyne prefetch ordering timed out")
             return None
         if "error" in outcome:
             logger.debug("Mnemosyne prefetch ordering failed: %s", outcome["error"])
+            return None
+        if outcome.get("finished_at", float("inf")) > deadline:
+            logger.debug("Mnemosyne prefetch ordering finished after the deadline")
             return None
         return outcome.get("order")
 
@@ -1333,19 +1355,16 @@ class _PrefetchOrderingStage:
 def _apply_prefetch_ordering(rows: List[Dict[str, Any]], order) -> List[Dict[str, Any]]:
     """Reorder ``rows`` by the stage's index list, keeping canonical priority.
 
+    ``order`` is an already materialized list of indexes, or ``None``.
     Canonical rows that met the coverage floor stay ahead of every other row,
     as in the stock ranking; the stage orders rows within each priority group.
     Rows the stage did not name follow the named ones in their stock order.
     """
-    if order is None:
-        return rows
-    try:
-        named = list(order)
-    except TypeError:
+    if not isinstance(order, list):
         return rows
     seen: Set[int] = set()
     preferred: List[int] = []
-    for index in named:
+    for index in order:
         if isinstance(index, bool) or not isinstance(index, int):
             continue
         if 0 <= index < len(rows) and index not in seen:
@@ -1836,6 +1855,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # Optional deadline-bounded ordering stage for automatic prefetch;
         # None keeps the stock order (see set_prefetch_ordering_stage).
         self._prefetch_ordering_stage: Optional[_PrefetchOrderingStage] = None
+        # Shared across stage registrations: replacing the stage cannot start a
+        # second call while an earlier one is still running.
+        self._prefetch_ordering_in_flight = threading.Lock()
         self._active_session_id = ""
         # Serialize Beam/SQLite access with the auto_sleep daemon. Separate
         # connections to the same WAL database must not run Beam work together.
@@ -3282,9 +3304,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             filtered = _semantic_dedup_prefetch(filtered, preserve_canonical_extensions=True)
             stage = self._prefetch_ordering_stage
             if stage is not None and len(filtered) > 1:
-                remaining = stage.timeout_seconds - (time.monotonic() - started)
+                deadline = started + stage.timeout_seconds
                 candidates = tuple(MappingProxyType(dict(row)) for row in filtered)
-                order = stage.run(query, candidates, remaining)
+                order = stage.run(query, candidates, deadline)
                 filtered = _apply_prefetch_ordering(filtered, order)
             filtered = filtered[:_PREFETCH_TOP_K]
             if not filtered:
@@ -3342,7 +3364,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             raise ValueError("timeout_seconds must be a positive finite number") from None
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout_seconds must be a positive finite number")
-        self._prefetch_ordering_stage = _PrefetchOrderingStage(ordering, timeout)
+        in_flight = getattr(self, "_prefetch_ordering_in_flight", None)
+        if in_flight is None:
+            in_flight = self._prefetch_ordering_in_flight = threading.Lock()
+        self._prefetch_ordering_stage = _PrefetchOrderingStage(ordering, timeout, in_flight)
 
     def _ensure_sync_turn_telemetry(self) -> None:
         """Initialize sync_turn telemetry for tests that construct via __new__."""
