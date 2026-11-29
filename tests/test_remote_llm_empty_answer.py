@@ -110,6 +110,7 @@ def fallback():
 @pytest.fixture
 def remote_chain(monkeypatch, primary, fallback):
     """Primary endpoint answers empty, fallback endpoint answers text."""
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
     monkeypatch.setattr(local_llm, "LLM_BASE_URL", primary.base_url)
     monkeypatch.setattr(local_llm, "LLM_API_KEY", "")
     monkeypatch.setattr(local_llm, "LLM_REMOTE_MODEL", "thinking-model")
@@ -294,6 +295,7 @@ class TestEmptyAnswer:
 
 class TestLastFailureReset:
     def test_summarize_resets_the_reason(self, monkeypatch):
+        monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
         monkeypatch.setattr(local_llm, "_last_llm_failure", "stale")
         monkeypatch.setattr(local_llm, "LLM_BASE_URL", "http://remote/v1")
         monkeypatch.setattr(local_llm, "_call_remote_llm", lambda prompt, temperature=0.3: "memory one, summarized")

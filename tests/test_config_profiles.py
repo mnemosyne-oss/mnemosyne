@@ -318,6 +318,22 @@ class TestConfigReader:
             "cron,flush,subagent,background,skill_loop"
         )
 
+    @pytest.mark.parametrize(("env_value", "expected"), [(None, True), ("false", False)])
+    def test_auto_seed_does_not_write_an_implicit_llm_off(
+        self, tmp_path, monkeypatch, env_value, expected
+    ):
+        """#1157: llm_enabled: false in config.yaml is a hard off, so the seed
+        may only write it when the operator chose it through the environment."""
+        import yaml
+
+        if env_value is None:
+            monkeypatch.delenv("MNEMOSYNE_LLM_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", env_value)
+        config_path = tmp_path / "config.yaml"
+        MnemosyneConfig(config_path=config_path).ensure_seeded()
+        assert yaml.safe_load(config_path.read_text())["llm_enabled"] is expected
+
     def test_auto_seeded_explicit_env_values_are_preserved(
         self, tmp_path, monkeypatch, caplog
     ):
@@ -436,19 +452,20 @@ class TestConfigReader:
         temp_config.set("data_dir", "/some/new/path")
         assert any("requires restart" in r.message.lower() for r in caplog.records)
 
+    @pytest.mark.parametrize("key", ["host_llm_enabled", "llm_enabled"])
     @pytest.mark.parametrize("operation", ["set", "reload"])
-    def test_host_llm_opt_out_warns_that_restart_is_required(self, temp_config, caplog, operation):
-        temp_config.set("host_llm_enabled", True)
+    def test_llm_opt_out_warns_that_restart_is_required(self, temp_config, caplog, operation, key):
+        temp_config.set(key, True)
         caplog.clear()
 
         if operation == "set":
-            temp_config.set("host_llm_enabled", False)
+            temp_config.set(key, False)
         else:
-            temp_config.config_path.write_text("host_llm_enabled: false\n", encoding="utf-8")
-            assert "host_llm_enabled" in temp_config.reload()
+            temp_config.config_path.write_text(f"{key}: false\n", encoding="utf-8")
+            assert key in temp_config.reload()
 
-        assert temp_config.get_bool("host_llm_enabled") is False
-        assert "Config key 'host_llm_enabled' requires restart" in caplog.text
+        assert temp_config.get_bool(key) is False
+        assert f"Config key '{key}' requires restart" in caplog.text
 
     def test_no_yaml_no_crash(self, temp_config, monkeypatch):
         """Config works without a config.yaml file."""

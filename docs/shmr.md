@@ -53,7 +53,7 @@ All seven are read at **module import time** and cannot be changed afterwards. O
 
 **An LLM is required to produce anything.** The call tries the local GGUF path first, accepting the result only if it is longer than 10 characters, then falls back to the cloud extraction client. Both paths swallow exceptions, though the cloud path now logs at debug level.
 
-Set `MNEMOSYNE_LLM_ENABLED=false` before starting the process to disable both model paths for `harmonize()` and `reflect()`.
+Set `llm_enabled: false` in `config.yaml` or `MNEMOSYNE_LLM_ENABLED=false` before starting the process to disable both model paths for `harmonize()` and `reflect()`. Either source switches them off; a `true` in one does not override a `false` in the other.
 
 The cloud fallback was dead until recently: it imported `ExtractionConfig` and `ExtractionClient` from `mnemosyne.core.extraction`, which exports neither, and the resulting `ImportError` was swallowed. Only the local GGUF path could produce a belief. If you evaluated SHMR before that fix and saw nothing, that is why.
 

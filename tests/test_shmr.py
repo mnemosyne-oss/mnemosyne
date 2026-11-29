@@ -191,7 +191,7 @@ def test_reflect_tries_local_first_when_enabled(
     ids=["enabled", "disabled"],
 )
 def test_reflect_respects_llm_switch_when_local_import_fails(
-    enabled, expected_response, expected_calls
+    tmp_path, enabled, expected_response, expected_calls
 ):
     script = textwrap.dedent(
         f"""
@@ -223,9 +223,61 @@ def test_reflect_respects_llm_switch_when_local_import_fails(
     )
     result = subprocess.run(
         [sys.executable, "-c", script],
-        env={**os.environ, "MNEMOSYNE_LLM_ENABLED": enabled, "MNEMOSYNE_LLM_N_THREADS": ""},
+        # Isolated from the runner's config.yaml and MNEMOSYNE_* settings: the
+        # switch also reads config.yaml, so an operator llm_enabled: false
+        # would otherwise flip the enabled case.
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("MNEMOSYNE_")},
+            "HOME": str(tmp_path),
+            "HERMES_HOME": str(tmp_path),
+            "MNEMOSYNE_DATA_DIR": str(tmp_path),
+            "MNEMOSYNE_LLM_ENABLED": enabled,
+            "MNEMOSYNE_LLM_N_THREADS": "",
+        },
         capture_output=True,
         text=True,
         timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_reflect_honors_yaml_llm_off_when_local_import_fails(tmp_path):
+    """#1157/#1427: the import-failure branch must honor config.yaml too, not only the env."""
+    (tmp_path / "config.yaml").write_text("llm_enabled: false\n", encoding="utf-8")
+    script = textwrap.dedent(
+        """
+        from mnemosyne import extraction
+        from mnemosyne.core import shmr
+
+        calls = []
+
+        class StubExtractionClient:
+            def __init__(self, *, model):
+                calls.append("cloud client")
+
+            def chat(self, messages, *, temperature):
+                calls.append("cloud chat")
+                return "The recorded color is blue."
+
+        extraction.ExtractionClient = StubExtractionClient
+        try:
+            from mnemosyne.core import local_llm
+        except ValueError as exc:
+            assert "invalid literal for int()" in str(exc), exc
+        else:
+            raise AssertionError("local LLM import unexpectedly succeeded")
+
+        result = shmr.reflect(None, "Name the color.", facts=[{"content": "The color is blue."}])
+        assert result is None, result
+        assert calls == [], calls
+        """
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MNEMOSYNE_")}
+    env.update(
+        HOME=str(tmp_path), HERMES_HOME=str(tmp_path), MNEMOSYNE_DATA_DIR=str(tmp_path),
+        MNEMOSYNE_LLM_N_THREADS="",
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
