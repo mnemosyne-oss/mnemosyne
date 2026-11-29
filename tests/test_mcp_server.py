@@ -22,6 +22,43 @@ from mnemosyne.mcp_tools import (
 )
 
 
+@pytest.mark.parametrize("memory_store", ["working", "episodic"])
+@pytest.mark.parametrize("channel_id", ["cursor", None])
+@pytest.mark.parametrize("trust_tier", ["EXTERNAL_WRITE", None])
+def test_handle_get_returns_stored_provenance(
+    tmp_path, monkeypatch, memory_store, channel_id, trust_tier
+):
+    """MCP serialization retains stored provenance for both memory tiers."""
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    memory = _create_instance(channel_id="cursor", bank="default")
+    if memory_store == "working":
+        memory_id = memory.beam.remember(
+            "MCP working provenance", source="test", scope="global",
+            trust_tier="EXTERNAL_WRITE",
+        )
+    else:
+        memory_id = memory.beam.consolidate_to_episodic(
+            "MCP episodic provenance", source_wm_ids=[], source="test", scope="global"
+        )
+
+    memory.conn.execute(
+        f"UPDATE {memory_store}_memory SET channel_id = ?, trust_tier = ? WHERE id = ?",
+        (channel_id, trust_tier, memory_id),
+    )
+    memory.conn.commit()
+
+    result = handle_tool_call(
+        "mnemosyne_get",
+        {"memory_id": memory_id, "bank": "default", "channel_id": "reader-channel"},
+    )
+
+    assert result["status"] == "ok"
+    payload = json.loads(json.dumps(result))["memory"]
+    assert payload["memory_store"] == memory_store
+    assert payload["channel_id"] == channel_id
+    assert payload["trust_tier"] == trust_tier
+
+
 class TestToolSchemas:
     """Verify tool schemas match MCP spec and are valid JSON."""
 
@@ -1382,6 +1419,55 @@ print(json.dumps({"result": result, "after": after}))
                     server_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await server_task
+
+        asyncio.run(exercise())
+
+    def test_shared_remember_reports_retired_id_conflict_over_mcp(self, tmp_path, monkeypatch):
+        """Exercise conflict handling through a real tools/call request."""
+        import asyncio
+        from contextlib import closing, suppress
+
+        from mcp import ClientSession
+        from mcp.shared.memory import create_client_server_memory_streams
+        from mnemosyne.mcp_server import _build_mcp_server
+
+        shared_db = tmp_path / "shared.db"
+        monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(shared_db))
+
+        async def exercise():
+            server = _build_mcp_server()
+            async with create_client_server_memory_streams() as (client_streams, server_streams):
+                task = asyncio.create_task(
+                    server.run(*server_streams, server.create_initialization_options())
+                )
+                try:
+                    async with ClientSession(*client_streams) as client:
+                        await client.initialize()
+                        args = {"content": "Project reviews use UTC", "kind": "preference"}
+                        stored = await client.call_tool("mnemosyne_shared_remember", args)
+                        assert stored.is_error is False
+                        payload = json.loads(stored.content[0].text)
+                        assert payload["status"] == "stored_shared"
+                        stable_id = payload["memory_id"]
+                        duplicate = await client.call_tool("mnemosyne_shared_remember", args)
+                        assert duplicate.is_error is False
+                        assert json.loads(duplicate.content[0].text)["memory_id"] == stable_id
+
+                        shared = BeamMemory(session_id="mcp_shared_surface", db_path=shared_db)
+                        assert shared.invalidate(stable_id)
+                        with closing(sqlite3.connect(shared_db)) as reader:
+                            before = reader.execute("SELECT * FROM working_memory").fetchall()
+                            conflict = await client.call_tool("mnemosyne_shared_remember", args)
+                            assert conflict.is_error is True
+                            assert json.loads(conflict.content[0].text) == {
+                                "error": "memory_id_conflict",
+                                "memory_id": stable_id,
+                            }
+                            assert reader.execute("SELECT * FROM working_memory").fetchall() == before
+                finally:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
 
         asyncio.run(exercise())
 

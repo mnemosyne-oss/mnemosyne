@@ -17,6 +17,7 @@ import re
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from mnemosyne.core.config import peek_bool, resolve_llm_enabled
 from mnemosyne.core.user_agent import application_user_agent
 
 # --- Config ------------------------------------------------------------------
@@ -28,7 +29,7 @@ MODEL_CACHE_DIR = Path.home() / ".hermes" / "mnemosyne" / "models"
 
 logger = logging.getLogger(__name__)
 
-LLM_ENABLED = os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
+LLM_ENABLED = resolve_llm_enabled()
 LLM_MAX_TOKENS=int(os.environ.get("MNEMOSYNE_LLM_MAX_TOKENS", "2048") or "2048")
 LLM_N_THREADS = int(os.environ.get("MNEMOSYNE_LLM_N_THREADS", "4"))
 LLM_N_CTX = int(os.environ.get("MNEMOSYNE_LLM_N_CTX", "2048"))
@@ -127,11 +128,11 @@ LLM_EXTRA_BODY = _parse_extra_body("MNEMOSYNE_LLM_EXTRA_BODY")
 LLM_FALLBACK_EXTRA_BODY = _parse_extra_body("MNEMOSYNE_LLM_FALLBACK_EXTRA_BODY")
 
 # Host LLM adapter (Hermes or another agent). Disabled by default to preserve
-# existing standalone behavior. When MNEMOSYNE_HOST_LLM_ENABLED=true and a
-# backend is registered via mnemosyne.core.llm_backends.set_host_llm_backend(),
+# existing standalone behavior. When the host opt-in is enabled and a backend
+# is registered via mnemosyne.core.llm_backends.set_host_llm_backend(),
 # the host backend is consulted before the existing remote/local chain.
 # See docs/hermes-llm-integration.md for the full behavior model.
-HOST_LLM_ENABLED = os.environ.get("MNEMOSYNE_HOST_LLM_ENABLED", "false").lower() in ("1", "true", "yes")
+HOST_LLM_ENABLED = peek_bool("host_llm_enabled", False)
 HOST_LLM_PROVIDER = os.environ.get("MNEMOSYNE_HOST_LLM_PROVIDER", "").strip() or None
 HOST_LLM_MODEL = os.environ.get("MNEMOSYNE_HOST_LLM_MODEL", "").strip() or None
 HOST_LLM_TIMEOUT = float(os.environ.get("MNEMOSYNE_HOST_LLM_TIMEOUT", "15"))  # Configurable via env
@@ -628,6 +629,51 @@ def _clean_output(text: str, *, preserve_bullets: bool = False):
     return text.strip()
 
 
+_CONSOLIDATION_META_RE = re.compile(
+    r"^(?:memories:[ \t]*|summary:[ \t]*|memorandum:[ \t]*|"
+    r"the following (?:memories|text|notes) are concise and brief[.!?:]\s*|"
+    r"here (?:is|are) (?:a |the )?summary[.!?:]\s*|"
+    r"the following (?:memories|text|notes)\s*$)",
+    re.IGNORECASE,
+)
+_CONSOLIDATION_ENUM_RE = re.compile(r"^\s*(?:\d{1,2}[.)]|[-*•])\s+")
+_CONSOLIDATION_INSTRUCTION = (
+    "Distill the following memories into 1-3 concise sentences of plain fact. "
+    "Preserve names, numbers, dates, decisions, preferences, and outcomes. "
+    "Do not address the reader. Do not describe what you are doing. "
+    "Do not restate these instructions. Do not number the sentences. "
+    "Output only the distilled fact."
+)
+_CONSOLIDATION_INSTRUCTION_RE = re.compile(
+    r"^" + r"\s+".join(re.escape(word) for word in _CONSOLIDATION_INSTRUCTION.split()) + r"\s*",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_consolidation_output(text):
+    """Remove recognized consolidation headers while retaining factual sentences.
+
+    In particular, a sentence beginning 'The following memories confirm ...'
+    is not a header. Never scan through arbitrary text to its first decimal
+    point or punctuation mark. Enumeration is stripped only before a known
+    header, leaving factual bullet lists intact.
+    """
+    if not isinstance(text, str):
+        return text
+    cleaned = text.strip()
+    for _ in range(3):
+        before = cleaned
+        candidate = _CONSOLIDATION_ENUM_RE.sub("", cleaned, count=1)
+        if _CONSOLIDATION_META_RE.match(candidate) or _CONSOLIDATION_INSTRUCTION_RE.match(candidate):
+            cleaned = candidate
+        match = _CONSOLIDATION_INSTRUCTION_RE.match(cleaned) or _CONSOLIDATION_META_RE.match(cleaned)
+        if match:
+            cleaned = cleaned[match.end():].lstrip()
+        if cleaned == before:
+            break
+    return cleaned
+
+
 def _estimate_tokens(text: str) -> int:
     """Rough token count: ~4 chars per token for English, with safety margin."""
     return max(1, len(text) // 4)
@@ -975,6 +1021,8 @@ def _summarize_memories(
     # Chunk large memory lists to stay within context window limits.
     # chunk_memories_by_budget() respects LLM_N_CTX and safety margins.
     chunks = chunk_memories_by_budget(memories, source=source)
+    if sum(len(chunk) for chunk in chunks) != len(memories):
+        return None  # Caller must encode all input, including oversized items.
 
     def _summarize_chunk(chunk_memories: List[str], chunk_source: str = ""):
         """Summarize a single chunk of memories via the fallback chain."""
@@ -987,13 +1035,17 @@ def _summarize_memories(
             if _is_invalid_reasoning_output(text):
                 return _INVALID_REASONING_OUTPUT
             if text:
-                return text
+                cleaned = _sanitize_consolidation_output(text)
+                if cleaned:
+                    return cleaned
             raw = _call_local_llm(prompt)
             if raw:
                 cleaned = _clean_output(raw)
                 if _is_invalid_reasoning_output(cleaned):
                     return _INVALID_REASONING_OUTPUT
-                return cleaned if cleaned else None
+                cleaned = _sanitize_consolidation_output(cleaned)
+                if cleaned:
+                    return cleaned
             return None
 
         # 1. Remote API (skip if MNEMOSYNE_FORCE_LOCAL=1 or remote call fails).
@@ -1003,7 +1055,9 @@ def _summarize_memories(
                 cleaned = _clean_output(raw, preserve_bullets=True)
                 if _is_invalid_reasoning_output(cleaned):
                     return _INVALID_REASONING_OUTPUT
-                return cleaned if cleaned else None
+                cleaned = _sanitize_consolidation_output(cleaned)
+                if cleaned:
+                    return cleaned
 
         # 2. Local LLM (llama-cpp-python or ctransformers fallback).
         raw = _call_local_llm(prompt)
@@ -1011,7 +1065,7 @@ def _summarize_memories(
             cleaned = _clean_output(raw)
             if _is_invalid_reasoning_output(cleaned):
                 return _INVALID_REASONING_OUTPUT
-            return cleaned if cleaned else None
+            return _sanitize_consolidation_output(cleaned) or None
         return None
 
     # Summarize each chunk individually.
@@ -1020,8 +1074,9 @@ def _summarize_memories(
         summary = _summarize_chunk(chunk, chunk_source=source)
         if _is_invalid_reasoning_output(summary):
             return _INVALID_REASONING_OUTPUT
-        if summary:
-            chunk_summaries.append(summary)
+        if not summary:
+            return None  # Never publish a subset of the input as a complete summary.
+        chunk_summaries.append(summary)
 
     if not chunk_summaries:
         return None
@@ -1031,7 +1086,7 @@ def _summarize_memories(
         final = _summarize_chunk(chunk_summaries, chunk_source=f"{source} [chunked {len(chunks)} parts]")
         if _is_invalid_reasoning_output(final):
             return _INVALID_REASONING_OUTPUT
-        return final if final else chunk_summaries[0]
+        return final if final else None
 
     return chunk_summaries[0]
 
