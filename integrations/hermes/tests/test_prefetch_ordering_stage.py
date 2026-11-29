@@ -331,18 +331,22 @@ def test_worker_that_starts_after_the_deadline_skips_the_call(monkeypatch):
     from mnemosyne_hermes import _PrefetchOrderingStage
 
     calls = []
+    worker_done = threading.Event()
     real_thread = threading.Thread
 
     class LateThread(real_thread):
         def run(self):
             time.sleep(0.3)
-            super().run()
+            try:
+                super().run()
+            finally:
+                worker_done.set()
 
     monkeypatch.setattr(mnemosyne_hermes.threading, "Thread", LateThread)
     stage = _PrefetchOrderingStage(lambda q, c, r: calls.append(r) or [0], 5.0, threading.Lock())
 
     assert stage.run("q", (), time.monotonic() + 0.1) is None
-    time.sleep(0.5)
+    assert worker_done.wait(5), "the late worker did not finish"
 
     assert calls == [], "the callable must not run once the deadline has passed"
     assert stage._in_flight.acquire(blocking=False), "the slot must be released"
