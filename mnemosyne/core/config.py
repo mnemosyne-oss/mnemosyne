@@ -264,7 +264,7 @@ DEFAULTS: Dict[str, Any] = {
     "tier3_max_chars": 300,
     "degrade_batch": 100,
     # LLM
-    # Matches the runtime default in local_llm._resolve_llm_enabled(). Seeding
+    # Matches the runtime default in resolve_llm_enabled() below. Seeding
     # a fresh config.yaml must not write an explicit off (#1157).
     "llm_enabled": True,
     "llm_max_tokens": 512,
@@ -879,6 +879,22 @@ def peek_bool(key: str, default: bool = False) -> bool:
     if isinstance(val, bool):
         return val
     return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def resolve_llm_enabled() -> bool:
+    """Resolve the global LLM off-switch, failing closed (#1157).
+
+    Reads it without loading or configuring a backend, so callers that cannot
+    import ``local_llm`` (see ``shmr._call_llm``) get the same answer.
+
+    An explicit ``false`` from either source turns every Mnemosyne LLM path off
+    (host, remote, local and conflict validation): ``llm_enabled: false`` in
+    config.yaml, or ``MNEMOSYNE_LLM_ENABLED=false`` in the process environment.
+    A ``true`` from one source never overrides a ``false`` from the other. With
+    neither set, the historical default stays on. Never seeds config.yaml.
+    """
+    env_enabled = os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
+    return env_enabled and peek_bool("llm_enabled", True)
 
 
 def get_int(key: str, default: int = 0) -> int:
