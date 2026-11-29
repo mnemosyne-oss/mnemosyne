@@ -202,6 +202,80 @@ print(json.dumps([summary, calls]))
     assert json.loads(result.stdout) == expected
 
 
+@pytest.mark.parametrize(
+    ("yaml_enabled", "env_enabled", "host_enabled", "expected_calls"),
+    [
+        ("false", "true", "true", []),
+        ("true", "false", "true", []),
+        ("true", "true", "false", ["summary", "model-refresh"]),
+    ],
+    ids=["yaml-off", "env-off", "remote-on"],
+)
+def test_sleep_model_refresh_respects_global_llm_gate(
+    tmp_path, yaml_enabled, env_enabled, host_enabled, expected_calls,
+):
+    """The public sleep path must honor the gate during model refresh as well."""
+    (tmp_path / "config.yaml").write_text(
+        f"llm_enabled: {yaml_enabled}\nhost_llm_enabled: {host_enabled}\n",
+        encoding="utf-8",
+    )
+    env = {name: value for name, value in os.environ.items() if not name.startswith("MNEMOSYNE_")}
+    env.update(
+        HOME=str(tmp_path),
+        HERMES_HOME=str(tmp_path),
+        MNEMOSYNE_DATA_DIR=str(tmp_path),
+        MNEMOSYNE_NO_EMBEDDINGS="1",
+        MNEMOSYNE_LLM_ENABLED=env_enabled,
+        MNEMOSYNE_LLM_BASE_URL="https://example.invalid/v1",
+        MNEMOSYNE_LLM_CONFLICT_DETECTION="false",
+        MNEMOSYNE_SLEEP_MODEL_REFRESH_ENABLED="true",
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import json
+import os
+from pathlib import Path
+from mnemosyne.core import local_llm
+from mnemosyne.core.beam import BeamMemory
+from mnemosyne.core.llm_backends import CallableLLMBackend, set_host_llm_backend
+
+calls = []
+
+def host(*args, **kwargs):
+    calls.append("host")
+    return "Synthetic host summary."
+
+def remote_transport(prompt, *args, **kwargs):
+    if "canonical model-slot updates" in prompt:
+        calls.append("model-refresh")
+        return "[]", 200, None
+    calls.append("summary")
+    return "Synthetic remote summary.", 200, None
+
+def no_download(*args, **kwargs):
+    calls.append("download")
+    raise RuntimeError("download disabled in test")
+
+set_host_llm_backend(CallableLLMBackend("fixture", host))
+local_llm._call_remote_llm_with_model = remote_transport
+local_llm._download_model = no_download
+bank = BeamMemory(session_id="synthetic", db_path=Path(os.environ["MNEMOSYNE_DATA_DIR"]) / "bank.db")
+bank.remember("The observatory holds a weekly planning meeting.", source="conversation")
+bank.remember("The observatory prefers written updates.", source="conversation")
+report = bank.sleep(force=True, _fleet_census=False)
+print(json.dumps([report["status"], calls]))
+"""],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert json.loads(result.stdout) == ["consolidated", expected_calls]
+
+
 class TestLocalModelDownloadNotice:
     def test_uncached_default_model_logs_notice_before_download(self, monkeypatch, tmp_path, caplog, capsys):
         """The default GGUF warning is logged before its network fetch, not printed."""
@@ -295,6 +369,13 @@ class TestLocalModelDownloadNotice:
         assert "offline" in failure
 
 
+@pytest.fixture
+def enable_remote_llm(monkeypatch):
+    """Transport tests exercise the enabled route regardless of operator config."""
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
+
+
+@pytest.mark.usefixtures("enable_remote_llm")
 class TestRemoteLLM:
     def test_llm_available_returns_true_when_base_url_set(self, monkeypatch):
         """BUG-2: llm_available() must report True when remote is configured."""
@@ -697,6 +778,7 @@ class TestThinkTagStripping:
         assert local_llm._is_invalid_reasoning_output(text)
 
 
+@pytest.mark.usefixtures("enable_remote_llm")
 class TestRemoteLLMFallback:
     """Tests for the LLM_FALLBACK_MODELS chain in _call_remote_llm()."""
 

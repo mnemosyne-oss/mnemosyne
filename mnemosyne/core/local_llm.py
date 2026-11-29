@@ -975,6 +975,8 @@ def _call_remote_llm(prompt: str, temperature: float = 0.3) -> Optional[str]:
     model fails (caller falls through to local GGUF / None).
     """
     global _last_llm_failure
+    if not LLM_ENABLED:
+        return None
     if not LLM_BASE_URL:
         _last_llm_failure = "remote LLM not configured (MNEMOSYNE_LLM_BASE_URL unset)"
         return None
