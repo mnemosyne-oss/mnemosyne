@@ -3379,6 +3379,10 @@ def _extract_and_store_entities(beam: "BeamMemory", memory_id: str, content: str
         pass
 
 
+class _TriplesTransactionLost(sqlite3.OperationalError):
+    """The KG insert aborted the transaction for the enclosing memory write."""
+
+
 def _extract_and_store_facts(
     beam: "BeamMemory", memory_id: str, content: str, source: str = "",
     write_policy=None,
@@ -3443,6 +3447,8 @@ def _extract_and_store_facts(
             # consolidation, independent of the memory's own source label.
             _store_kg_triples(beam, kg_triples, "llm_extraction")
 
+    except _TriplesTransactionLost:
+        raise
     except Exception as exc:
         # Fact/KG extraction is best-effort; never fail remember() because of it
         logger.debug("_extract_and_store_facts: non-fatal failure: %s", exc)
@@ -3459,25 +3465,41 @@ def _store_kg_triples(beam: "BeamMemory", triples, source: str = "") -> int:
     - supersede/confidence keep TripleStore defaults (single-current-truth
       per (subject, predicate), confidence 1.0), matching mnemosyne_triple_add.
 
-    Returns the number of triples written. Never raises: like fact
-    extraction, KG writing is best-effort and must not fail remember().
+    Returns the number of triples written. Triples are best-effort unless
+    SQLite has already rolled back the enclosing memory write.
     """
     written = 0
+    active_conn = None
     try:
         from mnemosyne.core.triples import TripleStore
 
-        kg = TripleStore(db_path=beam.db_path)
+        # The facade can already hold this bank's write lock. A second
+        # connection would wait on the same remember() call to finish.
+        conn = beam.conn
+        active_conn = conn if isinstance(conn, _BeamConnection) and conn.in_transaction else None
+        kg = TripleStore(db_path=beam.db_path, conn=active_conn)
         valid_from = datetime.now().isoformat()[:10]
         for subject, predicate, obj in triples:
-            kg.add(
-                subject,
-                predicate,
-                obj,
-                valid_from=valid_from,
-                source=source or "llm_extraction",
-            )
+            # On the shared connection, keep expiry and replacement together
+            # without committing the enclosing write. Standalone stores
+            # keep their existing per-triple transaction.
+            with _deferred_commits(kg.conn):
+                kg.add(
+                    subject,
+                    predicate,
+                    obj,
+                    valid_from=valid_from,
+                    source=source or "llm_extraction",
+                )
             written += 1
     except Exception as exc:
+        if active_conn is not None and not active_conn.in_transaction:
+            # SQLite can roll back the whole transaction despite the savepoint.
+            # Discard its queued commit callbacks and prevent a partial retry.
+            active_conn.rollback()
+            raise _TriplesTransactionLost(
+                "SQLite rolled back the enclosing write during KG extraction"
+            ) from exc
         logger.debug("_store_kg_triples: non-fatal failure (%s written): %s",
                      written, exc)
     return written
@@ -7374,6 +7396,8 @@ class BeamMemory:
                     importance=0.5,
                     metadata=None,
                 )
+            except _TriplesTransactionLost:
+                raise
             except Exception as exc:
                 # Defensive: a single row's enrichment failure must not
                 # poison the rest of the batch. Log + continue.

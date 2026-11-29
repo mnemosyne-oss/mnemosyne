@@ -19,6 +19,7 @@ Plus a parity check for extract_entities=True.
 """
 
 import json
+import sqlite3
 
 import pytest
 
@@ -408,3 +409,141 @@ def test_position_filter_quote_boundaries_reach_mentions(tmp_path, monkeypatch, 
         for row in AnnotationStore(db_path=db_path).query_by_kind("mentions", filter_noise=False)
     }
     assert values == expected
+
+
+@pytest.fixture
+def extracted_kg(monkeypatch):
+    from mnemosyne.core import extraction
+
+    triples = [("Arden", "maintains", "copper greenhouse")]
+    monkeypatch.setattr(
+        extraction, "extract_facts_safe",
+        lambda _content: ["Arden maintains the copper greenhouse."],
+    )
+    monkeypatch.setattr(extraction, "extract_triples_for_beam", lambda _content: triples)
+    return triples
+
+
+def _remember_with_extraction(memory, entry):
+    content = "Arden maintains the copper greenhouse and documents its sensor readings."
+    if entry == "mcp":
+        from mnemosyne.mcp_tools import handle_tool_call
+
+        result = handle_tool_call(
+            "mnemosyne_remember", {"content": content, "bank": memory.bank, "extract": True}
+        )
+        assert result["status"] == "stored"
+        return result["memory_id"]
+    if entry == "beam-batch":
+        from mnemosyne.core.beam import _deferred_commits
+
+        with _deferred_commits(memory.conn, immediate=True):
+            return memory.beam.remember_batch([{"content": content}], extract=True)[0]
+    writer = memory.beam if entry == "beam" else memory
+    return writer.remember(content, extract=True)
+
+
+@pytest.mark.parametrize("entry", ["python", "mcp", "beam"])
+def test_remember_persists_extracted_fact_and_kg_triple(entry, extracted_kg):
+    from mnemosyne.core.triples import TripleStore
+
+    memory = Mnemosyne(bank="default")
+    memory_id = _remember_with_extraction(memory, entry)
+
+    triples = TripleStore(db_path=memory.db_path).query(subject="Arden", predicate="maintains")
+    assert [(t["object"], t["source"]) for t in triples] == [
+        ("copper greenhouse", "llm_extraction"),
+    ]
+    assert memory.conn.execute(
+        "SELECT object FROM facts WHERE source_msg_id = ?", (memory_id,)
+    ).fetchone()[0] == "Arden maintains the copper greenhouse."
+
+
+@pytest.mark.parametrize(
+    ("entry", "caller_transaction"), [("python", False), ("python", True), ("mcp", False)]
+)
+def test_remember_legacy_failure_rolls_back_fact_and_kg_triple(
+    entry, caller_transaction, extracted_kg
+):
+    memory = Mnemosyne(bank="default")
+    memory.conn.execute("CREATE TABLE caller_marker (value TEXT)")
+    memory.conn.execute("""
+        CREATE TRIGGER fail_legacy_write BEFORE INSERT ON memories
+        BEGIN
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM triples WHERE subject = 'Arden' AND predicate = 'maintains'
+            ) THEN RAISE(ABORT, 'forced downstream failure after triple')
+              ELSE RAISE(ABORT, 'triple was missing before the legacy write') END;
+        END
+    """)
+    if caller_transaction:
+        memory.conn.execute("INSERT INTO caller_marker VALUES ('pending')")
+
+    with pytest.raises(sqlite3.IntegrityError, match="forced downstream failure after triple"):
+        _remember_with_extraction(memory, entry)
+
+    assert memory.conn.in_transaction is caller_transaction
+    if caller_transaction:
+        from contextlib import closing
+
+        assert memory.conn.execute("SELECT value FROM caller_marker").fetchone()[0] == "pending"
+        with closing(sqlite3.connect(memory.db_path)) as observer:
+            assert observer.execute("SELECT value FROM caller_marker").fetchone() is None
+    assert memory.conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT COUNT(*) FROM annotations").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT COUNT(*) FROM triples").fetchone()[0] == 0
+    if caller_transaction:
+        memory.conn.rollback()
+
+
+def test_failed_extracted_triple_keeps_prior_value_and_other_writes(extracted_kg):
+    from mnemosyne.core.triples import TripleStore
+
+    memory = Mnemosyne(bank="default")
+    store = TripleStore(db_path=memory.db_path)
+    store.add("Arden", "inspects", "brick greenhouse")
+    extracted_kg.append(("Arden", "inspects", "blue greenhouse"))
+    memory.conn.execute("""
+        CREATE TRIGGER fail_triple_insert BEFORE INSERT ON triples
+        WHEN NEW.object = 'blue greenhouse'
+        BEGIN
+            SELECT RAISE(ABORT, 'forced triple insert failure');
+        END
+    """)
+
+    memory_id = _remember_with_extraction(memory, "python")
+
+    triples = store.query(subject="Arden")
+    assert {(t["predicate"], t["object"]) for t in triples} == {
+        ("inspects", "brick greenhouse"),
+        ("maintains", "copper greenhouse"),
+    }
+    assert memory.conn.execute(
+        "SELECT content FROM working_memory WHERE id = ?", (memory_id,)
+    ).fetchone() is not None
+    assert memory.conn.execute(
+        "SELECT object FROM facts WHERE source_msg_id = ?", (memory_id,)
+    ).fetchone()[0] == "Arden maintains the copper greenhouse."
+
+
+@pytest.mark.parametrize("entry", ["python", "mcp", "beam-batch"])
+def test_triplet_failure_that_aborts_the_transaction_fails_remember(entry, extracted_kg):
+    memory = Mnemosyne(bank="default")
+    memory.conn.execute("""
+        CREATE TRIGGER abort_triplet_transaction BEFORE INSERT ON triples
+        WHEN NEW.object = 'copper greenhouse'
+        BEGIN
+            SELECT RAISE(ROLLBACK, 'forced transaction abort at triplet insert');
+        END
+    """)
+
+    with pytest.raises(sqlite3.Error, match="rolled back the enclosing write"):
+        _remember_with_extraction(memory, entry)
+
+    assert not memory.conn.in_transaction
+    assert memory.conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT COUNT(*) FROM triples").fetchone()[0] == 0
