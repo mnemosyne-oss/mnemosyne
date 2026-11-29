@@ -191,7 +191,7 @@ def test_reflect_tries_local_first_when_enabled(
     ids=["enabled", "disabled"],
 )
 def test_reflect_respects_llm_switch_when_local_import_fails(
-    enabled, expected_response, expected_calls
+    tmp_path, enabled, expected_response, expected_calls
 ):
     script = textwrap.dedent(
         f"""
@@ -223,7 +223,17 @@ def test_reflect_respects_llm_switch_when_local_import_fails(
     )
     result = subprocess.run(
         [sys.executable, "-c", script],
-        env={**os.environ, "MNEMOSYNE_LLM_ENABLED": enabled, "MNEMOSYNE_LLM_N_THREADS": ""},
+        # Isolated from the runner's config.yaml and MNEMOSYNE_* settings: the
+        # switch also reads config.yaml, so an operator llm_enabled: false
+        # would otherwise flip the enabled case.
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("MNEMOSYNE_")},
+            "HOME": str(tmp_path),
+            "HERMES_HOME": str(tmp_path),
+            "MNEMOSYNE_DATA_DIR": str(tmp_path),
+            "MNEMOSYNE_LLM_ENABLED": enabled,
+            "MNEMOSYNE_LLM_N_THREADS": "",
+        },
         capture_output=True,
         text=True,
         timeout=60,
