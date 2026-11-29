@@ -20,6 +20,7 @@ Plus a parity check for extract_entities=True.
 
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -484,8 +485,6 @@ def test_remember_legacy_failure_rolls_back_fact_and_kg_triple(
 
     assert memory.conn.in_transaction is caller_transaction
     if caller_transaction:
-        from contextlib import closing
-
         assert memory.conn.execute("SELECT value FROM caller_marker").fetchone()[0] == "pending"
         with closing(sqlite3.connect(memory.db_path)) as observer:
             assert observer.execute("SELECT value FROM caller_marker").fetchone() is None
@@ -547,3 +546,100 @@ def test_triplet_failure_that_aborts_the_transaction_fails_remember(entry, extra
     assert memory.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
     assert memory.conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0] == 0
     assert memory.conn.execute("SELECT COUNT(*) FROM triples").fetchone()[0] == 0
+
+
+def test_second_triplet_failure_rolls_back_both_batch_rows(monkeypatch):
+    from mnemosyne.core import extraction
+    from mnemosyne.core.beam import _deferred_commits
+
+    first = "Arden maintains the copper greenhouse."
+    second = "Maya maintains the brick greenhouse."
+    triples = {
+        first: ("Arden", "maintains", "copper greenhouse"),
+        second: ("Maya", "maintains", "brick greenhouse"),
+    }
+    monkeypatch.setattr(extraction, "extract_facts_safe", lambda content: [content])
+    monkeypatch.setattr(extraction, "extract_triples_for_beam", lambda content: [triples[content]])
+    memory = Mnemosyne(bank="default")
+    memory.conn.execute("""
+        CREATE TRIGGER abort_second_triplet BEFORE INSERT ON triples
+        WHEN NEW.subject = 'Maya'
+        BEGIN
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM triples
+                WHERE subject = 'Arden' AND predicate = 'maintains'
+                    AND object = 'copper greenhouse'
+            ) AND (SELECT COUNT(*) FROM facts) = 2
+            THEN RAISE(ROLLBACK, 'second triplet aborted after both facts were stored')
+            ELSE RAISE(ABORT, 'batch reached the trigger before extraction completed')
+            END;
+        END
+    """)
+
+    with (
+        pytest.raises(sqlite3.Error, match="rolled back the enclosing write") as error,
+        _deferred_commits(memory.conn, immediate=True),
+    ):
+        memory.beam.remember_batch([{"content": first}, {"content": second}], extract=True)
+
+    assert str(error.value.__cause__) == "second triplet aborted after both facts were stored"
+    assert not memory.conn.in_transaction
+    assert memory.conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT COUNT(*) FROM annotations").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT COUNT(*) FROM triples").fetchone()[0] == 0
+
+
+def test_triplet_transaction_rollback_discards_after_commit_callback(extracted_kg):
+    memory = Mnemosyne(bank="default")
+    memory.conn.execute("""
+        CREATE TRIGGER abort_triplet_transaction BEFORE INSERT ON triples
+        WHEN NEW.object = 'copper greenhouse'
+        BEGIN
+            SELECT RAISE(ROLLBACK, 'forced transaction abort at triplet insert');
+        END
+    """)
+    fired = []
+    memory.conn.execute("BEGIN IMMEDIATE")
+    memory.conn._after_commit_hooks.append(lambda: fired.append("rolled back"))
+
+    with pytest.raises(sqlite3.Error, match="rolled back the enclosing write"):
+        _remember_with_extraction(memory, "python")
+
+    assert not memory.conn.in_transaction
+    assert fired == []
+
+    memory.conn.execute("BEGIN IMMEDIATE")
+    memory.conn._after_commit_hooks.append(lambda: fired.append("committed"))
+    unrelated_id = memory.remember("The library opens at nine on Thursday.")
+    assert unrelated_id is not None
+    assert fired == []
+
+    memory.conn.commit()
+
+    assert fired == ["committed"]
+
+
+def test_successful_remember_stays_in_caller_transaction_until_commit(extracted_kg):
+    memory = Mnemosyne(bank="default")
+    memory.conn.execute("BEGIN IMMEDIATE")
+    memory_id = _remember_with_extraction(memory, "python")
+
+    def visible_rows(conn):
+        return tuple(conn.execute("""
+            SELECT
+                (SELECT COUNT(*) FROM working_memory WHERE id = :id),
+                (SELECT COUNT(*) FROM memories WHERE id = :id),
+                (SELECT COUNT(*) FROM facts WHERE source_msg_id = :id),
+                (SELECT COUNT(*) FROM annotations WHERE memory_id = :id AND kind = 'fact'),
+                (SELECT COUNT(*) FROM triples
+                 WHERE subject = 'Arden' AND predicate = 'maintains'
+                    AND object = 'copper greenhouse' AND source = 'llm_extraction')
+        """, {"id": memory_id}).fetchone())
+
+    assert memory.conn.in_transaction
+    assert visible_rows(memory.conn) == (1, 1, 1, 1, 1)
+    with closing(sqlite3.connect(memory.db_path)) as observer:
+        assert visible_rows(observer) == (0, 0, 0, 0, 0)
+        memory.conn.commit()
+        assert visible_rows(observer) == (1, 1, 1, 1, 1)
