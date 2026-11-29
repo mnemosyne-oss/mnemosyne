@@ -396,6 +396,11 @@ class BeamRuntimeConfig:
     cross_session: bool
 
 
+def embedding_key_inheritance_enabled(value: Any) -> bool:
+    """Preserve chat-key inheritance unless the setting explicitly opts out."""
+    return str(value).strip().lower() not in ("0", "false", "no", "off")
+
+
 class MnemosyneConfig:
     """Central config reader with YAML + env var + defaults precedence.
 
@@ -468,7 +473,9 @@ class MnemosyneConfig:
                 if env_var and env_var in os.environ:
                     env_val = os.environ[env_var]
                     # Type-coerce env vars to match the default type
-                    if isinstance(default_val, bool):
+                    if key == "embedding_inherit_openai_key":
+                        seed_data[key] = embedding_key_inheritance_enabled(env_val)
+                    elif isinstance(default_val, bool):
                         seed_data[key] = env_val.strip().lower() in ("1", "true", "yes", "on")
                     elif isinstance(default_val, int):
                         try:
