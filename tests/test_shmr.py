@@ -11,6 +11,11 @@ had different text lengths.  These tests pin the fixed contracts:
 - ``_cluster_by_similarity()`` tolerates variable-length candidate texts.
 - ``harmonize()`` degrades gracefully when embeddings are disabled.
 """
+import os
+import subprocess
+import sys
+import textwrap
+
 import numpy as np
 import pytest
 
@@ -142,18 +147,85 @@ def test_reflect_skips_llm_when_disabled(shmr_llm_disabled):
     assert shmr.reflect(None, "Name the color.", facts=[{"content": "The color is blue."}]) is None
 
 
-def test_reflect_keeps_fallback_when_llm_is_enabled(monkeypatch):
+@pytest.mark.parametrize(
+    ("local_response", "expected_response", "expected_calls"),
+    [
+        ("", "The recorded color is blue.", ["local", "cloud client", "cloud chat"]),
+        ("The local answer is blue.", "The local answer is blue.", ["local"]),
+    ],
+    ids=["fallback", "local-success"],
+)
+def test_reflect_tries_local_first_when_enabled(
+    monkeypatch, local_response, expected_response, expected_calls
+):
+    calls = []
+
+    def call_local(prompt):
+        calls.append("local")
+        return local_response
+
     class StubExtractionClient:
         def __init__(self, *, model):
-            pass
+            calls.append("cloud client")
 
         def chat(self, messages, *, temperature):
+            calls.append("cloud chat")
             return "The recorded color is blue."
 
     monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-    monkeypatch.setattr(local_llm, "_call_local_llm", lambda prompt: "")
+    monkeypatch.setattr(local_llm, "_call_local_llm", call_local)
     monkeypatch.setattr(extraction, "ExtractionClient", StubExtractionClient)
 
     result = shmr.reflect(None, "Name the color.", facts=[{"content": "The color is blue."}])
 
-    assert result == "The recorded color is blue."
+    assert result == expected_response
+    assert calls == expected_calls
+
+
+@pytest.mark.parametrize(
+    ("enabled", "expected_response", "expected_calls"),
+    [
+        ("true", "The recorded color is blue.", ["cloud client", "cloud chat"]),
+        ("false", None, []),
+    ],
+    ids=["enabled", "disabled"],
+)
+def test_reflect_respects_llm_switch_when_local_import_fails(
+    enabled, expected_response, expected_calls
+):
+    script = textwrap.dedent(
+        f"""
+        from mnemosyne import extraction
+        from mnemosyne.core import shmr
+
+        calls = []
+
+        class StubExtractionClient:
+            def __init__(self, *, model):
+                calls.append("cloud client")
+
+            def chat(self, messages, *, temperature):
+                calls.append("cloud chat")
+                return "The recorded color is blue."
+
+        extraction.ExtractionClient = StubExtractionClient
+        try:
+            from mnemosyne.core import local_llm
+        except ValueError as exc:
+            assert "invalid literal for int()" in str(exc), exc
+        else:
+            raise AssertionError("local LLM import unexpectedly succeeded")
+
+        result = shmr.reflect(None, "Name the color.", facts=[{{"content": "The color is blue."}}])
+        assert result == {expected_response!r}, result
+        assert calls == {expected_calls!r}, calls
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "MNEMOSYNE_LLM_ENABLED": enabled, "MNEMOSYNE_LLM_N_THREADS": ""},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

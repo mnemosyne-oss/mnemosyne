@@ -28,6 +28,7 @@ else:
         np = None
 
 from mnemosyne.core import embeddings as _embeddings
+from mnemosyne.core.config import resolve_llm_enabled
 
 logger = logging.getLogger("mnemosyne.shmr")
 
@@ -213,24 +214,21 @@ def _call_llm(prompt: str, system: str = "") -> str:
     try:
         from mnemosyne.core import local_llm
     except Exception as exc:
-        logger.debug("SHMR could not load the LLM policy (%s)", type(exc).__name__)
-        return ""
-    if not local_llm.LLM_ENABLED:
-        return ""
+        logger.debug("SHMR could not load the local LLM (%s)", type(exc).__name__)
+        if not resolve_llm_enabled():
+            return ""
+    else:
+        if not local_llm.LLM_ENABLED:
+            return ""
 
-    # Try local LLM first
-    try:
-        # ponytail: _call_local_llm's contract is (prompt) only -- see the
-        # two other call sites in local_llm.py. Fold the system instruction
-        # into the prompt so the local path is not bypassed by a TypeError
-        # that the fallback boundary would swallow. Upgrade path: if/when
-        # _call_local_llm grows native system/temperature kwargs, pass them.
-        local_prompt = f"{system}\n\n{prompt}" if system else prompt
-        result = local_llm._call_local_llm(local_prompt)
-        if result and len(result.strip()) > 10:
-            return result
-    except Exception as exc:
-        logger.debug("SHMR local LLM failed (%s)", type(exc).__name__)
+        try:
+            # The local backend accepts a single prompt argument.
+            local_prompt = f"{system}\n\n{prompt}" if system else prompt
+            result = local_llm._call_local_llm(local_prompt)
+            if result and len(result.strip()) > 10:
+                return result
+        except Exception as exc:
+            logger.debug("SHMR local LLM failed (%s)", type(exc).__name__)
 
     # Fallback to the cloud extraction client.
     #
