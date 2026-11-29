@@ -1318,6 +1318,10 @@ class _PrefetchOrderingStage:
 
         def _invoke() -> None:
             try:
+                # A worker scheduled after the deadline must not spend backend
+                # work on a result that would be discarded anyway.
+                if time.monotonic() >= deadline:
+                    return
                 order = ordering(query, candidates, max(deadline - time.monotonic(), 0.0))
                 # Materialize inside the worker, so a lazy sequence cannot run
                 # on the prefetch thread after the deadline.
