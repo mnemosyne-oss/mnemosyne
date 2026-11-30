@@ -5525,14 +5525,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # The active provider bank shares its SQLite database with auto_sleep.
         # Serialize the complete active-bank diagnostic operation (#498).
         with self._ensure_beam_access_lock():
-            result = collect(**diagnostic_kwargs)
-            result["sync_turn"] = self._sync_turn_diagnostics()
-
             active_db = None
             try:
                 active_db = getattr(self._beam, "db_path", None)
             except Exception:
                 active_db = None
+
+            # Base diagnostics inspect the existing bank. The active-bank
+            # repair owns a separate connection below.
+            base_kwargs = diagnostic_kwargs
+            if active_db:
+                base_kwargs = dict(diagnostic_kwargs, repair_vec_working=False, dry_run=True)
+            result = collect(**base_kwargs)
+            result["sync_turn"] = self._sync_turn_diagnostics()
 
             if active_db:
                 result["active_provider_db_path"] = str(active_db)
@@ -5543,7 +5548,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 try:
                     import sqlite3
                     from mnemosyne.diagnose import _memory_orphan_diagnostics
-                    con = sqlite3.connect(str(active_db))
+                    db_uri = Path(active_db).expanduser().absolute().as_uri()
+                    con = sqlite3.connect(f"{db_uri}?mode=ro", uri=True)
                     try:
                         cur = con.cursor()
                         result["active_provider_counts"] = {
@@ -5561,13 +5567,44 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     try:
                         from mnemosyne.core.beam import repair_vec_working as _repair_vec_working, vec_working_coverage
                         if repair_requested:
-                            result["active_provider_vec_working_repair"] = _repair_vec_working(
-                                self._beam.conn, dry_run=dry_run
-                            )
-                            result["active_provider_vec_working"] = result[
-                                "active_provider_vec_working_repair"
-                            ].get("after", {})
+                            # Opening the existing file preserves its journal mode.
+                            mode = "ro" if dry_run else "rw"
+                            repair_conn = sqlite3.connect(f"{db_uri}?mode={mode}", uri=True)
+                            repair_conn.row_factory = sqlite3.Row
+                            try:
+                                try:
+                                    from mnemosyne.core.sqlite_config import (
+                                        configure_busy_timeout,
+                                    )
+                                    configure_busy_timeout(repair_conn)
+                                except Exception:
+                                    pass
+                                try:
+                                    import sqlite_vec
+                                    repair_conn.enable_load_extension(True)
+                                    sqlite_vec.load(repair_conn)
+                                except Exception:
+                                    logger.warning(
+                                        "diagnose: sqlite-vec load failed on the "
+                                        "dedicated repair connection; vec_working "
+                                        "repair reports unavailable instead of "
+                                        "touching the provider connection"
+                                    )
+                                result["active_provider_vec_working_repair"] = _repair_vec_working(
+                                    repair_conn, dry_run=dry_run
+                                )
+                                result["active_provider_vec_working"] = result[
+                                    "active_provider_vec_working_repair"
+                                ].get("after", {})
+                            finally:
+                                try:
+                                    repair_conn.rollback()
+                                except Exception:
+                                    pass
+                                repair_conn.close()
                         else:
+                            # Read-only coverage on the provider connection:
+                            # no transaction can be left open behind.
                             result["active_provider_vec_working"] = vec_working_coverage(self._beam.conn)
                     except Exception as exc:
                         result["active_provider_vec_working_error"] = str(exc)
