@@ -143,6 +143,14 @@ Admitted canonical facts rank by **owner-local IDF-weighted distinctive query co
 
 Prefetch then deduplicates and returns up to five memories. Canonical priority preserves a qualifying fact's provenance when a similar ordinary memory has a higher adjusted score. A longer ordinary memory containing a short canonical fact can still retain its additional instructions. When an ordinary question ranks before a longer ordinary answer, prefetch retains the answer's additional fact even if the question's terms are contained in it. This also covers a fact followed by a separate question such as `Can you remember it?`; final question punctuation alone does not make the entire row a question-only duplicate. The bounded separator check accepts a period followed by whitespace, or `。` and `！` with or without whitespace, before the final question. It skips common English titles such as `Dr.` and does not parse grammar. Exact/near duplicates and longer question-only repetitions are removed. Other ordinary-to-ordinary containment and explicit `mnemosyne_recall` deduplication retain their existing behavior.
 
+**Optional ordering stage (opt-in).** A host can register a callable that reorders automatic prefetch candidates, for example a reranker:
+
+```python
+provider.set_prefetch_ordering_stage(ordering, timeout_seconds=1.5)
+```
+
+`ordering(query, candidates, remaining_seconds)` receives a read-only view of the eligible candidates (after filtering, canonical selection and deduplication, before the five-row cut) and returns their indexes in the preferred order. The budget counts from prefetch entry. One call runs at a time per provider. With an exhausted budget, a call still running from an earlier prefetch, a timeout or an error, prefetch renders the stock order and discards any late result. Canonical priority is kept, and explicit `mnemosyne_recall` is not affected. `set_prefetch_ordering_stage(None, timeout_seconds=...)` removes the stage.
+
 To tune canonical matching, `MNEMOSYNE_PREFETCH_CANONICAL_GENERIC_TOKENS` completely replaces the generic-token set for both automatic canonical prefetch and explicit canonical lookup; their built-in defaults differ. `MNEMOSYNE_PREFETCH_CANONICAL_EXTRA_GENERIC_TOKENS` adds deployment-specific exclusions only to automatic canonical prefetch. Neither changes ordinary working/episodic prefetch. See the configuration table below for the overlap, coverage and rare-token controls.
 
 When `mnemosyne_recall` fires, Mnemosyne also runs hybrid search: vector similarity finds semantic matches, FTS5 full-text finds keyword matches, and importance scoring boosts what matters. All three weights are tunable per-query so you can bias toward recency, relevance, or both.
