@@ -2705,8 +2705,10 @@ def test_scoped_replay_serializes_background_beam_snapshots(
         "empty_consolidated",
         "missing_counts",
         "negative_count",
-        "boolean_count",
-        "string_count",
+        "boolean_items",
+        "boolean_summaries",
+        "string_items",
+        "string_summaries",
         "failed",
         "late",
         "unknown",
@@ -2729,6 +2731,12 @@ def test_background_sleep_logs_terminal_outcome(
     release = threading.Event()
     threads = []
     thread_class = threading.Thread
+    invalid_counts = {
+        "boolean_items": {"items_consolidated": True},
+        "boolean_summaries": {"summaries_created": True},
+        "string_items": {"items_consolidated": "7"},
+        "string_summaries": {"summaries_created": "2"},
+    }
 
     class WorkerBeam:
         def __init__(self, **kwargs):
@@ -2749,15 +2757,12 @@ def test_background_sleep_logs_terminal_outcome(
                 return {"status": "consolidated"}
             if case == "negative_count":
                 return {"status": "consolidated", "items_consolidated": 0, "summaries_created": -1}
-            if case == "boolean_count":
-                return {"status": "consolidated", "items_consolidated": True, "summaries_created": 2}
-            if case == "string_count":
-                return {"status": "consolidated", "items_consolidated": 7, "summaries_created": "2"}
             return {
                 "status": "consolidated",
                 "items_consolidated": 7,
                 "summaries_created": 2,
                 "consolidated_ids": ["private-memory-id"],
+                **invalid_counts.get(case, {}),
             }
 
     def capture_thread(*args, **kwargs):
@@ -2797,9 +2802,9 @@ def test_background_sleep_logs_terminal_outcome(
         "empty_consolidated": "no_op",
         "missing_counts": "unknown",
         "negative_count": "unknown",
-        "boolean_count": "unknown",
-        "string_count": "unknown",
     }.get(case, case)
+    if case in invalid_counts:
+        expected_outcome = "unknown"
     message = record.getMessage()
     assert f"outcome={expected_outcome} " in message
     assert record.levelno == (logging.WARNING if case == "failed" else logging.INFO)
