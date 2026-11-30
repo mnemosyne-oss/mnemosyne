@@ -2696,7 +2696,9 @@ def test_scoped_replay_serializes_background_beam_snapshots(
 @pytest.mark.parametrize("module_name", ["hermes_memory_provider", "mnemosyne_hermes"])
 @pytest.mark.parametrize("hook", ["auto-sleep", "session-end"])
 @pytest.mark.parametrize(
-    "case", ["consolidated", "no_op", "empty_consolidated", "failed", "late", "unknown"]
+    "case",
+    ["consolidated", "no_op", "empty_consolidated", "missing_counts",
+     "negative_count", "failed", "late", "unknown"],
 )
 def test_background_sleep_logs_terminal_outcome(
     provider_modules, monkeypatch, caplog, module_name, hook, case
@@ -2731,6 +2733,10 @@ def test_background_sleep_logs_terminal_outcome(
                 return {"status": "no_op", "message": "private result text"}
             if case == "empty_consolidated":
                 return {"status": "consolidated", "items_consolidated": 0, "summaries_created": 0}
+            if case == "missing_counts":
+                return {"status": "consolidated"}
+            if case == "negative_count":
+                return {"status": "consolidated", "items_consolidated": 0, "summaries_created": -1}
             return {
                 "status": "consolidated",
                 "items_consolidated": 7,
@@ -2770,7 +2776,12 @@ def test_background_sleep_logs_terminal_outcome(
     records = outcome_records()
     assert len(records) == 1
     record = records[0]
-    expected_outcome = {"late": "consolidated", "empty_consolidated": "no_op"}.get(case, case)
+    expected_outcome = {
+        "late": "consolidated",
+        "empty_consolidated": "no_op",
+        "missing_counts": "unknown",
+        "negative_count": "unknown",
+    }.get(case, case)
     assert f"outcome={expected_outcome} " in record.getMessage()
     assert "elapsed_ms=" in record.getMessage()
     if expected_outcome == "consolidated":

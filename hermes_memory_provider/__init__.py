@@ -290,22 +290,29 @@ def _log_sleep_outcome(
         )
         return
 
-    outcome = result.get("status") if isinstance(result, dict) else None
-    if outcome not in ("consolidated", "no_op"):
+    if not isinstance(result, dict):
+        result = {}
+    outcome = result.get("status")
+    # Core's no-op response can omit both counts.
+    default_count = 0 if outcome == "no_op" else None
+    items = result.get("items_consolidated", default_count)
+    summaries = result.get("summaries_created", default_count)
+    if (
+        outcome not in ("consolidated", "no_op")
+        or type(items) is not int
+        or type(summaries) is not int
+        or min(items, summaries) < 0
+    ):
         logger.info("Mnemosyne %s worker finished: outcome=unknown elapsed_ms=%.0f", hook, elapsed_ms)
         return
 
-    items = result.get("items_consolidated")
-    summaries = result.get("summaries_created")
     # Core can finish a pass after losing all source claims.
-    if type(items) is int and type(summaries) is int and items == summaries == 0:
+    if items == summaries == 0:
         outcome = "no_op"
     logger.info(
         "Mnemosyne %s worker finished: outcome=%s elapsed_ms=%.0f "
         "items_consolidated=%d summaries_created=%d",
-        hook, outcome, elapsed_ms,
-        items if type(items) is int else 0,
-        summaries if type(summaries) is int else 0,
+        hook, outcome, elapsed_ms, items, summaries,
     )
 
 
