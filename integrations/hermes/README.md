@@ -205,6 +205,11 @@ can retry. The module first shipped in Core `4.0.0b6`; the standalone `0.7.7` pa
 requires Core `4.0.0` final. Legacy pairs retained through explicit
 adoption can predate that module; their cleanup keeps the fail-soft fallback.
 
+After either worker returns, Hermes logs its outcome and elapsed time. A
+`consolidation deferred` warning means the caller stopped waiting. Look for a
+later `worker finished` message for the outcome and available counts. If the
+process exits before a daemon worker completes, it may have no final log entry.
+
 ---
 
 ## Standalone release 0.7.7

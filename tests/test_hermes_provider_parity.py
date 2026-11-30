@@ -2693,6 +2693,92 @@ def test_scoped_replay_serializes_background_beam_snapshots(
         }
 
 
+@pytest.mark.parametrize("module_name", ["hermes_memory_provider", "mnemosyne_hermes"])
+@pytest.mark.parametrize("hook", ["auto-sleep", "session-end"])
+@pytest.mark.parametrize("case", ["consolidated", "no_op", "failed", "late", "unknown"])
+def test_background_sleep_logs_terminal_outcome(
+    provider_modules, monkeypatch, caplog, module_name, hook, case
+):
+    module = provider_modules[module_name]
+    provider, _beam = _replay_lock_provider(module)
+    provider._auto_sleep_threshold = 0
+    provider._AUTO_SLEEP_TIMEOUT_SECONDS = 0 if case == "late" else 5
+    provider.SESSION_END_SLEEP_TIMEOUT_SECONDS = provider._AUTO_SLEEP_TIMEOUT_SECONDS
+    budget_method = (
+        "_reserve_reflection_budget_locked"
+        if module_name == "mnemosyne_hermes"
+        else "_reserve_reflection_budget"
+    )
+    monkeypatch.setattr(provider, budget_method, lambda _reason: None)
+    release = threading.Event()
+    threads = []
+    thread_class = threading.Thread
+
+    class WorkerBeam:
+        def __init__(self, **kwargs):
+            pass
+
+        def sleep(self):
+            if case == "late":
+                assert release.wait(timeout=5)
+            if case == "failed":
+                raise RuntimeError("private worker error")
+            if case == "unknown":
+                return None
+            if case == "no_op":
+                return {"status": "no_op", "message": "private result text"}
+            return {
+                "status": "consolidated",
+                "items_consolidated": 7,
+                "summaries_created": 2,
+                "consolidated_ids": ["private-memory-id"],
+            }
+
+    def capture_thread(*args, **kwargs):
+        thread = thread_class(*args, **kwargs)
+        threads.append(thread)
+        return thread
+
+    def outcome_records():
+        return [
+            record for record in caplog.records
+            if f"Mnemosyne {hook} worker finished:" in record.getMessage()
+        ]
+
+    monkeypatch.setattr(module, "_get_beam_class", lambda: WorkerBeam)
+    monkeypatch.setattr(module.threading, "Thread", capture_thread)
+    with caplog.at_level("DEBUG", logger=module.__name__):
+        try:
+            if hook == "auto-sleep":
+                provider._maybe_auto_sleep()
+            else:
+                provider.on_session_end([])
+            if case == "late":
+                assert "consolidation deferred" in caplog.text
+                assert outcome_records() == []
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(timeout=5)
+
+    assert len(threads) == 1
+    assert not threads[0].is_alive()
+    records = outcome_records()
+    assert len(records) == 1
+    record = records[0]
+    expected_outcome = "consolidated" if case == "late" else case
+    assert f"outcome={expected_outcome} " in record.getMessage()
+    assert "elapsed_ms=" in record.getMessage()
+    if expected_outcome == "consolidated":
+        assert "items_consolidated=7 summaries_created=2" in record.getMessage()
+    if case == "no_op":
+        assert "items_consolidated=0 summaries_created=0" in record.getMessage()
+    if case == "failed":
+        assert record.levelname == "WARNING"
+        assert "error_type=RuntimeError" in record.getMessage()
+    assert "private" not in caplog.text
+
+
 def test_scoped_replay_serializes_complete_root_prefetch(
     provider_modules, monkeypatch
 ):

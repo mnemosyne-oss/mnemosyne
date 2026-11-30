@@ -277,6 +277,35 @@ from mnemosyne.core.prefetch import (  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
+
+def _log_sleep_outcome(
+    hook: str, started: float, result: Any = None, *, error: Optional[Exception] = None
+) -> None:
+    """Report a background sleep outcome without logging result or exception text."""
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    if error is not None:
+        logger.warning(
+            "Mnemosyne %s worker finished: outcome=failed elapsed_ms=%.0f error_type=%s",
+            hook, elapsed_ms, type(error).__name__,
+        )
+        return
+
+    outcome = result.get("status") if isinstance(result, dict) else None
+    if outcome not in ("consolidated", "no_op"):
+        logger.info("Mnemosyne %s worker finished: outcome=unknown elapsed_ms=%.0f", hook, elapsed_ms)
+        return
+
+    items = result.get("items_consolidated", 0)
+    summaries = result.get("summaries_created", 0)
+    logger.info(
+        "Mnemosyne %s worker finished: outcome=%s elapsed_ms=%.0f "
+        "items_consolidated=%d summaries_created=%d",
+        hook, outcome, elapsed_ms,
+        items if type(items) is int else 0,
+        summaries if type(summaries) is int else 0,
+    )
+
+
 # Fail-loud contract for the silent-degradation defect measured in production
 # (2026-10-13): when fastembed is missing, every embedding write is skipped by
 # the `if available():` guard and nothing logs, so a gateway can run for weeks
@@ -3044,13 +3073,16 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 # failures (commit rolled back by concurrent main-thread writes).
                 beam_lock = self._ensure_beam_access_lock()
                 def _sleep_isolated():
+                    started = time.perf_counter()
                     try:
                         BeamClass = _get_beam_class()
                         with beam_lock:
                             sleep_beam = BeamClass(**sleep_args)
-                            sleep_beam.sleep()
+                            result = sleep_beam.sleep()
                     except Exception as inner:
-                        logger.debug("Mnemosyne auto-sleep worker failed: %s", inner)
+                        _log_sleep_outcome("auto-sleep", started, error=inner)
+                    else:
+                        _log_sleep_outcome("auto-sleep", started, result)
                 sleep_thread = threading.Thread(target=_sleep_isolated, daemon=True)
                 sleep_thread.start()
                 sleep_thread.join(timeout=self._AUTO_SLEEP_TIMEOUT_SECONDS)
@@ -4922,19 +4954,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 beam_lock = self._ensure_beam_access_lock()
 
             def _sleep_with_logging():
-                # Wrap the target so exceptions get logged at the same
-                # severity the previous synchronous version used, instead
-                # of bubbling out as an uncaught daemon-thread traceback.
                 # Create a SEPARATE BeamMemory so the thread gets its own
                 # SQLite connection via _thread_local, avoiding races with
                 # the main thread's writes.
+                started = time.perf_counter()
                 try:
                     with beam_lock:
                         BeamClass = _get_beam_class()
                         sleep_beam = BeamClass(**sleep_args)
-                        sleep_beam.sleep()
+                        result = sleep_beam.sleep()
                 except Exception as inner:
-                    logger.debug("Mnemosyne session-end sleep failed: %s", inner)
+                    _log_sleep_outcome("session-end", started, error=inner)
+                else:
+                    _log_sleep_outcome("session-end", started, result)
 
             sleep_thread = threading.Thread(target=_sleep_with_logging, daemon=True)
             self._session_end_thread = sleep_thread
@@ -4946,7 +4978,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     timeout,
                 )
         except Exception as e:
-            logger.debug("Mnemosyne session-end sleep failed: %s", e)
+            logger.debug("Mnemosyne session-end sleep setup failed: %s", type(e).__name__)
 
     def on_memory_write(self, action: str, target: str, content: str) -> None:
         if action not in ("add", "replace"):
