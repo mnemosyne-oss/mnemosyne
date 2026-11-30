@@ -205,10 +205,12 @@ can retry. The module first shipped in Core `4.0.0b6`; the standalone `0.7.7` pa
 requires Core `4.0.0` final. Legacy pairs retained through explicit
 adoption can predate that module; their cleanup keeps the fail-soft fallback.
 
-After either worker returns, Hermes logs its outcome and elapsed time. A
-`consolidation deferred` warning means the caller stopped waiting. Look for a
-later `worker finished` message for the outcome and available counts. If the
-process exits before a daemon worker completes, it may have no final log entry.
+Hermes logs the consolidation outcome, elapsed time, and available counts in
+a `worker finished` message. Non-error outcomes require `INFO` logging.
+A `consolidation deferred` warning means the caller stopped waiting for the
+worker thread. The outcome can appear before or after the warning because
+SQLite cleanup follows the outcome log. If the process exits before the
+worker has logged its outcome, there may be no final entry.
 
 ---
 

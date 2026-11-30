@@ -295,8 +295,11 @@ def _log_sleep_outcome(
         logger.info("Mnemosyne %s worker finished: outcome=unknown elapsed_ms=%.0f", hook, elapsed_ms)
         return
 
-    items = result.get("items_consolidated", 0)
-    summaries = result.get("summaries_created", 0)
+    items = result.get("items_consolidated")
+    summaries = result.get("summaries_created")
+    # Core can finish a pass after losing all source claims.
+    if type(items) is int and type(summaries) is int and items == summaries == 0:
+        outcome = "no_op"
     logger.info(
         "Mnemosyne %s worker finished: outcome=%s elapsed_ms=%.0f "
         "items_consolidated=%d summaries_created=%d",
@@ -4978,7 +4981,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     timeout,
                 )
         except Exception as e:
-            logger.debug("Mnemosyne session-end sleep setup failed: %s", type(e).__name__)
+            logger.debug("Mnemosyne session-end sleep failed: %s", e)
 
     def on_memory_write(self, action: str, target: str, content: str) -> None:
         if action not in ("add", "replace"):
