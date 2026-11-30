@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 import importlib.abc
 import json
+import logging
+import math
 import sys
 import threading
 import types
@@ -2697,8 +2699,18 @@ def test_scoped_replay_serializes_background_beam_snapshots(
 @pytest.mark.parametrize("hook", ["auto-sleep", "session-end"])
 @pytest.mark.parametrize(
     "case",
-    ["consolidated", "no_op", "empty_consolidated", "missing_counts",
-     "negative_count", "failed", "late", "unknown"],
+    [
+        "consolidated",
+        "no_op",
+        "empty_consolidated",
+        "missing_counts",
+        "negative_count",
+        "boolean_count",
+        "string_count",
+        "failed",
+        "late",
+        "unknown",
+    ],
 )
 def test_background_sleep_logs_terminal_outcome(
     provider_modules, monkeypatch, caplog, module_name, hook, case
@@ -2737,6 +2749,10 @@ def test_background_sleep_logs_terminal_outcome(
                 return {"status": "consolidated"}
             if case == "negative_count":
                 return {"status": "consolidated", "items_consolidated": 0, "summaries_created": -1}
+            if case == "boolean_count":
+                return {"status": "consolidated", "items_consolidated": True, "summaries_created": 2}
+            if case == "string_count":
+                return {"status": "consolidated", "items_consolidated": 7, "summaries_created": "2"}
             return {
                 "status": "consolidated",
                 "items_consolidated": 7,
@@ -2781,16 +2797,21 @@ def test_background_sleep_logs_terminal_outcome(
         "empty_consolidated": "no_op",
         "missing_counts": "unknown",
         "negative_count": "unknown",
+        "boolean_count": "unknown",
+        "string_count": "unknown",
     }.get(case, case)
-    assert f"outcome={expected_outcome} " in record.getMessage()
-    assert "elapsed_ms=" in record.getMessage()
+    message = record.getMessage()
+    assert f"outcome={expected_outcome} " in message
+    assert record.levelno == (logging.WARNING if case == "failed" else logging.INFO)
+    assert " elapsed_ms=" in message
+    elapsed_ms = float(message.split(" elapsed_ms=", 1)[1].split()[0])
+    assert math.isfinite(elapsed_ms) and elapsed_ms >= 0
     if expected_outcome == "consolidated":
-        assert "items_consolidated=7 summaries_created=2" in record.getMessage()
+        assert "items_consolidated=7 summaries_created=2" in message
     if expected_outcome == "no_op":
-        assert "items_consolidated=0 summaries_created=0" in record.getMessage()
+        assert "items_consolidated=0 summaries_created=0" in message
     if case == "failed":
-        assert record.levelname == "WARNING"
-        assert "error_type=RuntimeError" in record.getMessage()
+        assert "error_type=RuntimeError" in message
     assert "private" not in caplog.text
 
 
