@@ -220,6 +220,7 @@ def test_legacy_sql_restore_preserves_fts_snapshot_rowid_gaps(tmp_path):
     ("direct", None), ("bootstrap", None),
     ("direct", "one"), ("bootstrap", "one"), ("bootstrap", "all"),
     ("direct", "all"),
+    ("direct", "data_rows"), ("bootstrap", "data_rows"),
     ("direct-quoted", None), ("direct-quoted", "all"),
     ("direct-omitted", "all"), ("direct-prefix", "all"),
     ("direct-prefix-omitted", "all"),
@@ -259,17 +260,26 @@ def test_legacy_sql_restore_contentless_shadow_snapshot(tmp_path, dump_style, mi
             "PRAGMA writable_schema=OFF;"
         )
     statements = [header if s == headers[0] else s for s in statements]
-    removed = [s for s in statements if s.lstrip().startswith(
-        ("CREATE TABLE 'ft_", 'INSERT INTO "ft_') if missing == "all" else ("CREATE TABLE 'ft_idx'",)
-    )] if missing else []
-    if missing:
-        assert len(removed) > 1 if missing == "all" else len(removed) == 1
+    missing_prefix = {
+        "all": ("CREATE TABLE 'ft_", 'INSERT INTO "ft_'),
+        "one": ("CREATE TABLE 'ft_idx'",),
+        "data_rows": ('INSERT INTO "ft_data"',),
+    }.get(missing, ())
+    removed = [s for s in statements if s.lstrip().startswith(missing_prefix)]
+    if missing == "one":
+        assert len(removed) == 1
+    elif missing:
+        assert len(removed) > 1
     _rewrite_backup_payload(backup, "".join(s for s in statements if s not in removed).encode())
     target = tmp_path / "target.db"
     _make_simple_db(target)
     before = target.read_bytes()
     if missing:
-        with pytest.raises(RuntimeError, match="Incomplete virtual-table snapshot"):
+        error = (
+            "Invalid FTS5 index in legacy SQL dump" if missing == "data_rows"
+            else "Incomplete virtual-table snapshot"
+        )
+        with pytest.raises(recovery._RestoreRefusedError, match=error):
             recovery.restore_backup(backup, target)
         assert target.read_bytes() == before
     else:
@@ -278,6 +288,18 @@ def test_legacy_sql_restore_contentless_shadow_snapshot(tmp_path, dump_style, mi
             assert conn.execute("SELECT rowid, body FROM ft").fetchall() == [(17, None)]
             assert conn.execute("SELECT rowid FROM ft WHERE ft MATCH 'orchid'").fetchall() == [(17,)]
     assert not list(tmp_path.glob("*.restore_staged*"))
+
+
+def test_legacy_sql_restore_accepts_empty_contentless_fts_snapshot(tmp_path):
+    source = tmp_path / "source.db"
+    with sqlite3.connect(source) as conn:
+        conn.execute("""CREATE VIRTUAL TABLE "empty""fts" USING fts5(body, content='')""")
+    backup = Path(recovery.create_backup(source, tmp_path / "backups", format="sql")["backup_path"])
+    target = tmp_path / "restored.db"
+    assert recovery.restore_backup(backup, target)["restored"]
+    with sqlite3.connect(target) as conn:
+        rows = conn.execute("""SELECT rowid FROM "empty""fts" WHERE "empty""fts" MATCH 'orchid'""").fetchall()
+    assert rows == []
 
 
 @pytest.mark.parametrize("columns", ["body", "body, \"note, content='', value\""])

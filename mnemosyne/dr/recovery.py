@@ -585,22 +585,27 @@ _SQL_STRING_LITERAL = r"'(?:[^']|'')*'"
 _SQL_DDL_TOKEN = re.compile(rf"/\*.*?\*/|--[^\n]*|{_SQL_IDENTIFIER}|[^\s]", re.DOTALL)
 
 
-def _is_contentless_fts5(ddl: str) -> bool:
-    """Detect FTS5's empty content option in already accepted SQLite DDL."""
+def _fts5_options(ddl: str) -> list[str]:
+    """Return tokens starting at the opening parenthesis of FTS5 DDL."""
     tokens = [
         match.lower()
         for match in _SQL_DDL_TOKEN.findall(ddl)
         if not match.startswith(("/*", "--"))
     ]
     if "(" not in tokens:
-        return False
+        return []
     options_start = tokens.index("(")
     if tokens[options_start - 1].strip("\"'`[]") != "fts5":
-        return False
+        return []
+    return tokens[options_start:]
+
+
+def _is_contentless_fts5(options: list[str]) -> bool:
+    """Detect FTS5's empty content option in already accepted SQLite DDL."""
     # FTS5 accepts a prefix of "content" and interprets an omitted value
     # as empty. The DDL has already been parsed successfully by SQLite.
-    for index in range(options_start, len(tokens) - 3):
-        delimiter, key, equals, value = tokens[index:index + 4]
+    for index in range(len(options) - 3):
+        delimiter, key, equals, value = options[index:index + 4]
         if delimiter in ("(", ",") and "content".startswith(key) and equals == "=":
             return value in (",", ")", "''", '""', "``", "[]")
     return False
@@ -796,6 +801,7 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
                 }
                 shadow_tables: Set[str] = set()
                 snapshot_virtual_tables: Set[str] = set()
+                fts5_snapshots: Set[str] = set()
                 executed = 0
 
                 def _replay_stmt(raw_stmt: str) -> None:
@@ -848,15 +854,18 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
                         }
                         owned = {name.translate(_SQLITE_NAME_LOWER) for name in created}
                         shadow_tables.update(owned)
+                        fts5_options = _fts5_options(virtual_ddl)
                         # A contentless FTS logical row carries NULL instead
                         # of indexed text, so replay needs the physical index.
                         if owned and (
                             is_bootstrap or owned & declared_tables
-                            or _is_contentless_fts5(virtual_ddl)
+                            or _is_contentless_fts5(fts5_options)
                         ):
                             if not owned <= declared_tables:
                                 raise _RestoreRefusedError("Incomplete virtual-table snapshot in legacy SQL dump")
                             snapshot_virtual_tables.add(resolved_target)
+                            if fts5_options:
+                                fts5_snapshots.add(resolved_target)
                             # Module constructors seed tables such as FTS
                             # config/data; the dump supplies their exact rows.
                             for name in created:
@@ -876,6 +885,17 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
                         "Refusing to restore: legacy SQL dump replayed zero "
                         "statements (empty or comments-only payload)."
                     )
+                # SQLite before 3.44 does not inspect FTS5 virtual tables
+                # during PRAGMA integrity_check. Validate replayed indexes
+                # before they can replace the target.
+                for name in sorted(fts5_snapshots):
+                    quoted = '"' + name.replace('"', '""') + '"'
+                    try:
+                        tmp_db.execute(f"INSERT INTO main.{quoted}({quoted}) VALUES ('integrity-check')")
+                    except sqlite3.DatabaseError as exc:
+                        raise _RestoreRefusedError(
+                            f"Invalid FTS5 index in legacy SQL dump for table {name!r}: {exc}"
+                        ) from exc
                 integrity = tmp_db.execute("PRAGMA integrity_check").fetchone()[0]
                 if integrity != "ok":
                     raise _RestoreRefusedError(
