@@ -23,6 +23,30 @@ def test_sleep_separates_session_and_global_rows_sharing_a_source(tmp_path, monk
         scope="global",
     )
 
+    conn = sqlite3.connect(db_path)
+    before_episodic = conn.execute("SELECT id, session_id, scope FROM episodic_memory").fetchall()
+    before_claims = conn.execute(
+        "SELECT id, consolidated_at, consolidation_claimed_at FROM working_memory ORDER BY id"
+    ).fetchall()
+    conn.close()
+
+    preview = writer.sleep(dry_run=True, force=True)
+    assert preview["status"] == "dry_run"
+    assert preview["items_consolidated"] == 2
+    assert preview["summaries_created"] == 2
+
+    conn = sqlite3.connect(db_path)
+    after_dry_episodic = conn.execute("SELECT id, session_id, scope FROM episodic_memory").fetchall()
+    after_dry_claims = conn.execute(
+        "SELECT id, consolidated_at, consolidation_claimed_at FROM working_memory ORDER BY id"
+    ).fetchall()
+    conn.close()
+
+    assert before_episodic == []
+    assert after_dry_episodic == []
+    assert before_claims == after_dry_claims
+    assert all(c_at is None and cl_at is None for _, c_at, cl_at in after_dry_claims)
+
     result = writer.sleep(force=True)
     assert result["status"] == "consolidated"
     assert result["items_consolidated"] == 2
@@ -30,26 +54,47 @@ def test_sleep_separates_session_and_global_rows_sharing_a_source(tmp_path, monk
 
     conn = sqlite3.connect(db_path)
     rows = conn.execute(
-        "SELECT scope, content FROM episodic_memory WHERE session_id = ? ORDER BY scope",
+        "SELECT id, session_id, scope, content FROM episodic_memory WHERE session_id = ? ORDER BY scope",
         ("thread-alpha",),
     ).fetchall()
     conn.close()
 
-    by_scope = {scope: content for scope, content in rows}
+    by_scope = {scope: (row_id, sess_id, content) for row_id, sess_id, scope, content in rows}
     assert set(by_scope) == {"global", "session"}
-    assert "SAPPHIRE" in by_scope["session"]
-    assert "noodles" not in by_scope["session"]
-    assert "noodles" in by_scope["global"]
-    assert "SAPPHIRE" not in by_scope["global"]
 
+    session_summary_id, session_owner, session_content = by_scope["session"]
+    global_summary_id, global_owner, global_content = by_scope["global"]
+    assert session_owner == "thread-alpha"
+    assert global_owner == "thread-alpha"
+    assert "SAPPHIRE" in session_content
+    assert "noodles" not in session_content
+    assert "noodles" in global_content
+    assert "SAPPHIRE" not in global_content
+
+    # Negative leak checks across full recall and episodic-only recall
     private_hits = other.recall("SAPPHIRE launch codename", top_k=10)
     assert not any("SAPPHIRE" in (h.get("content") or "") for h in private_hits)
+    private_summary_hits = other.recall(
+        "SAPPHIRE launch codename", top_k=10, source="sleep_consolidation"
+    )
+    assert {h["id"] for h in private_summary_hits} == set()
 
-    public_hits = other.recall("noodles Friday lunch", top_k=10)
-    assert any("noodles" in (h.get("content") or "") for h in public_hits)
+    # Positive episodic summary visibility checks by exact summary ID
+    other_global_summaries = other.recall(
+        "noodles Friday lunch", top_k=10, source="sleep_consolidation"
+    )
+    assert global_summary_id in {h["id"] for h in other_global_summaries}
+    assert session_summary_id not in {h["id"] for h in other_global_summaries}
 
-    owner_hits = writer.recall("SAPPHIRE launch codename", top_k=10)
-    assert any("SAPPHIRE" in (h.get("content") or "") for h in owner_hits)
+    owner_private_summaries = writer.recall(
+        "SAPPHIRE launch codename", top_k=10, source="sleep_consolidation"
+    )
+    assert session_summary_id in {h["id"] for h in owner_private_summaries}
+
+    owner_global_summaries = writer.recall(
+        "noodles Friday lunch", top_k=10, source="sleep_consolidation"
+    )
+    assert global_summary_id in {h["id"] for h in owner_global_summaries}
 
 
 def test_sleep_keeps_single_scope_null_scope_and_all_sessions_isolated(tmp_path, monkeypatch):
@@ -57,35 +102,162 @@ def test_sleep_keeps_single_scope_null_scope_and_all_sessions_isolated(tmp_path,
     monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
     db_path = str(tmp_path / "null_scope.db")
 
-    writer = BeamMemory(session_id="thread-null", db_path=db_path)
+    # Session 1: mixed legacy NULL-scope row + global row sharing a source
+    null_writer = BeamMemory(session_id="thread-null", db_path=db_path)
+    # Session 2: session-only control (second eligible private session)
+    private_writer = BeamMemory(session_id="thread-private-only", db_path=db_path)
+    # Session 3: global-only control
+    global_writer = BeamMemory(session_id="thread-global-only", db_path=db_path)
     runner = BeamMemory(session_id="maintenance-runner", db_path=db_path)
     other = BeamMemory(session_id="thread-other", db_path=db_path)
-    null_id = writer.remember(
+
+    null_id = null_writer.remember(
         "Legacy secret token ORION99 stored with null scope",
         source="conversation",
         scope="session",
     )
-    writer.conn.execute(
+    null_writer.conn.execute(
         "UPDATE working_memory SET scope = NULL WHERE id = ?",
         (null_id,),
     )
-    writer.conn.commit()
-    writer.remember(
+    null_writer.conn.commit()
+    null_writer.remember(
         "Shared office wifi guest room",
         source="conversation",
         scope="global",
     )
 
-    preview = writer.sleep(dry_run=True, force=True)
-    assert preview["status"] == "dry_run"
-    assert preview["summaries_created"] == 2
+    private_writer.remember(
+        "Private roadmap codename PHOENIX42",
+        source="notes",
+        scope="session",
+    )
+    private_writer.remember(
+        "Private budget target ATLAS77",
+        source="notes",
+        scope="session",
+    )
+
+    global_writer.remember(
+        "Company holiday schedule Monday",
+        source="announcements",
+        scope="global",
+    )
+    global_writer.remember(
+        "Company townhall meeting Thursday",
+        source="announcements",
+        scope="global",
+    )
+
+    conn = sqlite3.connect(db_path)
+    before_episodic = conn.execute("SELECT id FROM episodic_memory").fetchall()
+    before_claims = conn.execute(
+        "SELECT id, consolidated_at, consolidation_claimed_at FROM working_memory ORDER BY id"
+    ).fetchall()
+    conn.close()
+
+    preview = runner.sleep_all_sessions(dry_run=True, force=True)
+    assert preview["sessions_consolidated"] == 3
+    assert preview["summaries_created"] == 4
+
+    conn = sqlite3.connect(db_path)
+    after_dry_episodic = conn.execute("SELECT id FROM episodic_memory").fetchall()
+    after_dry_claims = conn.execute(
+        "SELECT id, consolidated_at, consolidation_claimed_at FROM working_memory ORDER BY id"
+    ).fetchall()
+    conn.close()
+
+    assert before_episodic == []
+    assert after_dry_episodic == []
+    assert before_claims == after_dry_claims
+    assert all(c_at is None and cl_at is None for _, c_at, cl_at in after_dry_claims)
 
     applied = runner.sleep_all_sessions(force=True)
-    assert applied["sessions_consolidated"] == 1
-    assert applied["summaries_created"] == 2
+    assert applied["sessions_consolidated"] == 3
+    assert applied["items_consolidated"] == 6
+    assert applied["summaries_created"] == 4
 
-    leaked = other.recall("ORION99 secret token", top_k=10)
-    assert not any("ORION99" in (h.get("content") or "") for h in leaked)
+    conn = sqlite3.connect(db_path)
+    ep_rows = conn.execute(
+        "SELECT id, session_id, scope, content FROM episodic_memory"
+    ).fetchall()
+    conn.close()
+    assert len(ep_rows) == 4
 
-    shared = other.recall("office wifi guest room", top_k=10)
-    assert any("wifi" in (h.get("content") or "") for h in shared)
+    null_session_rows = [
+        (rid, sess, scope, content)
+        for rid, sess, scope, content in ep_rows
+        if "ORION99" in content
+    ]
+    assert len(null_session_rows) == 1
+    null_summary_id, null_owner, null_scope, null_content = null_session_rows[0]
+    assert null_scope == "session"
+    assert null_owner == "thread-null"
+    assert "wifi" not in null_content
+
+    wifi_rows = [rid for rid, sess, scope, content in ep_rows if "wifi" in content and scope == "global" and sess == "thread-null"]
+    assert len(wifi_rows) == 1
+    wifi_summary_id = wifi_rows[0]
+
+    private_ctrl_rows = [
+        (rid, sess, scope, content)
+        for rid, sess, scope, content in ep_rows
+        if "PHOENIX42" in content and "ATLAS77" in content
+    ]
+    assert len(private_ctrl_rows) == 1
+    private_ctrl_id, private_ctrl_owner, private_ctrl_scope, _ = private_ctrl_rows[0]
+    assert private_ctrl_scope == "session"
+    assert private_ctrl_owner == "thread-private-only"
+
+    global_ctrl_rows = [
+        (rid, sess, scope, content)
+        for rid, sess, scope, content in ep_rows
+        if "holiday" in content and "townhall" in content
+    ]
+    assert len(global_ctrl_rows) == 1
+    global_ctrl_id, global_ctrl_owner, global_ctrl_scope, _ = global_ctrl_rows[0]
+    assert global_ctrl_scope == "global"
+    assert global_ctrl_owner == "thread-global-only"
+
+    # Negative recall assertions across sessions (unfiltered + episodic-only)
+    for token in ("ORION99 secret token", "PHOENIX42 roadmap", "ATLAS77 budget"):
+        leaked = other.recall(token, top_k=10)
+        assert not any(
+            secret in (h.get("content") or "")
+            for secret in ("ORION99", "PHOENIX42", "ATLAS77")
+            for h in leaked
+        )
+        leaked_ep = other.recall(token, top_k=10, source="sleep_consolidation")
+        assert {h["id"] for h in leaked_ep} == set()
+
+    # The two private sessions must also stay isolated from each other
+    cross_1 = null_writer.recall("PHOENIX42 roadmap", top_k=10)
+    assert not any("PHOENIX42" in (h.get("content") or "") for h in cross_1)
+    cross_2 = private_writer.recall("ORION99 secret token", top_k=10)
+    assert not any("ORION99" in (h.get("content") or "") for h in cross_2)
+
+    # Positive summary-ID visibility checks
+    assert null_summary_id in {
+        h["id"]
+        for h in null_writer.recall(
+            "ORION99 secret token", top_k=10, source="sleep_consolidation"
+        )
+    }
+    assert private_ctrl_id in {
+        h["id"]
+        for h in private_writer.recall(
+            "PHOENIX42 roadmap", top_k=10, source="sleep_consolidation"
+        )
+    }
+    assert wifi_summary_id in {
+        h["id"]
+        for h in other.recall(
+            "office wifi guest room", top_k=10, source="sleep_consolidation"
+        )
+    }
+    assert global_ctrl_id in {
+        h["id"]
+        for h in other.recall(
+            "Company holiday townhall", top_k=10, source="sleep_consolidation"
+        )
+    }
