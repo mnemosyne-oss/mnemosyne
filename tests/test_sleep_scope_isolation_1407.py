@@ -102,7 +102,7 @@ def test_sleep_keeps_single_scope_null_scope_and_all_sessions_isolated(tmp_path,
     monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
     db_path = str(tmp_path / "null_scope.db")
 
-    # Session 1: mixed legacy NULL-scope row + global row sharing a source
+    # Session 1: mixed legacy NULL-scope row + explicit session row + global row sharing a source
     null_writer = BeamMemory(session_id="thread-null", db_path=db_path)
     # Session 2: session-only control (second eligible private session)
     private_writer = BeamMemory(session_id="thread-private-only", db_path=db_path)
@@ -121,6 +121,11 @@ def test_sleep_keeps_single_scope_null_scope_and_all_sessions_isolated(tmp_path,
         (null_id,),
     )
     null_writer.conn.commit()
+    null_writer.remember(
+        "Explicit private passcode VEGA88 stored with session scope",
+        source="conversation",
+        scope="session",
+    )
     null_writer.remember(
         "Shared office wifi guest room",
         source="conversation",
@@ -174,7 +179,7 @@ def test_sleep_keeps_single_scope_null_scope_and_all_sessions_isolated(tmp_path,
 
     applied = runner.sleep_all_sessions(force=True)
     assert applied["sessions_consolidated"] == 3
-    assert applied["items_consolidated"] == 6
+    assert applied["items_consolidated"] == 7
     assert applied["summaries_created"] == 4
 
     conn = sqlite3.connect(db_path)
@@ -183,6 +188,14 @@ def test_sleep_keeps_single_scope_null_scope_and_all_sessions_isolated(tmp_path,
     ).fetchall()
     conn.close()
     assert len(ep_rows) == 4
+
+    thread_null_rows = [
+        (rid, scope, content)
+        for rid, sess, scope, content in ep_rows
+        if sess == "thread-null"
+    ]
+    assert len(thread_null_rows) == 2
+    assert {scope for _, scope, _ in thread_null_rows} == {"session", "global"}
 
     null_session_rows = [
         (rid, sess, scope, content)
@@ -193,6 +206,7 @@ def test_sleep_keeps_single_scope_null_scope_and_all_sessions_isolated(tmp_path,
     null_summary_id, null_owner, null_scope, null_content = null_session_rows[0]
     assert null_scope == "session"
     assert null_owner == "thread-null"
+    assert "VEGA88" in null_content
     assert "wifi" not in null_content
 
     wifi_rows = [rid for rid, sess, scope, content in ep_rows if "wifi" in content and scope == "global" and sess == "thread-null"]
@@ -220,11 +234,11 @@ def test_sleep_keeps_single_scope_null_scope_and_all_sessions_isolated(tmp_path,
     assert global_ctrl_owner == "thread-global-only"
 
     # Negative recall assertions across sessions (unfiltered + episodic-only)
-    for token in ("ORION99 secret token", "PHOENIX42 roadmap", "ATLAS77 budget"):
+    for token in ("ORION99 secret token", "VEGA88 passcode", "PHOENIX42 roadmap", "ATLAS77 budget"):
         leaked = other.recall(token, top_k=10)
         assert not any(
             secret in (h.get("content") or "")
-            for secret in ("ORION99", "PHOENIX42", "ATLAS77")
+            for secret in ("ORION99", "VEGA88", "PHOENIX42", "ATLAS77")
             for h in leaked
         )
         leaked_ep = other.recall(token, top_k=10, source="sleep_consolidation")
@@ -233,14 +247,24 @@ def test_sleep_keeps_single_scope_null_scope_and_all_sessions_isolated(tmp_path,
     # The two private sessions must also stay isolated from each other
     cross_1 = null_writer.recall("PHOENIX42 roadmap", top_k=10)
     assert not any("PHOENIX42" in (h.get("content") or "") for h in cross_1)
-    cross_2 = private_writer.recall("ORION99 secret token", top_k=10)
-    assert not any("ORION99" in (h.get("content") or "") for h in cross_2)
+    cross_2 = private_writer.recall("ORION99 VEGA88", top_k=10)
+    assert not any(
+        secret in (h.get("content") or "")
+        for secret in ("ORION99", "VEGA88")
+        for h in cross_2
+    )
 
     # Positive summary-ID visibility checks
     assert null_summary_id in {
         h["id"]
         for h in null_writer.recall(
             "ORION99 secret token", top_k=10, source="sleep_consolidation"
+        )
+    }
+    assert null_summary_id in {
+        h["id"]
+        for h in null_writer.recall(
+            "VEGA88 passcode", top_k=10, source="sleep_consolidation"
         )
     }
     assert private_ctrl_id in {
