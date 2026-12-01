@@ -13785,9 +13785,10 @@ class BeamMemory:
             # result set is never served while summaries are being written.
             self._invalidate_query_cache_after_commit("sleep.claim")
 
-        grouped: Dict[str, List[Dict]] = {}
+        grouped: Dict[Tuple[str, str], List[Dict]] = {}
         for row in rows:
-            grouped.setdefault(row["source"], []).append(dict(row))
+            row_scope = "global" if row["scope"] == "global" else "session"
+            grouped.setdefault((row["source"], row_scope), []).append(dict(row))
 
         consolidated_ids = []
         summaries_created = 0
@@ -13803,16 +13804,12 @@ class BeamMemory:
         conflict_calls = 0
         pairs_skipped_budget = 0
         superseded_older_ids = set()
-        for source, items in grouped.items():
+        for (source, aggregated_scope), items in grouped.items():
             lines = [item["content"] for item in items]
             ids = [item["id"] for item in items]
 
-            # Aggregate scope: if ANY item is global, the summary is global
-            aggregated_scope = "session"
             aggregated_valid_until = None
             for item in items:
-                if item.get("scope") == "global":
-                    aggregated_scope = "global"
                 valid_until = item.get("valid_until")
                 # Non-text legacy values are normalized to no expiry on write.
                 if isinstance(valid_until, str) and valid_until:
