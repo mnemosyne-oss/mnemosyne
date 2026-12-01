@@ -13785,10 +13785,13 @@ class BeamMemory:
             # result set is never served while summaries are being written.
             self._invalidate_query_cache_after_commit("sleep.claim")
 
+        by_source: Dict[str, List[Dict]] = {}
         grouped: Dict[Tuple[str, str], List[Dict]] = {}
         for row in rows:
+            item = dict(row)
             row_scope = "global" if row["scope"] == "global" else "session"
-            grouped.setdefault((row["source"], row_scope), []).append(dict(row))
+            by_source.setdefault(row["source"], []).append(item)
+            grouped.setdefault((row["source"], row_scope), []).append(item)
 
         consolidated_ids = []
         summaries_created = 0
@@ -13804,32 +13807,17 @@ class BeamMemory:
         conflict_calls = 0
         pairs_skipped_budget = 0
         superseded_older_ids = set()
-        for (source, aggregated_scope), items in grouped.items():
-            lines = [item["content"] for item in items]
-            ids = [item["id"] for item in items]
-
-            aggregated_valid_until = None
-            for item in items:
-                valid_until = item.get("valid_until")
-                # Non-text legacy values are normalized to no expiry on write.
-                if isinstance(valid_until, str) and valid_until:
-                    if aggregated_valid_until is None or _valid_until_active(
-                        aggregated_valid_until, valid_until
-                    ):
-                        aggregated_valid_until = valid_until
-
-            # E4.a.1: aggregate per-row veracity into the summary's
-            # veracity label. Mode of sources with conservative tie-break.
-            # Pre-fix the episodic INSERT omitted veracity and the row
-            # took 'unknown' (0.8 multiplier) regardless of how confident
-            # the sources were.
-            aggregated_veracity = aggregate_veracity(
-                [item.get("veracity") for item in items]
-            )
-
+        cross_scope_retired_ids = set()
+        # Validate same-source conflicts before building scope-specific summaries.
+        for items in by_source.values():
             # --- Phase 1: heuristic conflict detection (no LLM) ---
             if len(items) >= 2:
-                conflicts = self._detect_conflicts(items)
+                global_ids = {item["id"] for item in items if item["scope"] == "global"}
+                # A session-only replacement cannot supersede a globally visible row.
+                conflicts = [
+                    (older_id, newer_id) for older_id, newer_id in self._detect_conflicts(items)
+                    if older_id not in global_ids or newer_id in global_ids
+                ]
                 # Account for every candidate up front; only a successful
                 # durable invalidation moves a pair into the resolved bucket.
                 conflicts_detected_only += len(conflicts)
@@ -13848,6 +13836,7 @@ class BeamMemory:
                             pairs_skipped_budget += 1
                             continue
                         conflict_calls += 1
+                        cross_scope = newer_id in global_ids and older_id not in global_ids
                         try:
                             is_conflict, confidence, correct_fact, _status = validate_conflict_pair(
                                 content_map.get(older_id, ""),
@@ -13876,7 +13865,8 @@ class BeamMemory:
                                             older_id,
                                             "llm_conflict",
                                             "invalidated",
-                                            correct_fact or "",
+                                            # A cross-scope verdict can quote the private input.
+                                            content_map[newer_id] if cross_scope else (correct_fact or ""),
                                             json.dumps({
                                                 "confidence": confidence,
                                                 "replacement_id": newer_id,
@@ -13885,6 +13875,12 @@ class BeamMemory:
                                     )
                                     if validation_cursor.rowcount != 1:
                                         raise sqlite3.IntegrityError("Conflict provenance was not inserted")
+                                    if cross_scope:
+                                        self.conn.execute(
+                                            "UPDATE working_memory SET consolidation_claimed_at = NULL "
+                                            "WHERE id = ? AND consolidation_claimed_at = ?",
+                                            (older_id, claim_stamp),
+                                        )
                         except Exception as exc:
                             # Exception messages may contain prompts, URLs or credentials.
                             logger.warning(
@@ -13897,6 +13893,8 @@ class BeamMemory:
                             # refilled the cache before this transaction became visible.
                             self._invalidate_query_cache_after_commit("sleep.conflict")
                             superseded_older_ids.add(older_id)
+                            if cross_scope:
+                                cross_scope_retired_ids.add(older_id)
                             conflicts_resolved += 1
                             conflicts_detected_only -= 1
                 elif LLM_CONFLICT_DETECTION_ENABLED:
@@ -13924,6 +13922,32 @@ class BeamMemory:
                             len(conflicts),
                             "MNEMOSYNE_LLM_CONFLICT_DETECTION",
                         )
+
+        for (source, aggregated_scope), items in grouped.items():
+            items = [item for item in items if item["id"] not in cross_scope_retired_ids]
+            if not items:
+                continue
+            lines = [item["content"] for item in items]
+            ids = [item["id"] for item in items]
+
+            aggregated_valid_until = None
+            for item in items:
+                valid_until = item.get("valid_until")
+                # Non-text legacy values are normalized to no expiry on write.
+                if isinstance(valid_until, str) and valid_until:
+                    if aggregated_valid_until is None or _valid_until_active(
+                        aggregated_valid_until, valid_until
+                    ):
+                        aggregated_valid_until = valid_until
+
+            # E4.a.1: aggregate per-row veracity into the summary's
+            # veracity label. Mode of sources with conservative tie-break.
+            # Pre-fix the episodic INSERT omitted veracity and the row
+            # took 'unknown' (0.8 multiplier) regardless of how confident
+            # the sources were.
+            aggregated_veracity = aggregate_veracity(
+                [item.get("veracity") for item in items]
+            )
 
             # --- Try LLM summarization (chunked to fit context) ---
             summary = None

@@ -1,7 +1,12 @@
 """Regression tests for issue #1407: sleep() must not leak session-scoped rows into global summaries."""
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
+import numpy as np
+import pytest
+
+from mnemosyne.core import llm_conflict_detector as lcd
 from mnemosyne.core.beam import BeamMemory
 
 
@@ -95,6 +100,76 @@ def test_sleep_separates_session_and_global_rows_sharing_a_source(tmp_path, monk
         "noodles Friday lunch", top_k=10, source="sleep_consolidation"
     )
     assert global_summary_id in {h["id"] for h in owner_global_summaries}
+
+
+@pytest.mark.parametrize(
+    "older_scope,newer_scope,verdict,expected_calls,expected_resolved",
+    [
+        ("session", "global", True, 1, 1),
+        (None, "global", True, 1, 1),
+        ("global", "session", True, 0, 0),
+        ("session", "global", False, 1, 0),
+    ],
+)
+def test_sleep_conflict_supersession_respects_scope(
+    tmp_path, monkeypatch, older_scope, newer_scope, verdict, expected_calls, expected_resolved,
+):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    db_path = tmp_path / "conflict.db"
+    writer = BeamMemory(session_id="owner", db_path=db_path)
+    other = BeamMemory(session_id="other", db_path=db_path)
+    private_text = "Orion launch window opens on Thursday at dawn. The SAPPHIRE rehearsal follows breakfast."
+    global_text = "Friday evening is the revised window for the Orion launch. Rehearsal is cancelled."
+    unrelated = "AMBER identifies the private budget worksheet."
+    older_text = global_text if older_scope == "global" else private_text
+    newer_text = global_text if newer_scope == "global" else private_text
+    older_time = datetime.now(timezone.utc) - timedelta(days=4)
+    writer.conn.executemany(
+        "INSERT INTO working_memory (id,content,source,timestamp,session_id,scope,importance) VALUES (?,?,?,?,?,?,?)",
+        [
+            ("older", older_text, "conversation", older_time.isoformat(), writer.session_id, older_scope, 0.8),
+            ("newer", newer_text, "conversation", (older_time + timedelta(hours=5)).isoformat(),
+             writer.session_id, newer_scope, 0.8),
+            ("unrelated", unrelated, "conversation", (older_time + timedelta(hours=6)).isoformat(),
+             writer.session_id, "session", 0.8),
+        ],
+    )
+    writer.conn.commit()
+    monkeypatch.setattr(writer, "_embedding_map", lambda ids: {
+        row_id: np.array([1.0, 0.0]) for row_id in ids if row_id in ("older", "newer")
+    })
+    monkeypatch.setattr(lcd, "LLM_CONFLICT_DETECTION_ENABLED", True)
+    monkeypatch.setattr(lcd, "conflict_endpoint_is_safe", lambda: True)
+    calls = []
+
+    def validate(older, newer, **_kwargs):
+        calls.append((older, newer))
+        return verdict, 0.98, "Potentially mixed SAPPHIRE verdict text", "valid"
+
+    monkeypatch.setattr(lcd, "validate_conflict_pair", validate)
+    result = writer.sleep(force=True)
+
+    assert calls == [(older_text, newer_text)] * expected_calls
+    assert result["conflicts_resolved"] == expected_resolved
+    assert result["conflicts_detected_only"] == expected_calls - expected_resolved
+    older = writer.conn.execute(
+        "SELECT superseded_by, consolidation_claimed_at FROM working_memory WHERE id='older'"
+    ).fetchone()
+    assert tuple(older) == ("newer" if expected_resolved else None, None)
+    validations = writer.conn.execute("SELECT new_content FROM memory_validations").fetchall()
+    assert [row["new_content"] for row in validations] == [global_text] * expected_resolved
+    summaries = {
+        row["scope"]: (row["id"], row["content"])
+        for row in writer.conn.execute("SELECT id, scope, content FROM episodic_memory")
+    }
+    assert len(summaries) == result["summaries_created"] == 2
+    assert "AMBER" in summaries["session"][1]
+    assert ("SAPPHIRE" in summaries["session"][1]) is (not expected_resolved)
+    assert "SAPPHIRE" not in summaries["global"][1]
+    visible = other.recall("Orion launch window", top_k=10, source="sleep_consolidation")
+    assert {row["id"] for row in visible} == {summaries["global"][0]}
+    assert not any("SAPPHIRE" in row["content"] for row in other.recall("SAPPHIRE rehearsal", top_k=10))
 
 
 def test_sleep_keeps_single_scope_null_scope_and_all_sessions_isolated(tmp_path, monkeypatch):
