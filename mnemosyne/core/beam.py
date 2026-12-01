@@ -4324,6 +4324,31 @@ def _strict_fact_matches(query: str, fact_text: str) -> bool:
     return False
 
 
+def _raw_fact_matches_short_subject_lookup(
+    query_terms: Set[str], subject: str, predicate: str,
+) -> bool:
+    """Recognize a short subject plus its verb in the raw-fact LIKE fallback."""
+    subject_term = subject.strip().lower()
+    if len(query_terms) != 2 or not (3 <= len(subject_term) <= 4 and subject_term in query_terms):
+        return False
+
+    verb = next(iter(query_terms - {subject_term}))
+    if not (verb.isascii() and verb.isalpha()):
+        return False
+    predicate_head = _RECALL_TOKEN_RE.search(predicate.lower().replace("_", " "))
+    if predicate_head is None:
+        return False
+
+    # Match the leading predicate word, including forms such as works_at.
+    if re.search(r"[^aeiou]y$", verb):
+        inflected = f"{verb[:-1]}ies"
+    elif verb.endswith(("ch", "sh", "ss", "x", "z", "o")):
+        inflected = f"{verb}es"
+    else:
+        inflected = f"{verb}s"
+    return predicate_head[0] in (verb, inflected)
+
+
 def _find_memories_by_fact(beam: "BeamMemory", query: str) -> List[str]:
     """
     Find memory IDs that have extracted facts matching the query.
@@ -12800,7 +12825,10 @@ class BeamMemory:
                     obj = row["object"] or ""
                     # LIKE supplies candidates, but an incidental substring or
                     # predicate alone does not establish relevance to the query.
-                    if not _strict_fact_matches(query, f"{subject} {predicate} {obj}"):
+                    if not (
+                        _strict_fact_matches(query, f"{subject} {predicate} {obj}")
+                        or _raw_fact_matches_short_subject_lookup(query_terms, subject, predicate)
+                    ):
                         continue
                     if len(query_terms) > 1 and query_terms.isdisjoint(
                         _fact_match_tokens(f"{subject} {obj}")

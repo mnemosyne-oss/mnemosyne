@@ -78,6 +78,31 @@ def test_fact_recall_full_triple_content_and_relevance_scoring():
             "The alarm lists all humidity threshold violations.",
             ("Office supply inventory", "lists", "stationery"),
         ),
+        (
+            "where does Bob work",
+            "Bob's work is based in the downtown office.",
+            ("Bobby", "works at", "OtherCorp"),
+        ),
+        (
+            "where does Bob work",
+            "Bob's work is based in the downtown office.",
+            ("Bob", "manages", "OtherCorp"),
+        ),
+        (
+            "where does Bob work",
+            "Bob's work is based in the downtown office.",
+            ("Carol", "works with", "Bob"),
+        ),
+        (
+            "where does Bob work",
+            "Bob's work is based in the downtown office.",
+            ("Bob", "displays works by", "Jane"),
+        ),
+        (
+            "where does Bob work in winter",
+            "Bob's winter work is based in the downtown office.",
+            ("Bob", "works at", "OtherCorp"),
+        ),
     ],
 )
 def test_weak_raw_fact_cannot_displace_relevant_recall(tmp_path, monkeypatch, query, answer, fact):
@@ -99,8 +124,15 @@ def test_weak_raw_fact_cannot_displace_relevant_recall(tmp_path, monkeypatch, qu
     [
         ("greenhouse humidity alarm", ("Greenhouse humidity alarm", "triggers above", "eighty percent")),
         ("where does Alice work", ("Alice", "works at", "BigCorp")),
+        ("where does Bob work", ("Bob", "works at", "BigCorp")),
+        ("Where does John work?", ("John", "works_at", "BigCorp")),
+        ("where does Ivy study", ("Ivy", "studies at", "City College")),
+        ("where does Joan teach", ("Joan", "teaches at", "City College")),
     ],
-    ids=["full-fts-match", "short-natural-language-lookup"],
+    ids=[
+        "full-fts-match", "named-lookup", "three-letter-name", "four-letter-name",
+        "ies-inflection", "es-inflection",
+    ],
 )
 def test_relevant_raw_fact_remains_recallable(tmp_path, monkeypatch, query, fact):
     beam = BeamMemory(session_id="test", db_path=tmp_path / "facts.db")
