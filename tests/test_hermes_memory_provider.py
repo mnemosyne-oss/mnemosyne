@@ -283,9 +283,7 @@ def test_on_session_end_no_op_without_beam():
 
 
 def test_on_session_end_logs_when_sleep_raises_in_daemon_thread(caplog, monkeypatch):
-    """Codex finding 3: exceptions from beam.sleep() now happen in the daemon
-    thread; the wrapper must catch them and log at DEBUG instead of letting
-    the traceback escape uncaught."""
+    """A daemon failure is reported without exposing the exception message."""
     beam = MagicMock()
     beam.session_id = "hermes_test123"
     beam.db_path = "/tmp/test.db"
@@ -314,7 +312,8 @@ def test_on_session_end_logs_when_sleep_raises_in_daemon_thread(caplog, monkeypa
     if provider._session_end_thread is not None:
         provider._session_end_thread.join(timeout=2.0)
     msgs = [r.getMessage() for r in caplog.records]
-    assert any("session-end sleep failed" in m and "synthetic explosion" in m for m in msgs), msgs
+    assert any("session-end worker finished: outcome=failed" in m for m in msgs), msgs
+    assert "synthetic explosion" not in caplog.text
 
 
 def test_shutdown_drains_in_flight_session_end_thread(caplog, monkeypatch):

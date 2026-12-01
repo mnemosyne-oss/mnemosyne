@@ -47,6 +47,7 @@ REQUIRES_RESTART: Set[str] = {
     "vec_type",
     "llm_repo",
     "llm_file",
+    "host_llm_enabled",
     "author_id",
     "author_type",
     "channel_id",
@@ -875,6 +876,11 @@ def peek_bool(key: str, default: bool = False) -> bool:
     if isinstance(val, bool):
         return val
     return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def resolve_llm_enabled() -> bool:
+    """Read the global LLM switch without loading or configuring a backend."""
+    return os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
 
 
 def get_int(key: str, default: int = 0) -> int:
