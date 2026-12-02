@@ -207,10 +207,13 @@ adoption can predate that module; their cleanup keeps the fail-soft fallback.
 
 Hermes logs the consolidation outcome, elapsed time, and available counts in
 a `worker finished` message. Non-error outcomes require `INFO` logging.
-A `consolidation deferred` warning means the caller stopped waiting for the
-worker thread. The outcome can appear before or after the warning because
-SQLite cleanup follows the outcome log. If the process exits before the
-worker has logged its outcome, there may be no final entry.
+A pass can report `outcome=consolidated` with both counts at zero if Core
+lost all source claims during the pass.
+A `consolidation deferred` warning means the worker thread was still alive
+when the caller's join timed out. The worker may log its outcome before or
+after that warning. In the standalone provider, explicit SQLite connection
+cleanup follows the outcome log. If the process exits before the worker
+logs its outcome, there may be no final entry.
 
 ---
 
