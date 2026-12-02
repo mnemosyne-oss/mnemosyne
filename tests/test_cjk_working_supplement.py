@@ -198,13 +198,17 @@ def _seed_crowded_han(memory, query, exact_hits, remaining_rows):
 
 @pytest.mark.parametrize(
     ("exact_hits", "expected_supplement", "target_recalled"),
-    [(49, [], True), (50, ["gold"], True), (255, ["gold"], True), (256, [], False)],
-    ids=["in-50-slot-pool", "out-of-50-slot-pool", "256-raw-matches", "257-raw-matches"],
+    [
+        (49, [], True), (50, ["gold"], True), (255, ["gold"], True),
+        (256, ["gold"], True), (257, [], False),
+    ],
+    ids=["in-50-slot-pool", "out-of-50-slot-pool", "255-regular-matches",
+         "256-regular-matches", "257-regular-matches"],
 )
 def test_unpooled_han_expansion_hit_across_raw_limits(
     crowded_han_memory, exact_hits, expected_supplement, target_recalled,
 ):
-    """Recover a pair match omitted from FTS while retaining the raw saturation guard."""
+    """Keep the Main recall boundary when Han expansion adds one raw match."""
     query = "甲乙丙 丁戊己"
     memory = crowded_han_memory
     _seed_crowded_han(memory, query, exact_hits, [("gold", "甲乙的丙 丁戊的己", 1.0)])
@@ -246,11 +250,15 @@ def test_unpooled_literal_han_hits_do_not_fill_the_supplement_cap(crowded_han_me
     assert len({row["id"] for row in candidates}) == len(candidates)
 
 
-def test_expansion_hits_keep_existing_supplements_and_non_han_match_policy(crowded_han_memory):
+@pytest.mark.parametrize("expansion_fillers", [0, 260], ids=["small-pool", "saturated-expansion"])
+def test_expansion_hits_keep_existing_supplements_and_non_han_match_policy(
+    crowded_han_memory, expansion_fillers,
+):
     """Keep Kana-only fallback slots and exclude overflow matched by a regular FTS term."""
     query = "甲乙丙カメラ 丁戊己マイク backup"
     memory = crowded_han_memory
-    rows = [(f"split-{i:02}", f"甲乙的丙 丁戊的己 fixture{i:02}", 0.8) for i in range(20)]
+    rows = [(f"filler-{i:03}", "甲 unrelated", 0.1) for i in range(expansion_fillers)]
+    rows.extend((f"split-{i:02}", f"甲乙的丙 丁戊的己 fixture{i:02}", 0.8) for i in range(20))
     rows.extend([
         ("outside-match", "カメのラ マイのク", 0.8),
         ("ordinary-overflow", "甲乙的丙 丁戊的己 カメラ " + "background " * 40, 0.8),
@@ -263,6 +271,7 @@ def test_expansion_hits_keep_existing_supplements_and_non_han_match_policy(crowd
         (" OR ".join(terms),),
     )
     raw_ids = {row["id"] for row in raw}
+    assert len(raw_ids) == 91 + expansion_fillers
     assert "ordinary-overflow" in raw_ids
     assert "outside-match" not in raw_ids
     ranked = beam._fts_staged_rows(memory.conn, "fts_working", "id", query, 50, terms)

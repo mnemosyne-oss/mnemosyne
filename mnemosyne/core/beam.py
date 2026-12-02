@@ -6194,36 +6194,44 @@ _CJK_SUPPLEMENT_MAX_RUNS = 4
 
 
 def _cjk_supplement_fts_exclusions(conn, query, rows, k, terms):
-    """Return excluded IDs and eligible Han overflow IDs, or decline a saturated pool."""
+    """Return exclusions and Han overflow evidence, or decline a saturated regular pool."""
     ranked_ids = {row["id"] for row in rows}
     precise_terms = _fts_precise_terms(query) if len(rows) < k else None
     if precise_terms is not None and (not precise_terms or precise_terms == terms):
-        return ranked_ids, set()
+        return ranked_ids, set(), ()
 
     match_sql = "SELECT id FROM fts_working WHERE fts_working MATCH ? LIMIT ?"
     raw = conn.execute(match_sql, (" OR ".join(terms), _CJK_SUPPLEMENT_RAW_LIMIT)).fetchall()
-    if len(raw) == _CJK_SUPPLEMENT_RAW_LIMIT:
-        return None
+    raw_saturated = len(raw) == _CJK_SUPPLEMENT_RAW_LIMIT
     raw_ids = {row["id"] for row in raw}
     overflow = raw_ids - ranked_ids
     han_runs = _HAN_RUN_RE.findall(query)
-    if not overflow or not any(len(run) > 1 for run in han_runs):
-        return ranked_ids | raw_ids, set()
+    if not any(len(run) > 1 for run in han_runs):
+        if raw_saturated:
+            return None
+        return ranked_ids | raw_ids, set(), ()
+    if not raw_saturated and not overflow:
+        return ranked_ids | raw_ids, set(), ()
 
-    # A row found only by Han unigrams/bigrams used to reach the supplement.
-    # Whole Han phrases and other MATCH terms still belong to the ranked pool.
+    # Whole Han phrases and other MATCH terms count toward saturation.
+    # Expansion-only matches must not close the supplement on their own.
     han_terms, _, _ = _han_fts_terms(query)
     han_expansion = set(han_terms)
-    ranked_terms = [term for term in terms if term not in han_expansion]
-    ranked_terms.extend(f'"{_cjk_bigram(run)}"' for run in dict.fromkeys(han_runs))
-    ordinary = conn.execute(
-        match_sql, (" OR ".join(ranked_terms), _CJK_SUPPLEMENT_RAW_LIMIT),
+    regular_terms = [term for term in terms if term not in han_expansion]
+    regular_terms.extend(f'"{_cjk_bigram(run)}"' for run in dict.fromkeys(han_runs))
+    regular = conn.execute(
+        match_sql, (" OR ".join(regular_terms), _CJK_SUPPLEMENT_RAW_LIMIT),
     ).fetchall()
-    if len(ordinary) == _CJK_SUPPLEMENT_RAW_LIMIT:
-        # A concurrent write may have grown MATCH since the raw probe.
-        return ranked_ids | raw_ids, set()
-    han_overflow = overflow - {row["id"] for row in ordinary}
-    return ranked_ids | (raw_ids - han_overflow), han_overflow
+    if len(regular) == _CJK_SUPPLEMENT_RAW_LIMIT:
+        return None
+    regular_ids = {row["id"] for row in regular}
+    if raw_saturated:
+        # The truncated raw list cannot classify overflow. Every expanded
+        # Han term also has a unigram in MATCH, so test those characters
+        # directly in the supplement's bounded working-memory windows.
+        han_chars = tuple(dict.fromkeys(char for run in han_runs for char in run))
+        return ranked_ids | regular_ids, set(), han_chars
+    return ranked_ids | regular_ids, overflow - regular_ids, ()
 
 
 def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=()):
@@ -6289,7 +6297,7 @@ def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, wher
         exclusions = _cjk_supplement_fts_exclusions(conn, query, rows, k, terms)
         if exclusions is None:
             return rows
-        seen, han_overflow = exclusions
+        seen, han_overflow, han_chars = exclusions
         candidates = _cjk_supplement_candidates(conn, groups, where_sql, where_params)
     except sqlite3.OperationalError:
         return rows
@@ -6311,7 +6319,8 @@ def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, wher
         if score > 0 and score >= floor:
             # Keep the original supplement's candidates ahead of recovered
             # Han overflow when both qualify for the same bounded budget.
-            scored.append((mid in han_overflow, -score, row["rowid"], mid))
+            expansion_hit = mid in han_overflow or any(char in content for char in han_chars)
+            scored.append((expansion_hit, -score, row["rowid"], mid))
     scored.sort()
     return rows + [
         {"id": mid, "rank": None, "cjk_supplement": True}
@@ -11890,8 +11899,9 @@ class BeamMemory:
     # 22: polyphonic voices return the requested top_k.
     # 23: Han FTS indexing and mixed-query admission.
     # 24: Recover unranked Han expansion hits in the working-memory supplement.
+    # 25: Count regular matches toward CJK supplement saturation.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 24
+    _ENHANCED_RECALL_CACHE_VERSION = 25
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
