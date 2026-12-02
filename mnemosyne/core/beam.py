@@ -6193,20 +6193,37 @@ _CJK_SUPPLEMENT_MAX_PAIRS = 32
 _CJK_SUPPLEMENT_MAX_RUNS = 4
 
 
-def _cjk_supplement_seen_ids(conn, query, rows, k, terms):
-    """Return all raw FTS IDs, or decline a saturated raw pool."""
-    seen = {row["id"] for row in rows}
+def _cjk_supplement_fts_exclusions(conn, query, rows, k, terms):
+    """Return excluded IDs and eligible Han overflow IDs, or decline a saturated pool."""
+    ranked_ids = {row["id"] for row in rows}
     precise_terms = _fts_precise_terms(query) if len(rows) < k else None
     if precise_terms is not None and (not precise_terms or precise_terms == terms):
-        return seen
-    raw = conn.execute(
-        "SELECT id FROM fts_working WHERE fts_working MATCH ? LIMIT ?",
-        (" OR ".join(terms), _CJK_SUPPLEMENT_RAW_LIMIT),
-    ).fetchall()
+        return ranked_ids, set()
+
+    match_sql = "SELECT id FROM fts_working WHERE fts_working MATCH ? LIMIT ?"
+    raw = conn.execute(match_sql, (" OR ".join(terms), _CJK_SUPPLEMENT_RAW_LIMIT)).fetchall()
     if len(raw) == _CJK_SUPPLEMENT_RAW_LIMIT:
         return None
-    seen.update(row["id"] for row in raw)
-    return seen
+    raw_ids = {row["id"] for row in raw}
+    overflow = raw_ids - ranked_ids
+    han_runs = _HAN_RUN_RE.findall(query)
+    if not overflow or not any(len(run) > 1 for run in han_runs):
+        return ranked_ids | raw_ids, set()
+
+    # A row found only by Han unigrams/bigrams used to reach the supplement.
+    # Whole Han phrases and other MATCH terms still belong to the ranked pool.
+    han_terms, _, _ = _han_fts_terms(query)
+    han_expansion = set(han_terms)
+    ranked_terms = [term for term in terms if term not in han_expansion]
+    ranked_terms.extend(f'"{_cjk_bigram(run)}"' for run in dict.fromkeys(han_runs))
+    ordinary = conn.execute(
+        match_sql, (" OR ".join(ranked_terms), _CJK_SUPPLEMENT_RAW_LIMIT),
+    ).fetchall()
+    if len(ordinary) == _CJK_SUPPLEMENT_RAW_LIMIT:
+        # A concurrent write may have grown MATCH since the raw probe.
+        return ranked_ids | raw_ids, set()
+    han_overflow = overflow - {row["id"] for row in ordinary}
+    return ranked_ids | (raw_ids - han_overflow), han_overflow
 
 
 def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=()):
@@ -6269,9 +6286,10 @@ def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, wher
         for group in groups
     ]
     try:
-        seen = _cjk_supplement_seen_ids(conn, query, rows, k, terms)
-        if seen is None:
+        exclusions = _cjk_supplement_fts_exclusions(conn, query, rows, k, terms)
+        if exclusions is None:
             return rows
+        seen, han_overflow = exclusions
         candidates = _cjk_supplement_candidates(conn, groups, where_sql, where_params)
     except sqlite3.OperationalError:
         return rows
@@ -6291,11 +6309,13 @@ def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, wher
             continue
         score = _lexical_relevance_for_query(prepared, content)
         if score > 0 and score >= floor:
-            scored.append((score, row["rowid"], mid))
-    scored.sort(key=lambda item: (-item[0], item[1]))
+            # Keep the original supplement's candidates ahead of recovered
+            # Han overflow when both qualify for the same bounded budget.
+            scored.append((mid in han_overflow, -score, row["rowid"], mid))
+    scored.sort()
     return rows + [
         {"id": mid, "rank": None, "cjk_supplement": True}
-        for _, _, mid in scored[:cap]
+        for _, _, _, mid in scored[:cap]
     ]
 
 
@@ -11868,9 +11888,10 @@ class BeamMemory:
     # 20: Bounded CJK supplement for linear working-memory recall.
     # 21: UTC-Z timestamps remain temporally eligible on Python 3.10.
     # 22: polyphonic voices return the requested top_k.
-    # 23: Han FTS indexing and short Han admission in mixed queries.
+    # 23: Han FTS indexing and mixed-query admission.
+    # 24: Recover unranked Han expansion hits in the working-memory supplement.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 23
+    _ENHANCED_RECALL_CACHE_VERSION = 24
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.

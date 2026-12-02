@@ -176,6 +176,121 @@ def test_supplement_candidate_cap(supplement_conn, k, expected):
     assert [row["id"] for row in result[1:]] == [f"gold-{19 - i:02}" for i in range(expected)]
 
 
+@pytest.fixture
+def crowded_han_memory(tmp_path, monkeypatch):
+    """Populate real working-memory FTS via the migrated database's write trigger."""
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    memory = beam.BeamMemory(session_id="han-pool", db_path=tmp_path / "han_pool.db")
+    yield memory
+    memory.conn.close()
+
+
+def _seed_crowded_han(memory, query, exact_hits, remaining_rows):
+    rows = [(f"literal-{i:03}", f"{query} marker{i:03}", 0.1) for i in range(exact_hits)]
+    with memory.conn:
+        memory.conn.executemany(
+            "INSERT INTO working_memory (id,content,importance,source,timestamp,scope) "
+            "VALUES (?,?,?,'insight','2026-11-22T00:00:00Z','global')",
+            rows + remaining_rows,
+        )
+
+
+@pytest.mark.parametrize(
+    ("exact_hits", "expected_supplement", "target_recalled"),
+    [(49, [], True), (50, ["gold"], True), (255, ["gold"], True), (256, [], False)],
+    ids=["in-50-slot-pool", "out-of-50-slot-pool", "256-raw-matches", "257-raw-matches"],
+)
+def test_unpooled_han_expansion_hit_across_raw_limits(
+    crowded_han_memory, exact_hits, expected_supplement, target_recalled,
+):
+    """Recover a pair match omitted from FTS while retaining the raw saturation guard."""
+    query = "甲乙丙 丁戊己"
+    memory = crowded_han_memory
+    _seed_crowded_han(memory, query, exact_hits, [("gold", "甲乙的丙 丁戊的己", 1.0)])
+
+    terms = beam._fts_query_terms(query)
+    raw = memory.conn.execute(
+        "SELECT id FROM fts_working WHERE fts_working MATCH ? ORDER BY rank, id",
+        (" OR ".join(terms),),
+    ).fetchall()
+    assert len(raw) == exact_hits + 1 and raw[-1]["id"] == "gold"
+    ranked = beam._fts_staged_rows(memory.conn, "fts_working", "id", query, 50, terms)
+    assert ("gold" in {row["id"] for row in ranked}) == (exact_hits == 49)
+
+    candidates = beam._fts_search_working(memory.conn, query, 50)
+    assert candidates[:50] == ranked
+    assert [row["id"] for row in candidates[50:]] == expected_supplement
+    ids = [row["id"] for row in memory.recall(query, top_k=3, _track_recall=False)]
+    assert ("gold" in ids) == target_recalled
+    if target_recalled:
+        assert ids[0] == "gold"
+
+
+def test_unpooled_literal_han_hits_do_not_fill_the_supplement_cap(crowded_han_memory):
+    """Literal overflow cannot displace the 16 eligible Han expansion candidates."""
+    query = "甲乙丙 丁戊己"
+    memory = crowded_han_memory
+    _seed_crowded_han(memory, query, 70, [
+        (f"split-{i:02}", f"甲乙的丙 丁戊的己 fixture{i:02}", 0.8) for i in range(20)
+    ])
+
+    terms = beam._fts_query_terms(query)
+    ranked = beam._fts_staged_rows(memory.conn, "fts_working", "id", query, 50, terms)
+    assert len(ranked) == 50 and all(row["id"].startswith("literal-") for row in ranked)
+    candidates = beam._fts_search_working(memory.conn, query, 50)
+    assert candidates[:50] == ranked
+    assert candidates[50:] == [
+        {"id": f"split-{i:02}", "rank": None, "cjk_supplement": True} for i in range(16)
+    ]
+    assert len({row["id"] for row in candidates}) == len(candidates)
+
+
+def test_expansion_hits_keep_existing_supplements_and_non_han_match_policy(crowded_han_memory):
+    """Keep Kana-only fallback slots and exclude overflow matched by a regular FTS term."""
+    query = "甲乙丙カメラ 丁戊己マイク backup"
+    memory = crowded_han_memory
+    rows = [(f"split-{i:02}", f"甲乙的丙 丁戊的己 fixture{i:02}", 0.8) for i in range(20)]
+    rows.extend([
+        ("outside-match", "カメのラ マイのク", 0.8),
+        ("ordinary-overflow", "甲乙的丙 丁戊的己 backup " + "background " * 40, 0.8),
+    ])
+    _seed_crowded_han(memory, query, 70, rows)
+
+    terms = beam._fts_query_terms(query)
+    raw = memory.conn.execute(
+        "SELECT id FROM fts_working WHERE fts_working MATCH ?",
+        (" OR ".join(terms),),
+    )
+    raw_ids = {row["id"] for row in raw}
+    assert "ordinary-overflow" in raw_ids
+    assert "outside-match" not in raw_ids
+    ranked = beam._fts_staged_rows(memory.conn, "fts_working", "id", query, 50, terms)
+    assert len(ranked) == 50 and all(row["id"].startswith("literal-") for row in ranked)
+
+    candidates = beam._fts_search_working(memory.conn, query, 50)
+    assert candidates[:50] == ranked
+    assert [row["id"] for row in candidates[50:]] == [
+        "outside-match", *(f"split-{i:02}" for i in range(15)),
+    ]
+
+
+def test_mixed_cjk_supplement_can_recover_split_two_character_han_runs(crowded_han_memory):
+    """Use Kana evidence when adjacent two-character Han runs match only by unigram."""
+    query = "甲乙カメラ 丁戊マイク"
+    memory = crowded_han_memory
+    _seed_crowded_han(memory, query, 50, [("gold", "甲の乙 カメのラ 丁の戊 マイのク", 1.0)])
+
+    terms = beam._fts_query_terms(query)
+    raw = memory.conn.execute(
+        "SELECT id FROM fts_working WHERE fts_working MATCH ? ORDER BY rank, id",
+        (" OR ".join(terms),),
+    ).fetchall()
+    assert len(raw) == 51 and raw[-1]["id"] == "gold"
+    candidates = beam._fts_search_working(memory.conn, query, 50)
+    assert candidates[50:] == [{"id": "gold", "rank": None, "cjk_supplement": True}]
+
+
 def test_supplement_bounded_rowid_windows(supplement_conn):
     """Include boundary rows from the head and tail while excluding the middle."""
     conn = supplement_conn
