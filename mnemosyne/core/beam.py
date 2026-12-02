@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 _EPISODIC_EMBEDDING_UNSET = object()
 from datetime import datetime, timedelta, timezone
-from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet
+from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet, Collection
 from pathlib import Path
 
 
@@ -6156,8 +6156,12 @@ def _fts_staged_rows(
     return rows
 
 
-def _fts_search(conn: sqlite3.Connection, query: str, k: int = 20) -> List[Dict]:
-    """Search FTS5 episodes and return rowids with ranks.
+def _fts_search(
+    conn: sqlite3.Connection, query: str, k: int = 20,
+    *, where_sql: Optional[str] = None, where_params: Tuple[Any, ...] = (),
+    vector_rowids: Collection[int] = (),
+) -> List[Dict]:
+    """Search FTS5 episodes and fill spare slots for eligible Kana substrings.
 
     Natural assistant queries contain stopwords that make phrase-style FTS
     miss exact memories. Use stopword-filtered OR terms by default; precision
@@ -6182,7 +6186,7 @@ def _fts_search(conn: sqlite3.Connection, query: str, k: int = 20) -> List[Dict]
         return _cjk_like_search(conn, query, k=k, working=False)
     if not rows and _has_cyrillic(query):
         return _cyrillic_like_search(conn, query, k=k, working=False)
-    return rows
+    return _supplement_kana_episodic(conn, query, rows, k, where_sql, where_params, vector_rowids)
 
 
 _CJK_SUPPLEMENT_CAP = 16
@@ -6234,8 +6238,8 @@ def _cjk_supplement_fts_exclusions(conn, query, rows, k, terms):
     return ranked_ids | regular_ids, overflow - regular_ids, ()
 
 
-def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=()):
-    """Fetch bounded pair matches passing the caller's working-memory filters."""
+def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=(), *, working=True):
+    """Fetch substring matches from bounded rowid windows after visibility filters."""
     sql_groups = sorted(groups, key=len)
     predicate = " AND ".join(
         "(" + " OR ".join("instr(content, ?)" for _ in group) + ")"
@@ -6252,17 +6256,30 @@ def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=()):
         # The rowid windows still bound this fallback to at most 512 rows.
         predicate = "1"
         params = params[len(patterns):]
-    rows = conn.execute(
-        "WITH bounds AS (SELECT coalesce((SELECT rowid FROM working_memory"
-        f" ORDER BY rowid LIMIT 1 OFFSET {_CJK_SUPPLEMENT_HEAD_ROWS - 1}),"
-        "9223372036854775807) AS head,"
-        " (SELECT rowid FROM working_memory ORDER BY rowid DESC LIMIT 1"
-        f" OFFSET {_CJK_SUPPLEMENT_TAIL_ROWS - 1}) AS tail)"
-        " SELECT rowid,id,content FROM working_memory"
-        " WHERE (rowid <= (SELECT head FROM bounds) OR rowid >= (SELECT tail FROM bounds))"
-        f" AND {predicate}{visibility}",
-        params,
-    ).fetchall()
+    if working:
+        selection = (
+            "WITH bounds AS (SELECT coalesce((SELECT rowid FROM working_memory"
+            f" ORDER BY rowid LIMIT 1 OFFSET {_CJK_SUPPLEMENT_HEAD_ROWS - 1}),"
+            "9223372036854775807) AS head,"
+            " (SELECT rowid FROM working_memory ORDER BY rowid DESC LIMIT 1"
+            f" OFFSET {_CJK_SUPPLEMENT_TAIL_ROWS - 1}) AS tail)"
+            " SELECT rowid,id,content FROM working_memory"
+            " WHERE (rowid <= (SELECT head FROM bounds) OR rowid >= (SELECT tail FROM bounds))"
+            " AND "
+        )
+    else:
+        # Limit the rowids before applying visibility. Starting the outer
+        # lookup from windows keeps date indexes from driving a wide scan.
+        selection = (
+            "WITH head AS (SELECT rowid AS rid FROM episodic_memory"
+            f" ORDER BY rowid LIMIT {_CJK_SUPPLEMENT_HEAD_ROWS}),"
+            " tail AS (SELECT rowid AS rid FROM episodic_memory"
+            f" ORDER BY rowid DESC LIMIT {_CJK_SUPPLEMENT_TAIL_ROWS}),"
+            " windows AS (SELECT rid FROM head UNION SELECT rid FROM tail)"
+            " SELECT episodic_memory.rowid,id,content FROM windows"
+            " CROSS JOIN episodic_memory ON episodic_memory.rowid = windows.rid WHERE "
+        )
+    rows = conn.execute(f"{selection}{predicate}{visibility}", params).fetchall()
     if filter_pairs_in_python:
         return [
             row for row in rows
@@ -6270,6 +6287,34 @@ def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=()):
             and all(any(pair in row["content"] for pair in group) for group in sql_groups)
         ]
     return rows
+
+
+_KANA_PHRASE_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc]+")
+
+
+def _supplement_kana_episodic(conn, query, rows, k, where_sql, where_params, vector_rowids):
+    """Keep exact Kana substrings reachable when partial FTS results exist."""
+    phrase = query.strip()
+    cap = min(k - len(rows), _CJK_SUPPLEMENT_CAP)
+    if (not rows or cap <= 0 or not 2 <= len(phrase) <= _CJK_SUPPLEMENT_MAX_PAIRS + 1
+            or not _KANA_PHRASE_RE.fullmatch(phrase)):
+        return rows
+
+    try:
+        candidates = _cjk_supplement_candidates(
+            conn, [(phrase,)], where_sql, where_params, working=False,
+        )
+    except sqlite3.OperationalError:
+        return rows
+    seen = {row["rowid"] for row in rows}
+    seen.update(vector_rowids)
+    # Newest eligible substrings fill the spare slots. Their score comes from
+    # lexical relevance in recall, so they never enter BM25 normalization.
+    supplement = [row["rowid"] for row in candidates if row["rowid"] not in seen]
+    return rows + [
+        {"rowid": rid, "rank": None, "cjk_supplement": True}
+        for rid in sorted(supplement, reverse=True)[:cap]
+    ]
 
 
 def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, where_params=()):
@@ -10650,6 +10695,7 @@ class BeamMemory:
         _wm_fallback_kept = 0
         _em_fts_kept = 0
         _em_vec_kept = 0
+        _em_kana_kept = 0
         _em_fallback_kept = 0
         _wm_fallback_used = False
         _em_fallback_used = False
@@ -11293,17 +11339,21 @@ class BeamMemory:
                                    if r in _keep}
 
         fts_results = {}
-        fts_rows = _fts_search(self.conn, query, k=max(top_k * 3, 20))
-        _em_fts_raw_count = len(fts_rows)
-        if fts_rows:
-            min_rank = min(r["rank"] for r in fts_rows)
-            max_rank = max(r["rank"] for r in fts_rows)
+        fts_rows = _fts_search(
+            self.conn, query, k=max(top_k * 3, 20),
+            where_sql=em_where, where_params=em_params, vector_rowids=vec_results,
+        )
+        ranked_fts = [row for row in fts_rows if not row.get("cjk_supplement")]
+        kana_supplement_ids = {row["rowid"] for row in fts_rows if row.get("cjk_supplement")}
+        if ranked_fts:
+            min_rank = min(r["rank"] for r in ranked_fts)
+            max_rank = max(r["rank"] for r in ranked_fts)
             rng = max_rank - min_rank if max_rank != min_rank else 1.0
-            for fr in fts_rows:
+            for fr in ranked_fts:
                 normalized = 1.0 - ((fr["rank"] - min_rank) / rng)
                 fts_results[fr["rowid"]] = normalized
 
-        episodic_rowids = set(vec_results.keys()) | set(fts_results.keys())
+        episodic_rowids = set(vec_results) | set(fts_results) | kana_supplement_ids
         if episodic_rowids:
             _em_had_candidates = True
         # [C4] em_fts/em_vec kept counts are accumulated per-row
@@ -11395,13 +11445,15 @@ class BeamMemory:
             if temporal_weight > 0.0:
                 t_boost = _temporal_boost(row["timestamp"], parsed_query_time, th_halflife)
                 score *= (1.0 + temporal_weight * t_boost)
-            # [C4] Per-row tier attribution. FTS gets the overlap;
-            # vec gets vec-only rows. One increment per kept row.
+            # [C4] Attribute each kept row once, in FTS, vector, then
+            # Kana supplement order.
             rid = row["rowid"]
             if rid in fts_results:
                 _em_fts_kept += 1
             elif rid in vec_results:
                 _em_vec_kept += 1
+            elif rid in kana_supplement_ids:
+                _em_kana_kept += 1
             _track_literal_content("episodic", row["id"], row["content"])
             results.append({
                 "id": row["id"],
@@ -11426,13 +11478,20 @@ class BeamMemory:
             })
 
         if _explain_trace is not None and episodic_rowids:
+            kana_visible = sum(row["rowid"] in kana_supplement_ids for row in _em_candidate_rows)
             _explain_trace.add_stage(
                 "em_primary",
-                raw_count=_em_fts_raw_count + len(vec_results),
-                after_filter_count=len(_em_candidate_rows),
+                raw_count=len(ranked_fts) + len(vec_results),
+                after_filter_count=len(_em_candidate_rows) - kana_visible,
                 kept_count=_em_fts_kept + _em_vec_kept,
-                fallback_used=False,
             )
+            if kana_supplement_ids:
+                _explain_trace.add_stage(
+                    "em_kana_supplement",
+                    raw_count=len(kana_supplement_ids),
+                    after_filter_count=kana_visible,
+                    kept_count=_em_kana_kept,
+                )
 
         # Fallback: if no episodic matches from vec/FTS, scan recent episodic entries
         if not episodic_rowids:
@@ -11820,7 +11879,7 @@ class BeamMemory:
             # side.
             _total_kept = (
                 _wm_fts_kept + _wm_vec_kept + _wm_fallback_kept
-                + _em_fts_kept + _em_vec_kept + _em_fallback_kept
+                + _em_fts_kept + _em_vec_kept + _em_kana_kept + _em_fallback_kept
             )
             _truly_empty = (len(final_results) == 0) and (_total_kept == 0)
             _recall_diag.record_call(truly_empty=_truly_empty)
@@ -11900,8 +11959,9 @@ class BeamMemory:
     # 23: Han FTS indexing and mixed-query admission.
     # 24: Recover unranked Han expansion hits in the working-memory supplement.
     # 25: Count regular matches toward CJK supplement saturation.
+    # 26: Recover eligible Kana substrings alongside episodic FTS hits.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 25
+    _ENHANCED_RECALL_CACHE_VERSION = 26
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.

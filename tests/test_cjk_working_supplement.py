@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from mnemosyne.core import beam
+from mnemosyne.core import beam, recall_diagnostics
 
 
 QUERY = "鹽田參觀名額，夜間導覽時間"
@@ -298,6 +298,146 @@ def test_mixed_cjk_supplement_can_recover_split_two_character_han_runs(crowded_h
     assert len(raw) == 51 and raw[-1]["id"] == "gold"
     candidates = beam._fts_search_working(memory.conn, query, 50)
     assert candidates[50:] == [{"id": "gold", "rank": None, "cjk_supplement": True}]
+
+
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+def test_kana_compound_survives_nonempty_fts(crowded_han_memory, tier):
+    """Keep a Kana substring result when Han indexing creates other MATCH hits."""
+    memory = crowded_han_memory
+    query = "カメラ"
+    with memory.conn:
+        memory.conn.executemany(
+            f"INSERT INTO {tier}_memory(id,content,source,timestamp,session_id) "
+            "VALUES (?,?,'insight','2026-11-22T00:00:00Z','han-pool')",
+            [
+                ("gold", "カメラアプリ"),
+                ("literal-short", "甲カメラ"),
+                ("literal-long", "乙カメラ " + "background " * 20),
+                ("partial", "カメをラ"),
+            ],
+        )
+    table, key, search = (
+        ("fts_episodes", "rowid", beam._fts_search) if tier == "episodic"
+        else ("fts_working", "id", beam._fts_search_working)
+    )
+    ranked = beam._fts_staged_rows(memory.conn, table, key, query, 20, beam._fts_query_terms(query))
+    assert len(ranked) == 2 and ranked[0]["rank"] < ranked[1]["rank"]
+    candidates = search(memory.conn, query, 20)
+    assert candidates[:2] == ranked
+
+    results = {r["id"]: r for r in memory.recall(query, top_k=5, _track_recall=False)}
+    assert {"gold", "literal-short", "literal-long"} <= results.keys()
+    if tier == "episodic":
+        assert len(candidates) == 3
+        assert results["gold"]["fts_score"] == 0.0
+        assert results["literal-short"]["fts_score"] == 1.0
+        assert results["literal-long"]["fts_score"] == 0.0
+        assert "partial" not in results
+
+
+@pytest.mark.parametrize(
+    ("pool_limit", "vector_hits", "expected"), [(1, 0, 0), (3, 0, 2), (25, 0, 16), (25, 16, 4)],
+)
+def test_episodic_kana_supplement_respects_capacity_and_visibility(
+    crowded_han_memory, pool_limit, vector_hits, expected,
+):
+    """Filter before capping and retain the ranked prefix without duplicates."""
+    memory = crowded_han_memory
+    query = "カメラ"
+    with memory.conn:
+        memory.conn.executemany(
+            "INSERT INTO episodic_memory(id,content,source,timestamp,session_id) "
+            "VALUES (?,?,'insight','2026-11-22T00:00:00Z',?)",
+            [("literal", "甲カメラ", "local")]
+            + [(f"local-{i}", f"カメラアプリ {i}", "local") for i in range(20)]
+            + [(f"foreign-{i}", f"カメラアプリ {i}", "foreign") for i in range(20)],
+        )
+    ranked = beam._fts_staged_rows(
+        memory.conn, "fts_episodes", "rowid", query, pool_limit, beam._fts_query_terms(query),
+    )
+    vector_rowids = {
+        row["rowid"] for row in memory.conn.execute(
+            "SELECT rowid FROM episodic_memory WHERE id LIKE 'local-%' ORDER BY rowid DESC LIMIT ?",
+            (vector_hits,),
+        )
+    }
+    rows = beam._fts_search(
+        memory.conn, query, k=pool_limit, where_sql="session_id = ?", where_params=("local",),
+        vector_rowids=vector_rowids,
+    )
+    assert len(ranked) == 1 and rows[:1] == ranked
+    assert len(rows[1:]) == expected
+    assert len({row["rowid"] for row in rows}) == len(rows)
+    local = {
+        row["rowid"] for row in memory.conn.execute(
+            "SELECT rowid FROM episodic_memory WHERE session_id = 'local'",
+        )
+    }
+    assert all(row["rowid"] in local - vector_rowids for row in rows)
+
+
+def test_episodic_kana_supplement_explained_without_counting_empty_pool_fallback(
+    crowded_han_memory, monkeypatch,
+):
+    """Explain the supplemental hit without changing the historical fallback metrics."""
+    memory = crowded_han_memory
+    diagnostics = recall_diagnostics.RecallDiagnostics()
+    monkeypatch.setattr(recall_diagnostics, "get_diagnostics", lambda: diagnostics)
+    with memory.conn:
+        memory.conn.executemany(
+            "INSERT INTO episodic_memory(id,content,source,timestamp,session_id) "
+            "VALUES (?,?,'insight','2026-11-22T00:00:00Z','han-pool')",
+            [("literal", "甲カメラ"), ("gold", "カメラアプリ")],
+        )
+
+    payload = memory.recall("カメラ", top_k=3, explain=True)
+    assert {row["id"] for row in payload["results"]} == {"literal", "gold"}
+    snapshot = diagnostics.snapshot()
+    assert snapshot["totals"]["calls"] == 1
+    assert snapshot["totals"]["calls_using_em_fallback"] == 0
+    assert snapshot["by_tier"]["em_fallback"]["total_hits"] == 0
+    assert snapshot["by_tier"]["em_fts"]["total_hits"] == 1
+    stages = {stage["name"]: stage for stage in payload["explain"]["stages"]}
+    assert stages["em_primary"]["raw_count"] == stages["em_primary"]["kept_count"] == 1
+    assert stages["em_kana_supplement"]["raw_count"] == stages["em_kana_supplement"]["kept_count"] == 1
+
+
+def test_episodic_kana_date_filter_work_does_not_scale_with_bank():
+    """Apply a broad indexed date filter only to the bounded windows."""
+    with sqlite3.connect(":memory:") as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            "CREATE TABLE episodic_memory(id TEXT PRIMARY KEY, content TEXT, timestamp TEXT);"
+            "CREATE INDEX idx_em_timestamp ON episodic_memory(timestamp);"
+        )
+        counts = []
+        for start, size in [(0, 1_000), (1_000, 8_000)]:
+            with conn:
+                conn.executemany(
+                    "INSERT INTO episodic_memory VALUES (?,?,?)",
+                    [(str(i), "カメラアプリ", f"2026-11-{1 + i % 28:02d}") for i in range(start, size)],
+                )
+                conn.execute("ANALYZE")
+            steps = 0
+
+            def count_steps():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            conn.set_progress_handler(count_steps, 100)
+            try:
+                rows = beam._cjk_supplement_candidates(
+                    conn, [("カメラ",)], "timestamp >= ? AND timestamp < ?",
+                    ("2026-11-01", "2026-12-01"), working=False,
+                )
+            finally:
+                conn.set_progress_handler(None, 0)
+            assert {row["rowid"] for row in rows} == (
+                set(range(1, 385)) | set(range(size - 127, size + 1))
+            )
+            counts.append(steps)
+    assert counts[1] < counts[0] * 2
 
 
 def test_supplement_bounded_rowid_windows(supplement_conn):
