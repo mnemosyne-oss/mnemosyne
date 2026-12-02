@@ -26,6 +26,10 @@ class _RestoreRefusedError(RuntimeError):
     """An unusable backup or unsafe target deliberately refused by restore."""
 
 
+class _RestoreTargetRefusedError(_RestoreRefusedError):
+    """A target condition that an older backup cannot resolve."""
+
+
 def get_default_paths():
     """Get default Mnemosyne paths.
 
@@ -386,7 +390,7 @@ def _reject_active_sidecars(db_path: Path) -> None:
     for suffix in ("-wal", "-shm"):
         sidecar = db_path.with_name(db_path.name + suffix)
         if sidecar.exists():
-            raise _RestoreRefusedError(
+            raise _RestoreTargetRefusedError(
                 f"Refusing to restore while a sidecar exists: {sidecar}. "
                 "It may be active or a leftover from read-only backup/verification. "
                 "Stop all processes using this store, including readers; then run "
@@ -417,7 +421,7 @@ def _acquire_writer_lock(db_path: Path) -> Optional[sqlite3.Connection]:
         lock_conn.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as exc:
         lock_conn.close()
-        raise _RestoreRefusedError(
+        raise _RestoreTargetRefusedError(
             f"Refusing to restore: a live writer appears to hold {db_path} "
             f"({exc}). Stop all Mnemosyne processes before restoring."
         ) from exc
@@ -578,6 +582,35 @@ def _is_shadow_stmt(stmt: str, shadow_tables: Set[str]) -> bool:
 
 
 _SQL_STRING_LITERAL = r"'(?:[^']|'')*'"
+_SQL_DDL_TOKEN = re.compile(rf"/\*.*?\*/|--[^\n]*|{_SQL_IDENTIFIER}|[^\s]", re.DOTALL)
+
+
+def _fts5_options(ddl: str) -> list[str]:
+    """Return tokens starting at the opening parenthesis of FTS5 DDL."""
+    tokens = [
+        match.lower()
+        for match in _SQL_DDL_TOKEN.findall(ddl)
+        if not match.startswith(("/*", "--"))
+    ]
+    if "(" not in tokens:
+        return []
+    options_start = tokens.index("(")
+    if tokens[options_start - 1].strip("\"'`[]") != "fts5":
+        return []
+    return tokens[options_start:]
+
+
+def _is_contentless_fts5(options: list[str]) -> bool:
+    """Detect FTS5's empty content option in already accepted SQLite DDL."""
+    # FTS5 accepts a prefix of "content" and interprets an omitted value
+    # as empty. The DDL has already been parsed successfully by SQLite.
+    for index in range(len(options) - 3):
+        delimiter, key, equals, value = options[index:index + 4]
+        if delimiter in ("(", ",") and "content".startswith(key) and equals == "=":
+            return value in (",", ")", "''", '""', "``", "[]")
+    return False
+
+
 _VT_MASTER_RE = re.compile(
     r"^\s*INSERT\s+INTO\s+['\"]?sqlite_master['\"]?\s*"
     r"\(\s*type\s*,\s*name\s*,\s*tbl_name\s*,\s*rootpage\s*,\s*sql\s*\)\s*"
@@ -768,6 +801,7 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
                 }
                 shadow_tables: Set[str] = set()
                 snapshot_virtual_tables: Set[str] = set()
+                fts5_snapshots: Set[str] = set()
                 executed = 0
 
                 def _replay_stmt(raw_stmt: str) -> None:
@@ -820,10 +854,18 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
                         }
                         owned = {name.translate(_SQLITE_NAME_LOWER) for name in created}
                         shadow_tables.update(owned)
-                        if owned and (is_bootstrap or owned & declared_tables):
+                        fts5_options = _fts5_options(virtual_ddl)
+                        # A contentless FTS logical row carries NULL instead
+                        # of indexed text, so replay needs the physical index.
+                        if owned and (
+                            is_bootstrap or owned & declared_tables
+                            or _is_contentless_fts5(fts5_options)
+                        ):
                             if not owned <= declared_tables:
                                 raise _RestoreRefusedError("Incomplete virtual-table snapshot in legacy SQL dump")
                             snapshot_virtual_tables.add(resolved_target)
+                            if fts5_options:
+                                fts5_snapshots.add(resolved_target)
                             # Module constructors seed tables such as FTS
                             # config/data; the dump supplies their exact rows.
                             for name in created:
@@ -843,6 +885,17 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
                         "Refusing to restore: legacy SQL dump replayed zero "
                         "statements (empty or comments-only payload)."
                     )
+                # SQLite before 3.44 does not inspect FTS5 virtual tables
+                # during PRAGMA integrity_check. Validate replayed indexes
+                # before they can replace the target.
+                for name in sorted(fts5_snapshots):
+                    quoted = '"' + name.replace('"', '""') + '"'
+                    try:
+                        tmp_db.execute(f"INSERT INTO main.{quoted}({quoted}) VALUES ('integrity-check')")
+                    except sqlite3.DatabaseError as exc:
+                        raise _RestoreRefusedError(
+                            f"Invalid FTS5 index in legacy SQL dump for table {name!r}: {exc}"
+                        ) from exc
                 integrity = tmp_db.execute("PRAGMA integrity_check").fetchone()[0]
                 if integrity != "ok":
                     raise _RestoreRefusedError(
@@ -959,6 +1012,10 @@ def emergency_restore(backup_dir: Path = None, db_path: Path = None) -> Dict:
             )
         raise FileNotFoundError("No backups found in " + str(backup_dir))
 
+    # A blocked target applies to all candidates. Keep the check in
+    # restore_backup too, since sidecars may appear after this preflight.
+    _reject_active_sidecars(Path(db_path))
+
     # Try each backup until one works. A candidate refusal (e.g. a missing or
     # checksum-mismatched metadata sidecar) means THAT backup is unusable —
     # it must not stop the search for an older valid one. Refusals are
@@ -972,6 +1029,8 @@ def emergency_restore(backup_dir: Path = None, db_path: Path = None) -> Dict:
             result = restore_backup(backup, db_path)
             if result["integrity_check"]:
                 return {"restored": True, "backup_used": str(backup), "attempts": attempt}
+        except _RestoreTargetRefusedError:
+            raise
         except _RestoreRefusedError as exc:
             if newest_refusal is None:
                 newest_refusal = (attempt, backup, exc)

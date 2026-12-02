@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 from datetime import datetime, timedelta, timezone
@@ -176,6 +177,30 @@ def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     again = _call(memory, "alpha query")
     assert len(calls) == 2
     assert again == fresh
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["opted-out", "opted-in"])
+def test_raw_fact_fallback_invalidates_only_opted_in_legacy_cache(enhanced, monkeypatch, enabled):
+    memory, calls = enhanced
+    monkeypatch.setenv("MNEMOSYNE_FACT_RECALL_ENABLED", "1" if enabled else "0")
+    query = "where does Bob work"
+
+    def dump_legacy_key(payload, **options):
+        # Recreate the prior Boolean with every other part of the production key fixed.
+        payload["active"]["fact_recall"] = enabled
+        return json.dumps(payload, **options)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(beam_module, "json", SimpleNamespace(dumps=dump_legacy_key))
+        legacy_results = _call(memory, query)
+
+    current_results = _call(memory, query)
+    if enabled:
+        assert current_results != legacy_results
+    else:
+        assert current_results == legacy_results
+    assert _call(memory, query) == current_results
+    assert len(calls) == (2 if enabled else 1)
 
 
 def test_successful_invalidate_clears_persisted_enhanced_recall_cache(monkeypatch, tmp_path: Path):

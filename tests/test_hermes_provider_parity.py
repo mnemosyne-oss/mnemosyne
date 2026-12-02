@@ -2752,7 +2752,12 @@ def test_background_sleep_logs_terminal_outcome(
             if case == "no_op":
                 return {"status": "no_op", "message": "private result text"}
             if case == "empty_consolidated":
-                return {"status": "consolidated", "items_consolidated": 0, "summaries_created": 0}
+                return {
+                    "status": "consolidated",
+                    "items_consolidated": 0,
+                    "summaries_created": 0,
+                    "claims_lost": 1,
+                }
             if case == "missing_counts":
                 return {"status": "consolidated"}
             if case == "negative_count":
@@ -2799,7 +2804,7 @@ def test_background_sleep_logs_terminal_outcome(
     record = records[0]
     expected_outcome = {
         "late": "consolidated",
-        "empty_consolidated": "no_op",
+        "empty_consolidated": "consolidated",
         "missing_counts": "unknown",
         "negative_count": "unknown",
     }.get(case, case)
@@ -2812,7 +2817,8 @@ def test_background_sleep_logs_terminal_outcome(
     elapsed_ms = float(message.split(" elapsed_ms=", 1)[1].split()[0])
     assert math.isfinite(elapsed_ms) and elapsed_ms >= 0
     if expected_outcome == "consolidated":
-        assert "items_consolidated=7 summaries_created=2" in message
+        items, summaries = (0, 0) if case == "empty_consolidated" else (7, 2)
+        assert f"items_consolidated={items} summaries_created={summaries}" in message
     if expected_outcome == "no_op":
         assert "items_consolidated=0 summaries_created=0" in message
     if case == "failed":
