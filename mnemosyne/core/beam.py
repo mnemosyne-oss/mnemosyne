@@ -4324,6 +4324,31 @@ def _strict_fact_matches(query: str, fact_text: str) -> bool:
     return False
 
 
+def _raw_fact_matches_short_subject_lookup(
+    query_terms: Set[str], subject: str, predicate: str,
+) -> bool:
+    """Recognize a short subject plus its verb in the raw-fact LIKE fallback."""
+    subject_term = subject.strip().lower()
+    if len(query_terms) != 2 or not (3 <= len(subject_term) <= 4 and subject_term in query_terms):
+        return False
+
+    verb = next(iter(query_terms - {subject_term}))
+    if not (verb.isascii() and verb.isalpha()):
+        return False
+    predicate_head = _RECALL_TOKEN_RE.search(predicate.lower().replace("_", " "))
+    if predicate_head is None:
+        return False
+
+    # Match the leading predicate word, including forms such as works_at.
+    if re.search(r"[^aeiou]y$", verb):
+        inflected = f"{verb[:-1]}ies"
+    elif verb.endswith(("ch", "sh", "ss", "x", "z", "o")):
+        inflected = f"{verb}es"
+    else:
+        inflected = f"{verb}s"
+    return predicate_head[0] in (verb, inflected)
+
+
 def _find_memories_by_fact(beam: "BeamMemory", query: str) -> List[str]:
     """
     Find memory IDs that have extracted facts matching the query.
@@ -11888,7 +11913,12 @@ class BeamMemory:
                 "beam_optimizations": _BEAM_MODE,
                 "polyphonic_recall": os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1",
                 "query_intent": os.environ.get("MNEMOSYNE_QUERY_INTENT", "0") == "1",
-                "fact_recall": os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED", "0") == "1",
+                # Invalidate the old permissive fallback only for cached
+                # recall with the optional fact arm enabled.
+                "fact_recall": (
+                    "strict_raw_fallback" if os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED", "0") == "1"
+                    else False
+                ),
                 "lenient_fact_match": _env_truthy("MNEMOSYNE_LENIENT_FACT_MATCH"),
                 "graph_bonus": not _env_disabled("MNEMOSYNE_GRAPH_BONUS"),
                 "fact_bonus": not _env_disabled("MNEMOSYNE_FACT_BONUS"),
@@ -12770,19 +12800,41 @@ class BeamMemory:
             fts_rows = []
 
         if not fts_rows:
+            query_terms = _fact_match_tokens(query)
+            checked_ids = set()
             for word in query_lower.split()[:6]:
                 if len(word) < 3:
                     continue
+                pattern = f"%{word}%"
                 try:
                     like_rows = cursor.execute(
-                        "SELECT rowid FROM facts WHERE subject LIKE ? OR predicate LIKE ? OR object LIKE ? LIMIT ?",
-                        (f"%{word}%", f"%{word}%", f"%{word}%", top_k)
+                        "SELECT rowid, subject, predicate, object FROM facts "
+                        "WHERE subject LIKE ? OR predicate LIKE ? OR object LIKE ? "
+                        "ORDER BY rowid LIMIT ?",
+                        (pattern, pattern, pattern, top_k),
                     ).fetchall()
                 except Exception:
                     continue
                 for row in like_rows:
-                    if row["rowid"] not in {r["rowid"] for r in fts_rows}:
-                        fts_rows.append({"rowid": row["rowid"], "rank": 0})
+                    rowid = row["rowid"]
+                    if rowid in checked_ids:
+                        continue
+                    checked_ids.add(rowid)
+                    subject = row["subject"] or ""
+                    predicate = row["predicate"] or ""
+                    obj = row["object"] or ""
+                    # LIKE supplies candidates, but an incidental substring or
+                    # predicate alone does not establish relevance to the query.
+                    if not (
+                        _strict_fact_matches(query, f"{subject} {predicate} {obj}")
+                        or _raw_fact_matches_short_subject_lookup(query_terms, subject, predicate)
+                    ):
+                        continue
+                    if len(query_terms) > 1 and query_terms.isdisjoint(
+                        _fact_match_tokens(f"{subject} {obj}")
+                    ):
+                        continue
+                    fts_rows.append({"rowid": rowid})
 
         if fts_rows:
             # Keep the FTS relevance ORDER and each fact's rank position so the
