@@ -49,6 +49,14 @@ class TestLevenshtein(unittest.TestCase):
         self.assertEqual(levenshtein_distance("café", "cafe"), 1)
         self.assertEqual(levenshtein_distance("日本", "日本語"), 1)
 
+    def test_edit_distance_across_wide_unicode_patterns(self):
+        for width in (63, 64, 127, 128, 129):
+            with self.subTest(width=width):
+                original = "界" * (width - 1) + "末"
+                edited = "界" * (width - 2) + "あ末尾"
+                self.assertEqual(levenshtein_distance(original, edited), 2)
+                self.assertEqual(levenshtein_distance(edited, original), 2)
+
 
 class TestSimilarity(unittest.TestCase):
     """Test prefix-biased similarity function."""
@@ -362,6 +370,13 @@ class TestPositionFilter(unittest.TestCase):
 
 class TestFindSimilarEntities(unittest.TestCase):
     """Test fuzzy entity matching against known entities."""
+
+    def test_fuzzy_match_preserves_tie_order_after_unicode_lowercasing(self):
+        names = ["I\u0307pet", "I\u0307pen", "i\u0307pek"]
+        self.assertEqual(
+            find_similar_entities("İpek", names, threshold=0.8),
+            [("i\u0307pek", 1.0), ("I\u0307pet", 0.8), ("I\u0307pen", 0.8)],
+        )
 
     def test_exact_match(self):
         known = ["Abdias", "Maya", "Mnemosyne"]
