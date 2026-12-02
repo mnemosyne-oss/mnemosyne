@@ -430,7 +430,7 @@ class TestPublicRecallEdgeCases:
             bank.conn.close()
 
     @pytest.mark.parametrize("tier", ["working", "episodic"])
-    @pytest.mark.parametrize("query", ["㐀", "㐀㐁"])
+    @pytest.mark.parametrize("query", ["㐀", "㐀㐁", "㐀 backup", "㐀㐁 backup"])
     def test_extension_a_public_recall(self, tmp_path, monkeypatch, tier, query):
         from mnemosyne.core.beam import BeamMemory
 
@@ -467,13 +467,90 @@ class TestPublicRecallEdgeCases:
                 bm.conn.executemany(
                     "INSERT INTO working_memory (id, content, source, timestamp, scope) "
                     "VALUES (?, ?, 'user', '2026-11-22T00:00:00', 'global')",
-                    [("ko-target", "백업을 설정했다"), ("han-distractor", "中文")],
+                    [("ko-target", "백업을 설정했다"), ("han-target", "中文")],
                 )
             else:
                 bm.conn.executemany(
                     "INSERT INTO episodic_memory (id, content, source, timestamp, importance) "
                     "VALUES (?, ?, 'user', '2026-11-22T00:00:00', 0.8)",
-                    [("ko-target", "백업을 설정했다"), ("han-distractor", "中文")],
+                    [("ko-target", "백업을 설정했다"), ("han-target", "中文")],
                 )
         results = bm.recall(query, top_k=5, _track_recall=False)
-        assert "ko-target" in {r["id"] for r in results}
+        assert {r["id"] for r in results} == {"ko-target", "han-target"}
+
+    @pytest.mark.parametrize("tier", ["working", "episodic"])
+    def test_stripped_hangul_particle_does_not_admit_unrelated_row(
+        self, tmp_path, monkeypatch, tier,
+    ):
+        from mnemosyne.core.beam import BeamMemory
+
+        monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+        monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+        bank = BeamMemory(session_id="particle", db_path=tmp_path / "particle.db")
+        try:
+            with bank.conn:
+                bank.conn.execute(
+                    f"INSERT INTO {tier}_memory (id, content, source, timestamp, importance) "
+                    "VALUES ('unrelated', 'air55 가 unrelated', 'test', '2026-11-22', 0.8)"
+                )
+            assert bank.recall("air55", top_k=5, _track_recall=False)
+            assert bank.recall("AI가 target meaning", top_k=5, _track_recall=False) == []
+        finally:
+            bank.conn.close()
+
+    @pytest.mark.parametrize("tier", ["working", "episodic"])
+    def test_partial_han_pair_does_not_admit_unrelated_row(self, tmp_path, monkeypatch, tier):
+        from mnemosyne.core.beam import BeamMemory
+
+        monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+        monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+        bank = BeamMemory(session_id="han-pair", db_path=tmp_path / "han_pair.db")
+        try:
+            with bank.conn:
+                bank.conn.executemany(
+                    f"INSERT INTO {tier}_memory (id, content, source, timestamp, importance) "
+                    "VALUES (?, ?, 'test', '2026-11-22', 0.8)",
+                    [("partial", "前缀㐀㐂后缀"), ("exact", "前缀㐀㐁后缀")],
+                )
+            results = bank.recall("㐀㐁 backup", top_k=5, _track_recall=False)
+            assert [r["id"] for r in results] == ["exact"]
+        finally:
+            bank.conn.close()
+
+    @pytest.mark.parametrize("tier", ["working", "episodic"])
+    def test_short_han_query_keeps_cyrillic_fallback(self, tmp_path, monkeypatch, tier):
+        from mnemosyne.core.beam import BeamMemory
+
+        monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+        monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+        bank = BeamMemory(session_id="han-ru", db_path=tmp_path / "han_ru.db")
+        try:
+            with bank.conn:
+                bank.conn.execute(
+                    f"INSERT INTO {tier}_memory (id, content, source, timestamp, importance) "
+                    "VALUES ('target', ?, 'test', '2026-11-22', 0.8)",
+                    ("Резервное копирование Яндекс Диска включено по расписанию",),
+                )
+            results = bank.recall("中 резервная копия", top_k=5, _track_recall=False)
+            assert [r["id"] for r in results] == ["target"]
+        finally:
+            bank.conn.close()
+
+    @pytest.mark.parametrize("tier", ["working", "episodic"])
+    def test_short_han_combines_with_exact_lexical_evidence(self, tmp_path, monkeypatch, tier):
+        from mnemosyne.core.beam import BeamMemory
+
+        monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+        monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+        bank = BeamMemory(session_id="han-evidence", db_path=tmp_path / "han_evidence.db")
+        try:
+            with bank.conn:
+                bank.conn.executemany(
+                    f"INSERT INTO {tier}_memory (id, content, source, timestamp, importance) "
+                    "VALUES (?, ?, 'test', '2026-11-22', 0.8)",
+                    [("han", "前缀㐀㐁后缀"), ("both", "前缀㐀㐁后缀 backup")],
+                )
+            results = bank.recall("㐀㐁 backup database snapshots", top_k=5, _track_recall=False)
+            assert [r["id"] for r in results] == ["both"]
+        finally:
+            bank.conn.close()

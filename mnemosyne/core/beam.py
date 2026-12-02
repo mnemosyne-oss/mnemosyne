@@ -3978,6 +3978,9 @@ def _fact_match_tokens(text: str) -> Set[str]:
     return set(_recall_tokens(text))
 
 
+_HAN_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
+
+
 def _is_han_char(ch: str) -> bool:
     """Return whether *ch* is a CJK Unified Ideograph or Extension A character."""
     return "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf"
@@ -4037,6 +4040,7 @@ class _LexicalQuery:
     token_has_hangul: Tuple[bool, ...]
     lexical_unit_count: int
     query_cjk: FrozenSet[str]
+    short_han_terms: FrozenSet[str]
     short_stems: FrozenSet[str]
     has_hangul: bool
     has_cyrillic: bool
@@ -4111,17 +4115,18 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         # word (query_lower="_force" -> "force") is not double-counted.
         query_tokens = [*query_tokens, *_leading_hyphen_fragments(query_lower)]
         query_tokens = list(dict.fromkeys(query_tokens))
-    if query_tokens:
-        # Keep only the CJK characters some meaningful token still carries.
-        # The character-overlap fallback at the bottom exists for spaceless
-        # text that `_recall_tokens()` cannot cut into units; a character it
-        # already discarded is not that. `AI가 target meaning` tokenizes to
-        # `ai/target/meaning` and leaves `가` behind as a bare particle, so
-        # the unfiltered set is `{가}` and *any* row containing that one
-        # syllable scored a full 1.0 -- `air55 가 unrelated` tied the target
-        # it shares no word with. Chinese and Japanese are unaffected: their
-        # characters live inside the tokens, so nothing is dropped.
+    short_han_terms: FrozenSet[str] = frozenset()
+    if query_tokens and query_cjk:
         token_chars = {ch for token in query_tokens for ch in token}
+        # Keep discarded Han terms as literal runs. Adding their characters
+        # to query_cjk would admit partial pairs, dilute other CJK scores,
+        # and mask the Cyrillic fallback. Stripped Hangul stays excluded.
+        discarded_cjk = query_cjk - token_chars
+        if discarded_cjk:
+            short_han_terms = frozenset(
+                run for run in _HAN_RUN_RE.findall(query_lower)
+                if len(run) <= 2 and not discarded_cjk.isdisjoint(run)
+            )
         query_cjk &= token_chars
     # Callers pass raw _recall_tokens() output. Count each compound's
     # meaningful components as separate lexical units so they can match a
@@ -4154,6 +4159,7 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         token_has_hangul=tuple(_has_hangul(token) for token in query_tokens),
         lexical_unit_count=lexical_unit_count,
         query_cjk=frozenset(query_cjk),
+        short_han_terms=short_han_terms,
         short_stems=short_stems,
         has_hangul=_has_hangul(query_lower),
         has_cyrillic=_has_cyrillic(query_lower),
@@ -4244,7 +4250,7 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
         )
         if stem_hits:
             content_tokens = content_tokens | stem_hits
-    if not content_tokens and not query_cjk:
+    if not (content_tokens or query_cjk or query.short_han_terms):
         return 0.0
     lexical_unit_count = query.lexical_unit_count
     exact = 0.0
@@ -4335,7 +4341,8 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
         )
     else:
         full_match = 1.0 if query_lower and query_lower in content_lower else 0.0
-    score = (exact + partial + full_match) / max(lexical_unit_count, 1)
+    token_hits = exact + partial + full_match
+    score = token_hits / max(lexical_unit_count, 1)
 
     if score == 0.0:
         if query_cjk:
@@ -4348,6 +4355,13 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
             # pipeline already uses _cyrillic_like_search for candidate
             # generation; this keeps the relevance gate consistent.
             score = _cyrillic_score(query_lower, content_lower)
+
+    if query.short_han_terms and score < 1.0:
+        exact_han_matches = sum(term in content_lower for term in query.short_han_terms)
+        # Combine complete Han terms with token evidence while preserving
+        # any stronger score from an existing path.
+        mixed_units = lexical_unit_count + len(query.short_han_terms)
+        score = max(score, (token_hits + exact_han_matches) / mixed_units)
 
     return min(score, 1.0)
 
@@ -11854,6 +11868,7 @@ class BeamMemory:
     # 20: Bounded CJK supplement for linear working-memory recall.
     # 21: UTC-Z timestamps remain temporally eligible on Python 3.10.
     # 22: polyphonic voices return the requested top_k.
+    # 23: Han FTS indexing and short Han admission in mixed queries.
     # Recheck the actual predecessor before each semantic integration.
     _ENHANCED_RECALL_CACHE_VERSION = 23
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
