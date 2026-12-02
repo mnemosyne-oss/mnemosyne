@@ -253,7 +253,7 @@ def test_expansion_hits_keep_existing_supplements_and_non_han_match_policy(crowd
     rows = [(f"split-{i:02}", f"甲乙的丙 丁戊的己 fixture{i:02}", 0.8) for i in range(20)]
     rows.extend([
         ("outside-match", "カメのラ マイのク", 0.8),
-        ("ordinary-overflow", "甲乙的丙 丁戊的己 backup " + "background " * 40, 0.8),
+        ("ordinary-overflow", "甲乙的丙 丁戊的己 カメラ " + "background " * 40, 0.8),
     ])
     _seed_crowded_han(memory, query, 70, rows)
 
