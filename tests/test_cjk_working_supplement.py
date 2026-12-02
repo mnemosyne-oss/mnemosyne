@@ -376,6 +376,47 @@ def test_episodic_kana_supplement_respects_capacity_and_visibility(
     assert all(row["rowid"] in local - vector_rowids for row in rows)
 
 
+@pytest.mark.parametrize(
+    ("foreign_hits", "visible_hits", "expect_supplement"),
+    [(19, 0, True), (20, 0, True), (18, 2, True), (0, 20, False)],
+    ids=["nineteen-foreign", "twenty-foreign", "mixed-pool", "full-visible-pool"],
+)
+def test_episodic_kana_capacity_counts_only_visible_ranked_hits(
+    crowded_han_memory, foreign_hits, visible_hits, expect_supplement,
+):
+    """Invisible ranked rows cannot suppress local Kana recovery or alter BM25."""
+    memory = crowded_han_memory
+    query = "カメラ"
+    with memory.conn:
+        memory.conn.executemany(
+            "INSERT INTO episodic_memory(id,content,source,timestamp,session_id,scope,importance) "
+            "VALUES (?,?,'insight','2026-11-22T00:00:00Z',?,'session',0.8)",
+            [("gold", "カメラアプリ", "han-pool"), ("other-kana", "カメラライト", "han-pool")]
+            + [(f"foreign-{i}", "甲カメラ", "foreign") for i in range(foreign_hits)]
+            + [(f"local-{i}", "乙カメラ " + "background " * (1 + i), "han-pool")
+               for i in range(visible_hits)],
+        )
+    ranked = beam._fts_staged_rows(
+        memory.conn, "fts_episodes", "rowid", query, 20, beam._fts_query_terms(query),
+    )
+    assert len(ranked) == foreign_hits + visible_hits
+    payload = memory.recall(query, top_k=5, _cross_session=False, explain=True, _track_recall=False)
+    results = {row["id"]: row for row in payload["results"]}
+    assert not any(mid.startswith("foreign-") for mid in results)
+    expected_ids = {"gold", "other-kana"} if expect_supplement else set()
+    assert results.keys() & {"gold", "other-kana"} == expected_ids
+    stages = {stage["name"]: stage for stage in payload["explain"]["stages"]}
+    assert stages["em_primary"]["raw_count"] == len(ranked)
+    assert stages["em_primary"]["after_filter_count"] == visible_hits
+    assert ("em_kana_supplement" in stages) == expect_supplement
+    if visible_hits == 2:
+        rowids = {r["id"]: r["rowid"] for r in memory.conn.execute("SELECT id,rowid FROM episodic_memory")}
+        ranks = {row["rowid"]: row["rank"] for row in ranked}
+        best, worst = min(ranks.values()), max(ranks.values())
+        for mid in ("local-0", "local-1"):
+            assert results[mid]["fts_score"] == round(1 - (ranks[rowids[mid]] - best) / (worst - best), 4)
+
+
 def test_episodic_kana_supplement_explained_without_counting_empty_pool_fallback(
     crowded_han_memory, monkeypatch,
 ):

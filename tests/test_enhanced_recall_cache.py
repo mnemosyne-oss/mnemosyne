@@ -131,7 +131,7 @@ def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     )
 
 
-@pytest.mark.parametrize("previous_version", [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25])
+@pytest.mark.parametrize("previous_version", [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26])
 def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     enhanced, monkeypatch, tmp_path: Path, previous_version: int
 ):
@@ -154,6 +154,7 @@ def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     the CJK FTS index upgrade. Version 23 predates recovery of unranked Han
     expansion hits. Version 24 predates saturation based on regular FTS
     matches. Version 25 predates supplemental episodic Kana recall.
+    Version 26 predates counting only visible ranked hits toward its cap.
     The ``v2:`` key prefix stays fixed for QueryCache.
     """
     memory, calls = enhanced

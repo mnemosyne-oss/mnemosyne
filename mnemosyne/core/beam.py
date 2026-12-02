@@ -6295,18 +6295,30 @@ _KANA_PHRASE_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc]+")
 def _supplement_kana_episodic(conn, query, rows, k, where_sql, where_params, vector_rowids):
     """Keep exact Kana substrings reachable when partial FTS results exist."""
     phrase = query.strip()
-    cap = min(k - len(rows), _CJK_SUPPLEMENT_CAP)
-    if (not rows or cap <= 0 or not 2 <= len(phrase) <= _CJK_SUPPLEMENT_MAX_PAIRS + 1
+    if (not rows or k <= 0 or not 2 <= len(phrase) <= _CJK_SUPPLEMENT_MAX_PAIRS + 1
             or not _KANA_PHRASE_RE.fullmatch(phrase)):
         return rows
 
+    seen = {row["rowid"] for row in rows}
     try:
+        slots = k - len(rows)
+        if where_sql and slots < _CJK_SUPPLEMENT_CAP:
+            # Keep raw ranks intact for BM25 normalization. Visibility only
+            # decides how many of the bounded supplement's slots are free.
+            visible_ranked = _select_recall_rows_by_ids(
+                conn, "SELECT rowid FROM episodic_memory NOT INDEXED "
+                f"WHERE rowid IN ({{placeholders}}) AND ({where_sql})",
+                seen, where_params, key="rowid",
+            )
+            slots = k - len(visible_ranked)
+        cap = min(slots, _CJK_SUPPLEMENT_CAP)
+        if cap <= 0:
+            return rows
         candidates = _cjk_supplement_candidates(
             conn, [(phrase,)], where_sql, where_params, working=False,
         )
     except sqlite3.OperationalError:
         return rows
-    seen = {row["rowid"] for row in rows}
     seen.update(vector_rowids)
     # Newest eligible substrings fill the spare slots. Their score comes from
     # lexical relevance in recall, so they never enter BM25 normalization.
@@ -11960,8 +11972,9 @@ class BeamMemory:
     # 24: Recover unranked Han expansion hits in the working-memory supplement.
     # 25: Count regular matches toward CJK supplement saturation.
     # 26: Recover eligible Kana substrings alongside episodic FTS hits.
+    # 27: Count visible episodic FTS hits toward Kana supplement capacity.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 26
+    _ENHANCED_RECALL_CACHE_VERSION = 27
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
