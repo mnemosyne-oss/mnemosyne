@@ -103,16 +103,19 @@ def test_sleep_separates_session_and_global_rows_sharing_a_source(tmp_path, monk
 
 
 @pytest.mark.parametrize(
-    "older_scope,newer_scope,verdict,expected_calls,expected_resolved",
+    "older_scope,newer_scope,verdict,expected_calls,expected_resolved,scenario",
     [
-        ("session", "global", True, 1, 1),
-        (None, "global", True, 1, 1),
-        ("global", "session", True, 0, 0),
-        ("session", "global", False, 1, 0),
+        pytest.param("session", "global", True, 1, 1, "normal", id="session-to-global"),
+        pytest.param(None, "global", True, 1, 1, "normal", id="legacy-null-to-global"),
+        pytest.param("global", "session", True, 0, 0, "normal", id="global-to-session"),
+        pytest.param("session", "global", False, 1, 0, "normal", id="negative-verdict"),
+        pytest.param("session", "global", True, 1, 1, "empty-group", id="empty-private-group"),
+        pytest.param("session", "global", True, 1, 0, "provenance-failure", id="provenance-rollback"),
     ],
 )
 def test_sleep_conflict_supersession_respects_scope(
-    tmp_path, monkeypatch, older_scope, newer_scope, verdict, expected_calls, expected_resolved,
+    tmp_path, monkeypatch, caplog, older_scope, newer_scope, verdict, expected_calls,
+    expected_resolved, scenario,
 ):
     monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
     monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
@@ -125,16 +128,31 @@ def test_sleep_conflict_supersession_respects_scope(
     older_text = global_text if older_scope == "global" else private_text
     newer_text = global_text if newer_scope == "global" else private_text
     older_time = datetime.now(timezone.utc) - timedelta(days=4)
+    rows = [
+        ("older", older_text, "conversation", older_time.isoformat(), writer.session_id, older_scope, 0.8),
+        ("newer", newer_text, "conversation", (older_time + timedelta(hours=5)).isoformat(),
+         writer.session_id, newer_scope, 0.8),
+    ]
+    if scenario != "empty-group":
+        rows.append(
+            ("unrelated", unrelated, "conversation", (older_time + timedelta(hours=6)).isoformat(),
+             writer.session_id, "session", 0.8)
+        )
     writer.conn.executemany(
         "INSERT INTO working_memory (id,content,source,timestamp,session_id,scope,importance) VALUES (?,?,?,?,?,?,?)",
-        [
-            ("older", older_text, "conversation", older_time.isoformat(), writer.session_id, older_scope, 0.8),
-            ("newer", newer_text, "conversation", (older_time + timedelta(hours=5)).isoformat(),
-             writer.session_id, newer_scope, 0.8),
-            ("unrelated", unrelated, "conversation", (older_time + timedelta(hours=6)).isoformat(),
-             writer.session_id, "session", 0.8),
-        ],
+        rows,
     )
+    if scenario == "provenance-failure":
+        writer.conn.execute("""
+            CREATE TRIGGER reject_scope_conflict_provenance BEFORE INSERT ON memory_validations
+            WHEN NEW.validator = 'llm_conflict' AND EXISTS (
+                SELECT 1 FROM working_memory
+                WHERE id = NEW.memory_id AND superseded_by = 'newer' AND valid_until IS NOT NULL
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'reject scope conflict provenance');
+            END
+        """)
     writer.conn.commit()
     monkeypatch.setattr(writer, "_embedding_map", lambda ids: {
         row_id: np.array([1.0, 0.0]) for row_id in ids if row_id in ("older", "newer")
@@ -154,18 +172,28 @@ def test_sleep_conflict_supersession_respects_scope(
     assert result["conflicts_resolved"] == expected_resolved
     assert result["conflicts_detected_only"] == expected_calls - expected_resolved
     older = writer.conn.execute(
-        "SELECT superseded_by, consolidation_claimed_at FROM working_memory WHERE id='older'"
+        "SELECT valid_until, superseded_by, consolidation_claimed_at FROM working_memory WHERE id='older'"
     ).fetchone()
-    assert tuple(older) == ("newer" if expected_resolved else None, None)
+    assert (older["valid_until"] is not None) == bool(expected_resolved)
+    assert older["superseded_by"] == ("newer" if expected_resolved else None)
+    assert older["consolidation_claimed_at"] is None
     validations = writer.conn.execute("SELECT new_content FROM memory_validations").fetchall()
     assert [row["new_content"] for row in validations] == [global_text] * expected_resolved
+    if scenario == "provenance-failure":
+        assert "Conflict validation/persistence failed (IntegrityError)" in caplog.text
     summaries = {
         row["scope"]: (row["id"], row["content"])
         for row in writer.conn.execute("SELECT id, scope, content FROM episodic_memory")
     }
-    assert len(summaries) == result["summaries_created"] == 2
-    assert "AMBER" in summaries["session"][1]
-    assert ("SAPPHIRE" in summaries["session"][1]) is (not expected_resolved)
+    if scenario == "empty-group":
+        assert set(summaries) == {"global"}
+        assert result["summaries_created"] == 1
+    else:
+        assert set(summaries) == {"global", "session"}
+        assert result["summaries_created"] == 2
+        assert "AMBER" in summaries["session"][1]
+        assert ("SAPPHIRE" in summaries["session"][1]) is (not expected_resolved)
+    assert "Friday" in summaries["global"][1]
     assert "SAPPHIRE" not in summaries["global"][1]
     visible = other.recall("Orion launch window", top_k=10, source="sleep_consolidation")
     assert {row["id"] for row in visible} == {summaries["global"][0]}
