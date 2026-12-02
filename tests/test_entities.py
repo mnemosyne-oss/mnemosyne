@@ -16,6 +16,7 @@ from unittest import mock
 # Add mnemosyne to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
+from mnemosyne.core import entities
 from mnemosyne.core.entities import (
     levenshtein_distance,
     similarity,
@@ -23,6 +24,21 @@ from mnemosyne.core.entities import (
     find_similar_entities,
     ENTITY_EXTRACTION_STOP_WORDS,
 )
+
+
+def _reference_edit_distance(left: str, right: str) -> int:
+    """Compute an independent reference using the edit-distance recurrence."""
+    previous = list(range(len(right) + 1))
+    for row_index, left_char in enumerate(left, start=1):
+        row = [row_index]
+        for column, right_char in enumerate(right, start=1):
+            row.append(min(
+                previous[column] + 1,
+                row[-1] + 1,
+                previous[column - 1] + (left_char != right_char),
+            ))
+        previous = row
+    return previous[-1]
 
 
 class TestLevenshtein(unittest.TestCase):
@@ -48,6 +64,48 @@ class TestLevenshtein(unittest.TestCase):
     def test_unicode(self):
         self.assertEqual(levenshtein_distance("café", "cafe"), 1)
         self.assertEqual(levenshtein_distance("日本", "日本語"), 1)
+
+    def test_edit_distance_across_wide_unicode_patterns(self):
+        for width in (63, 64, 127, 128, 129):
+            with self.subTest(width=width):
+                original = "界" * (width - 1) + "末"
+                edited = "界" * (width - 2) + "あ末尾"
+                self.assertEqual(levenshtein_distance(original, edited), 2)
+                self.assertEqual(levenshtein_distance(edited, original), 2)
+
+    def test_varied_unicode_edits_against_reference_near_dispatch_limit(self):
+        for width in (127, 128, 129):
+            original = ("aaé界😀İ🚃a\u0301" * 16)[:width]
+            for position in (0, width // 2, width - 1):
+                prefix = original[:position]
+                suffix = original[position + 1:]
+                cases = {
+                    "insertion": prefix + "Ω" + original[position:],
+                    "deletion": prefix + suffix,
+                    "substitution": prefix + "Ω" + suffix,
+                }
+                for edit, edited in cases.items():
+                    with self.subTest(width=width, position=position, edit=edit):
+                        expected = _reference_edit_distance(original, edited)
+                        self.assertEqual(levenshtein_distance(original, edited), expected)
+                        self.assertEqual(levenshtein_distance(edited, original), expected)
+
+    def test_shorter_argument_selects_the_path_at_128_and_129_characters(self):
+        for width, uses_bit_vector in ((128, True), (129, False)):
+            shorter = ("é界😀" * 43)[:width]
+            longer = shorter + "Ω"
+            for left, right in ((shorter, longer), (longer, shorter)):
+                with self.subTest(width=width, first_length=len(left)):
+                    with mock.patch.object(
+                        entities,
+                        "_bit_vector_edit_distance",
+                        wraps=entities._bit_vector_edit_distance,
+                    ) as bit_vector:
+                        self.assertEqual(levenshtein_distance(left, right), 1)
+                        if uses_bit_vector:
+                            bit_vector.assert_called_once_with(longer, shorter)
+                        else:
+                            bit_vector.assert_not_called()
 
 
 class TestSimilarity(unittest.TestCase):
@@ -362,6 +420,13 @@ class TestPositionFilter(unittest.TestCase):
 
 class TestFindSimilarEntities(unittest.TestCase):
     """Test fuzzy entity matching against known entities."""
+
+    def test_fuzzy_match_preserves_tie_order_after_unicode_lowercasing(self):
+        names = ["I\u0307pet", "I\u0307pen", "i\u0307pek"]
+        self.assertEqual(
+            find_similar_entities("İpek", names, threshold=0.8),
+            [("i\u0307pek", 1.0), ("I\u0307pet", 0.8), ("I\u0307pen", 0.8)],
+        )
 
     def test_exact_match(self):
         known = ["Abdias", "Maya", "Mnemosyne"]
