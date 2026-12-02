@@ -6847,6 +6847,7 @@ class BeamMemory:
         # This is the common policy boundary for every public content gateway.
         # It runs before sanitization, deduplication, blob writes, or SQL.
         from mnemosyne.core.filters import (
+            admit_memory_metadata,
             admit_memory_write,
             current_write_policy,
             is_write_policy_exempt,
@@ -6862,7 +6863,9 @@ class BeamMemory:
             write_kind=_write_kind,
             policy=write_policy,
         )
-        if not should_write:
+        if not should_write or not admit_memory_metadata(
+            metadata, write_kind=_write_kind, policy=write_policy
+        ):
             return None
 
         # Clamp veracity at the BeamMemory.remember entry too -- the
@@ -7227,7 +7230,9 @@ class BeamMemory:
         BEAM benchmark's 250k-message ingest, ~minutes. Documented in
         CHANGELOG.
         """
-        from mnemosyne.core.filters import admit_memory_write, current_write_policy
+        from mnemosyne.core.filters import (
+            admit_memory_metadata, admit_memory_write, current_write_policy,
+        )
         policy = current_write_policy()
         result_ids: List[Optional[str]] = [None] * len(items)
         admitted_items = []
@@ -7236,7 +7241,7 @@ class BeamMemory:
             should_write, _decision = admit_memory_write(
                 item["content"], policy=policy
             )
-            if should_write:
+            if should_write and admit_memory_metadata(item.get("metadata"), policy=policy):
                 admitted_items.append(item)
                 admitted_positions.append(position)
         items = admitted_items

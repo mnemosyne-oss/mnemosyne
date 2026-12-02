@@ -576,3 +576,42 @@ def admit_memory_write(
         ignore_patterns=list(snapshot.ignore_patterns),
         classifier_mode=snapshot.classifier_mode,
     )
+
+
+def _metadata_write_candidates(metadata: object) -> Iterator[Tuple[str, Tuple[object, ...]]]:
+    pending = [(metadata, (), False)]
+    active = set()
+    while pending:
+        value, keys, leaving = pending.pop()
+        if leaving:
+            active.remove(id(value))
+        elif isinstance(value, (dict, list, tuple)):
+            if id(value) in active:
+                raise ValueError("Circular reference detected")
+            active.add(id(value))
+            pending.append((value, keys, True))
+            if isinstance(value, dict):
+                pending.extend((item, keys + (field,), False) for field, item in reversed(value.items()))
+            else:
+                pending.extend((item, keys, False) for item in reversed(value))
+        elif isinstance(value, str):
+            yield value, keys
+
+
+def admit_memory_metadata(
+    metadata: object,
+    *,
+    write_kind: object = "public",
+    policy: Optional[WritePolicySnapshot] = None,
+) -> bool:
+    if not metadata or is_write_policy_exempt(write_kind):
+        return True
+    snapshot = policy or current_write_policy()
+    if snapshot.classifier_mode != "strict":
+        return True
+    # Finish traversal so circular metadata still raises.
+    has_secret = False
+    for value, keys in _metadata_write_candidates(metadata):
+        if detect_secrets(value) or any(detect_secrets(f"{key}={value}") for key in keys):
+            has_secret = True
+    return not has_secret
