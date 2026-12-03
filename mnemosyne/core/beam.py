@@ -2754,6 +2754,36 @@ _plain_savepoint_counter = itertools.count(1)
 
 
 @contextlib.contextmanager
+def _recall_credit_transaction(conn: sqlite3.Connection):
+    """Apply recall credits atomically, leaving caller-owned writes pending."""
+    owns_transaction = not conn.in_transaction
+    savepoint = (conn._next_savepoint_name("recall_credit")
+                 if isinstance(conn, _BeamConnection)
+                 else f"mnemosyne_recall_credit_{next(_plain_savepoint_counter)}")
+    try:
+        # An explicit BEGIN prevents RELEASE from bypassing commit deferral.
+        if owns_transaction:
+            conn.execute("BEGIN")
+        conn.execute(f"SAVEPOINT {savepoint}")
+        yield
+        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        if owns_transaction:
+            conn.commit()
+    except BaseException:
+        try:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        except sqlite3.Error:
+            pass  # The connection or savepoint may already be gone.
+        try:
+            if owns_transaction or not conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            pass  # Preserve the original failure, including interrupts.
+        raise
+
+
+@contextlib.contextmanager
 def _write_locked_transaction(
     conn: sqlite3.Connection, *, max_attempts: int = 3
 ):
@@ -11973,16 +12003,7 @@ class BeamMemory:
             rec_scope_params = _session_scope_params(self.session_id, cross_session=cross_session)
         if _track_recall and (wm_ids or em_ids):
             conn = self.conn
-            owns_transaction = not conn.in_transaction
-            savepoint = (conn._next_savepoint_name("recall_credit")
-                         if isinstance(conn, _BeamConnection)
-                         else f"mnemosyne_recall_credit_{next(_plain_savepoint_counter)}")
-            try:
-                # Keep all batches atomic without undoing caller-owned writes.
-                # BEGIN keeps the owned commit explicit even when deferred.
-                if owns_transaction:
-                    conn.execute("BEGIN")
-                conn.execute(f"SAVEPOINT {savepoint}")
+            with _recall_credit_transaction(conn):
                 for table, ids in (("working_memory", wm_ids), ("episodic_memory", em_ids)):
                     for chunk in _recall_id_batches(conn, ids, 1 + len(rec_scope_params)):
                         placeholders = ",".join("?" * len(chunk))
@@ -11991,21 +12012,7 @@ class BeamMemory:
                             SET recall_count = recall_count + 1, last_recalled = ?
                             WHERE id IN ({placeholders}) AND {rec_scope}
                         """, (now_iso, *chunk, *rec_scope_params))
-                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-                if owns_transaction:
-                    conn.commit()
-            except BaseException:
-                try:
-                    conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-                    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-                except sqlite3.Error:
-                    pass  # A trigger may already have rolled back the transaction.
-                try:
-                    if owns_transaction or not conn.in_transaction:
-                        conn.rollback()
-                except sqlite3.Error:
-                    pass  # A closed connection's state query can also fail.
-                raise
+
         if _track_recall:
             # [C4] Final tier-attribution records. Each counter holds the
             # number of kept rows attributed to that tier on this call.
@@ -12955,7 +12962,7 @@ class BeamMemory:
             # A failure between chunks, interrupts included, rolls back every
             # chunk: inside a caller's transaction only to a savepoint, so the
             # failed recall credits nothing even if the caller commits later.
-            with _guarded_transaction(self.conn):
+            with _recall_credit_transaction(self.conn):
                 for table, ids in (("episodic_memory", recalled_episodic_ids),
                                    ("working_memory", recalled_working_ids)):
                     for chunk in _recall_id_batches(self.conn, ids, 1 + len(rec_scope_params)):
