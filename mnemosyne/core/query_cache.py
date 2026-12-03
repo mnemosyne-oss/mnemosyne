@@ -78,7 +78,7 @@ class QueryCache:
         # Opaque v2 request keys bypass every fuzzy tier.  They are used by
         # enhanced recall, whose full request digest is not a natural-language
         # query and must therefore be matched byte-for-byte.
-        self._opaque: Dict[str, List[Dict]] = {}
+        self._opaque: Dict[str, Tuple[Optional[int], List[Dict]]] = {}
         
         # Thread safety
         self._lock = threading.Lock()
@@ -130,8 +130,8 @@ class QueryCache:
         try:
             cursor = self._conn.cursor()
             cursor.execute(
-                "SELECT normalized, embedding_json, results_json, created_at "
-                "FROM query_cache ORDER BY created_at, rowid"
+                "SELECT normalized, embedding_json, results_json, created_at, user_version "
+                "FROM query_cache CROSS JOIN pragma_user_version ORDER BY created_at, query_cache.rowid"
             )
             undated = []
             for row in cursor.fetchall():
@@ -150,7 +150,7 @@ class QueryCache:
                 try:
                     results = json.loads(row["results_json"])
                     if _is_opaque_v2_key(key):
-                        self._opaque[key] = results
+                        self._opaque[key] = (row["user_version"], results)
                     else:
                         self._tier1[key] = results
                         self._tier4[key] = results
@@ -361,6 +361,23 @@ class QueryCache:
         if not _is_opaque_v2_key(key):
             return self.get(key)
         with self._lock:
+            entry = self._opaque.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            generation, results = entry
+            if self._conn:
+                try:
+                    current = self._conn.execute("PRAGMA user_version").fetchone()
+                except sqlite3.Error:
+                    self.misses += 1
+                    return None
+                if current is None or generation != current[0]:
+                    self._opaque.pop(key, None)
+                    self._insert_times.pop(key, None)
+                    self._persisted_rows.pop(key, None)
+                    self.misses += 1
+                    return None
             now = time.time()
             if key in self._insert_times and now - self._insert_times[key] > self.ttl_seconds:
                 self._opaque.pop(key, None)
@@ -368,11 +385,8 @@ class QueryCache:
                 self._delete_persisted([key])
                 self.misses += 1
                 return None
-            if key in self._opaque:
-                self.hits += 1
-                return self._opaque[key]
-            self.misses += 1
-            return None
+            self.hits += 1
+            return results
     
     def put(self, query: str, results: List[Dict], embedding: List[float] = None):
         """Store a semantic entry, or an enhanced request digest as opaque."""
@@ -437,16 +451,18 @@ class QueryCache:
                 expected_db = None
 
             now_ts = time.time()
+            current_db = None
             if self._conn:
                 try:
                     if not self._conn.in_transaction:
                         self._conn.execute("BEGIN IMMEDIATE")
-                    if expected_generation is not None:
-                        row = self._conn.execute("PRAGMA user_version").fetchone()
-                        current_db = int(row[0]) if row is not None else None
-                        if expected_db is None or current_db != expected_db:
-                            self._conn.rollback()
-                            return
+                    row = self._conn.execute("PRAGMA user_version").fetchone()
+                    current_db = int(row[0]) if row is not None else None
+                    if current_db is None or (
+                        expected_generation is not None and current_db != expected_db
+                    ):
+                        self._conn.rollback()
+                        return
                     created_at = datetime.fromtimestamp(
                         now_ts, timezone.utc
                     ).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
@@ -463,9 +479,8 @@ class QueryCache:
                         self._conn.rollback()
                     except Exception:
                         pass
-                    if expected_generation is not None:
-                        return
-            self._opaque[key] = results
+                    return
+            self._opaque[key] = (current_db, results)
             self._insert_times[key] = now_ts
             self._evict_if_needed()
     

@@ -47,6 +47,32 @@ def cache_db(tmp_path: Path) -> Path:
 
 
 @pytest.mark.parametrize("journal", ["wal", "delete"])
+def test_opaque_cache_respects_shared_generation(cache_db, monkeypatch, journal):
+    monkeypatch.setenv("MNEMOSYNE_JOURNAL_MODE", journal)
+    key = _opaque("weather forecast")
+    writer = QueryCache(db_path=cache_db)
+    writer.put_opaque(key, [{"id": "forecast-v1"}])
+    reader = QueryCache(db_path=cache_db)
+    try:
+        first_generation = reader.snapshot_generation()
+        assert reader.get_opaque(key) == [{"id": "forecast-v1"}]
+
+        writer.invalidate()
+        assert reader.get_opaque(key) is None
+        reader.put_opaque(key, [{"id": "forecast-v1"}], expected_generation=first_generation)
+        assert reader.get_opaque(key) is None
+        assert _rows(cache_db) == []
+
+        next_generation = reader.snapshot_generation()
+        reader.put_opaque(key, [{"id": "forecast-v2"}], expected_generation=next_generation)
+        assert reader.get_opaque(key) == [{"id": "forecast-v2"}]
+        assert _rows(cache_db) == [key]
+    finally:
+        reader.close()
+        writer.close()
+
+
+@pytest.mark.parametrize("journal", ["wal", "delete"])
 @pytest.mark.parametrize("opaque", [False, True], ids=["semantic", "opaque"])
 def test_subsecond_insert_age_survives_restart(cache_db, monkeypatch, journal, opaque):
     monkeypatch.setenv("MNEMOSYNE_JOURNAL_MODE", journal)

@@ -37,11 +37,17 @@ Mnemosyne stores all data in a single SQLite file (default: `~/.hermes/mnemosyne
 ### Deletion and Erasure (`forget`)
 
 - Bank and query-cache SQLite connections enable `PRAGMA secure_delete = ON`, so freed B-tree cells and overflow pages are zeroed when deletes commit.
-- `forget` removes the target memory and its unambiguous derived rows, compacts affected FTS5 indexes (`fts_working`, `fts_episodes`, `fts_facts`) so deleted tokens leave FTS shadow segments, clears persisted `query_cache` entries, and runs a best-effort `PRAGMA wal_checkpoint(TRUNCATE)` after commit so old WAL frames do not retain the forgotten text.
+- `forget` removes the target memory and its unambiguous derived rows, compacts affected FTS5 indexes (`fts_working`, `fts_episodes`, `fts_facts`), and then attempts to clear persisted `query_cache` entries. After a successful clear it also attempts to truncate the cache WAL. An opaque recall-cache hit must belong to the current cache generation.
 - If another connection holds an active read snapshot while `forget` checkpoints, SQLite checkpoints up to that snapshot without blocking on the full write lock timeout; WAL truncation completes on the next uncontended checkpoint.
 - Database backups, filesystem copies, sync event logs, and JSON exports created before `forget` still contain the prior text and must be rotated or re-exported separately when full erasure is required.
 - Pages freed before this release can still hold deleted text in existing Mnemosyne SQLite files. `secure_delete` does not rewrite them. Run `VACUUM` on each affected database file to rebuild it without free pages.
 - In the Hermes integration, `memory_audit_events` (or `audit_log` in the legacy repo-path provider) keeps operational `remember` and `forget` audit rows (`memory_id`, `session_id`, timestamps, and tool metadata, without memory content). Integrators requiring full ID erasure should delete matching audit rows separately.
+
+#### Recover from a query-cache erasure warning
+
+The success result from `forget` confirms the bank deletion. If the log reports "memory deletion committed but query-cache erasure failed", the separate cache can still contain the deleted content. Repeating `forget` for the same ID does not retry the cache clear.
+
+Stop all clients and services using the affected bank directory, including other banks sharing that cache. Remove the disposable `query_cache.db` and its `query_cache.db-wal`, `query_cache.db-shm`, and `query_cache.db-journal` files if present, then restart the clients so the cache is rebuilt from the current banks. Keep the bank database and its sidecars in place. If your erasure requirements cover storage-level remnants, apply the storage's deletion procedure to the discarded cache files.
 
 ---
 
