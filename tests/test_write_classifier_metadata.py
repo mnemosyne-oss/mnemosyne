@@ -55,6 +55,75 @@ def test_strict_classifies_dictionary_keys_independently(memory, monkeypatch, ba
     assert memory_id is not None
     assert stored_metadata(memory, memory_id) == safe_metadata
 
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("number", [12345678, 8.25])
+def test_strict_classifies_numeric_metadata_with_enclosing_key(memory, monkeypatch, batch, number):
+    monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", "strict")
+    flagged = {str(number), f"review_marker={number}"}
+    monkeypatch.setattr(
+        filters, "detect_secrets",
+        lambda text: ["synthetic_classification"] if text in flagged else [],
+    )
+
+    assert write(memory, {"review_marker": [{"value": number}]}, batch) is None
+    assert memory.conn.execute("SELECT count(*) FROM working_memory").fetchone()[0] == 0
+
+    safe_metadata = {"measurements": [{"value": number}]}
+    memory_id = write(memory, safe_metadata, batch)
+    assert memory_id is not None
+    assert stored_metadata(memory, memory_id) == safe_metadata
+
+
+def test_facade_classifies_numeric_metadata_before_sanitization(tmp_path, monkeypatch):
+    from mnemosyne.core import content_sanitizer
+
+    monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", "strict")
+    memory = Mnemosyne(session_id="facade-test", db_path=tmp_path / "facade.db")
+    monkeypatch.setattr(
+        filters, "detect_secrets",
+        lambda text: ["synthetic_classification"] if text == "review_marker=8.25" else [],
+    )
+
+    def unexpected_sanitization(content):
+        pytest.fail("The facade must reject the write before sanitization")
+
+    monkeypatch.setattr(content_sanitizer, "sanitize_content", unexpected_sanitization)
+    assert memory.remember(CONTENT, metadata={"review_marker": 8.25}) is None
+    assert memory.conn.execute("SELECT count(*) FROM working_memory").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT count(*) FROM memories").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("mode", ["strict", "warn", "off"])
+@pytest.mark.parametrize("entrypoint", ["single", "batch", "facade"])
+def test_normal_numeric_metadata_keeps_its_json_types(tmp_path, monkeypatch, mode, entrypoint):
+    monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", mode)
+    metadata = {
+        "retry_count": 12345678,
+        "duration": 8.25,
+        "complete": False,
+        "next_attempt": None,
+        "observations": [{"row_count": 123456789}, 4.5, True, None],
+    }
+
+    if entrypoint == "facade":
+        facade = Mnemosyne(session_id="numeric-metadata", db_path=tmp_path / "memory.db")
+        memory = facade.beam
+        memory_id = facade.remember(CONTENT, metadata=metadata)
+    else:
+        memory = BeamMemory(session_id="numeric-metadata", db_path=str(tmp_path / "memory.db"))
+        memory_id = write(memory, metadata, batch=entrypoint == "batch")
+
+    assert memory_id is not None
+    persisted = stored_metadata(memory, memory_id)
+    assert persisted == metadata
+    for key, value in metadata.items():
+        assert type(persisted[key]) is type(value)
+    for saved_value, expected_value in zip(persisted["observations"], metadata["observations"]):
+        assert type(saved_value) is type(expected_value)
+    assert type(persisted["observations"][0]["row_count"]) is int
+
+
 def test_strict_scans_shared_lists_with_each_key_context(memory, monkeypatch):
     monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", "strict")
     shared = [PASSWORD]
