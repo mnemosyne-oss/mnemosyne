@@ -613,6 +613,29 @@ _PREFETCH_CANONICAL_GENERIC_TOKEN_DEFAULTS = _PREFETCH_LEXICAL_GENERIC_TOKENS | 
     "mich", "muss", "müssen", "nach", "neue", "neuem", "neuen", "neuer",
     "neues", "nicht", "noch", "nur", "oder", "sich", "sind", "soll", "und",
     "vom", "von", "vor", "was", "wenn", "werden", "wie", "wird", "zum", "zur",
+} | {
+    # English closed-class words (#1263 follow-up, #1137 short-checkpoint
+    # control). Tokens of two characters or fewer and the shared prefetch
+    # stopwords (``the``, ``and``, ``from``, ``would`` ...) never reach this
+    # set because tokenization drops them. Words that are also common nouns,
+    # names or dates in personal banks (``will``, ``may``, ``well``,
+    # ``done``, ``mine``, ``don``) and spatial prepositions that carry topic
+    # (``over``, ``off``, ``out``) are deliberately absent. Contraction stems
+    # are the left-hand side that tokenization leaves behind for ``isn't``,
+    # ``didn't`` and similar forms.
+    "all", "also", "any", "been", "being", "both", "can", "cannot", "did",
+    "does", "doing", "each", "either", "else", "even", "ever", "every",
+    "few", "had", "has", "having", "her", "here", "hers", "herself", "him",
+    "himself", "his", "its", "itself", "just", "let", "many", "might",
+    "most", "much", "must", "myself", "neither", "nor", "not", "now",
+    "only", "other", "others", "our", "ours", "ourselves", "own", "quite",
+    "rather", "really", "same", "she", "should", "some", "such", "that",
+    "their", "theirs", "themselves", "then", "there", "these", "this",
+    "those", "though", "too", "very", "was", "were", "whether", "who",
+    "whom", "whose", "with", "within", "without", "yet", "your", "yours",
+    "yourselves", "yeah", "okay", "maybe", "please",
+    "doesn", "didn", "isn", "aren", "wasn", "weren", "hasn", "haven",
+    "hadn", "couldn", "shouldn", "wouldn",
 }
 
 # Explicit recall keeps the pre-hardening default generic-token contract while
