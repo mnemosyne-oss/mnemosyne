@@ -2537,6 +2537,25 @@ class _BeamConnection(sqlite3.Connection):
         self._savepoint_hook_marks.clear()
         super().rollback()
 
+    def __exit__(self, exc_type, exc_value, traceback):
+        # sqlite3 finishes the transaction in C when leaving `with conn:`.
+        # That path does not dispatch to our commit()/rollback() overrides.
+        had_transaction = self.in_transaction
+        try:
+            result = super().__exit__(exc_type, exc_value, traceback)
+        except BaseException:
+            if had_transaction:
+                self._after_commit_hooks.clear()
+                self._savepoint_hook_marks.clear()
+            raise
+        if had_transaction and not self.in_transaction:
+            self._savepoint_hook_marks.clear()
+            if exc_type is None:
+                self._drain_after_commit_hooks()
+            else:
+                self._after_commit_hooks.clear()
+        return result
+
     def cursor(self, factory=None):
         """Return a hook-aware cursor (see _BeamCursor).
 

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import math
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -942,45 +943,56 @@ def test_mutations_keep_cache_invalidation_errors_before_caller_commit(
 
 
 @pytest.mark.parametrize("outcome", ["commit", "rollback"])
+@pytest.mark.parametrize("exit_style", ["explicit", "context"])
 def test_forget_cleanup_follows_outer_transaction_after_cache_error(
-    monkeypatch, tmp_path: Path, outcome: str,
+    monkeypatch, tmp_path: Path, outcome: str, exit_style: str,
 ):
+    monkeypatch.setenv("MNEMOSYNE_JOURNAL_MODE", "wal")
     memory = BeamMemory(session_id="session-a", db_path=tmp_path / "memories.db")
     try:
         memory_id = memory.remember("A fixture for the cleanup lifecycle")
+        cache = memory._query_cache = QueryCache(db_path=tmp_path / "query_cache.db")
+        cache.put("weather forecast", [{"id": "forecast"}])
+        cache_wal = tmp_path / "query_cache.db-wal"
+        assert cache_wal.stat().st_size > 0
         invalidation_attempts = []
-        checkpoint_calls = []
-        real_invalidation = memory._invalidate_query_cache
-        real_checkpoint = memory._checkpoint_after_forget
+        real_invalidation = cache.invalidate
 
-        def invalidate_once_unavailable(*, raise_on_error=False):
+        def invalidate_once_unavailable():
             invalidation_attempts.append(memory.conn.in_transaction)
             if len(invalidation_attempts) == 1:
                 raise RuntimeError("temporary cache failure")
-            real_invalidation(raise_on_error=raise_on_error)
+            real_invalidation()
 
-        def checkpoint(operation):
-            checkpoint_calls.append(memory.conn.in_transaction)
-            real_checkpoint(operation)
+        monkeypatch.setattr(cache, "invalidate", invalidate_once_unavailable)
+        connection_context = memory.conn if exit_style == "context" else nullcontext()
+        expected_exit = (
+            pytest.raises(ValueError, match="rollback fixture")
+            if exit_style == "context" and outcome == "rollback" else nullcontext()
+        )
+        with expected_exit, connection_context:
+            memory.conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(RuntimeError, match="temporary cache failure"):
+                memory.forget_working(memory_id)
+            assert invalidation_attempts == [True]
+            assert cache._conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0] == 1
+            if exit_style == "explicit":
+                (memory.conn.commit if outcome == "commit" else memory.conn.rollback)()
+            elif outcome == "rollback":
+                raise ValueError("rollback fixture")
 
-        monkeypatch.setattr(memory, "_invalidate_query_cache", invalidate_once_unavailable)
-        monkeypatch.setattr(memory, "_checkpoint_after_forget", checkpoint)
-        memory.conn.execute("BEGIN IMMEDIATE")
-        with pytest.raises(RuntimeError, match="temporary cache failure"):
-            memory.forget_working(memory_id)
-        assert invalidation_attempts == [True]
-        assert checkpoint_calls == []
-
+        cached_rows = cache._conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0]
         if outcome == "commit":
-            memory.conn.commit()
             assert invalidation_attempts == [True, False]
-            assert checkpoint_calls == [False]
+            assert cached_rows == 0
+            assert cache_wal.stat().st_size == 0
             assert memory.get(memory_id) is None
         else:
-            memory.conn.rollback()
-            assert invalidation_attempts == [True]
-            assert checkpoint_calls == []
             assert memory.get(memory_id) is not None
+            assert cached_rows == 1
+            memory.conn.execute("BEGIN")
+            memory.conn.commit()
+            assert invalidation_attempts == [True]
     finally:
         if memory.conn.in_transaction:
             memory.conn.rollback()
