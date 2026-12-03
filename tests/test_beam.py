@@ -2289,6 +2289,7 @@ class TestExportImport:
 class TestProviderContextSafety:
     def test_subagent_context_does_not_initialize_or_write(self, temp_db, monkeypatch):
         import importlib.util
+        import json
         import sys
         from pathlib import Path
 
@@ -2329,7 +2330,10 @@ class TestProviderContextSafety:
                 "scope": "session",
             },
         )
-        assert "not initialized" in result
+        payload = json.loads(result)
+        assert payload["status"] == "memory_unavailable"
+        assert payload["reason_code"] == "skipped_context"
+        assert "context=subagent" in payload["reason"]
 
         conn = sqlite3.connect(temp_db)
         cursor = conn.cursor()

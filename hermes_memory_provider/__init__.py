@@ -1777,6 +1777,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # `_beam is None AND _init_error is not None` means a real failure that
         # users and operators need to see.
         self._init_error: Optional[BaseException] = None
+        self._unavailable_reason_code = "never_initialized"
+        self._unavailable_reason = ""
         self._session_id = "hermes_default"
         self._hermes_home = ""
         self._platform = "cli"
@@ -1983,6 +1985,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         Returns a generic string when init was never attempted (e.g. a
         subagent-context session that legitimately skipped initialize()).
         """
+        unavailable_reason = getattr(self, "_unavailable_reason", "")
+        if unavailable_reason:
+            return unavailable_reason
         if self._init_error is None:
             return "Mnemosyne not initialized"
         msg = str(self._init_error)
@@ -2439,6 +2444,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def _initialize_locked(self, session_id: str, **kwargs) -> None:
         """Rebuild provider state while the surface lifecycle lock is held."""
+        had_beam = self._beam is not None
         # C27: clear stale state from any prior init attempt so a re-init
         # returns the provider to a clean slate. _beam reset is critical
         # for the primary->skip-context re-init case (codex review finding
@@ -2456,6 +2462,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._memory = None
         self._beam = None
         self._init_error = None
+        self._unavailable_reason_code = "never_initialized"
+        self._unavailable_reason = ""
 
         self._agent_context = kwargs.get("agent_context", "primary")
         self._platform = kwargs.get("platform", "cli")
@@ -2499,7 +2507,25 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         logger.info("Mnemosyne registered Hermes auxiliary LLM backend for memory operations")
                 except Exception as exc:
                     logger.debug("Mnemosyne could not register Hermes auxiliary LLM backend: %s", exc)
-            logger.debug("Mnemosyne skipped: non-primary context=%s", self._agent_context)
+            if had_beam:
+                self._unavailable_reason_code = "reset_by_reinit"
+                self._unavailable_reason = (
+                    f"reset by re-init under context={self._agent_context}"
+                )
+                logger.warning(
+                    "Mnemosyne: re-init under context=%s dropped a live beam "
+                    "(previous session=%s)",
+                    self._agent_context,
+                    _prev_active or "unknown",
+                )
+            else:
+                self._unavailable_reason_code = "skipped_context"
+                self._unavailable_reason = (
+                    f"skipped for non-primary context={self._agent_context}"
+                )
+                logger.debug(
+                    "Mnemosyne skipped: non-primary context=%s", self._agent_context
+                )
             # C13: a skip-context re-init must DEACTIVATE the instance if
             # it was previously active in this process. Without this, a
             # primary -> subagent re-init keeps _provider_active=True and
@@ -2552,6 +2578,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.warning("Mnemosyne init failed: %s", e)
             self._beam = None
             self._init_error = e
+            self._unavailable_reason_code = "init_failed"
+            self._unavailable_reason = ""
             # A failed re-init releases only its own former primary lease.
             # New failed primaries never registered a backend, so they must not
             # clear an existing skip-context or peer registration.
@@ -2608,7 +2636,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # it the user -- can see that memory is unavailable rather than
         # silently behaving as if nothing was stored. The skip-context case
         # still returns "" because that is the documented contract for
-        # cron/subagent/skill_loop sessions.
+        # cron/subagent/skill_loop sessions unless a live primary was reset.
+        if getattr(self, "_unavailable_reason_code", "never_initialized") == "reset_by_reinit":
+            return (
+                "# Mnemosyne Memory\n"
+                f"\u26a0\ufe0f UNAVAILABLE: {self._init_error_reason()}\n"
+                "Reinitialize the provider in a primary context to restore memory."
+            )
         if self._init_error is not None:
             return (
                 "# Mnemosyne Memory\n"
@@ -3153,6 +3187,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "status": "memory_unavailable",
                 "tool": tool_name,
                 "reason": reason,
+                "reason_code": getattr(self, "_unavailable_reason_code", "never_initialized"),
                 "error": f"Mnemosyne unavailable: {reason}",
             })
         try:
