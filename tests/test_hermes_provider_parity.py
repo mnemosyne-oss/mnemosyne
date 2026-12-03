@@ -7,6 +7,7 @@ import importlib.abc
 import json
 import logging
 import math
+import os
 import sys
 import threading
 import types
@@ -2283,6 +2284,35 @@ def test_provider_persona_prompt_rejects_malformed_utf8(tmp_path, provider_modul
         provider.PERSONA_FILE = persona_file
         assert "# L3 Persona" not in provider.system_prompt_block()
         assert provider._persona_cache == {"mtime": None, "content": None}
+
+
+def test_provider_persona_prompt_recovers_after_invalid_replacement(tmp_path, provider_modules):
+    persona_file = tmp_path / "persona.md"
+    providers = []
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        provider.PERSONA_FILE = persona_file
+        providers.append(provider)
+
+    original = "Original persona ⏳"
+    restored = "Restored persona 🌙"
+    revisions = [
+        (original.encode("utf-8"), original),
+        (b"Invalid persona \xff", None),
+        (restored.encode("utf-8"), restored),
+    ]
+    for revision, (payload, expected) in enumerate(revisions):
+        persona_file.write_bytes(payload)
+        mtime = 1_700_000_000 + 2 * revision
+        os.utime(persona_file, (mtime, mtime))
+        for provider in providers:
+            block = provider.system_prompt_block()
+            if expected is None:
+                assert "# L3 Persona" not in block
+                assert original not in block
+            else:
+                assert block.endswith(f"# L3 Persona (Active Behavioral Rules)\n{expected}")
 
 
 def test_provider_persona_prompt_silent_when_disabled_or_missing(tmp_path, provider_modules):
