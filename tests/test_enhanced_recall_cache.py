@@ -165,6 +165,17 @@ def test_enhanced_recall_preserves_caller_transaction(
             assert observer.execute(
                 "SELECT recall_count FROM working_memory WHERE id = ?", (memory_id,),
             ).fetchone()[0] == baseline
+
+        if engine == "polyphonic-cold":
+            assert getattr(memory, "_polyphonic_engine", None) is None
+            results = _call(memory, query, _track_recall=track_recall)
+            assert memory_id in {row["id"] for row in results}
+            assert not memory.conn.in_transaction
+            assert memory._polyphonic_engine is not None
+            with closing(sqlite3.connect(memory.db_path)) as observer:
+                assert observer.execute(
+                    "SELECT recall_count FROM working_memory WHERE id = ?", (memory_id,),
+                ).fetchone()[0] == baseline + int(track_recall)
     finally:
         if memory.conn.in_transaction:
             memory.conn.rollback()
