@@ -8179,14 +8179,14 @@ class BeamMemory:
                 self._checkpoint_query_cache_after_forget()
             self._checkpoint_after_forget(operation)
             return
-        # The deleted row is visible to reads in this transaction. Invalidate
-        # now; rollback can safely leave a cache miss, while outer commit
-        # purges any refilled cache rows and truncates the bank WAL.
-        self._invalidate_query_cache()
+        # Schedule cleanup before the fallible early cache clear. The caller
+        # can still commit the deletion after handling a cache error. Rollback
+        # discards the hook with the deletion.
         if isinstance(self.conn, _BeamConnection):
             hook = self._post_forget_commit_hook
             if hook not in self.conn._after_commit_hooks:
                 self.conn._after_commit_hooks.append(hook)
+        self._invalidate_query_cache()
 
     def invalidate(
         self, memory_id: str, replacement_id: str = None, *,

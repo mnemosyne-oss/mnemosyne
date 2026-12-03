@@ -130,6 +130,29 @@ def test_forget_episodic_purges_fts_and_db_pages(tmp_path: Path):
         _close_bank(db_path, *([mem.beam] if mem is not None else []))
 
 
+@pytest.mark.parametrize("source_count", [1, 2])
+def test_forget_can_delete_a_summary_by_its_own_id(tmp_path: Path, source_count: int):
+    db_path = tmp_path / "summary_bank.db"
+    mem = Mnemosyne(session_id="s-summary", db_path=db_path)
+    try:
+        source_id = mem.beam.remember("Library winter opening hours")
+        other_id = mem.beam.remember("A separate notice about the cafe")
+        sources = [source_id, other_id][:source_count]
+        summary_id = mem.beam.consolidate_to_episodic(
+            "The next staff meeting is on Tuesday", source_wm_ids=sources,
+        )
+        assert summary_id is not None
+
+        assert mem.forget(source_id) is True
+        assert mem.get(source_id) is None
+        assert mem.get(summary_id) is not None
+        assert mem.forget(summary_id) is True
+        assert mem.get(summary_id) is None
+        assert mem.get(other_id) is not None
+    finally:
+        _close_bank(db_path, mem.beam)
+
+
 def test_forget_purges_sibling_query_cache_database(tmp_path: Path):
     """Persisted query_cache.db and its WAL do not retain forgotten results."""
     db_path = tmp_path / "bank.db"

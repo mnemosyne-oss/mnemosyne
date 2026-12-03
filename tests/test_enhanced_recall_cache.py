@@ -97,6 +97,33 @@ def test_transactional_enhanced_recall_keeps_shared_cache_separate(enhanced):
     assert len(calls) == 4
 
 
+def test_real_enhanced_recall_respects_rollback_without_warming_shared_cache(
+    monkeypatch, tmp_path: Path,
+):
+    monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="session-a", db_path=tmp_path / "memories.db")
+    try:
+        committed = memory.remember("orchestra rehearsal schedule")
+        memory.conn.execute("BEGIN IMMEDIATE")
+        with beam_module._deferred_commits(memory.conn, immediate=True):
+            draft = memory.remember("bookshop timetable revision")
+            results = _call(memory, "bookshop timetable", _track_recall=False)
+            assert draft in {row["id"] for row in results}
+            assert not (tmp_path / "query_cache.db").exists()
+        memory.conn.rollback()
+
+        results = _call(memory, "bookshop timetable", _track_recall=False)
+        assert draft not in {row["id"] for row in results}
+        results = _call(memory, "orchestra rehearsal", _track_recall=False)
+        assert committed in {row["id"] for row in results}
+        assert (tmp_path / "query_cache.db").is_file()
+    finally:
+        if memory.conn.in_transaction:
+            memory.conn.rollback()
+        _close_memory(memory)
+
+
 def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     enhanced, monkeypatch, caplog
 ):
@@ -907,6 +934,52 @@ def test_mutations_keep_cache_invalidation_errors_before_caller_commit(
             assert row is not None
             assert row["valid_until"] is None
         else:
+            assert memory.get(memory_id) is not None
+    finally:
+        if memory.conn.in_transaction:
+            memory.conn.rollback()
+        _close_memory(memory)
+
+
+@pytest.mark.parametrize("outcome", ["commit", "rollback"])
+def test_forget_cleanup_follows_outer_transaction_after_cache_error(
+    monkeypatch, tmp_path: Path, outcome: str,
+):
+    memory = BeamMemory(session_id="session-a", db_path=tmp_path / "memories.db")
+    try:
+        memory_id = memory.remember("A fixture for the cleanup lifecycle")
+        invalidation_attempts = []
+        checkpoint_calls = []
+        real_invalidation = memory._invalidate_query_cache
+        real_checkpoint = memory._checkpoint_after_forget
+
+        def invalidate_once_unavailable(*, raise_on_error=False):
+            invalidation_attempts.append(memory.conn.in_transaction)
+            if len(invalidation_attempts) == 1:
+                raise RuntimeError("temporary cache failure")
+            real_invalidation(raise_on_error=raise_on_error)
+
+        def checkpoint(operation):
+            checkpoint_calls.append(memory.conn.in_transaction)
+            real_checkpoint(operation)
+
+        monkeypatch.setattr(memory, "_invalidate_query_cache", invalidate_once_unavailable)
+        monkeypatch.setattr(memory, "_checkpoint_after_forget", checkpoint)
+        memory.conn.execute("BEGIN IMMEDIATE")
+        with pytest.raises(RuntimeError, match="temporary cache failure"):
+            memory.forget_working(memory_id)
+        assert invalidation_attempts == [True]
+        assert checkpoint_calls == []
+
+        if outcome == "commit":
+            memory.conn.commit()
+            assert invalidation_attempts == [True, False]
+            assert checkpoint_calls == [False]
+            assert memory.get(memory_id) is None
+        else:
+            memory.conn.rollback()
+            assert invalidation_attempts == [True]
+            assert checkpoint_calls == []
             assert memory.get(memory_id) is not None
     finally:
         if memory.conn.in_transaction:
