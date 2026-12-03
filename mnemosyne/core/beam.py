@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 _EPISODIC_EMBEDDING_UNSET = object()
 from datetime import datetime, timedelta, timezone
-from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet
+from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet, Collection
 from pathlib import Path
 
 
@@ -287,6 +287,120 @@ try:
 except ImportError:
     EpisodicGraph = None
     GraphEdge = None
+
+import re as _re
+
+# ---------------------------------------------------------------------------
+# CJK bigram tokenizer
+# ---------------------------------------------------------------------------
+# The default unicode61 FTS5 tokenizer keeps contiguous CJK text as a token,
+# preventing substring word matches inside that run.  We register a
+# pure-Python UDF so that Chinese text is indexed as unigrams AND bigrams,
+# enabling both single-character and two-character (word-level) FTS5 MATCH.
+#
+# Rules:
+#   • CJK Unified Ideographs (U+4E00-U+9FFF) and Extension A (U+3400-U+4DBF)
+#     are emitted as unigram then, if the next character is also CJK, as a
+#     bigram pair.  This covers the vast majority of Simplified/Traditional
+#     Chinese without requiring any external dependency.
+#   • Non-CJK runs are kept as-is using word-boundary splitting so that Latin,
+#     digits, and other scripts are not altered (Cyrillic, accented Latin, etc.
+#     are preserved by the catch-all buf flush).
+#   • If the text contains no CJK characters the original text is returned
+#     unchanged, making the function a no-op for pure-ASCII/Latin content.
+# ---------------------------------------------------------------------------
+
+def _cjk_bigram(text: str) -> str:
+    """CJK-aware bigram tokenizer for FTS5.
+
+    Returns a space-separated token string for use as FTS5 index content.
+    Non-CJK runs are split on whitespace/punctuation boundaries; CJK
+    characters emit unigrams and consecutive-CJK bigrams.
+    """
+    if not isinstance(text, str):
+        return text
+    result: list[str] = []
+    buf = ''
+    for i, c in enumerate(text):
+        if '\u4e00' <= c <= '\u9fff' or '\u3400' <= c <= '\u4dbf':
+            if buf:
+                # Flush non-CJK buffer preserving all non-whitespace runs
+                for tok in _re.split(r'\s+', buf):
+                    if tok:
+                        result.append(tok)
+                buf = ''
+            result.append(c)                          # unigram
+            nxt = text[i + 1] if i + 1 < len(text) else ''
+            if '\u4e00' <= nxt <= '\u9fff' or '\u3400' <= nxt <= '\u4dbf':
+                result.append(c + nxt)                # bigram
+        else:
+            buf += c
+    if buf:
+        for tok in _re.split(r'\s+', buf):
+            if tok:
+                result.append(tok)
+    return ' '.join(result) if result else text
+
+
+def _register_cjk_bigram(conn: sqlite3.Connection) -> None:
+    """Register cjk_bigram UDF on *conn* (idempotent — SQLite replaces on re-register)."""
+    conn.create_function('cjk_bigram', 1, _cjk_bigram, deterministic=True)
+
+
+def _migrate_cjk_fts(conn: sqlite3.Connection) -> None:
+    """Atomically upgrade both FTS indexes and their writers, once per version.
+
+    External-content FTS must be rebuilt explicitly with tokenized source text;
+    FTS5's native rebuild would index raw content. A savepoint preserves an
+    enclosing transaction and rolls back DDL, postings and marker on failure.
+    All writers must be stopped before upgrading a database from an old runtime.
+    """
+    conn.execute("SAVEPOINT cjk_fts_upgrade")
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS cjk_fts_schema (version INTEGER PRIMARY KEY)")
+        version = conn.execute("SELECT MAX(version) FROM cjk_fts_schema").fetchone()[0]
+        if version is not None and version != 1:
+            raise RuntimeError(f"Unsupported CJK FTS schema version: {version}")
+        if version is None:
+            for name in ("em_ai", "em_ad", "em_au", "wm_ai", "wm_ad", "wm_au"):
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            for sql in (
+                """CREATE TRIGGER em_ai AFTER INSERT ON episodic_memory BEGIN
+                    INSERT INTO fts_episodes(rowid, content) VALUES (new.rowid, cjk_bigram(new.content));
+                END""",
+                """CREATE TRIGGER em_ad AFTER DELETE ON episodic_memory BEGIN
+                    INSERT INTO fts_episodes(fts_episodes, rowid, content)
+                    VALUES ('delete', old.rowid, cjk_bigram(old.content));
+                END""",
+                """CREATE TRIGGER em_au AFTER UPDATE OF content ON episodic_memory
+                WHEN old.content IS NOT new.content BEGIN
+                    INSERT INTO fts_episodes(fts_episodes, rowid, content)
+                    VALUES ('delete', old.rowid, cjk_bigram(old.content));
+                    INSERT INTO fts_episodes(rowid, content) VALUES (new.rowid, cjk_bigram(new.content));
+                END""",
+                """CREATE TRIGGER wm_ai AFTER INSERT ON working_memory BEGIN
+                    INSERT INTO fts_working(id, content) VALUES (new.id, cjk_bigram(new.content));
+                END""",
+                """CREATE TRIGGER wm_ad AFTER DELETE ON working_memory BEGIN
+                    DELETE FROM fts_working WHERE id = old.id;
+                END""",
+                """CREATE TRIGGER wm_au AFTER UPDATE OF content ON working_memory
+                WHEN old.content IS NOT new.content BEGIN
+                    DELETE FROM fts_working WHERE id = old.id;
+                    INSERT INTO fts_working(id, content) VALUES (new.id, cjk_bigram(new.content));
+                END""",
+            ):
+                conn.execute(sql)
+            conn.execute("INSERT INTO fts_episodes(fts_episodes) VALUES ('delete-all')")
+            conn.execute("INSERT INTO fts_episodes(rowid, content) SELECT rowid, cjk_bigram(content) FROM episodic_memory")
+            conn.execute("DELETE FROM fts_working")
+            conn.execute("INSERT INTO fts_working(id, content) SELECT id, cjk_bigram(content) FROM working_memory")
+            conn.execute("INSERT INTO cjk_fts_schema(version) VALUES (1)")
+        conn.execute("RELEASE SAVEPOINT cjk_fts_upgrade")
+    except BaseException:
+        conn.execute("ROLLBACK TO SAVEPOINT cjk_fts_upgrade")
+        conn.execute("RELEASE SAVEPOINT cjk_fts_upgrade")
+        raise
 try:
     from mnemosyne.core.veracity_consolidation import (
         VeracityConsolidator,
@@ -1447,6 +1561,7 @@ def _get_connection(db_path: Path = None) -> sqlite3.Connection:
                 )
         else:
             conn._mnemosyne_vec_loaded = False
+        _register_cjk_bigram(conn)
         _thread_local.conn = conn
         _thread_local.db_path = str(path)
         collect_connection_cycles()
@@ -1920,48 +2035,8 @@ def _init_beam_locked(db_path: Path) -> BeamInitResult:
         )
     """)
 
-    # --- FTS5 Triggers for episodic ---
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS em_ai AFTER INSERT ON episodic_memory BEGIN
-            INSERT INTO fts_episodes(rowid, content) VALUES (new.rowid, new.content);
-        END
-    """)
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS em_ad AFTER DELETE ON episodic_memory BEGIN
-            INSERT INTO fts_episodes(fts_episodes, rowid, content) VALUES ('delete', old.rowid, old.content);
-        END
-    """)
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS em_au AFTER UPDATE ON episodic_memory BEGIN
-            INSERT INTO fts_episodes(fts_episodes, rowid, content) VALUES ('delete', old.rowid, old.content);
-            INSERT INTO fts_episodes(rowid, content) VALUES (new.rowid, new.content);
-        END
-    """)
-
-    # --- FTS5 Triggers for working memory ---
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS wm_ai AFTER INSERT ON working_memory BEGIN
-            INSERT INTO fts_working(id, content) VALUES (new.id, new.content);
-        END
-    """)
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS wm_ad AFTER DELETE ON working_memory BEGIN
-            DELETE FROM fts_working WHERE id = old.id;
-        END
-    """)
-    # The wm_au trigger restricts to UPDATE OF content so sleep's
-    # consolidated_at marker writes don't churn the FTS index. Pre-E3
-    # this trigger fired on every UPDATE -- fine when UPDATEs were rare;
-    # post-E3 sleep marks SLEEP_BATCH_SIZE rows per cycle and would
-    # otherwise generate 2*N FTS round-trips per sleep with no content
-    # delta. SQLite column-list triggers handle the perf concern.
-    cursor.execute("DROP TRIGGER IF EXISTS wm_au")
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS wm_au AFTER UPDATE OF content ON working_memory BEGIN
-            DELETE FROM fts_working WHERE id = old.id;
-            INSERT INTO fts_working(id, content) VALUES (new.id, new.content);
-        END
-    """)
+    # Upgrade trigger definitions and historical postings as one atomic unit.
+    _migrate_cjk_fts(conn)
 
     # --- MEMORIA: Structured Fact Tables (Phase 1) ---
     cursor.execute("""
@@ -2412,6 +2487,9 @@ class _BeamConnection(sqlite3.Connection):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Register CJK bigram UDF on every connection created via factory=
+        # (covers worker-thread connections that bypass _get_connection).
+        _register_cjk_bigram(self)
         self.create_function(
             "mnemosyne_summary_has_source", 3, _structured_summary_has_source, deterministic=True,
         )
@@ -3900,13 +3978,25 @@ def _fact_match_tokens(text: str) -> Set[str]:
     return set(_recall_tokens(text))
 
 
-def _contains_spaceless_cjk(text: str) -> bool:
-    return any(
-        "\u4e00" <= ch <= "\u9fff"
+_HAN_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
+
+
+def _is_han_char(ch: str) -> bool:
+    """Return whether *ch* is a CJK Unified Ideograph or Extension A character."""
+    return "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf"
+
+
+def _is_cjk_char(ch: str) -> bool:
+    """Return whether *ch* is a CJK Unified/Ext-A, Kana, or Hangul character."""
+    return (
+        _is_han_char(ch)
         or "\u3040" <= ch <= "\u30ff"
         or "\uac00" <= ch <= "\ud7af"
-        for ch in text
     )
+
+
+def _contains_spaceless_cjk(text: str) -> bool:
+    return any(_is_cjk_char(ch) for ch in text)
 
 
 def _cjk_fts_terms(text: str) -> List[str]:
@@ -3916,12 +4006,7 @@ def _cjk_fts_terms(text: str) -> List[str]:
     individual token. Unquoted character terms match directly. Bigrams
     are quoted as phrases for multi-character matching.
     """
-    cjk_chars = [
-        ch for ch in text
-        if "\u4e00" <= ch <= "\u9fff"
-        or "\u3040" <= ch <= "\u30ff"
-        or "\uac00" <= ch <= "\ud7af"
-    ]
+    cjk_chars = [ch for ch in text if _is_cjk_char(ch)]
     if not cjk_chars:
         return []
     terms: List[str] = []
@@ -3955,6 +4040,7 @@ class _LexicalQuery:
     token_has_hangul: Tuple[bool, ...]
     lexical_unit_count: int
     query_cjk: FrozenSet[str]
+    short_han_terms: FrozenSet[str]
     short_stems: FrozenSet[str]
     has_hangul: bool
     has_cyrillic: bool
@@ -4017,12 +4103,7 @@ def _substring_overlap(query: "_LexicalQuery", token: str, content: "_LexicalCon
 
 def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -> _LexicalQuery:
     """Build the row-independent inputs of ``_lexical_relevance()``."""
-    query_cjk = {
-        ch for ch in query_lower
-        if "\u4e00" <= ch <= "\u9fff"
-        or "\u3040" <= ch <= "\u30ff"
-        or "\uac00" <= ch <= "\ud7af"
-    }
+    query_cjk = {ch for ch in query_lower if _is_cjk_char(ch)}
     query_tokens = list(query_tokens)
     if query_lower:
         query_tokens = [*query_tokens, *_hyphen_fragment_tokens(query_lower)]
@@ -4034,17 +4115,18 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         # word (query_lower="_force" -> "force") is not double-counted.
         query_tokens = [*query_tokens, *_leading_hyphen_fragments(query_lower)]
         query_tokens = list(dict.fromkeys(query_tokens))
-    if query_tokens:
-        # Keep only the CJK characters some meaningful token still carries.
-        # The character-overlap fallback at the bottom exists for spaceless
-        # text that `_recall_tokens()` cannot cut into units; a character it
-        # already discarded is not that. `AI가 target meaning` tokenizes to
-        # `ai/target/meaning` and leaves `가` behind as a bare particle, so
-        # the unfiltered set is `{가}` and *any* row containing that one
-        # syllable scored a full 1.0 -- `air55 가 unrelated` tied the target
-        # it shares no word with. Chinese and Japanese are unaffected: their
-        # characters live inside the tokens, so nothing is dropped.
+    short_han_terms: FrozenSet[str] = frozenset()
+    if query_tokens and query_cjk:
         token_chars = {ch for token in query_tokens for ch in token}
+        # Keep discarded Han terms as literal runs. Adding their characters
+        # to query_cjk would admit partial pairs, dilute other CJK scores,
+        # and mask the Cyrillic fallback. Stripped Hangul stays excluded.
+        discarded_cjk = query_cjk - token_chars
+        if discarded_cjk:
+            short_han_terms = frozenset(
+                run for run in _HAN_RUN_RE.findall(query_lower)
+                if len(run) <= 2 and not discarded_cjk.isdisjoint(run)
+            )
         query_cjk &= token_chars
     # Callers pass raw _recall_tokens() output. Count each compound's
     # meaningful components as separate lexical units so they can match a
@@ -4077,6 +4159,7 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         token_has_hangul=tuple(_has_hangul(token) for token in query_tokens),
         lexical_unit_count=lexical_unit_count,
         query_cjk=frozenset(query_cjk),
+        short_han_terms=short_han_terms,
         short_stems=short_stems,
         has_hangul=_has_hangul(query_lower),
         has_cyrillic=_has_cyrillic(query_lower),
@@ -4167,7 +4250,7 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
         )
         if stem_hits:
             content_tokens = content_tokens | stem_hits
-    if not content_tokens and not query_cjk:
+    if not (content_tokens or query_cjk or query.short_han_terms):
         return 0.0
     lexical_unit_count = query.lexical_unit_count
     exact = 0.0
@@ -4258,16 +4341,12 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
         )
     else:
         full_match = 1.0 if query_lower and query_lower in content_lower else 0.0
-    score = (exact + partial + full_match) / max(lexical_unit_count, 1)
+    token_hits = exact + partial + full_match
+    score = token_hits / max(lexical_unit_count, 1)
 
     if score == 0.0:
         if query_cjk:
-            content_cjk = {
-                ch for ch in content_lower
-                if "\u4e00" <= ch <= "\u9fff"
-                or "\u3040" <= ch <= "\u30ff"
-                or "\uac00" <= ch <= "\ud7af"
-            }
+            content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
             score = len(query_cjk & content_cjk) / len(query_cjk)
         elif query.has_cyrillic:
             # Cyrillic inflected forms (тёмная/тёмную, резервная/резервное)
@@ -4276,6 +4355,13 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
             # pipeline already uses _cyrillic_like_search for candidate
             # generation; this keeps the relevance gate consistent.
             score = _cyrillic_score(query_lower, content_lower)
+
+    if query.short_han_terms and score < 1.0:
+        exact_han_matches = sum(term in content_lower for term in query.short_han_terms)
+        # Combine complete Han terms with token evidence while preserving
+        # any stronger score from an existing path.
+        mixed_units = lexical_unit_count + len(query.short_han_terms)
+        score = max(score, (token_hits + exact_han_matches) / mixed_units)
 
     return min(score, 1.0)
 
@@ -5569,6 +5655,26 @@ def _strip_ko_josa(token: str) -> str:
             return token
 
 
+def _han_fts_terms(query: str) -> tuple[List[str], Set[str], str]:
+    """Extract quoted unigram/bigram FTS terms for Han runs and return the non-Han remainder."""
+    if not any(_is_han_char(ch) for ch in query):
+        return [], set(), query
+    terms: List[str] = []
+    seen: Set[str] = set()
+    non_han_chars: List[str] = []
+    for i, ch in enumerate(query):
+        if _is_han_char(ch):
+            non_han_chars.append(" ")
+            for tok in (ch, ch + query[i + 1] if i + 1 < len(query) and _is_han_char(query[i + 1]) else ""):
+                if tok and tok not in seen:
+                    seen.add(tok)
+                    escaped = tok.replace('"', '""')
+                    terms.append(f'"{escaped}"')
+        else:
+            non_han_chars.append(ch)
+    return terms, seen, "".join(non_han_chars)
+
+
 def _fts_precise_terms(query: str, *, widen: bool = True) -> List[str]:
     """FTS terms built from the raw query tokens, before particle stripping.
 
@@ -5602,6 +5708,9 @@ def _fts_precise_terms(query: str, *, widen: bool = True) -> List[str]:
     without Hangul. The caller uses that equality to skip the extra stages
     entirely, so non-Korean recall pays nothing for this.
 
+    Han words also get a phrase in index token order, so a whole word can
+    reserve a slot before unigram and bigram expansion.
+
     Synonym expansion is deliberately absent: widening recall is the last
     stage's job.
     """
@@ -5610,7 +5719,8 @@ def _fts_precise_terms(query: str, *, widen: bool = True) -> List[str]:
     symbolic = set(_symbolic_code_tokens(query))
     query_has_hangul = _has_hangul(query)
     for token in _RECALL_TOKEN_RE.findall(query.lower()):
-        if not _is_meaningful_recall_token(token):
+        han_word = len(token) >= 2 and all(_is_han_char(ch) for ch in token)
+        if not han_word and not _is_meaningful_recall_token(token):
             continue
         if token in symbolic:
             # Same reason as in _fts_query_terms(): unicode61 shreds these
@@ -5620,6 +5730,8 @@ def _fts_precise_terms(query: str, *, widen: bool = True) -> List[str]:
         if not token or token in seen:
             continue
         seen.add(token)
+        if han_word:
+            terms.append(f'"{_cjk_bigram(token)}"')
         if widen and (_has_hangul(token) or query_has_hangul):
             terms.append(f'"{token}"*')
         else:
@@ -5646,16 +5758,15 @@ def _fts_query_terms(query: str) -> List[str]:
     candidates with noise; they are matched exact-only by the lexical
     layer via ``_symbolic_code_tokens()``.
     """
-    terms: List[str] = []
-    seen: Set[str] = set()
-    symbolic = set(_symbolic_code_tokens(query))
+    terms, seen, non_han_query = _han_fts_terms(query)
+    symbolic = set(_symbolic_code_tokens(non_han_query))
     # unicode61 glues a Korean particle onto whatever precedes it, including
     # a Latin word: `ModelForge가` is one index token, and so is `honcho는`.
     # An exact phrase term can never match either, so every term in a
     # Hangul-bearing query must take the prefix form -- even the ones that
     # `_recall_tokens()` has already stripped down to pure Latin.
     query_has_hangul = _has_hangul(query)
-    for term in _expanded_query_tokens(_recall_tokens(query)):
+    for term in _expanded_query_tokens(_recall_tokens(non_han_query)):
         if term.startswith("-"):
             # FTS5-only terms never reach MATCH verbatim. The fragment's
             # components are added below via _hyphen_fragment_tokens().
@@ -5681,7 +5792,7 @@ def _fts_query_terms(query: str) -> List[str]:
         if term not in seen:
             seen.add(term)
             terms.append(f'"{term}"')
-    for component in _hyphen_fragment_tokens(query):
+    for component in _hyphen_fragment_tokens(non_han_query):
         component = component.replace('"', '""').strip()
         if component and component not in seen:
             seen.add(component)
@@ -5691,12 +5802,7 @@ def _fts_query_terms(query: str) -> List[str]:
 
 def _has_cjk(text: str) -> bool:
     """Check if text contains any CJK characters."""
-    return any(
-        "\u4e00" <= ch <= "\u9fff"
-        or "\u3040" <= ch <= "\u30ff"
-        or "\uac00" <= ch <= "\ud7af"
-        for ch in text
-    )
+    return any(_is_cjk_char(ch) for ch in text)
 
 
 def _cjk_like_search(conn: sqlite3.Connection, query: str, k: int = 20, working: bool = False) -> List[Dict]:
@@ -5711,12 +5817,7 @@ def _cjk_like_search(conn: sqlite3.Connection, query: str, k: int = 20, working:
     underserved CJK users. Once FTS5 gets tokenchars or ICU support,
     this function can be removed.
     """
-    cjk_chars = sorted(set(
-        ch for ch in query
-        if "\u4e00" <= ch <= "\u9fff"
-        or "\u3040" <= ch <= "\u30ff"
-        or "\uac00" <= ch <= "\ud7af"
-    ))
+    cjk_chars = sorted(set(ch for ch in query if _is_cjk_char(ch)))
     if not cjk_chars:
         return []
 
@@ -6055,8 +6156,12 @@ def _fts_staged_rows(
     return rows
 
 
-def _fts_search(conn: sqlite3.Connection, query: str, k: int = 20) -> List[Dict]:
-    """Search FTS5 episodes and return rowids with ranks.
+def _fts_search(
+    conn: sqlite3.Connection, query: str, k: int = 20,
+    *, where_sql: Optional[str] = None, where_params: Tuple[Any, ...] = (),
+    vector_rowids: Collection[int] = (),
+) -> List[Dict]:
+    """Search FTS5 episodes and fill spare slots for eligible Kana substrings.
 
     Natural assistant queries contain stopwords that make phrase-style FTS
     miss exact memories. Use stopword-filtered OR terms by default; precision
@@ -6081,7 +6186,7 @@ def _fts_search(conn: sqlite3.Connection, query: str, k: int = 20) -> List[Dict]
         return _cjk_like_search(conn, query, k=k, working=False)
     if not rows and _has_cyrillic(query):
         return _cyrillic_like_search(conn, query, k=k, working=False)
-    return rows
+    return _supplement_kana_episodic(conn, query, rows, k, where_sql, where_params, vector_rowids)
 
 
 _CJK_SUPPLEMENT_CAP = 16
@@ -6092,24 +6197,49 @@ _CJK_SUPPLEMENT_MAX_PAIRS = 32
 _CJK_SUPPLEMENT_MAX_RUNS = 4
 
 
-def _cjk_supplement_seen_ids(conn, query, rows, k, terms):
-    """Return all raw FTS IDs, or decline a saturated raw pool."""
-    seen = {row["id"] for row in rows}
+def _cjk_supplement_fts_exclusions(conn, query, rows, k, terms):
+    """Return exclusions and Han overflow evidence, or decline a saturated regular pool."""
+    ranked_ids = {row["id"] for row in rows}
     precise_terms = _fts_precise_terms(query) if len(rows) < k else None
     if precise_terms is not None and (not precise_terms or precise_terms == terms):
-        return seen
-    raw = conn.execute(
-        "SELECT id FROM fts_working WHERE fts_working MATCH ? LIMIT ?",
-        (" OR ".join(terms), _CJK_SUPPLEMENT_RAW_LIMIT),
+        return ranked_ids, set(), ()
+
+    match_sql = "SELECT id FROM fts_working WHERE fts_working MATCH ? LIMIT ?"
+    raw = conn.execute(match_sql, (" OR ".join(terms), _CJK_SUPPLEMENT_RAW_LIMIT)).fetchall()
+    raw_saturated = len(raw) == _CJK_SUPPLEMENT_RAW_LIMIT
+    raw_ids = {row["id"] for row in raw}
+    overflow = raw_ids - ranked_ids
+    han_runs = _HAN_RUN_RE.findall(query)
+    if not any(len(run) > 1 for run in han_runs):
+        if raw_saturated:
+            return None
+        return ranked_ids | raw_ids, set(), ()
+    if not raw_saturated and not overflow:
+        return ranked_ids | raw_ids, set(), ()
+
+    # Whole Han phrases and other MATCH terms count toward saturation.
+    # Expansion-only matches must not close the supplement on their own.
+    han_terms, _, _ = _han_fts_terms(query)
+    han_expansion = set(han_terms)
+    regular_terms = [term for term in terms if term not in han_expansion]
+    regular_terms.extend(f'"{_cjk_bigram(run)}"' for run in dict.fromkeys(han_runs))
+    regular = conn.execute(
+        match_sql, (" OR ".join(regular_terms), _CJK_SUPPLEMENT_RAW_LIMIT),
     ).fetchall()
-    if len(raw) == _CJK_SUPPLEMENT_RAW_LIMIT:
+    if len(regular) == _CJK_SUPPLEMENT_RAW_LIMIT:
         return None
-    seen.update(row["id"] for row in raw)
-    return seen
+    regular_ids = {row["id"] for row in regular}
+    if raw_saturated:
+        # The truncated raw list cannot classify overflow. Every expanded
+        # Han term also has a unigram in MATCH, so test those characters
+        # directly in the supplement's bounded working-memory windows.
+        han_chars = tuple(dict.fromkeys(char for run in han_runs for char in run))
+        return ranked_ids | regular_ids, set(), han_chars
+    return ranked_ids | regular_ids, overflow - regular_ids, ()
 
 
-def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=()):
-    """Fetch bounded pair matches passing the caller's working-memory filters."""
+def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=(), *, working=True):
+    """Fetch substring matches from bounded rowid windows after visibility filters."""
     sql_groups = sorted(groups, key=len)
     predicate = " AND ".join(
         "(" + " OR ".join("instr(content, ?)" for _ in group) + ")"
@@ -6126,17 +6256,30 @@ def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=()):
         # The rowid windows still bound this fallback to at most 512 rows.
         predicate = "1"
         params = params[len(patterns):]
-    rows = conn.execute(
-        "WITH bounds AS (SELECT coalesce((SELECT rowid FROM working_memory"
-        f" ORDER BY rowid LIMIT 1 OFFSET {_CJK_SUPPLEMENT_HEAD_ROWS - 1}),"
-        "9223372036854775807) AS head,"
-        " (SELECT rowid FROM working_memory ORDER BY rowid DESC LIMIT 1"
-        f" OFFSET {_CJK_SUPPLEMENT_TAIL_ROWS - 1}) AS tail)"
-        " SELECT rowid,id,content FROM working_memory"
-        " WHERE (rowid <= (SELECT head FROM bounds) OR rowid >= (SELECT tail FROM bounds))"
-        f" AND {predicate}{visibility}",
-        params,
-    ).fetchall()
+    if working:
+        selection = (
+            "WITH bounds AS (SELECT coalesce((SELECT rowid FROM working_memory"
+            f" ORDER BY rowid LIMIT 1 OFFSET {_CJK_SUPPLEMENT_HEAD_ROWS - 1}),"
+            "9223372036854775807) AS head,"
+            " (SELECT rowid FROM working_memory ORDER BY rowid DESC LIMIT 1"
+            f" OFFSET {_CJK_SUPPLEMENT_TAIL_ROWS - 1}) AS tail)"
+            " SELECT rowid,id,content FROM working_memory"
+            " WHERE (rowid <= (SELECT head FROM bounds) OR rowid >= (SELECT tail FROM bounds))"
+            " AND "
+        )
+    else:
+        # Limit the rowids before applying visibility. Starting the outer
+        # lookup from windows keeps date indexes from driving a wide scan.
+        selection = (
+            "WITH head AS (SELECT rowid AS rid FROM episodic_memory"
+            f" ORDER BY rowid LIMIT {_CJK_SUPPLEMENT_HEAD_ROWS}),"
+            " tail AS (SELECT rowid AS rid FROM episodic_memory"
+            f" ORDER BY rowid DESC LIMIT {_CJK_SUPPLEMENT_TAIL_ROWS}),"
+            " windows AS (SELECT rid FROM head UNION SELECT rid FROM tail)"
+            " SELECT episodic_memory.rowid,id,content FROM windows"
+            " CROSS JOIN episodic_memory ON episodic_memory.rowid = windows.rid WHERE "
+        )
+    rows = conn.execute(f"{selection}{predicate}{visibility}", params).fetchall()
     if filter_pairs_in_python:
         return [
             row for row in rows
@@ -6146,6 +6289,46 @@ def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=()):
     return rows
 
 
+_KANA_PHRASE_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc]+")
+
+
+def _supplement_kana_episodic(conn, query, rows, k, where_sql, where_params, vector_rowids):
+    """Keep exact Kana substrings reachable when partial FTS results exist."""
+    phrase = query.strip()
+    if (not rows or k <= 0 or not 2 <= len(phrase) <= _CJK_SUPPLEMENT_MAX_PAIRS + 1
+            or not _KANA_PHRASE_RE.fullmatch(phrase)):
+        return rows
+
+    seen = {row["rowid"] for row in rows}
+    try:
+        slots = k - len(rows)
+        if where_sql and slots < _CJK_SUPPLEMENT_CAP:
+            # Keep raw ranks intact for BM25 normalization. Visibility only
+            # decides how many of the bounded supplement's slots are free.
+            visible_ranked = _select_recall_rows_by_ids(
+                conn, "SELECT rowid FROM episodic_memory NOT INDEXED "
+                f"WHERE rowid IN ({{placeholders}}) AND ({where_sql})",
+                seen, where_params, key="rowid",
+            )
+            slots = k - len(visible_ranked)
+        cap = min(slots, _CJK_SUPPLEMENT_CAP)
+        if cap <= 0:
+            return rows
+        candidates = _cjk_supplement_candidates(
+            conn, [(phrase,)], where_sql, where_params, working=False,
+        )
+    except sqlite3.OperationalError:
+        return rows
+    seen.update(vector_rowids)
+    # Newest eligible substrings fill the spare slots. Their score comes from
+    # lexical relevance in recall, so they never enter BM25 normalization.
+    supplement = [row["rowid"] for row in candidates if row["rowid"] not in seen]
+    return rows + [
+        {"rowid": rid, "rank": None, "cjk_supplement": True}
+        for rid in sorted(supplement, reverse=True)[:cap]
+    ]
+
+
 def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, where_params=()):
     """Recover strong CJK rows outside a nonempty FTS pool, with bounded work."""
     cap = min(k, _CJK_SUPPLEMENT_CAP)
@@ -6153,7 +6336,7 @@ def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, wher
         return rows
     groups = [
         tuple(dict.fromkeys(run[i:i + 2] for i in range(len(run) - 1)))
-        for run in re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", query)
+        for run in re.findall(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]+", query)
         if len(run) >= 2
     ]
     anchors = tuple(dict.fromkeys(anchor for group in groups for anchor in group))
@@ -6168,9 +6351,10 @@ def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, wher
         for group in groups
     ]
     try:
-        seen = _cjk_supplement_seen_ids(conn, query, rows, k, terms)
-        if seen is None:
+        exclusions = _cjk_supplement_fts_exclusions(conn, query, rows, k, terms)
+        if exclusions is None:
             return rows
+        seen, han_overflow, han_chars = exclusions
         candidates = _cjk_supplement_candidates(conn, groups, where_sql, where_params)
     except sqlite3.OperationalError:
         return rows
@@ -6190,11 +6374,14 @@ def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, wher
             continue
         score = _lexical_relevance_for_query(prepared, content)
         if score > 0 and score >= floor:
-            scored.append((score, row["rowid"], mid))
-    scored.sort(key=lambda item: (-item[0], item[1]))
+            # Keep the original supplement's candidates ahead of recovered
+            # Han overflow when both qualify for the same bounded budget.
+            expansion_hit = mid in han_overflow or any(char in content for char in han_chars)
+            scored.append((expansion_hit, -score, row["rowid"], mid))
+    scored.sort()
     return rows + [
         {"id": mid, "rank": None, "cjk_supplement": True}
-        for _, _, mid in scored[:cap]
+        for _, _, _, mid in scored[:cap]
     ]
 
 
@@ -7533,7 +7720,8 @@ class BeamMemory:
                 keywords = [w for w in words if len(w) > 2 and w not in stop_words]
                 keywords = [kw for kw in keywords if kw.isalpha()]  # FTS5-safe only
                 if len(keywords) >= 3:
-                    fts_query = " OR ".join(keywords)
+                    # Match each whole keyword in the same token order as the index.
+                    fts_query = " OR ".join(f'"{_cjk_bigram(keyword)}"' for keyword in keywords)
                     cursor = self.conn.execute(
                         "SELECT DISTINCT id FROM fts_working WHERE fts_working MATCH ? ORDER BY rank LIMIT 5",
                         (fts_query,)
@@ -9563,50 +9751,52 @@ class BeamMemory:
                               source_memory_id=source_memory_id)
             counts["sequence"] += 1
 
-        # Instructions (IF support): language-aware
-        _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
-        _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
-        _instr_re = pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS)
-        for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
-            instr = m.group(0).strip()
-            topic = m.group(1).strip()[:60]
-            # Skip known false positives
-            _instr_lower = instr.lower()
-            if any(fp in _instr_lower for fp in _INSTRUCTION_FALSE_POSITIVES):
-                continue
-            # Skip bare "should"/"sollte"/"dovrebbe"/"dovresti" questions not directed at anyone
-            if _re.match(r'^(?:should|sollte|dovrebbe|dovresti)\s+(?:i|we|it|they|he|she|the|ich|wir|es|man|der|die|das|io|noi|lui|lei|loro)\b', instr, _re.IGNORECASE):
-                continue
-            self.conn.execute(
-                "INSERT INTO memoria_instructions (session_id, message_idx, instruction, topic, context_snippet, source_memory_id) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (session, message_idx, instr[:200], topic, self._context_snippet(content, m.start()), source_memory_id))
-            counts["instruction"] = counts.get("instruction", 0) + 1
+        _disable_regex_extraction = os.environ.get("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "").strip().lower() in ("1", "true", "yes", "on")
+        if not _disable_regex_extraction:
+            # Instructions (IF support): language-aware
+            _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
+            _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
+            _instr_re = pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS)
+            for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
+                instr = m.group(0).strip()
+                topic = m.group(1).strip()[:60]
+                # Skip known false positives
+                _instr_lower = instr.lower()
+                if any(fp in _instr_lower for fp in _INSTRUCTION_FALSE_POSITIVES):
+                    continue
+                # Skip bare "should"/"sollte"/"dovrebbe"/"dovresti" questions not directed at anyone
+                if _re.match(r'^(?:should|sollte|dovrebbe|dovresti)\s+(?:i|we|it|they|he|she|the|ich|wir|es|man|der|die|das|io|noi|lui|lei|loro)\b', instr, _re.IGNORECASE):
+                    continue
+                self.conn.execute(
+                    "INSERT INTO memoria_instructions (session_id, message_idx, instruction, topic, context_snippet, source_memory_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (session, message_idx, instr[:200], topic, self._context_snippet(content, m.start()), source_memory_id))
+                counts["instruction"] = counts.get("instruction", 0) + 1
 
-        # Preferences (PF support): evolving user tastes — language-aware
-        for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
-            pref = m.group(0).strip()
-            topic = m.group(1).strip()[:60]
-            # Extract a clean topic key from the preference for dedup
-            _topic_key = ' '.join(
-                w for w in _re.findall(r'[a-zA-Z]{4,}', topic)
-                if w.lower() not in _FACT_MATCH_STOPWORDS
-            )[:30] or topic[:20]
-            # Check for evolution: did this topic already have a preference?
-            existing = self.conn.execute(
-                "SELECT preference, topic FROM memoria_preferences "
-                "WHERE session_id = ? AND (topic LIKE ? OR preference LIKE ?) "
-                "ORDER BY message_idx DESC LIMIT 1",
-                (session, f'%{_topic_key}%', f'%{_topic_key}%')
-            ).fetchone()
-            evolution = None
-            if existing:
-                evolution = f"was: {existing[0][:120]}"
-            self.conn.execute(
-                "INSERT INTO memoria_preferences (session_id, message_idx, preference, topic, evolution, context_snippet, source_memory_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (session, message_idx, pref[:200], topic, evolution, self._context_snippet(content, m.start()), source_memory_id))
-            counts["preference"] = counts.get("preference", 0) + 1
+            # Preferences (PF support): evolving user tastes — language-aware
+            for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
+                pref = m.group(0).strip()
+                topic = m.group(1).strip()[:60]
+                # Extract a clean topic key from the preference for dedup
+                _topic_key = ' '.join(
+                    w for w in _re.findall(r'[a-zA-Z]{4,}', topic)
+                    if w.lower() not in _FACT_MATCH_STOPWORDS
+                )[:30] or topic[:20]
+                # Check for evolution: did this topic already have a preference?
+                existing = self.conn.execute(
+                    "SELECT preference, topic FROM memoria_preferences "
+                    "WHERE session_id = ? AND (topic LIKE ? OR preference LIKE ?) "
+                    "ORDER BY message_idx DESC LIMIT 1",
+                    (session, f'%{_topic_key}%', f'%{_topic_key}%')
+                ).fetchone()
+                evolution = None
+                if existing:
+                    evolution = f"was: {existing[0][:120]}"
+                self.conn.execute(
+                    "INSERT INTO memoria_preferences (session_id, message_idx, preference, topic, evolution, context_snippet, source_memory_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (session, message_idx, pref[:200], topic, evolution, self._context_snippet(content, m.start()), source_memory_id))
+                counts["preference"] = counts.get("preference", 0) + 1
 
         self.conn.commit()
         counts["_lang"] = lang  # Tag extraction with detected language
@@ -10522,6 +10712,7 @@ class BeamMemory:
         _wm_fallback_kept = 0
         _em_fts_kept = 0
         _em_vec_kept = 0
+        _em_kana_kept = 0
         _em_fallback_kept = 0
         _wm_fallback_used = False
         _em_fallback_used = False
@@ -11165,17 +11356,21 @@ class BeamMemory:
                                    if r in _keep}
 
         fts_results = {}
-        fts_rows = _fts_search(self.conn, query, k=max(top_k * 3, 20))
-        _em_fts_raw_count = len(fts_rows)
-        if fts_rows:
-            min_rank = min(r["rank"] for r in fts_rows)
-            max_rank = max(r["rank"] for r in fts_rows)
+        fts_rows = _fts_search(
+            self.conn, query, k=max(top_k * 3, 20),
+            where_sql=em_where, where_params=em_params, vector_rowids=vec_results,
+        )
+        ranked_fts = [row for row in fts_rows if not row.get("cjk_supplement")]
+        kana_supplement_ids = {row["rowid"] for row in fts_rows if row.get("cjk_supplement")}
+        if ranked_fts:
+            min_rank = min(r["rank"] for r in ranked_fts)
+            max_rank = max(r["rank"] for r in ranked_fts)
             rng = max_rank - min_rank if max_rank != min_rank else 1.0
-            for fr in fts_rows:
+            for fr in ranked_fts:
                 normalized = 1.0 - ((fr["rank"] - min_rank) / rng)
                 fts_results[fr["rowid"]] = normalized
 
-        episodic_rowids = set(vec_results.keys()) | set(fts_results.keys())
+        episodic_rowids = set(vec_results) | set(fts_results) | kana_supplement_ids
         if episodic_rowids:
             _em_had_candidates = True
         # [C4] em_fts/em_vec kept counts are accumulated per-row
@@ -11267,13 +11462,15 @@ class BeamMemory:
             if temporal_weight > 0.0:
                 t_boost = _temporal_boost(row["timestamp"], parsed_query_time, th_halflife)
                 score *= (1.0 + temporal_weight * t_boost)
-            # [C4] Per-row tier attribution. FTS gets the overlap;
-            # vec gets vec-only rows. One increment per kept row.
+            # [C4] Attribute each kept row once, in FTS, vector, then
+            # Kana supplement order.
             rid = row["rowid"]
             if rid in fts_results:
                 _em_fts_kept += 1
             elif rid in vec_results:
                 _em_vec_kept += 1
+            elif rid in kana_supplement_ids:
+                _em_kana_kept += 1
             _track_literal_content("episodic", row["id"], row["content"])
             results.append({
                 "id": row["id"],
@@ -11298,13 +11495,20 @@ class BeamMemory:
             })
 
         if _explain_trace is not None and episodic_rowids:
+            kana_visible = sum(row["rowid"] in kana_supplement_ids for row in _em_candidate_rows)
             _explain_trace.add_stage(
                 "em_primary",
-                raw_count=_em_fts_raw_count + len(vec_results),
-                after_filter_count=len(_em_candidate_rows),
+                raw_count=len(ranked_fts) + len(vec_results),
+                after_filter_count=len(_em_candidate_rows) - kana_visible,
                 kept_count=_em_fts_kept + _em_vec_kept,
-                fallback_used=False,
             )
+            if kana_supplement_ids:
+                _explain_trace.add_stage(
+                    "em_kana_supplement",
+                    raw_count=len(kana_supplement_ids),
+                    after_filter_count=kana_visible,
+                    kept_count=_em_kana_kept,
+                )
 
         # Fallback: if no episodic matches from vec/FTS, scan recent episodic entries
         if not episodic_rowids:
@@ -11692,7 +11896,7 @@ class BeamMemory:
             # side.
             _total_kept = (
                 _wm_fts_kept + _wm_vec_kept + _wm_fallback_kept
-                + _em_fts_kept + _em_vec_kept + _em_fallback_kept
+                + _em_fts_kept + _em_vec_kept + _em_kana_kept + _em_fallback_kept
             )
             _truly_empty = (len(final_results) == 0) and (_total_kept == 0)
             _recall_diag.record_call(truly_empty=_truly_empty)
@@ -11769,8 +11973,13 @@ class BeamMemory:
     # 20: Bounded CJK supplement for linear working-memory recall.
     # 21: UTC-Z timestamps remain temporally eligible on Python 3.10.
     # 22: polyphonic voices return the requested top_k.
+    # 23: Han FTS indexing and mixed-query admission.
+    # 24: Recover unranked Han expansion hits in the working-memory supplement.
+    # 25: Count regular matches toward CJK supplement saturation.
+    # 26: Recover eligible Kana substrings alongside episodic FTS hits.
+    # 27: Count visible episodic FTS hits toward Kana supplement capacity.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 22
+    _ENHANCED_RECALL_CACHE_VERSION = 27
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
