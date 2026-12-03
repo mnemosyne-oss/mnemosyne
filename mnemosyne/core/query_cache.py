@@ -35,7 +35,7 @@ import re
 import time
 import threading
 from datetime import datetime, timezone
-from typing import List, Dict, Optional
+from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 import sqlite3
 from mnemosyne.core.journal import journal_mode
@@ -108,6 +108,7 @@ class QueryCache:
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(f"PRAGMA journal_mode={journal_mode()}")
+        self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.execute("PRAGMA secure_delete=ON")
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS query_cache (
@@ -163,6 +164,36 @@ class QueryCache:
         except Exception:
             pass
     
+    def snapshot_generation(self) -> Tuple[int, Optional[int]]:
+        """Capture (in-memory version, persisted DB generation) before recall."""
+        with self._lock:
+            db_gen: Optional[int] = None
+            if self._conn:
+                try:
+                    row = self._conn.execute("PRAGMA user_version").fetchone()
+                    if row is not None:
+                        db_gen = int(row[0])
+                except sqlite3.Error:
+                    db_gen = None
+            return (self._cache_version, db_gen)
+
+    def is_generation_current(self, generation: Tuple[int, Optional[int]]) -> bool:
+        """True when neither in-memory nor persisted generation has advanced."""
+        expected_mem, expected_db = generation
+        with self._lock:
+            if self._cache_version != expected_mem:
+                return False
+            if self._conn:
+                if expected_db is None:
+                    return False
+                try:
+                    row = self._conn.execute("PRAGMA user_version").fetchone()
+                    if row is None or int(row[0]) != expected_db:
+                        return False
+                except sqlite3.Error:
+                    return False
+            return True
+
     def invalidate(self):
         """Invalidate all cached queries. Call after any remember() operation."""
         with self._lock:
@@ -174,8 +205,21 @@ class QueryCache:
             self._insert_times.clear()
             self._persisted_rows.clear()
             if self._conn:
-                self._conn.execute("DELETE FROM query_cache")
-                self._conn.commit()
+                try:
+                    if not self._conn.in_transaction:
+                        self._conn.execute("BEGIN IMMEDIATE")
+                    row = self._conn.execute("PRAGMA user_version").fetchone()
+                    next_gen = ((int(row[0]) if row is not None else 0) + 1) & 0x7FFFFFFF
+                    self._conn.execute(f"PRAGMA user_version = {next_gen}")
+                    self._conn.execute("DELETE FROM query_cache")
+                    self._conn.commit()
+                except Exception:
+                    try:
+                        if self._conn.in_transaction:
+                            self._conn.rollback()
+                    except Exception:
+                        pass
+                    raise
 
     def checkpoint_wal(self) -> None:
         """Best-effort TRUNCATE checkpoint so deleted cache entries leave WAL."""
@@ -373,18 +417,38 @@ class QueryCache:
             # Evict if over max_size
             self._evict_if_needed()
 
-    def put_opaque(self, key: str, results: List[Dict]):
+    def put_opaque(
+        self,
+        key: str,
+        results: List[Dict],
+        *,
+        expected_generation: Optional[Tuple[int, Optional[int]]] = None,
+    ):
         """Store an opaque v2 key without adding it to any fuzzy tier."""
         if not _is_opaque_v2_key(key):
             self.put(key, results)
             return
         with self._lock:
-            self._opaque[key] = results
-            self._insert_times[key] = time.time()
+            if expected_generation is not None:
+                expected_mem, expected_db = expected_generation
+                if self._cache_version != expected_mem:
+                    return
+            else:
+                expected_db = None
+
+            now_ts = time.time()
             if self._conn:
                 try:
+                    if not self._conn.in_transaction:
+                        self._conn.execute("BEGIN IMMEDIATE")
+                    if expected_generation is not None:
+                        row = self._conn.execute("PRAGMA user_version").fetchone()
+                        current_db = int(row[0]) if row is not None else None
+                        if expected_db is None or current_db != expected_db:
+                            self._conn.rollback()
+                            return
                     created_at = datetime.fromtimestamp(
-                        self._insert_times[key], timezone.utc
+                        now_ts, timezone.utc
                     ).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
                     results_json = json.dumps(results)
                     self._conn.execute(
@@ -399,6 +463,10 @@ class QueryCache:
                         self._conn.rollback()
                     except Exception:
                         pass
+                    if expected_generation is not None:
+                        return
+            self._opaque[key] = results
+            self._insert_times[key] = now_ts
             self._evict_if_needed()
     
     def _evict_if_needed(self):

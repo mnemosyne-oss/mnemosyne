@@ -8636,8 +8636,10 @@ class BeamMemory:
                     f"DELETE FROM {table} WHERE source_memory_id = ?", (memory_id,)
                 )
         if "facts" in existing:
-            cursor.execute("DELETE FROM facts WHERE source_msg_id = ?", (memory_id,))
-            if cursor.rowcount > 0 and "fts_facts" in existing:
+            facts_cursor = cursor.execute(
+                "DELETE FROM facts WHERE source_msg_id = ?", (memory_id,)
+            )
+            if facts_cursor.rowcount > 0 and "fts_facts" in existing:
                 cursor.execute("INSERT INTO fts_facts(fts_facts) VALUES('optimize')")
 
     @staticmethod
@@ -12169,11 +12171,15 @@ class BeamMemory:
             weights=weight_snapshot.as_tuple(),
         )
         cached = None
+        cache_generation = None
         if (cache_key is not None and use_cache and not explain
                 and QueryCache is not None):
             if not hasattr(self, '_query_cache'):
                 cache_db = self.db_path.parent / "query_cache.db"
                 self._query_cache = QueryCache(db_path=cache_db)
+            snapshot_gen = getattr(self._query_cache, "snapshot_generation", None)
+            if snapshot_gen is not None:
+                cache_generation = snapshot_gen()
             cached = self._query_cache.get_opaque(cache_key)
 
         if cached is not None and self._cached_recall_rows_active(cached):
@@ -12277,10 +12283,28 @@ class BeamMemory:
         # 9. Cap after all augmentation, before persistence and public return.
         results = _cap_recall_results(results)
 
-        # 10. Cache results (skip entirely when the key could not be built)
+        # 10. Cache results only when no concurrent forget/invalidation has
+        # advanced the cache generation since base recall began.
         if (cache_key is not None and use_cache and not explain
                 and hasattr(self, '_query_cache') and self._query_cache is not None):
-            self._query_cache.put_opaque(cache_key, results)
+            cache_obj = self._query_cache
+            if (
+                QueryCache is not None
+                and isinstance(cache_obj, QueryCache)
+                and "put_opaque" not in vars(cache_obj)
+                and type(cache_obj).put_opaque is QueryCache.put_opaque
+            ):
+                cache_obj.put_opaque(
+                    cache_key, results, expected_generation=cache_generation
+                )
+            else:
+                is_current = getattr(cache_obj, "is_generation_current", None)
+                if (
+                    cache_generation is None
+                    or is_current is None
+                    or is_current(cache_generation)
+                ):
+                    cache_obj.put_opaque(cache_key, results)
 
         return results
 

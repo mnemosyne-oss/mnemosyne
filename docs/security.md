@@ -40,6 +40,7 @@ Mnemosyne stores all data in a single SQLite file (default: `~/.hermes/mnemosyne
 - `forget` removes the target memory and its unambiguous derived rows, compacts affected FTS5 indexes (`fts_working`, `fts_episodes`, `fts_facts`) so deleted tokens leave FTS shadow segments, clears persisted `query_cache` entries, and runs a best-effort `PRAGMA wal_checkpoint(TRUNCATE)` after commit so old WAL frames do not retain the forgotten text.
 - If another connection holds an active read snapshot while `forget` checkpoints, SQLite checkpoints up to that snapshot without blocking on the full write lock timeout; WAL truncation completes on the next uncontended checkpoint.
 - Database backups, filesystem copies, sync event logs, and JSON exports created before `forget` still contain the prior text and must be rotated or re-exported separately when full erasure is required.
+- Pages freed before this release can still hold deleted text in existing Mnemosyne SQLite files. `secure_delete` does not rewrite them. Run `VACUUM` on each affected database file to rebuild it without free pages.
 - In the Hermes integration, `memory_audit_events` (or `audit_log` in the legacy repo-path provider) keeps operational `remember` and `forget` audit rows (`memory_id`, `session_id`, timestamps, and tool metadata, without memory content). Integrators requiring full ID erasure should delete matching audit rows separately.
 
 ---
