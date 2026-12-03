@@ -6,7 +6,8 @@ import hashlib
 import json
 import logging
 import math
-from contextlib import nullcontext
+import sqlite3
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -119,6 +120,51 @@ def test_real_enhanced_recall_respects_rollback_without_warming_shared_cache(
         results = _call(memory, "orchestra rehearsal", _track_recall=False)
         assert committed in {row["id"] for row in results}
         assert (tmp_path / "query_cache.db").is_file()
+    finally:
+        if memory.conn.in_transaction:
+            memory.conn.rollback()
+        _close_memory(memory)
+
+
+@pytest.mark.parametrize("engine", ["linear", "linear-facts", "polyphonic-warm", "polyphonic-cold"])
+@pytest.mark.parametrize("track_recall", [False, True], ids=["read-only", "tracked"])
+def test_enhanced_recall_preserves_caller_transaction(
+    monkeypatch, tmp_path: Path, engine: str, track_recall: bool,
+):
+    monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1" if engine.startswith("polyphonic") else "0")
+    monkeypatch.setenv("MNEMOSYNE_VOICE_TEMPORAL", "1")
+    monkeypatch.setenv("MNEMOSYNE_FACT_RECALL_ENABLED", "1" if engine == "linear-facts" else "0")
+    memory = BeamMemory(session_id="session-a", db_path=tmp_path / "memories.db")
+    try:
+        memory_id = memory.remember("Recent rehearsal schedule for the orchestra", importance=1.0)
+        query = "recent orchestra rehearsal"
+        memory.conn.execute("CREATE TABLE recall_transaction_fixture (value INTEGER)")
+        memory.conn.commit()
+        if engine != "polyphonic-cold":
+            assert memory_id in {row["id"] for row in _call(memory, query, _track_recall=track_recall)}
+            assert memory._query_cache.stats()["size"] == 1
+        baseline = memory.conn.execute(
+            "SELECT recall_count FROM working_memory WHERE id = ?", (memory_id,),
+        ).fetchone()[0]
+        assert baseline == (0 if engine == "polyphonic-cold" else int(track_recall))
+
+        memory.conn.execute("BEGIN IMMEDIATE")
+        memory.conn.execute("INSERT INTO recall_transaction_fixture VALUES (1)")
+        results = _call(memory, query, _track_recall=track_recall)
+        assert memory_id in {row["id"] for row in results}
+        assert memory.conn.in_transaction
+        assert memory.conn.execute(
+            "SELECT recall_count FROM working_memory WHERE id = ?", (memory_id,),
+        ).fetchone()[0] == baseline + int(track_recall)
+        memory.conn.rollback()
+
+        with closing(sqlite3.connect(memory.db_path)) as observer:
+            assert observer.execute("SELECT value FROM recall_transaction_fixture").fetchall() == []
+            assert observer.execute(
+                "SELECT recall_count FROM working_memory WHERE id = ?", (memory_id,),
+            ).fetchone()[0] == baseline
     finally:
         if memory.conn.in_transaction:
             memory.conn.rollback()

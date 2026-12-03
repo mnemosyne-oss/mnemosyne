@@ -342,6 +342,7 @@ class VeracityConsolidator:
     
     def _init_tables(self):
         """Initialize consolidation schema."""
+        owns_transaction = not self.conn.in_transaction
         cursor = self.conn.cursor()
         
         # Consolidated facts table
@@ -399,7 +400,8 @@ class VeracityConsolidator:
                 "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
             )
         
-        self.conn.commit()
+        if owns_transaction:
+            self.conn.commit()
     
     @contextlib.contextmanager
     def _serialized_write(self):

@@ -190,14 +190,16 @@ def _fail_on_second_tracking_chunk(beam, monkeypatch, error):
     return updates
 
 
-def test_successful_tracking_still_commits_a_caller_transaction(beam):
+def test_successful_tracking_leaves_commit_to_the_caller(beam):
     beam.remember("quokka note", source="user", dedupe=False)
-    # The first recall builds the engine, whose table setup commits.
+    # Warm the engine so this tests the tracking path only.
     beam.recall("quokka", top_k=1, _track_recall=False)
     beam.conn.execute("BEGIN")
 
     assert beam.recall("quokka", top_k=1)
 
+    assert beam.conn.in_transaction
+    beam.conn.commit()
     assert not beam.conn.in_transaction
 
 
@@ -244,7 +246,7 @@ ERRORS = pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt], ids
 @contextlib.contextmanager
 def _transaction_scope(beam, ownership):
     """Run a failing recall as the transaction's owner, or under a caller with a pending write."""
-    # The first recall builds the engine, whose table setup commits.
+    # Warm the engine so failures exercise tracking, not initialization.
     beam.recall("unrelated opaque query", top_k=1, _track_recall=False)
 
     def write_marker():
@@ -284,7 +286,7 @@ def _assert_failure_contained(beam, *, kept):
 
 def test_recall_with_no_results_leaves_a_caller_transaction_open(beam):
     # Nothing was credited, so there is nothing for the tracking step to commit.
-    # The first recall builds the engine, whose table setup commits.
+    # Warm the engine so this tests the no-result path only.
     beam.recall("unrelated opaque query", top_k=1, _track_recall=False)
     beam.conn.execute("BEGIN")
 

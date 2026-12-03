@@ -11979,8 +11979,7 @@ class BeamMemory:
                          else f"mnemosyne_recall_credit_{next(_plain_savepoint_counter)}")
             try:
                 # Keep all batches atomic without undoing caller-owned writes.
-                # BEGIN prevents RELEASE from committing ahead of the existing
-                # commit below, including when that commit is deferred.
+                # BEGIN keeps the owned commit explicit even when deferred.
                 if owns_transaction:
                     conn.execute("BEGIN")
                 conn.execute(f"SAVEPOINT {savepoint}")
@@ -11993,6 +11992,8 @@ class BeamMemory:
                             WHERE id IN ({placeholders}) AND {rec_scope}
                         """, (now_iso, *chunk, *rec_scope_params))
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                if owns_transaction:
+                    conn.commit()
             except BaseException:
                 try:
                     conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
@@ -12005,8 +12006,6 @@ class BeamMemory:
                 except sqlite3.Error:
                     pass  # A closed connection's state query can also fail.
                 raise
-        self.conn.commit()
-
         if _track_recall:
             # [C4] Final tier-attribution records. Each counter holds the
             # number of kept rows attributed to that tier on this call.
@@ -12966,7 +12965,6 @@ class BeamMemory:
                             f"last_recalled = ? WHERE id IN ({placeholders}) AND {rec_scope}",
                             (now_iso, *chunk, *rec_scope_params),
                         )
-            self.conn.commit()
 
         # --- MEMORIA structured fact supplement (polyphonic path) ---
         try:
@@ -13005,12 +13003,18 @@ class BeamMemory:
         `self.conn` is the only mutable dependency and it's pinned at
         BeamMemory init.
         """
-        if getattr(self, "_polyphonic_engine", None) is None:
+        engine = getattr(self, "_polyphonic_engine", None)
+        if engine is None:
             from mnemosyne.core.polyphonic_recall import PolyphonicRecallEngine
-            self._polyphonic_engine = PolyphonicRecallEngine(
+            caller_transaction = self.conn.in_transaction
+            engine = PolyphonicRecallEngine(
                 db_path=self.db_path, conn=self.conn,
             )
-        return self._polyphonic_engine
+            # The caller can still roll back any schema setup during the first
+            # recall. Cache only an engine whose setup did not join that scope.
+            if not caller_transaction:
+                self._polyphonic_engine = engine
+        return engine
 
     def _polyphonic_row_passes_filters(self, row_dict: Dict, *,
                                        from_date: Optional[str],

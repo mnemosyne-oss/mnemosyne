@@ -225,6 +225,7 @@ class EpisodicGraph:
     
     def _init_tables(self):
         """Initialize episodic graph schema."""
+        owns_transaction = not self.conn.in_transaction
         cursor = self.conn.cursor()
         
         # Gists table
@@ -276,7 +277,8 @@ class EpisodicGraph:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_edges_target ON graph_edges(target)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_edges_type ON graph_edges(edge_type)")
         
-        self.conn.commit()
+        if owns_transaction:
+            self.conn.commit()
     
     # --- Gist Extraction (Rule-based, zero LLM) ---
     
