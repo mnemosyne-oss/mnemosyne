@@ -18,6 +18,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Faster fuzzy entity matching in recall (#1252).** Short entity comparisons use exact bit-vector edit distance, preserving match scores, tie order, and case and Unicode behavior.
 
 ### Fixed
+- **Classify metadata on memory writes (#1408).** Strict mode now also rejects secrets found in nested metadata. The `Mnemosyne.remember` facade screens metadata before content sanitization, so a rejected write no longer leaves an orphan blob file on disk.
 - **Read Hermes persona files as UTF-8 (Refs #1437).** Both provider surfaces read `persona.md` as UTF-8 regardless of the system encoding. Convert existing files saved in a different encoding, such as Windows-1252, to UTF-8. If decoding fails, Hermes omits the persona block until the file is corrected.
 - **Filter incidental raw-fact LIKE matches in Recall (#1422).** The fallback checks lexical relevance before admitting raw fact candidates. A single predicate hit in a multi-term query can no longer displace a matching memory. Enhanced recall refreshes cached results for the opt-in fact arm.
 - **Fail closed on incomplete legacy contentless FTS5 restores (#1304).** A SQL dump that lacks the physical FTS5 snapshot cannot silently replace the target with a database that has lost its search index. Emergency restore reports target sidecars or a live writer directly, while invalid backup candidates still fall back to older backups.

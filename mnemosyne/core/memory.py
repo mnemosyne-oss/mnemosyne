@@ -637,12 +637,22 @@ class Mnemosyne:
         write and control its id -- media ingest, importers -- should call
         BeamMemory.remember directly rather than going through here.
         """
-        from mnemosyne.core.filters import admit_memory_write, current_write_policy
+        from mnemosyne.core.filters import (
+            admit_memory_metadata,
+            admit_memory_write,
+            current_write_policy,
+        )
 
         policy = current_write_policy()
         if not admit_memory_write(
             content, write_kind=_write_kind, policy=policy
         )[0]:
+            return None
+        # Screen metadata before sanitization writes blob files; beam.remember
+        # re-checks it, but by then an orphan blob would already be on disk.
+        if not admit_memory_metadata(
+            metadata, write_kind=_write_kind, policy=policy
+        ):
             return None
 
         # BEAM write first (generates its own ID). Extract flags are passed
