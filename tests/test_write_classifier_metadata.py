@@ -1,3 +1,4 @@
+import base64
 import json
 
 import pytest
@@ -106,6 +107,19 @@ def test_facade_strict_metadata_rejection_prevents_both_writes(tmp_path, monkeyp
     monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", "strict")
     memory = Mnemosyne(session_id="facade-test", db_path=tmp_path / "facade.db")
     assert memory.remember(CONTENT, metadata={"password": PASSWORD}) is None
+    assert memory.conn.execute("SELECT count(*) FROM working_memory").fetchone()[0] == 0
+    assert memory.conn.execute("SELECT count(*) FROM memories").fetchone()[0] == 0
+
+
+def test_facade_strict_metadata_rejection_leaves_no_orphan_blob(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", "strict")
+    blob_dir = tmp_path / "blobs"
+    monkeypatch.setenv("MNEMOSYNE_BLOB_DIR", str(blob_dir))
+    memory = Mnemosyne(session_id="facade-blob-test", db_path=tmp_path / "facade.db")
+    raw = b"\x89PNG header fake binary data for test"
+    content = "data:image/png;base64," + base64.b64encode(raw).decode()
+    assert memory.remember(content, metadata={"password": PASSWORD}) is None
+    assert not blob_dir.exists() or not any(p.is_file() for p in blob_dir.rglob("*"))
     assert memory.conn.execute("SELECT count(*) FROM working_memory").fetchone()[0] == 0
     assert memory.conn.execute("SELECT count(*) FROM memories").fetchone()[0] == 0
 
