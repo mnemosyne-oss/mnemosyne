@@ -218,6 +218,7 @@ class EpisodicGraph:
         else:
             self.db_path = db_path or Path.home() / ".hermes" / "mnemosyne" / "data" / "mnemosyne.db"
             self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self.conn.execute("PRAGMA secure_delete=ON")
         self.conn.row_factory = sqlite3.Row
         self._owns_connection = conn is None
         self._init_tables()

@@ -1433,6 +1433,7 @@ def _get_connection(db_path: Path = None) -> sqlite3.Connection:
         # "database is locked" after a hardcoded 5s.
         configure_busy_timeout(conn)
         conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA secure_delete=ON")
         if _SQLITE_VEC_AVAILABLE:
             try:
                 conn.enable_load_extension(True)
@@ -7904,6 +7905,82 @@ class BeamMemory:
                 operation, type(exc).__name__, exc,
             )
 
+    def _checkpoint_query_cache_after_forget(self) -> None:
+        """Best-effort TRUNCATE checkpoint for any sibling query_cache.db."""
+        try:
+            cache = getattr(self, "_query_cache", None)
+            if cache is not None:
+                checkpoint = getattr(cache, "checkpoint_wal", None)
+                if checkpoint is not None:
+                    checkpoint()
+                return
+            if QueryCache is None:
+                return
+            db_rows = self.conn.execute("PRAGMA database_list").fetchall()
+            main_path = next((r[2] for r in db_rows if r[1] == "main"), None)
+            if not main_path:
+                return
+            cache_db = Path(main_path).parent / "query_cache.db"
+            if not cache_db.exists():
+                return
+            sibling_cache = QueryCache(db_path=cache_db)
+            try:
+                sibling_cache.checkpoint_wal()
+            finally:
+                sibling_cache.close()
+        except Exception as exc:
+            logger.debug(
+                "forget: query-cache WAL checkpoint skipped (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+
+    def _checkpoint_after_forget(self, operation: str) -> None:
+        """Best-effort TRUNCATE checkpoint so deleted text leaves the WAL."""
+        if self.conn.in_transaction:
+            return
+        prev_timeout = None
+        try:
+            row = self.conn.execute("PRAGMA busy_timeout").fetchone()
+            prev_timeout = int(row[0]) if row is not None else None
+            if prev_timeout is not None and prev_timeout > 25:
+                self.conn.execute("PRAGMA busy_timeout=25")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except Exception as exc:
+            logger.debug(
+                "%s: post-forget WAL checkpoint skipped (%s): %s",
+                operation,
+                type(exc).__name__,
+                exc,
+            )
+        finally:
+            if prev_timeout is not None and prev_timeout > 25:
+                try:
+                    self.conn.execute(f"PRAGMA busy_timeout={prev_timeout}")
+                except sqlite3.Error:
+                    pass
+
+    def _post_forget_commit_hook(self) -> None:
+        self._invalidate_query_cache_after_commit("forget")
+        self._checkpoint_query_cache_after_forget()
+        self._checkpoint_after_forget("forget")
+
+    def _finalize_forget_after_commit(self, operation: str) -> None:
+        """Purge cached query rows and checkpoint WAL once the delete commits."""
+        if not self.conn.in_transaction:
+            self._invalidate_query_cache_after_commit(operation)
+            self._checkpoint_query_cache_after_forget()
+            self._checkpoint_after_forget(operation)
+            return
+        # The deleted row is visible to reads in this transaction. Invalidate
+        # now; rollback can safely leave a cache miss, while outer commit
+        # purges any refilled cache rows and truncates the bank WAL.
+        self._invalidate_query_cache()
+        if isinstance(self.conn, _BeamConnection):
+            hook = self._post_forget_commit_hook
+            if hook not in self.conn._after_commit_hooks:
+                self.conn._after_commit_hooks.append(hook)
+
     def invalidate(
         self, memory_id: str, replacement_id: str = None, *,
         bank: Optional[str] = None,
@@ -8560,6 +8637,28 @@ class BeamMemory:
                 )
         if "facts" in existing:
             cursor.execute("DELETE FROM facts WHERE source_msg_id = ?", (memory_id,))
+            if cursor.rowcount > 0 and "fts_facts" in existing:
+                cursor.execute("INSERT INTO fts_facts(fts_facts) VALUES('optimize')")
+
+    @staticmethod
+    def _ensure_secure_delete(conn: sqlite3.Connection) -> None:
+        """Enable SQLite page zeroing before destructive forget deletes."""
+        try:
+            conn.execute("PRAGMA secure_delete=ON")
+        except sqlite3.Error:
+            pass
+
+    @staticmethod
+    def _optimize_fts_table(cursor, table_name: str) -> None:
+        """Merge FTS5 delete tombstones so deleted tokens leave shadow tables."""
+        if (
+            cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).fetchone()
+            is not None
+        ):
+            cursor.execute(f"INSERT INTO {table_name}({table_name}) VALUES('optimize')")
 
     @staticmethod
     def _delete_unambiguous_memory_children(cursor, memory_id: str) -> None:
@@ -8597,6 +8696,7 @@ class BeamMemory:
                 # Freeze the parent set before ownership checks. Otherwise a
                 # concurrent same-ID insert can arrive before the cascade.
                 cursor.execute("BEGIN IMMEDIATE")
+            self._ensure_secure_delete(self.conn)
             authorized_row = cursor.execute(
                 "SELECT rowid FROM working_memory WHERE id = ? AND (session_id = ? OR scope = 'global')",
                 (memory_id, self.session_id),
@@ -8612,16 +8712,15 @@ class BeamMemory:
                 (memory_id, self.session_id),
             )
             wm_rows = cursor.rowcount
+            if wm_rows > 0:
+                self._optimize_fts_table(cursor, "fts_working")
             if wm_rows > 0 and competing_parent is None:
                 self._delete_unambiguous_memory_children(cursor, memory_id)
             if wm_rows > 0:
                 self._delete_orphaned_legacy_mirror(cursor, memory_id)
         forgotten = wm_rows > 0
         if forgotten:
-            if owns_transaction:
-                self._invalidate_query_cache_after_commit("forget_working")
-            else:
-                self._invalidate_query_cache()
+            self._finalize_forget_after_commit("forget_working")
         return forgotten
 
     def forget_episodic(self, memory_id: str) -> bool:
@@ -8639,6 +8738,7 @@ class BeamMemory:
             if owns_transaction:
                 # Keep the ownership probe and cascade under one write lock.
                 cursor.execute("BEGIN IMMEDIATE")
+            self._ensure_secure_delete(self.conn)
             authorized_row = cursor.execute(
                 "SELECT rowid FROM episodic_memory "
                 "WHERE id = ? AND (session_id = ? OR scope = 'global')",
@@ -8659,18 +8759,15 @@ class BeamMemory:
                 (memory_id, self.session_id),
             )
             episodic_rows = cursor.rowcount
+            if episodic_rows > 0:
+                self._optimize_fts_table(cursor, "fts_episodes")
             if episodic_rows > 0 and competing_parent is None:
                 self._delete_unambiguous_memory_children(cursor, memory_id)
             if episodic_rows > 0:
                 self._delete_orphaned_legacy_mirror(cursor, memory_id)
         forgotten = episodic_rows > 0
         if forgotten:
-            if owns_transaction:
-                self._invalidate_query_cache_after_commit("forget_episodic")
-            else:
-                # The deleted row is visible to reads in this transaction.
-                # Invalidate now; rollback can safely leave a cache miss.
-                self._invalidate_query_cache()
+            self._finalize_forget_after_commit("forget_episodic")
         return forgotten
 
     # ------------------------------------------------------------------

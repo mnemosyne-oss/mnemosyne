@@ -108,6 +108,7 @@ class QueryCache:
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(f"PRAGMA journal_mode={journal_mode()}")
+        self._conn.execute("PRAGMA secure_delete=ON")
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS query_cache (
                 normalized TEXT PRIMARY KEY,
@@ -175,6 +176,28 @@ class QueryCache:
             if self._conn:
                 self._conn.execute("DELETE FROM query_cache")
                 self._conn.commit()
+
+    def checkpoint_wal(self) -> None:
+        """Best-effort TRUNCATE checkpoint so deleted cache entries leave WAL."""
+        with self._lock:
+            if not self._conn or self._conn.in_transaction:
+                return
+            prev_timeout = None
+            try:
+                self._conn.execute("PRAGMA secure_delete=ON")
+                row = self._conn.execute("PRAGMA busy_timeout").fetchone()
+                prev_timeout = int(row[0]) if row is not None else None
+                if prev_timeout is not None and prev_timeout > 25:
+                    self._conn.execute("PRAGMA busy_timeout=25")
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            except sqlite3.Error:
+                pass
+            finally:
+                if prev_timeout is not None and prev_timeout > 25:
+                    try:
+                        self._conn.execute(f"PRAGMA busy_timeout={prev_timeout}")
+                    except sqlite3.Error:
+                        pass
     
     def _normalize(self, query: str) -> str:
         """Normalize query for cache key (consistent hashing)."""
