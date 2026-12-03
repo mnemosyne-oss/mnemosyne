@@ -77,6 +77,26 @@ def _close_memory(memory: BeamMemory | None) -> None:
         memory.conn.close()
 
 
+def test_transactional_enhanced_recall_keeps_shared_cache_separate(enhanced):
+    memory, calls = enhanced
+    warmed = _call(memory, "weather forecast")
+    assert _call(memory, "weather forecast") == warmed
+    assert len(calls) == 1
+
+    memory.conn.execute("BEGIN")
+    try:
+        assert _call(memory, "weather forecast") != warmed
+        _call(memory, "train timetable")
+        assert len(calls) == 3
+    finally:
+        memory.conn.rollback()
+
+    assert _call(memory, "weather forecast") == warmed
+    assert len(calls) == 3
+    _call(memory, "train timetable")
+    assert len(calls) == 4
+
+
 def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     enhanced, monkeypatch, caplog
 ):
@@ -85,11 +105,15 @@ def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     cache_calls = []
 
     class CacheSpy:
+        def snapshot_generation(self):
+            cache_calls.append(("snapshot",))
+            return (0, None)
+
         def get_opaque(self, key):
             cache_calls.append(("get", key))
 
-        def put_opaque(self, key, results):
-            cache_calls.append(("put", key, results))
+        def put_opaque(self, key, results, *, expected_generation):
+            cache_calls.append(("put", key, results, expected_generation))
 
         def close(self):
             pass
@@ -546,6 +570,18 @@ def test_dedup_invalidates_before_enrichment(monkeypatch, tmp_path: Path):
         _close_memory(memory)
 
 
+def _publish_peer_cache_entry(cache_path: Path) -> int:
+    # Simulate another client publishing an unrelated result from its own
+    # snapshot. Recalls on the enrichment connection bypass the shared cache.
+    peer = QueryCache(db_path=cache_path)
+    try:
+        key = "v2:" + hashlib.sha256(b"peer weather forecast").hexdigest()
+        peer.put_opaque(key, [{"id": "forecast"}])
+        return peer._conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0]
+    finally:
+        peer.close()
+
+
 def test_remember_finally_invalidates_cache_refilled_during_enrichment(monkeypatch, tmp_path: Path):
     """Post-commit enrichment cannot leave a newly warmed result behind."""
     monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
@@ -567,9 +603,7 @@ def test_remember_finally_invalidates_cache_refilled_during_enrichment(monkeypat
 
         def refill_during_enrichment(*args):
             _call(memory, query, top_k=3)
-            refilled_rows.append(
-                memory._query_cache._conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0]
-            )
+            refilled_rows.append(_publish_peer_cache_entry(tmp_path / "query_cache.db"))
 
         monkeypatch.setattr(memory, "_ingest_graph_and_veracity", refill_during_enrichment)
 
@@ -600,9 +634,7 @@ def test_new_remember_finally_invalidates_cache_refilled_during_enrichment(monke
 
         def refill_during_enrichment(*args):
             _call(memory, query, top_k=3)
-            refilled_rows.append(
-                memory._query_cache._conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0]
-            )
+            refilled_rows.append(_publish_peer_cache_entry(tmp_path / "query_cache.db"))
 
         monkeypatch.setattr(memory, "_ingest_graph_and_veracity", refill_during_enrichment)
 
@@ -640,11 +672,7 @@ def test_new_remember_finally_invalidates_cache_refilled_during_enrichment_excep
         def refill_then_raise(memory_id, *args):
             refilled = _call(writer, query, top_k=3)
             assert memory_id in {result["id"] for result in refilled}
-            refilled_rows.append(
-                writer._query_cache._conn.execute(
-                    "SELECT COUNT(*) FROM query_cache"
-                ).fetchone()[0]
-            )
+            refilled_rows.append(_publish_peer_cache_entry(tmp_path / "query_cache.db"))
             raise RuntimeError("new enrichment failed after cache refill")
 
         monkeypatch.setattr(writer, "_ingest_graph_and_veracity", refill_then_raise)
@@ -702,11 +730,7 @@ def test_dedup_remember_finally_invalidates_cache_refilled_during_enrichment_exc
         def refill_then_raise(enriched_id, *args):
             refilled = _call(writer, query, top_k=3)
             assert enriched_id in {result["id"] for result in refilled}
-            refilled_rows.append(
-                writer._query_cache._conn.execute(
-                    "SELECT COUNT(*) FROM query_cache"
-                ).fetchone()[0]
-            )
+            refilled_rows.append(_publish_peer_cache_entry(tmp_path / "query_cache.db"))
             raise RuntimeError("dedup enrichment failed after cache refill")
 
         monkeypatch.setattr(writer, "_ingest_graph_and_veracity", refill_then_raise)
@@ -807,15 +831,19 @@ def test_post_commit_mutations_survive_query_cache_invalidation_failure(
     """#594: a committed public mutation is never reported as a cache failure."""
     memory = BeamMemory(session_id="session-a", db_path=tmp_path / "memories.db")
 
-    def fail_invalidation(*, raise_on_error=False):
-        assert raise_on_error == (operation == "forget_working")
+    def fail_invalidation(cache):
         raise RuntimeError("cache unavailable")
 
     try:
         memory_id = memory.remember(
             f"issue 594 {operation} cache invalidation failure sentinel", source="test"
         )
-        monkeypatch.setattr(memory, "_invalidate_query_cache", fail_invalidation)
+        cache = QueryCache(db_path=tmp_path / "query_cache.db")
+        if operation == "forget_working":
+            cache.close()  # Finalization must report errors from the sibling cache path.
+        else:
+            memory._query_cache = cache
+        monkeypatch.setattr(QueryCache, "invalidate", fail_invalidation)
 
         with caplog.at_level(logging.WARNING, logger=beam_module.__name__):
             if operation == "invalidate":

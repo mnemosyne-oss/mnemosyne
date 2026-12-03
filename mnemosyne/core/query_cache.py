@@ -177,23 +177,6 @@ class QueryCache:
                     db_gen = None
             return (self._cache_version, db_gen)
 
-    def is_generation_current(self, generation: Tuple[int, Optional[int]]) -> bool:
-        """True when neither in-memory nor persisted generation has advanced."""
-        expected_mem, expected_db = generation
-        with self._lock:
-            if self._cache_version != expected_mem:
-                return False
-            if self._conn:
-                if expected_db is None:
-                    return False
-                try:
-                    row = self._conn.execute("PRAGMA user_version").fetchone()
-                    if row is None or int(row[0]) != expected_db:
-                        return False
-                except sqlite3.Error:
-                    return False
-            return True
-
     def invalidate(self):
         """Invalidate all cached queries. Call after any remember() operation."""
         with self._lock:
@@ -479,7 +462,8 @@ class QueryCache:
                         self._conn.rollback()
                     except Exception:
                         pass
-                    return
+                    if expected_generation is not None or current_db is None:
+                        return
             self._opaque[key] = (current_db, results)
             self._insert_times[key] = now_ts
             self._evict_if_needed()

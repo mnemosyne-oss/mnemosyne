@@ -7935,12 +7935,16 @@ class BeamMemory:
                 # which case its derived rows stay with that tier. Otherwise
                 # the derived voices and the legacy mirror go with the row,
                 # matching the explicit-forget contract (#1131, #1035, #1126).
-                for (mid,) in [(row[1],) for row in trimmed]:
+                facts_deleted = False
+                for _, mid in trimmed:
                     if self.conn.execute(
                         "SELECT 1 FROM episodic_memory WHERE id = ? LIMIT 1", (mid,)
                     ).fetchone() is None:
-                        BeamMemory._delete_derived_memory_rows(self.conn, mid)
+                        if BeamMemory._delete_derived_memory_rows(self.conn, mid):
+                            facts_deleted = True
                         BeamMemory._delete_orphaned_legacy_mirror(self.conn, mid)
+                if facts_deleted:
+                    BeamMemory._optimize_fts_table(self.conn, "fts_facts")
             # Inside the try: a failed commit (e.g. a deferred foreign key)
             # rolls all three deletes back instead of leaving them staged.
             if savepoint is None:
@@ -8812,13 +8816,14 @@ class BeamMemory:
             cursor.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
 
     @staticmethod
-    def _delete_derived_memory_rows(cursor, memory_id: str) -> None:
+    def _delete_derived_memory_rows(cursor, memory_id: str) -> bool:
         """Delete rows derived from a memory id that has no surviving parent.
 
         ``memoria_*`` rows carry ``source_memory_id`` and ``facts`` carries
         ``source_msg_id`` (the extraction paths store the memory id there).
         Neither was reached by the old cascade, so forgotten content stayed
         retrievable through the memoria and fact voices (#1131, #1035).
+        Return whether the caller should compact the facts search index.
         """
         existing = {
             row[0]
@@ -8842,8 +8847,8 @@ class BeamMemory:
             facts_cursor = cursor.execute(
                 "DELETE FROM facts WHERE source_msg_id = ?", (memory_id,)
             )
-            if facts_cursor.rowcount > 0 and "fts_facts" in existing:
-                cursor.execute("INSERT INTO fts_facts(fts_facts) VALUES('optimize')")
+            return facts_cursor.rowcount > 0
+        return False
 
     @staticmethod
     def _ensure_secure_delete(conn: sqlite3.Connection) -> None:
@@ -8882,7 +8887,8 @@ class BeamMemory:
         ).fetchone()
         if gists_table is not None:
             cursor.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
-        BeamMemory._delete_derived_memory_rows(cursor, memory_id)
+        if BeamMemory._delete_derived_memory_rows(cursor, memory_id):
+            BeamMemory._optimize_fts_table(cursor, "fts_facts")
 
     def forget_working(self, memory_id: str) -> bool:
         """Delete an authorized working row without crossing tier ownership.
@@ -12318,6 +12324,8 @@ class BeamMemory:
         if _os.environ.get("MNEMOSYNE_ENHANCED_RECALL", "0") != "1":
             return self.recall(query, top_k=top_k, **kwargs)
 
+        # A caller-owned snapshot may not match the shared cache generation.
+        use_cache = use_cache and not self.conn.in_transaction
 
         original_query = query
         expanded_query = query
@@ -12394,6 +12402,7 @@ class BeamMemory:
             recall_kwargs=kwargs,
             weights=weight_snapshot.as_tuple(),
         )
+        cache_obj = None
         cached = None
         cache_generation = None
         if (cache_key is not None and use_cache and not explain
@@ -12401,10 +12410,9 @@ class BeamMemory:
             if not hasattr(self, '_query_cache'):
                 cache_db = self.db_path.parent / "query_cache.db"
                 self._query_cache = QueryCache(db_path=cache_db)
-            snapshot_gen = getattr(self._query_cache, "snapshot_generation", None)
-            if snapshot_gen is not None:
-                cache_generation = snapshot_gen()
-            cached = self._query_cache.get_opaque(cache_key)
+            cache_obj = self._query_cache
+            cache_generation = cache_obj.snapshot_generation()
+            cached = cache_obj.get_opaque(cache_key)
 
         if cached is not None and self._cached_recall_rows_active(cached):
             # ``top_k`` is part of the v2 digest, so truncating here would
@@ -12509,26 +12517,8 @@ class BeamMemory:
 
         # 10. Cache results only when no concurrent forget/invalidation has
         # advanced the cache generation since base recall began.
-        if (cache_key is not None and use_cache and not explain
-                and hasattr(self, '_query_cache') and self._query_cache is not None):
-            cache_obj = self._query_cache
-            if (
-                QueryCache is not None
-                and isinstance(cache_obj, QueryCache)
-                and "put_opaque" not in vars(cache_obj)
-                and type(cache_obj).put_opaque is QueryCache.put_opaque
-            ):
-                cache_obj.put_opaque(
-                    cache_key, results, expected_generation=cache_generation
-                )
-            else:
-                is_current = getattr(cache_obj, "is_generation_current", None)
-                if (
-                    cache_generation is None
-                    or is_current is None
-                    or is_current(cache_generation)
-                ):
-                    cache_obj.put_opaque(cache_key, results)
+        if cache_obj is not None:
+            cache_obj.put_opaque(cache_key, results, expected_generation=cache_generation)
 
         return results
 
