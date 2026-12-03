@@ -126,6 +126,41 @@ def test_real_enhanced_recall_respects_rollback_without_warming_shared_cache(
         _close_memory(memory)
 
 
+def test_enhanced_recall_does_not_store_results_from_an_old_cache_generation(
+    enhanced, monkeypatch,
+):
+    memory, calls = enhanced
+    cache_path = memory.db_path.parent / "query_cache.db"
+    memory._query_cache = QueryCache(db_path=cache_path)
+    peer = QueryCache(db_path=cache_path)
+    base_recall = memory.recall
+
+    def recall_during_cache_refresh(query, top_k, **kwargs):
+        rows = base_recall(query, top_k=top_k, **kwargs)
+        peer.invalidate()
+        return rows
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(memory, "recall", recall_during_cache_refresh)
+            assert _call(memory, "weather forecast") == [
+                {"id": "result-1", "content": "weather forecast", "score": 1.0},
+            ]
+
+        # Inspect both stores before a second lookup can replace the entry.
+        assert memory._query_cache.stats()["size"] == 0
+        with closing(sqlite3.connect(cache_path)) as observer:
+            assert observer.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0] == 0
+
+        fresh = _call(memory, "weather forecast")
+        assert _call(memory, "weather forecast") == fresh
+        assert len(calls) == 2
+        with closing(sqlite3.connect(cache_path)) as observer:
+            assert observer.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0] == 1
+    finally:
+        peer.close()
+
+
 @pytest.mark.parametrize("engine", ["linear", "linear-facts", "polyphonic-warm", "polyphonic-cold"])
 @pytest.mark.parametrize("track_recall", [False, True], ids=["read-only", "tracked"])
 def test_enhanced_recall_preserves_caller_transaction(
