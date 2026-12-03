@@ -53,7 +53,9 @@ if MODEL_CACHE_DIR_FROM_ENV:
 
 
 def _remote_setting(key: str, env_name: str) -> str:
-    value = str(peek(key, "") or "")
+    raw = peek(key, "")
+    # Preserve numeric zero without treating False or empty containers as configured values.
+    value = str(raw) if raw == 0 and raw is not False else str(raw or "")
     return value if value.strip() else os.environ.get(env_name, "")
 
 

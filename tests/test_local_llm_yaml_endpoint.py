@@ -1,8 +1,11 @@
+import asyncio
 import importlib
 import json
 import os
 import sqlite3
+import threading
 from contextlib import closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
 import pytest
@@ -101,7 +104,11 @@ def test_unconfigured_import_keeps_empty_defaults_without_seeding(load_config):
     assert config.MnemosyneConfig._instance is instance
 
 
-@pytest.mark.parametrize("value", ["", None, " \t\n "], ids=["empty", "null", "whitespace"])
+@pytest.mark.parametrize(
+    "value",
+    ["", None, " \t\n ", False, [], {}],
+    ids=["empty", "null", "whitespace", "false", "empty-list", "empty-dict"],
+)
 @pytest.mark.parametrize("with_env", [True, False], ids=["with-env", "without-env"])
 def test_empty_yaml_values_fall_through_to_environment(load_config, value, with_env):
     env = {
@@ -118,7 +125,11 @@ def test_empty_yaml_values_fall_through_to_environment(load_config, value, with_
     assert (module.LLM_BASE_URL, module.LLM_REMOTE_MODEL, module.LLM_API_KEY) == expected
 
 
-@pytest.mark.parametrize("value", ["", None, " \t\n "], ids=["empty", "null", "whitespace"])
+@pytest.mark.parametrize(
+    "value",
+    ["", None, " \t\n ", False, [], {}],
+    ids=["empty", "null", "whitespace", "false", "empty-list", "empty-dict"],
+)
 @pytest.mark.parametrize("with_env", [True, False], ids=["with-env", "without-env"])
 def test_empty_yaml_values_use_environment_before_provider(load_config, value, with_env):
     env = {
@@ -138,11 +149,18 @@ def test_empty_yaml_values_use_environment_before_provider(load_config, value, w
     assert module.LLM_API_KEY == env.get("MNEMOSYNE_LLM_API_KEY", "")
 
 
-def test_yaml_scalar_values_are_strings(load_config):
-    module = load_config({"llm_model": 123, "llm_api_key": 456})
+@pytest.mark.parametrize("value", [123, 0, 0.0])
+def test_yaml_scalar_values_are_strings(load_config, value):
+    module = load_config(
+        dict.fromkeys(("llm_base_url", "llm_model", "llm_api_key"), value),
+        MNEMOSYNE_LLM_BASE_URL="http://127.0.0.1:9090/v1",
+        MNEMOSYNE_LLM_MODEL="env-model",
+        MNEMOSYNE_LLM_API_KEY="env-key",
+    )
 
-    assert module.LLM_REMOTE_MODEL == "123"
-    assert module.LLM_API_KEY == "456"
+    assert module.LLM_BASE_URL == str(value)
+    assert module.LLM_REMOTE_MODEL == str(value)
+    assert module.LLM_API_KEY == str(value)
 
 
 @pytest.mark.parametrize("fields", [
@@ -220,3 +238,121 @@ def test_remember_extract_persists_facts_with_yaml_only_endpoint(
         assert payload["temperature"] == 0.0
     finally:
         beam.conn.close()
+
+
+async def _mcp_remember(arguments):
+    pytest.importorskip("mcp")
+    import anyio
+    from mcp import ClientSession
+    from mcp.shared.memory import create_client_server_memory_streams
+    from mnemosyne.mcp_server import _build_mcp_server
+
+    server = _build_mcp_server()
+    async with create_client_server_memory_streams() as (client_io, server_io):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(
+                server.run, *server_io, server.create_initialization_options()
+            )
+            async with ClientSession(*client_io) as client:
+                await client.initialize()
+                result = await client.call_tool("mnemosyne_remember", arguments)
+                assert not result.is_error, result
+            tasks.cancel_scope.cancel()
+    return json.loads(result.content[0].text)
+
+
+@pytest.mark.parametrize("settings", ["yaml-only", "yaml-priority", "env-fallback"])
+@pytest.mark.parametrize(
+    "surface",
+    ["mcp", "hermes_memory_provider", "integrations.hermes.src.mnemosyne_hermes"],
+    ids=["mcp", "hermes-root", "hermes-integration"],
+)
+def test_public_remember_extract_uses_configured_endpoint(
+    load_config, surface, settings
+):
+    facts = ["Riley was a coworker.", "Riley was good at network defense."]
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            url = f"http://{self.headers['Host']}{self.path}"
+            requests.append((url, self.headers.get("Authorization"), payload))
+            body = json.dumps(
+                {
+                    "choices": [{"message": {"content": json.dumps({"facts": facts})}}],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        root = f"http://127.0.0.1:{server.server_port}"
+        values = (
+            {
+                "llm_base_url": f"{root}/yaml/v1/",
+                "llm_model": "yaml-model",
+                "llm_api_key": "yaml-key",
+            }
+            if settings != "env-fallback"
+            else None
+        )
+        env = (
+            {
+                "MNEMOSYNE_LLM_BASE_URL": f"{root}/env/v1/",
+                "MNEMOSYNE_LLM_MODEL": "env-model",
+                "MNEMOSYNE_LLM_API_KEY": "env-key",
+            }
+            if settings != "yaml-only"
+            else {}
+        )
+        load_config(values, MNEMOSYNE_HOST_LLM_ENABLED="false", **env)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        provider = None
+        try:
+            arguments = {
+                "content": "Riley was a coworker, good at network defense.",
+                "extract": True,
+            }
+            if surface == "mcp":
+                result = asyncio.run(_mcp_remember({**arguments, "bank": "default"}))
+            else:
+                provider = importlib.import_module(surface).MnemosyneMemoryProvider()
+                provider.initialize(
+                    "yaml-endpoint", profile_isolation=False, auto_sleep=False
+                )
+                result = json.loads(
+                    provider.handle_tool_call("mnemosyne_remember", arguments)
+                )
+            assert result["status"] == "stored", result
+            memory_id = result["memory_id"]
+            db_path = config._default_config_path().parent / "mnemosyne.db"
+            with closing(sqlite3.connect(db_path)) as observer:
+                stored_facts = observer.execute(
+                    "SELECT object FROM facts WHERE source_msg_id = ?",
+                    (memory_id,),
+                ).fetchall()
+                annotations = observer.execute(
+                    "SELECT value FROM annotations WHERE memory_id = ? AND kind = 'fact'",
+                    (memory_id,),
+                ).fetchall()
+            assert {row[0] for row in stored_facts} == set(facts)
+            assert {row[0] for row in annotations} == set(facts)
+            assert len(requests) == 1
+            url, authorization, payload = requests[0]
+            selected = "env" if settings == "env-fallback" else "yaml"
+            assert url == f"{root}/{selected}/v1/chat/completions"
+            assert payload["model"] == f"{selected}-model"
+            assert authorization == f"Bearer {selected}-key"
+        finally:
+            if provider is not None:
+                provider.shutdown()
+            server.shutdown()
+            thread.join()
