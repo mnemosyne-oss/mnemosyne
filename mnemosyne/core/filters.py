@@ -591,7 +591,10 @@ def _metadata_write_candidates(metadata: object) -> Iterator[Tuple[str, Tuple[ob
             active.add(id(value))
             pending.append((value, keys, True))
             if isinstance(value, dict):
-                pending.extend((item, keys + (field,), False) for field, item in reversed(value.items()))
+                for field, item in reversed(value.items()):
+                    if isinstance(field, str):
+                        yield field, ()
+                    pending.append((item, keys + (field,), False))
             else:
                 pending.extend((item, keys, False) for item in reversed(value))
         elif isinstance(value, str):
@@ -609,6 +612,7 @@ def admit_memory_metadata(
     snapshot = policy or current_write_policy()
     if snapshot.classifier_mode != "strict":
         return True
+    # Check keys on their own and values with their enclosing key context.
     # Finish traversal so circular metadata still raises.
     has_secret = False
     for value, keys in _metadata_write_candidates(metadata):

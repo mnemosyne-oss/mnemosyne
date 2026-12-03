@@ -39,6 +39,22 @@ def test_strict_rejects_secrets_in_metadata(memory, monkeypatch, metadata):
     assert memory.conn.execute("SELECT count(*) FROM working_memory").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_strict_classifies_dictionary_keys_independently(memory, monkeypatch, batch):
+    monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", "strict")
+    monkeypatch.setattr(
+        filters, "detect_secrets",
+        lambda text: ["synthetic_classification"] if text == "blocked-label" else [],
+    )
+
+    assert write(memory, {"nested": {"blocked-label": 2}}, batch) is None
+    assert memory.conn.execute("SELECT count(*) FROM working_memory").fetchone()[0] == 0
+
+    safe_metadata = {"nested": {"count": 2}}
+    memory_id = write(memory, safe_metadata, batch)
+    assert memory_id is not None
+    assert stored_metadata(memory, memory_id) == safe_metadata
+
 def test_strict_scans_shared_lists_with_each_key_context(memory, monkeypatch):
     monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", "strict")
     shared = [PASSWORD]
