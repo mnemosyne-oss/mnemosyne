@@ -32,6 +32,7 @@ unchanged.  ``warn`` proceeds with the write but returns decision metadata.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from contextlib import contextmanager
@@ -599,6 +600,17 @@ def _metadata_write_candidates(metadata: object) -> Iterator[Tuple[str, Tuple[ob
                 pending.extend((item, keys, False) for item in reversed(value))
         elif isinstance(value, str):
             yield value, keys
+        elif keys:
+            # Use the JSON spelling for numbers, including subclasses.
+            if isinstance(value, int) and not isinstance(value, bool):
+                number = int.__repr__(value)
+            elif isinstance(value, float) and math.isfinite(value):
+                number = float.__repr__(value)
+            else:
+                continue
+            for key in keys:
+                if isinstance(key, str):
+                    yield f"{key}={number}", ()
 
 
 def admit_memory_metadata(
