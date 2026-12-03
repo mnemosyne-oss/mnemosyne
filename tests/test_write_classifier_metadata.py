@@ -110,6 +110,39 @@ def test_facade_strict_metadata_rejection_prevents_both_writes(tmp_path, monkeyp
     assert memory.conn.execute("SELECT count(*) FROM memories").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_strict_rejects_secret_inside_tuple_before_any_write(memory, monkeypatch, batch):
+    monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", "strict")
+    assert write(memory, {"nested": ("safe", "password: " + PASSWORD)}, batch) is None
+    assert memory.conn.execute("SELECT count(*) FROM working_memory").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_strict_accepts_safe_container_shared_under_two_keys(memory, monkeypatch, batch):
+    monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", "strict")
+    shared = ["release details"]
+    metadata = {"a": shared, "b": shared}
+    memory_id = write(memory, metadata, batch)
+    assert memory_id is not None
+    assert stored_metadata(memory, memory_id) == metadata
+
+
+def test_strict_all_rejected_batch_skips_sql_embeddings_and_enrichment(memory, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", "strict")
+    calls, sql = [], []
+    monkeypatch.setattr("mnemosyne.core.embeddings.available", lambda: True)
+    monkeypatch.setattr("mnemosyne.core.embeddings.embed", lambda texts: calls.append("embed"))
+    monkeypatch.setattr(BeamMemory, "_add_temporal_triple", lambda *a, **k: calls.append("enrich"))
+    monkeypatch.setattr(BeamMemory, "_ingest_graph_and_veracity", lambda *a, **k: calls.append("enrich"))
+    memory.conn.set_trace_callback(sql.append)
+    result = memory.remember_batch([
+        {"content": CONTENT, "metadata": {"password": PASSWORD}},
+        {"content": CONTENT, "metadata": {"nested": {"note": API_KEY}}},
+    ])
+    assert result == [None, None] and calls == [] and sql == []
+    assert memory.conn.execute("SELECT count(*) FROM working_memory").fetchone()[0] == 0
+
+
 def test_explicit_policy_and_internal_exemption_apply_to_metadata(memory, monkeypatch):
     monkeypatch.setenv("MNEMOSYNE_WRITE_CLASSIFIER", "off")
     strict_policy = filters.make_write_policy([], "strict")
