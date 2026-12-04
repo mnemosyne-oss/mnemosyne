@@ -280,7 +280,8 @@ class VeracityConsolidator:
     """
     
     def __init__(self, db_path: Path = None, conn=None,
-                 federation_probe: Optional[bool] = None):
+                 federation_probe: Optional[bool] = None, *,
+                 _initialize_schema: bool = True):
         """Build a consolidator.
 
         federation_probe: whether to run the cross-bank federation handshake
@@ -338,7 +339,9 @@ class VeracityConsolidator:
         # /review (Codex structured P2 GATE FAIL) caught the same-conn race.
         self._write_lock = threading.RLock()
 
-        self._init_tables()
+        # A caller reading inside a snapshot must not bootstrap schema there.
+        if _initialize_schema:
+            self._init_tables()
     
     def _init_tables(self):
         """Initialize consolidation schema."""

@@ -17,12 +17,12 @@ import pytest
 from mnemosyne.core.beam import BeamMemory
 
 
-def _insert_fact(beam, fact_id, subject, predicate, obj, confidence):
+def _insert_fact(beam, fact_id, subject, predicate, obj, confidence, *, source_msg_id="msg1"):
     beam.conn.execute(
         "INSERT INTO facts (fact_id, session_id, subject, predicate, object, "
         "timestamp, source_msg_id, confidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (fact_id, "test", subject, predicate, obj,
-         "2026-01-01T00:00:00", "msg1", confidence),
+         "2026-01-01T00:00:00", source_msg_id, confidence),
     )
     beam.conn.commit()
 
@@ -141,6 +141,170 @@ def test_relevant_raw_fact_remains_recallable(tmp_path, monkeypatch, query, fact
 
     results = beam.recall(query, top_k=1)
     assert [row["id"] for row in results] == ["cf_relevant"]
+
+
+@pytest.fixture
+def filtered_fact_memory(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_FACT_RECALL_ENABLED", "1")
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    return BeamMemory(session_id="test", db_path=tmp_path / "facts.db")
+
+
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        ({"from_date": "2026-09-11"}, {"working", "episodic", "later", "other-source"}),
+        ({"to_date": "2026-09-11"}, {"working", "episodic", "earlier", "other-source"}),
+        ({"source": " decision "}, {"working", "episodic", "earlier", "later"}),
+        (
+            {"from_date": "2026-09-11", "to_date": "2026-09-11", "source": " decision "},
+            {"working", "episodic"},
+        ),
+    ],
+    ids=["from-date", "to-date", "exact-source", "combined"],
+)
+def test_opt_in_fact_merge_filters_by_the_source_memory(filtered_fact_memory, filters, expected):
+    beam = filtered_fact_memory
+    memory_ids = {}
+    fixtures = (
+        ("working", "The guide stored the paper ledger in the north cabinet.",
+         "2026-09-11T23:59:59.500000+00:00", " decision "),
+        ("earlier", "The assistant placed the blue envelope on the reception desk.",
+         "2026-09-10T12:00:00+00:00", " decision "),
+        ("later", "The supervisor checked the backup copy before breakfast.",
+         "2026-09-12T00:00:00+00:00", " decision "),
+        ("other-source", "The secretary sealed the inventory folder in the office.",
+         "2026-09-11T12:00:00+00:00", "decision"),
+    )
+    for fact_id, content, timestamp, source in fixtures:
+        mid = beam.remember(content, source=source, scope="global")
+        assert mid
+        memory_ids[fact_id] = mid
+    beam.conn.executemany(
+        "UPDATE working_memory SET timestamp=? WHERE id=?",
+        [(timestamp, memory_ids[fact_id]) for fact_id, _, timestamp, _ in fixtures],
+    )
+    memory_ids["episodic"] = beam.consolidate_to_episodic(
+        "The researcher filed trip receipts in a brown folder.",
+        [], source=" decision ", scope="global", event_timestamp="2026-09-09T12:00:00+00:00",
+    )
+    assert memory_ids["episodic"]
+    beam.conn.execute(
+        "UPDATE episodic_memory SET timestamp=? WHERE id=?",
+        ("2026-09-11T12:00:00+00:00", memory_ids["episodic"]),
+    )
+    # A legacy message index is ambiguous even if an imported row has that ID.
+    beam.conn.execute(
+        "INSERT INTO working_memory(id,content,source,timestamp,session_id,scope) "
+        "VALUES ('42','A small storage cabinet',?,'2026-09-11T12:00:00+00:00','test','global')",
+        (" decision ",),
+    )
+    all_sources = {**memory_ids, "unlinked": None, "legacy": "42"}
+    for fact_id, mid in all_sources.items():
+        _insert_fact(beam, fact_id, "orchid", "catalogued", fact_id, 0.8, source_msg_id=mid)
+
+    def merged_fact_ids(**kwargs):
+        return {row["id"] for row in beam.recall("orchid", top_k=10, _track_recall=False, **kwargs)
+                if row["tier"] == "fact"}
+
+    assert merged_fact_ids() == {f"cf_{fact_id}" for fact_id in all_sources}
+    assert merged_fact_ids(**filters) == {f"cf_{fact_id}" for fact_id in expected}
+
+
+@pytest.mark.parametrize("use_fts", [True, False], ids=["fts", "like"])
+def test_opt_in_fact_source_filter_runs_before_the_raw_fact_cap(filtered_fact_memory, use_fts):
+    beam = filtered_fact_memory
+    excluded = beam.remember("A copy of the receipt was filed in the cabinet.", source="archive")
+    eligible = beam.remember("The final draft rests next to the window.", source="decision")
+    assert excluded and eligible
+    for i in range(35):
+        _insert_fact(beam, f"archive-{i}", "orchid orchid orchid", "listed", str(i), 0.8,
+                     source_msg_id=excluded)
+    _insert_fact(beam, "wanted", "orchid", "catalogued", "with plant taxonomy notes", 0.8,
+                 source_msg_id=eligible)
+    if not use_fts:
+        beam.conn.execute("DROP TABLE fts_facts")
+    # A quoted FTS term cannot match the literal LIKE pattern.
+    query = '"orchid"' if use_fts else "orchid"
+    unfiltered = beam.recall(query, top_k=10)
+    assert len(unfiltered) == 10 and all(row["id"].startswith("cf_archive-") for row in unfiltered)
+    assert [row["id"] for row in beam.recall(query, top_k=10, source="decision")] == ["cf_wanted"]
+
+
+def test_opt_in_fact_filters_require_full_consolidated_provenance(filtered_fact_memory):
+    from mnemosyne.core.veracity_consolidation import VeracityConsolidator
+
+    beam = filtered_fact_memory
+    valid = beam.remember(
+        "A copy of the receipt was filed in the cabinet.", source="decision", memory_id="42",
+    )
+    other_tag = beam.remember("The final draft rests next to the window.", source="archive")
+    other_date = beam.remember("I returned the key to the cabinet yesterday.", source="decision")
+    assert valid == "42" and other_tag and other_date
+    beam.conn.executemany(
+        "UPDATE working_memory SET timestamp=? WHERE id=?",
+        [
+            ("2026-09-11T12:00:00", valid),
+            ("2026-09-11T12:00:00", other_tag),
+            ("2026-09-10T12:00:00", other_date),
+        ],
+    )
+    beam.conn.commit()
+    consolidator = VeracityConsolidator(conn=beam.conn, db_path=beam.db_path, federation_probe=False)
+    consolidator.consolidate_fact("Orchid", "was filed as", "eligible", "verified", valid)
+    for label, second_source in (("mixed-tag", other_tag), ("mixed-date", other_date), ("partial", None)):
+        consolidator.consolidate_fact("Orchid", "was filed as", label, "verified", valid)
+        consolidator.consolidate_fact("Orchid", "was filed as", label, "verified", second_source)
+
+    assert len(beam.recall("orchid", top_k=10)) == 4
+    rows = beam.recall("orchid", top_k=10, from_date="2026-09-11", source="decision")
+    assert [row["content"] for row in rows] == ["Orchid was filed as eligible"]
+
+
+def test_filtered_facts_follow_recall_session_visibility(filtered_fact_memory):
+    beam = filtered_fact_memory
+    own = beam.remember("A copy of the receipt was filed in the cabinet.", source="decision", scope="session")
+    shared = beam.remember("The final draft rests next to the window.", source="decision", scope="global")
+    private = beam.remember("The key was returned to the cabinet yesterday.", source="decision", scope="session")
+    assert own and shared and private
+    beam.conn.execute("UPDATE working_memory SET session_id='other' WHERE id IN (?, ?)", (shared, private))
+    for label, mid in (("own", own), ("shared", shared), ("private", private)):
+        _insert_fact(beam, label, "orchid", "catalogued", label, 0.8, source_msg_id=mid)
+
+    def recall_ids(cross_session):
+        return {row["id"] for row in beam.recall("orchid", source="decision", _cross_session=cross_session)}
+
+    assert recall_ids(False) == {"cf_own", "cf_shared"}
+    assert recall_ids(True) == {"cf_own", "cf_shared", "cf_private"}
+
+
+@pytest.mark.parametrize("caller_transaction", [False, True])
+def test_filtered_fact_reads_share_a_snapshot(filtered_fact_memory, caller_transaction):
+    beam = filtered_fact_memory
+    parent = beam.remember("The signed copy is in the cabinet.", source="decision")
+    assert parent
+    _insert_fact(beam, "signed", "orchid", "catalogued", "signed outcome", 0.8, source_msg_id=parent)
+    if caller_transaction:
+        beam.conn.execute("UPDATE working_memory SET source='pending' WHERE id=?", (parent,))
+
+    reads = []
+
+    def observe_read(sql):
+        if sql.lstrip().startswith("SELECT") and any(table in sql for table in ("facts", "working_memory")):
+            reads.append(beam.conn.in_transaction)
+
+    beam.conn.set_trace_callback(observe_read)
+    try:
+        rows = beam.fact_recall("orchid", source="pending" if caller_transaction else "decision")
+    finally:
+        beam.conn.set_trace_callback(None)
+    assert [row["fact_id"] for row in rows] == ["signed"]
+    assert reads and all(reads)
+    assert beam.conn.in_transaction == caller_transaction
+    if caller_transaction:
+        beam.conn.rollback()
+        assert beam.conn.execute("SELECT source FROM working_memory WHERE id=?", (parent,)).fetchone()[0] == "decision"
 
 
 if __name__ == "__main__":  # allow direct execution without pytest

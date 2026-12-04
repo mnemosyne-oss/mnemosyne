@@ -12116,10 +12116,13 @@ class BeamMemory:
         # [Fact Recall Integration] Optionally merge LLM-extracted facts
         # into the standard recall output. Gated behind
         # MNEMOSYNE_FACT_RECALL_ENABLED=1 for backward compatibility.
-        # Facts carry no session/scope bound and are ranked by confidence.
+        # Filtered calls use the source memories' write metadata and visibility.
         if os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED", "0") == "1":
             try:
-                fact_rows = self.fact_recall(query, top_k=max(top_k, 10))
+                fact_rows = self.fact_recall(
+                    query, top_k=max(top_k, 10), from_date=from_date, to_date=to_date,
+                    source=source, _cross_session=cross_session,
+                )
                 for fr in fact_rows:
                     if _is_bare_literal_flag_collision(query_lower, fr["content"]):
                         continue
@@ -12192,8 +12195,9 @@ class BeamMemory:
     # 27: Count visible episodic FTS hits toward Kana supplement capacity.
     # 28: Include the entire final day of a date-filtered recall.
     # 29: Apply write-date and source filters to episodic fact matches.
+    # 30: Apply write-date and source filters to the opt-in fact merge.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 29
+    _ENHANCED_RECALL_CACHE_VERSION = 30
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
@@ -13216,7 +13220,11 @@ class BeamMemory:
             d["degradation_tier"] = row["tier"] if "tier" in row.keys() else 1
         return d
 
-    def fact_recall(self, query: str, top_k: int = 30) -> List[Dict]:
+    def fact_recall(
+        self, query: str, top_k: int = 30, *,
+        from_date: Optional[str] = None, to_date: Optional[str] = None,
+        source: Optional[str] = None, _cross_session: Optional[bool] = None,
+    ) -> List[Dict]:
         """Search both the facts table and consolidated_facts for structured knowledge.
 
         Returns facts as list of dicts with: content, score, fact_id, subject, predicate.
@@ -13225,16 +13233,66 @@ class BeamMemory:
         Also queries consolidated_facts (sleep-consolidated LLM fact triples) when
         the veracity consolidator is available — covers the polyphonic fact voice
         source without requiring MNEMOSYNE_POLYPHONIC_RECALL=1.
+
+        Write-date and source filters require a visible backing memory that
+        satisfies them. Consolidated facts need all recorded mentions to be
+        attributed to matching sources. Stored IDs refer to current memory
+        rows and do not distinguish replacements that reuse the same ID.
         """
+        source_clauses, source_params = _recall_write_date_and_source(from_date, to_date, source)
+        if not source_clauses:
+            return self._search_facts(query, top_k, source_clauses, source_params)
+
+        cross_session = _cross_session_enabled() if _cross_session is None else _cross_session
+        source_clauses.append(_session_scope_filter(cross_session=cross_session))
+        source_params.extend(_session_scope_params(self.session_id, cross_session=cross_session))
+        # The candidate, hydration and provenance reads must share a snapshot.
+        # End only the transaction we started and leave caller writes pending.
+        conn = self.conn
+        owns_snapshot = not conn.in_transaction
+        if owns_snapshot:
+            conn.execute("BEGIN")
+        try:
+            return self._search_facts(query, top_k, source_clauses, source_params)
+        finally:
+            if owns_snapshot:
+                conn.rollback()
+
+    def _search_facts(
+        self, query: str, top_k: int, source_clauses: List[str], source_params: List[Any],
+    ) -> List[Dict]:
         cursor = self.conn.cursor()
         results = []
         query_lower = query.lower()
+        fts_from = "fts_facts"
+        raw_source_filter = ""
+        if source_clauses:
+            # For IDs present in both tiers, require both rows to match.
+            source_matches = f"""
+                {{source_id}} IS NOT NULL AND trim({{source_id}}) <> ''
+                AND (
+                    SELECT MIN(COALESCE(({' AND '.join(source_clauses)}), 0))
+                    FROM (
+                        SELECT timestamp, source, session_id, scope FROM working_memory WHERE id = {{source_id}}
+                        UNION ALL
+                        SELECT timestamp, source, session_id, scope FROM episodic_memory WHERE id = {{source_id}}
+                    )
+                ) = 1
+            """
+            # Raw legacy rows can use a decimal message index in this column.
+            # Generated IDs have 16 hex characters, including all-digit IDs.
+            raw_source_filter = (
+                " AND (length(facts.source_msg_id) = 16 OR trim(facts.source_msg_id) GLOB '*[^0-9]*') AND "
+                + source_matches.format(source_id="facts.source_msg_id")
+            )
+            fts_from += " JOIN facts ON facts.rowid = fts_facts.rowid"
 
         # --- Source 1: raw facts table (FTS5 + LIKE fallback) ---
         try:
             fts_rows = cursor.execute(
-                "SELECT rowid, rank FROM fts_facts WHERE fts_facts MATCH ? ORDER BY rank, rowid LIMIT ?",
-                (query, top_k * 3)
+                f"SELECT fts_facts.rowid, rank FROM {fts_from} "
+                f"WHERE fts_facts MATCH ?{raw_source_filter} ORDER BY rank, fts_facts.rowid LIMIT ?",
+                (query, *source_params, top_k * 3),
             ).fetchall()
         except Exception:
             fts_rows = []
@@ -13249,9 +13307,9 @@ class BeamMemory:
                 try:
                     like_rows = cursor.execute(
                         "SELECT rowid, subject, predicate, object FROM facts "
-                        "WHERE subject LIKE ? OR predicate LIKE ? OR object LIKE ? "
+                        f"WHERE (subject LIKE ? OR predicate LIKE ? OR object LIKE ?){raw_source_filter} "
                         "ORDER BY rowid LIMIT ?",
-                        (pattern, pattern, pattern, top_k),
+                        (pattern, pattern, pattern, *source_params, top_k),
                     ).fetchall()
                 except Exception:
                     continue
@@ -13326,8 +13384,22 @@ class BeamMemory:
         try:
             # Import lazily so the consolidator module is only loaded on-demand
             from mnemosyne.core.veracity_consolidation import VeracityConsolidator
-            consolidator = VeracityConsolidator(conn=self.conn, db_path=self.db_path)
+            consolidator = VeracityConsolidator(
+                conn=self.conn, db_path=self.db_path, _initialize_schema=not source_clauses,
+            )
             seen_subjects: set = set()
+            source_eligibility: Dict[str, bool] = {}
+            if source_clauses:
+                # The same bound ID is used for every lookup in the predicate.
+                source_check_sql = "SELECT " + source_matches.format(source_id="?1")
+
+            def source_is_eligible(memory_id: str) -> bool:
+                if memory_id not in source_eligibility:
+                    source_eligibility[memory_id] = bool(
+                        cursor.execute(source_check_sql, (memory_id, *source_params)).fetchone()[0]
+                    )
+                return source_eligibility[memory_id]
+
             for word in query_lower.split()[:6]:
                 if len(word) < 3:
                     continue
@@ -13339,6 +13411,13 @@ class BeamMemory:
                     subject=subj, min_confidence=0.3
                 )
                 for cf in cfacts:
+                    if source_clauses and (
+                        not isinstance(cf.sources, list)
+                        or not cf.sources
+                        or not all(isinstance(mid, str) and source_is_eligible(mid) for mid in cf.sources)
+                        or cf.mention_count != len(set(cf.sources))
+                    ):
+                        continue
                     fact_text = f"{cf.subject} {cf.predicate} {cf.object}"
                     # Dedup against existing facts results
                     if any(r.get("content") == fact_text for r in results):
