@@ -190,14 +190,19 @@ def _fail_on_second_tracking_chunk(beam, monkeypatch, error):
     return updates
 
 
-def test_successful_tracking_still_commits_a_caller_transaction(beam):
-    beam.remember("quokka note", source="user", dedupe=False)
-    # The first recall builds the engine, whose table setup commits.
+def test_successful_tracking_leaves_commit_to_the_caller(beam):
+    memory_id = beam.remember("quokka note", source="user", dedupe=False)
+    # Warm the engine so this tests the tracking path only.
     beam.recall("quokka", top_k=1, _track_recall=False)
     beam.conn.execute("BEGIN")
+    count_sql = "SELECT recall_count FROM working_memory WHERE id = ?"
+    before = beam.conn.execute(count_sql, (memory_id,)).fetchone()[0]
 
-    assert beam.recall("quokka", top_k=1)
+    assert [row["id"] for row in beam.recall("quokka", top_k=1)] == [memory_id]
 
+    assert beam.conn.in_transaction
+    assert beam.conn.execute(count_sql, (memory_id,)).fetchone()[0] == before + 1
+    beam.conn.commit()
     assert not beam.conn.in_transaction
 
 
@@ -244,7 +249,7 @@ ERRORS = pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt], ids
 @contextlib.contextmanager
 def _transaction_scope(beam, ownership):
     """Run a failing recall as the transaction's owner, or under a caller with a pending write."""
-    # The first recall builds the engine, whose table setup commits.
+    # Warm the engine so failures exercise tracking, not initialization.
     beam.recall("unrelated opaque query", top_k=1, _track_recall=False)
 
     def write_marker():
@@ -284,7 +289,7 @@ def _assert_failure_contained(beam, *, kept):
 
 def test_recall_with_no_results_leaves_a_caller_transaction_open(beam):
     # Nothing was credited, so there is nothing for the tracking step to commit.
-    # The first recall builds the engine, whose table setup commits.
+    # Warm the engine so this tests the no-result path only.
     beam.recall("unrelated opaque query", top_k=1, _track_recall=False)
     beam.conn.execute("BEGIN")
 
@@ -292,6 +297,31 @@ def test_recall_with_no_results_leaves_a_caller_transaction_open(beam):
 
     assert beam.conn.in_transaction
     beam.conn.rollback()
+
+
+def test_direct_engine_restores_schema_after_caller_rollback(monkeypatch, tmp_path):
+    monkeypatch.setenv("MNEMOSYNE_VOICE_TEMPORAL", "0")
+    db_path = tmp_path / "direct-engine.db"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("BEGIN")
+        engine = PolyphonicRecallEngine(db_path=db_path, conn=conn)
+        assert engine.recall("library hours") == []
+        assert conn.in_transaction
+        conn.rollback()
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'gists'").fetchone() is None
+
+        # A new caller transaction can also roll back the repaired schema.
+        conn.execute("BEGIN")
+        assert engine.recall("library hours") == []
+        assert conn.in_transaction
+        conn.rollback()
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'gists'").fetchone() is None
+
+        assert engine.recall("library hours") == []
+        assert not conn.in_transaction
+        with contextlib.closing(sqlite3.connect(db_path)) as observer:
+            assert observer.execute("SELECT COUNT(*) FROM gists").fetchone()[0] == 0
+            assert observer.execute("SELECT COUNT(*) FROM consolidated_facts").fetchone()[0] == 0
 
 
 def test_guarded_transaction_commits_what_it_owns(beam):

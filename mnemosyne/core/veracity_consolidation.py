@@ -342,6 +342,7 @@ class VeracityConsolidator:
     
     def _init_tables(self):
         """Initialize consolidation schema."""
+        owns_transaction = not self.conn.in_transaction
         cursor = self.conn.cursor()
         
         # Consolidated facts table
@@ -399,7 +400,8 @@ class VeracityConsolidator:
                 "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
             )
         
-        self.conn.commit()
+        if owns_transaction:
+            self.conn.commit()
     
     @contextlib.contextmanager
     def _serialized_write(self):
@@ -859,7 +861,7 @@ class VeracityConsolidator:
         try:
             self.conn.execute(self._PENDING_PAIR_TABLE_DDL)
             queued = self.conn.execute(
-                "SELECT fact_a_id, fact_b_id, conflict_type "
+                "SELECT fact_a_id, fact_b_id, conflict_type, created_at "
                 "FROM conflict_probe_pending ORDER BY created_at"
             ).fetchall()
         except sqlite3.Error:
@@ -873,6 +875,7 @@ class VeracityConsolidator:
             fact_a_id = item["fact_a_id"]
             fact_b_id = item["fact_b_id"]
             conflict_type = item["conflict_type"]
+            queued_pair = (fact_a_id, fact_b_id, conflict_type, item["created_at"])
             try:
                 decision = self._federation_gate(fact_a_id, fact_b_id)
             except Exception:
@@ -886,25 +889,38 @@ class VeracityConsolidator:
                 )
                 continue
             try:
+                settled_pair = 0
                 with self._serialized_write():
                     cursor = self.conn.cursor()
-                    if decision is not None:
+                    pending = cursor.execute(
+                        "SELECT EXISTS (SELECT 1 FROM consolidated_facts WHERE id = p.fact_a_id) "
+                        "AND EXISTS (SELECT 1 FROM consolidated_facts WHERE id = p.fact_b_id) "
+                        "FROM conflict_probe_pending AS p WHERE fact_a_id = ? AND fact_b_id = ? "
+                        "AND conflict_type = ? AND created_at = ?",
+                        queued_pair,
+                    ).fetchone()
+                    if pending is None:
+                        continue  # The pair was removed or replaced while probing.
+                    endpoints_exist = bool(pending[0])
+                    if endpoints_exist and decision is not None:
                         self._record_federation_audit(decision)
-                    if decision is None or decision.proceed:
+                    if endpoints_exist and (decision is None or decision.proceed):
                         cursor.execute(
                             "INSERT INTO conflicts "
                             "(fact_a_id, fact_b_id, conflict_type) "
                             "VALUES (?, ?, ?)",
                             (fact_a_id, fact_b_id, conflict_type),
                         )
-                    if decision is None or not decision.refused:
+                    if not endpoints_exist or decision is None or not decision.refused:
                         cursor.execute(
                             "DELETE FROM conflict_probe_pending "
                             "WHERE fact_a_id = ? AND fact_b_id = ? "
-                            "AND conflict_type = ?",
-                            (fact_a_id, fact_b_id, conflict_type),
+                            "AND conflict_type = ? AND created_at = ?",
+                            queued_pair,
                         )
-                        settled += 1
+                        if endpoints_exist:
+                            settled_pair = cursor.rowcount
+                settled += settled_pair
             except sqlite3.Error:
                 logger.warning(
                     "federation handshake: could not settle queued pair "

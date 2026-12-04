@@ -908,6 +908,7 @@ def test_uninitialized_primary_tool_call_diverges_by_provider(
         "status": "memory_unavailable",
         "tool": "mnemosyne_remember",
         "reason": "Mnemosyne not initialized",
+        "reason_code": "never_initialized",
         "error": "Mnemosyne unavailable: Mnemosyne not initialized",
     }
 
