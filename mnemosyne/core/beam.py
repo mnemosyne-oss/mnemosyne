@@ -8900,6 +8900,44 @@ class BeamMemory:
         return False
 
     @staticmethod
+    def _forget_consolidated_fact_source(cursor, memory_id: str) -> None:
+        """Remove a known source and erase facts with no remaining source."""
+        tables = {
+            row[0]
+            for row in cursor.execute(
+                "SELECT name FROM sqlite_master WHERE name IN "
+                "('consolidated_facts', 'conflicts', 'conflict_probe_pending') AND type = 'table'"
+            ).fetchall()
+        }
+        if "consolidated_facts" not in tables:
+            return
+        for fact_id, raw_sources in cursor.execute(
+            "SELECT id, sources_json FROM consolidated_facts WHERE sources_json IS NOT NULL"
+        ).fetchall():
+            try:
+                sources = json.loads(raw_sources)
+            except (ValueError, TypeError, RecursionError):
+                continue  # Historical provenance cannot safely establish ownership.
+            if not isinstance(sources, list) or not all(isinstance(s, str) and s for s in sources):
+                continue
+            if memory_id not in sources:
+                continue
+            remaining = [source for source in sources if source != memory_id]
+            if remaining:
+                cursor.execute(
+                    "UPDATE consolidated_facts SET sources_json = ? WHERE id = ?",
+                    (json.dumps(remaining), fact_id),
+                )
+            else:
+                for table in ("conflicts", "conflict_probe_pending"):
+                    if table in tables:
+                        cursor.execute(
+                            f"DELETE FROM {table} WHERE fact_a_id = ? OR fact_b_id = ?",
+                            (fact_id, fact_id),
+                        )
+                cursor.execute("DELETE FROM consolidated_facts WHERE id = ?", (fact_id,))
+
+    @staticmethod
     def _ensure_secure_delete(conn: sqlite3.Connection) -> None:
         """Enable SQLite page zeroing before destructive forget deletes."""
         try:
@@ -8938,6 +8976,7 @@ class BeamMemory:
             cursor.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
         if BeamMemory._delete_derived_memory_rows(cursor, memory_id):
             BeamMemory._optimize_fts_table(cursor, "fts_facts")
+        BeamMemory._forget_consolidated_fact_source(cursor, memory_id)
 
     def forget_working(self, memory_id: str) -> bool:
         """Delete an authorized working row without crossing tier ownership.

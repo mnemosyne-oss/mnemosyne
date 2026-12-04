@@ -196,7 +196,7 @@ class QueryCache:
                     self._conn.execute(f"PRAGMA user_version = {next_gen}")
                     self._conn.execute("DELETE FROM query_cache")
                     self._conn.commit()
-                except Exception:
+                except BaseException:
                     try:
                         if self._conn.in_transaction:
                             self._conn.rollback()
@@ -457,11 +457,13 @@ class QueryCache:
                     )
                     self._conn.commit()
                     self._persisted_rows[key] = (created_at, None, results_json)
-                except Exception:
+                except BaseException as exc:
                     try:
                         self._conn.rollback()
                     except Exception:
                         pass
+                    if not isinstance(exc, Exception):
+                        raise
                     if expected_generation is not None or current_db is None:
                         return
             self._opaque[key] = (current_db, results)

@@ -296,6 +296,31 @@ def test_recall_with_no_results_leaves_a_caller_transaction_open(beam):
     beam.conn.rollback()
 
 
+def test_direct_engine_restores_schema_after_caller_rollback(monkeypatch, tmp_path):
+    monkeypatch.setenv("MNEMOSYNE_VOICE_TEMPORAL", "0")
+    db_path = tmp_path / "direct-engine.db"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("BEGIN")
+        engine = PolyphonicRecallEngine(db_path=db_path, conn=conn)
+        assert engine.recall("library hours") == []
+        assert conn.in_transaction
+        conn.rollback()
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'gists'").fetchone() is None
+
+        # A new caller transaction can also roll back the repaired schema.
+        conn.execute("BEGIN")
+        assert engine.recall("library hours") == []
+        assert conn.in_transaction
+        conn.rollback()
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'gists'").fetchone() is None
+
+        assert engine.recall("library hours") == []
+        assert not conn.in_transaction
+        with contextlib.closing(sqlite3.connect(db_path)) as observer:
+            assert observer.execute("SELECT COUNT(*) FROM gists").fetchone()[0] == 0
+            assert observer.execute("SELECT COUNT(*) FROM consolidated_facts").fetchone()[0] == 0
+
+
 def test_guarded_transaction_commits_what_it_owns(beam):
     # Read from another connection: this one sees its own uncommitted rows.
     with bm._guarded_transaction(beam.conn):

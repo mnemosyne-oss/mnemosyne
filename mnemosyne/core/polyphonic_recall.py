@@ -105,6 +105,7 @@ class PolyphonicRecallEngine:
         """
         self.db_path = db_path or Path.home() / ".hermes" / "mnemosyne" / "data" / "mnemosyne.db"
         self.conn = conn  # may be None -- voices fall back to per-call open
+        self._schema_pending_commit = conn is not None and conn.in_transaction
 
         # Initialize subsystems. Each accepts an optional conn= since
         # 9f96ded; pass through so they share our handle.
@@ -133,6 +134,19 @@ class PolyphonicRecallEngine:
             "fact": 0.25,
             "temporal": 0.15,
         }
+
+    def _ensure_borrowed_schema(self) -> None:
+        """Repair schema setup rolled back by the owner of the connection."""
+        if not self._schema_pending_commit or self.conn is None:
+            return
+        tables = self.conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN "
+            "('gists', 'facts', 'graph_edges', 'consolidated_facts', 'conflicts')"
+        ).fetchone()[0]
+        if tables != 5:
+            self.graph._init_tables()
+            self.consolidator._init_tables()
+        self._schema_pending_commit = self.conn.in_transaction
     
     def recall(self, query: str, query_embedding: np.ndarray = None,
                top_k: int = 10, context_budget: int = 4000,
@@ -185,6 +199,7 @@ class PolyphonicRecallEngine:
         Returns:
             List of PolyphonicResult, sorted by combined score
         """
+        self._ensure_borrowed_schema()
         excluded = set()
         if exclude_captures is not None:
             if self.conn is not None:
@@ -1302,6 +1317,7 @@ class PolyphonicRecallEngine:
     
     def get_stats(self) -> Dict:
         """Get engine statistics."""
+        self._ensure_borrowed_schema()
         # vector voice now queries memory_embeddings directly; surface
         # the count of embedded rows as the vector-voice signal-of-life.
         # /review caught the pre-fix behavior of returning 0 whenever

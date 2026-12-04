@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import time
 from pathlib import Path
@@ -44,6 +45,50 @@ def _age_rows(db_path: Path, seconds: int, keys: list[str] | None = None) -> Non
 @pytest.fixture
 def cache_db(tmp_path: Path) -> Path:
     return tmp_path / "query_cache.db"
+
+
+@pytest.mark.parametrize("action", ["invalidate", "put_opaque"])
+def test_cache_write_interrupt_ends_transaction(cache_db, monkeypatch, action):
+    class InterruptibleConnection(sqlite3.Connection):
+        interrupted_sql = None
+
+        def execute(self, sql, parameters=()):
+            if self.interrupted_sql and sql.startswith(self.interrupted_sql):
+                assert self.in_transaction
+                raise KeyboardInterrupt("fixture interrupted cache write")
+            return super().execute(sql, parameters)
+
+    connect = sqlite3.connect
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a, **kw: connect(
+            *a, factory=InterruptibleConnection, **kw,
+        ))
+        cache = QueryCache(db_path=cache_db)
+
+    key = _opaque("weather forecast")
+    try:
+        cache.put_opaque(key, [{"id": "forecast"}])
+        before = cache.snapshot_generation()[1]
+        cache._conn.interrupted_sql = (
+            "DELETE FROM query_cache" if action == "invalidate" else "INSERT OR REPLACE INTO query_cache"
+        )
+        with pytest.raises(KeyboardInterrupt, match="fixture interrupted"):
+            if action == "invalidate":
+                cache.invalidate()
+            else:
+                cache.put_opaque(key, [{"id": "updated"}])
+        assert not cache._conn.in_transaction
+        assert cache.snapshot_generation()[1] == before
+        peer = connect(cache_db, timeout=0)
+        try:
+            peer.execute("BEGIN IMMEDIATE")
+            result = peer.execute("SELECT results_json FROM query_cache").fetchone()[0]
+            assert json.loads(result) == [{"id": "forecast"}]
+            peer.rollback()
+        finally:
+            peer.close()
+    finally:
+        cache.close()
 
 
 @pytest.mark.parametrize("journal", ["wal", "delete"])

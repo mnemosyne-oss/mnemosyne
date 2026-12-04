@@ -940,6 +940,8 @@ class Mnemosyne:
                     self.conn.commit()
                     result = self.beam.forget_episodic(memory_id)
                     if legacy_deleted and not result:
+                        if not self.beam._memory_has_surviving_parent(cursor, memory_id):
+                            self.beam._forget_consolidated_fact_source(cursor, memory_id)
                         self.beam._finalize_forget_after_commit("forget_legacy")
                     emit_invalidation = result
             else:
