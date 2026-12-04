@@ -39,13 +39,25 @@ Mnemosyne stores memory records in a SQLite bank (default: `~/.hermes/mnemosyne/
 - Bank and query-cache SQLite connections enable `PRAGMA secure_delete = ON`, so freed B-tree cells and overflow pages are zeroed when deletes commit.
 - `forget` removes the target memory and subordinate records whose ownership is determined by its ID, such as annotations and extracted facts. It compacts affected FTS5 indexes (`fts_working`, `fts_episodes`, `fts_facts`) and attempts to clear persisted `query_cache` entries. After a successful clear it also attempts to truncate the cache WAL. An opaque recall-cache hit must belong to the current cache generation.
 - If a memory with the same ID survives in another tier, shared annotations, embeddings, gists and extracted facts can remain. `forget` removes these shared records only once no parent with that ID survives.
-- For consolidated facts with a readable source list, `forget` removes the source ID once its last parent is gone. It deletes the fact when every recorded mention is accounted for and no source remains. Facts with other sources or unattributed mentions stay stored. Removing a fact that won a conflict leaves previously superseded facts suppressed. If you need to erase a fact whose provenance is incomplete, identify the affected records in the bank and remove them with their associated conflict records during offline SQLite maintenance, then apply the checkpoint and free-page cleanup below.
+- For consolidated facts with a readable source list, `forget` removes the source ID once its last parent is gone. It deletes the fact when every recorded mention is accounted for and no source remains. Facts with other sources or unattributed mentions stay stored. Removing a fact that won a conflict leaves previously superseded facts suppressed. If you need to erase a fact whose provenance is incomplete, identify the affected records in the bank and remove them with their associated conflict records during offline SQLite maintenance, then apply the FTS5, free-page and WAL cleanup below.
 - Consolidated summaries are separate episodic memories with their own IDs. They remain stored when a source is forgotten, including summaries from a single source, and can still contain text from the source. Identify the affected summaries in the same bank and forget each by its own ID using `mnemosyne_forget` or Python `Mnemosyne.forget`. Use the owning session for session-scoped summaries and confirm deletion for each ID.
 - Extracted blob files remain on disk after `forget`. When erasing such a payload, account for every memory that refers to the same content hash before removing the shared blob file separately.
 - If another connection holds an active read snapshot, the bounded checkpoint can leave WAL data behind. For physical WAL truncation, release the active snapshots and complete a successful `PRAGMA wal_checkpoint(TRUNCATE)` on the affected database. An ordinary checkpoint can leave the WAL file allocated. SQLite's `PERSIST` rollback-journal mode can also retain journal bytes after a successful deletion. For erasure, use WAL with a successful truncating checkpoint and handle any retained journal from a previous mode under the storage's deletion procedure.
 - Database backups, filesystem copies, sync event logs, and JSON exports created before `forget` still contain the prior text and must be rotated or re-exported separately when full erasure is required.
-- Pages freed before this release can still hold deleted text in existing Mnemosyne SQLite files. `secure_delete` does not rewrite them. Run `VACUUM` on each affected database file to rebuild it without free pages.
 - In the Hermes integration, `memory_audit_events` (or `audit_log` in the legacy repo-path provider) keeps operational `remember` and `forget` audit rows (`memory_id`, `session_id`, timestamps, and tool metadata, without memory content). Integrators requiring full ID erasure should delete matching audit rows separately.
+
+#### Clean up existing SQLite files
+
+Existing files can retain deleted text in free pages and in older FTS5 index segments. Enabling `secure_delete` leaves those existing remnants in place. In an offline maintenance window, stop the clients of the affected files and open each file with an FTS5-enabled SQLite build. Run `optimize` on each listed index that exists in that file, then run `VACUUM` outside a transaction. For a database in WAL mode, finish with a successful truncating checkpoint.
+
+```sql
+PRAGMA secure_delete = ON;
+INSERT INTO fts_working(fts_working) VALUES('optimize');
+INSERT INTO fts_episodes(fts_episodes) VALUES('optimize');
+INSERT INTO fts_facts(fts_facts) VALUES('optimize');
+VACUUM;
+PRAGMA wal_checkpoint(TRUNCATE);
+```
 
 #### Recover from a query-cache erasure warning
 

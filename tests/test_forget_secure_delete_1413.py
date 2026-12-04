@@ -210,8 +210,10 @@ def test_stale_recall_enhanced_does_not_repopulate_cache_after_forget(
         stale_return = reader_beam.recall_enhanced("7f3a9c", top_k=5)
         assert any(r["id"] == mid for r in stale_return)
 
-        # Neither in-memory cache nor persisted query_cache.db/-wal may hold the
-        # stale result after forget finalized.
+        # Inspect the cache before a second recall could overwrite the entry.
+        assert reader_beam._query_cache.stats()["size"] == 0
+        _assert_absent_on_disk(cache_path, MARKER, TOKEN)
+
         monkeypatch.setattr(reader_beam, "recall", real_recall)
         assert reader_beam.recall_enhanced("7f3a9c", top_k=5) == []
 

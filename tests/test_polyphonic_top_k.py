@@ -191,14 +191,17 @@ def _fail_on_second_tracking_chunk(beam, monkeypatch, error):
 
 
 def test_successful_tracking_leaves_commit_to_the_caller(beam):
-    beam.remember("quokka note", source="user", dedupe=False)
+    memory_id = beam.remember("quokka note", source="user", dedupe=False)
     # Warm the engine so this tests the tracking path only.
     beam.recall("quokka", top_k=1, _track_recall=False)
     beam.conn.execute("BEGIN")
+    count_sql = "SELECT recall_count FROM working_memory WHERE id = ?"
+    before = beam.conn.execute(count_sql, (memory_id,)).fetchone()[0]
 
-    assert beam.recall("quokka", top_k=1)
+    assert [row["id"] for row in beam.recall("quokka", top_k=1)] == [memory_id]
 
     assert beam.conn.in_transaction
+    assert beam.conn.execute(count_sql, (memory_id,)).fetchone()[0] == before + 1
     beam.conn.commit()
     assert not beam.conn.in_transaction
 
