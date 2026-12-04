@@ -47,16 +47,25 @@ def cache_db(tmp_path: Path) -> Path:
     return tmp_path / "query_cache.db"
 
 
-@pytest.mark.parametrize("action", ["invalidate", "put_opaque"])
+@pytest.mark.parametrize("action", ["invalidate", "put_opaque", "put_semantic", "evict"])
 def test_cache_write_interrupt_ends_transaction(cache_db, monkeypatch, action):
     class InterruptibleConnection(sqlite3.Connection):
         interrupted_sql = None
 
-        def execute(self, sql, parameters=()):
+        def _maybe_interrupt(self, sql):
             if self.interrupted_sql and sql.startswith(self.interrupted_sql):
                 assert self.in_transaction
                 raise KeyboardInterrupt("fixture interrupted cache write")
-            return super().execute(sql, parameters)
+
+        def execute(self, sql, parameters=()):
+            cursor = super().execute(sql, parameters)
+            self._maybe_interrupt(sql)
+            return cursor
+
+        def executemany(self, sql, parameters):
+            cursor = super().executemany(sql, parameters)
+            self._maybe_interrupt(sql)
+            return cursor
 
     connect = sqlite3.connect
     with monkeypatch.context() as patch:
@@ -70,19 +79,26 @@ def test_cache_write_interrupt_ends_transaction(cache_db, monkeypatch, action):
         cache.put_opaque(key, [{"id": "forecast"}])
         before = cache.snapshot_generation()[1]
         cache._conn.interrupted_sql = (
-            "DELETE FROM query_cache" if action == "invalidate" else "INSERT OR REPLACE INTO query_cache"
+            "DELETE FROM query_cache" if action in ("invalidate", "evict") else "INSERT OR REPLACE INTO query_cache"
         )
         with pytest.raises(KeyboardInterrupt, match="fixture interrupted"):
             if action == "invalidate":
                 cache.invalidate()
-            else:
+            elif action == "put_opaque":
                 cache.put_opaque(key, [{"id": "updated"}])
+            elif action == "put_semantic":
+                cache.put("other forecast", [{"id": "updated"}])
+            else:
+                cache.max_size = 1
+                cache.put_opaque(_opaque("other forecast"), [{"id": "updated"}])
         assert not cache._conn.in_transaction
         assert cache.snapshot_generation()[1] == before
         peer = connect(cache_db, timeout=0)
         try:
             peer.execute("BEGIN IMMEDIATE")
-            result = peer.execute("SELECT results_json FROM query_cache").fetchone()[0]
+            result = peer.execute(
+                "SELECT results_json FROM query_cache WHERE normalized = ?", (key,),
+            ).fetchone()[0]
             assert json.loads(result) == [{"id": "forecast"}]
             peer.rollback()
         finally:

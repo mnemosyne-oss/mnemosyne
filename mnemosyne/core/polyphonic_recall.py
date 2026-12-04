@@ -139,13 +139,8 @@ class PolyphonicRecallEngine:
         """Repair schema setup rolled back by the owner of the connection."""
         if not self._schema_pending_commit or self.conn is None:
             return
-        tables = self.conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN "
-            "('gists', 'facts', 'graph_edges', 'consolidated_facts', 'conflicts')"
-        ).fetchone()[0]
-        if tables != 5:
-            self.graph._init_tables()
-            self.consolidator._init_tables()
+        self.graph._init_tables()
+        self.consolidator._init_tables()
         self._schema_pending_commit = self.conn.in_transaction
     
     def recall(self, query: str, query_embedding: np.ndarray = None,

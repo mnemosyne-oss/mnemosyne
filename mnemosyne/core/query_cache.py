@@ -197,11 +197,7 @@ class QueryCache:
                     self._conn.execute("DELETE FROM query_cache")
                     self._conn.commit()
                 except BaseException:
-                    try:
-                        if self._conn.in_transaction:
-                            self._conn.rollback()
-                    except Exception:
-                        pass
+                    self._rollback_persisted_write()
                     raise
 
     def checkpoint_wal(self) -> None:
@@ -405,11 +401,10 @@ class QueryCache:
                     )
                     self._conn.commit()
                     self._persisted_rows[normalized] = (created_at, embedding_json, results_json)
-                except Exception:
-                    try:
-                        self._conn.rollback()
-                    except Exception:
-                        pass
+                except BaseException as exc:
+                    self._rollback_persisted_write()
+                    if not isinstance(exc, Exception):
+                        raise
             
             # Evict if over max_size
             self._evict_if_needed()
@@ -458,10 +453,7 @@ class QueryCache:
                     self._conn.commit()
                     self._persisted_rows[key] = (created_at, None, results_json)
                 except BaseException as exc:
-                    try:
-                        self._conn.rollback()
-                    except Exception:
-                        pass
+                    self._rollback_persisted_write()
                     if not isinstance(exc, Exception):
                         raise
                     if expected_generation is not None or current_db is None:
@@ -522,11 +514,18 @@ class QueryCache:
                 rows,
             )
             self._conn.commit()
-        except Exception:
-            try:
+        except BaseException as exc:
+            self._rollback_persisted_write()
+            if not isinstance(exc, Exception):
+                raise
+
+    def _rollback_persisted_write(self) -> None:
+        """Release an interrupted cache transaction without masking its error."""
+        try:
+            if self._conn.in_transaction:
                 self._conn.rollback()
-            except Exception:
-                pass
+        except Exception:
+            pass
     
     def close(self):
         """Close the SQLite connection and release resources."""

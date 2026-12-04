@@ -8911,22 +8911,27 @@ class BeamMemory:
         }
         if "consolidated_facts" not in tables:
             return
-        for fact_id, raw_sources in cursor.execute(
-            "SELECT id, sources_json FROM consolidated_facts WHERE sources_json IS NOT NULL"
+        for fact_id, raw_sources, mention_count in cursor.execute(
+            "SELECT id, sources_json, mention_count FROM consolidated_facts WHERE sources_json IS NOT NULL"
         ).fetchall():
             try:
                 sources = json.loads(raw_sources)
             except (ValueError, TypeError, RecursionError):
                 continue  # Historical provenance cannot safely establish ownership.
-            if not isinstance(sources, list) or not all(isinstance(s, str) and s for s in sources):
+            if not isinstance(sources, list) or memory_id not in sources:
                 continue
-            if memory_id not in sources:
-                continue
+            # Repeated or unattributed mentions can make the count exceed the
+            # unique source list. Never erase the fact based on partial evidence.
+            fully_attributed = (
+                all(isinstance(source, str) and source for source in sources)
+                and mention_count == len(set(sources))
+            )
             remaining = [source for source in sources if source != memory_id]
-            if remaining:
+            if remaining or not fully_attributed:
                 cursor.execute(
-                    "UPDATE consolidated_facts SET sources_json = ? WHERE id = ?",
-                    (json.dumps(remaining), fact_id),
+                    "UPDATE consolidated_facts SET sources_json = ?, "
+                    "mention_count = mention_count - ? WHERE id = ?",
+                    (json.dumps(remaining), int(fully_attributed), fact_id),
                 )
             else:
                 for table in ("conflicts", "conflict_probe_pending"):

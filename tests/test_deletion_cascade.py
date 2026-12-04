@@ -14,6 +14,7 @@ import pytest
 import mnemosyne.core.beam as beam
 from mnemosyne.core.beam import BeamMemory
 from mnemosyne.core.memory import Mnemosyne
+from mnemosyne.core.veracity_consolidation import VeracityConsolidator
 
 
 DERIVED_TABLES = (
@@ -110,15 +111,18 @@ def test_forget_updates_consolidated_fact_provenance(tmp_path, tier):
         survivor = memory.remember("Library spring schedule")
         assert target is not None and survivor is not None
         conn.executemany(
-            "INSERT INTO consolidated_facts (id, subject, predicate, object, sources_json) "
-            "VALUES (?, 'library', 'posts', ?, ?)",
+            "INSERT INTO consolidated_facts (id, subject, predicate, object, sources_json, mention_count) "
+            "VALUES (?, 'library', 'posts', ?, ?, ?)",
             [
-                ("single", "winter hours", json.dumps([target, target])),
-                ("shared", "holiday hours", json.dumps([target, survivor])),
-                ("other", "spring hours", json.dumps([survivor])),
-                ("legacy", "archived hours", json.dumps({"source": target})),
+                ("single", "winter hours", json.dumps([target]), 1),
+                ("shared", "holiday hours", json.dumps([target, survivor]), 2),
+                ("other", "spring hours", json.dumps([survivor]), 1),
+                ("legacy", "archived hours", json.dumps({"source": target}), 1),
+                ("unattributed", "weekend hours", json.dumps([target]), 2),
+                ("partial", "weekday hours", json.dumps([target, None]), 2),
             ],
         )
+        conn.execute("UPDATE consolidated_facts SET superseded_by = 'single' WHERE id = 'other'")
         conn.execute(memory.veracity_consolidator._PENDING_PAIR_TABLE_DDL)
         for table in ("conflicts", "conflict_probe_pending"):
             conn.executemany(
@@ -129,13 +133,22 @@ def test_forget_updates_consolidated_fact_provenance(tmp_path, tier):
         conn.commit()
 
         assert forget(target) is True
-        assert {row[0]: json.loads(row[1]) for row in conn.execute(
-            "SELECT id, sources_json FROM consolidated_facts",
-        )} == {"shared": [survivor], "other": [survivor], "legacy": {"source": target}}
+        assert {row[0]: (json.loads(row[1]), row[2]) for row in conn.execute(
+            "SELECT id, sources_json, mention_count FROM consolidated_facts",
+        )} == {
+            "shared": ([survivor], 1), "other": ([survivor], 1),
+            "legacy": ({"source": target}, 1), "unattributed": ([], 2),
+            "partial": ([None], 2),
+        }
+        assert conn.execute("SELECT superseded_by FROM consolidated_facts WHERE id = 'other'").fetchone()[0] == "single"
         for table in ("conflicts", "conflict_probe_pending"):
             assert [tuple(row) for row in conn.execute(
                 f"SELECT fact_a_id, fact_b_id FROM {table}",
             )] == [("other", "shared")]
+        assert memory.forget_working(survivor) is True
+        assert {row[0] for row in conn.execute("SELECT id FROM consolidated_facts")} == {
+            "legacy", "unattributed", "partial",
+        }
     finally:
         conn.close()
 
@@ -156,6 +169,39 @@ def test_legacy_only_forget_clears_a_consolidated_fact_source(tmp_path):
         assert conn.execute("SELECT id FROM consolidated_facts WHERE id = 'legacy-fact'").fetchone() is None
     finally:
         conn.close()
+
+
+def test_stale_probe_result_does_not_settle_a_replaced_queue_entry(tmp_path, monkeypatch):
+    store = VeracityConsolidator(db_path=tmp_path / "facts.db")
+    conn = store.conn
+    try:
+        conn.executemany(
+            "INSERT INTO consolidated_facts (id, subject, predicate, object) "
+            "VALUES (?, 'library', 'posts', ?)",
+            [("weekday", "weekday hours"), ("weekend", "weekend hours")],
+        )
+        conn.execute(store._PENDING_PAIR_TABLE_DDL)
+        conn.execute(
+            "INSERT INTO conflict_probe_pending VALUES ('weekday', 'weekend', 'fixture', 1)",
+        )
+        conn.commit()
+
+        def refresh_queue(*_):
+            conn.execute("UPDATE conflict_probe_pending SET created_at = 2")
+            conn.commit()
+            return None
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_federation_gate", refresh_queue)
+            assert store.retry_pending_conflicts() == 0
+            assert conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 0
+            assert conn.execute("SELECT created_at FROM conflict_probe_pending").fetchone()[0] == 2
+
+        store._federation_probe = False
+        assert store.retry_pending_conflicts() == 1
+        assert conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 1
+    finally:
+        store.close()
 
 
 def test_forget_working_deletes_derived_rows(tmp_path):
