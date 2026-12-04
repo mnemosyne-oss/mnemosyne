@@ -442,7 +442,7 @@ def _handle_recall(arguments: Dict[str, Any]) -> Dict[str, Any]:
     for filter_key in ("from_date", "to_date", "source"):
         value = arguments.get(filter_key)
         if isinstance(value, str) and value.strip():
-            filter_kwargs[filter_key] = value.strip()
+            filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
 
     mem = _create_instance(author_id=arguments.get("author_id"), author_type=arguments.get("author_type"), channel_id=arguments.get("channel_id"), bank=bank)
     recall_payload = mem.recall(

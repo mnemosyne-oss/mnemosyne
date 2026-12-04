@@ -661,13 +661,13 @@ class TestToolHandlers:
                 "query": "test query",
                 "bank": "default",
                 "from_date": "2026-11-01",
-                "to_date": "2026-11-30",
-                "source": "decision",
+                "to_date": " 2026-11-30 ",
+                "source": " decision ",
             })
         _, kwargs = mock_mnemosyne.recall.call_args
         assert kwargs["from_date"] == "2026-11-01"
         assert kwargs["to_date"] == "2026-11-30"
-        assert kwargs["source"] == "decision"
+        assert kwargs["source"] == " decision "
 
         with patch("mnemosyne.mcp_tools._create_instance", return_value=mock_mnemosyne):
             handle_tool_call("mnemosyne_recall", {

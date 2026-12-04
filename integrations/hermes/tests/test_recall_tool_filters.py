@@ -32,13 +32,13 @@ def test_schema_matches_canonical_for_filters():
     assert _recall_schema()["parameters"]["required"] == ["query"]
 
 
-def test_filters_forwarded_trimmed():
+def test_filters_trim_dates_and_preserve_source():
     provider, beam = _provider()
     provider._handle_recall({"query": "q", "from_date": "2026-11-01",
-                             "to_date": " 2026-11-30 ", "source": "decision"})
+                             "to_date": " 2026-11-30 ", "source": " decision "})
     kwargs = beam.recall.call_args.kwargs
     assert (kwargs["from_date"], kwargs["to_date"], kwargs["source"]) == (
-        "2026-11-01", "2026-11-30", "decision")
+        "2026-11-01", "2026-11-30", " decision ")
 
 
 def test_absent_or_blank_filters_not_forwarded():

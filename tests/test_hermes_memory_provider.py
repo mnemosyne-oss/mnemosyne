@@ -1217,7 +1217,7 @@ def test_recall_schema_exposes_write_time_and_source_filters():
 
 
 def test_handle_recall_forwards_filters_to_beam():
-    """#1447: caller-supplied filters reach beam.recall unchanged (trimmed)."""
+    """#1447: date bounds are trimmed and the exact source tag is preserved."""
     from hermes_memory_provider import MnemosyneMemoryProvider
 
     provider = MnemosyneMemoryProvider()
@@ -1230,13 +1230,13 @@ def test_handle_recall_forwards_filters_to_beam():
         "limit": 3,
         "from_date": "2026-11-01",
         "to_date": " 2026-11-30 ",
-        "source": "decision",
+        "source": " decision ",
     })
 
     kwargs = beam.recall.call_args.kwargs
     assert kwargs.get("from_date") == "2026-11-01"
     assert kwargs.get("to_date") == "2026-11-30"
-    assert kwargs.get("source") == "decision"
+    assert kwargs.get("source") == " decision "
 
 
 def test_handle_recall_omits_filters_when_absent_or_blank():

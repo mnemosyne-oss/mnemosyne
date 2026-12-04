@@ -3570,7 +3570,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         for filter_key in ("from_date", "to_date", "source"):
             value = args.get(filter_key)
             if isinstance(value, str) and value.strip():
-                filter_kwargs[filter_key] = value.strip()
+                filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
 
         recall_payload = self._beam.recall(query, **recall_kwargs, **filter_kwargs)
         explain_payload = None

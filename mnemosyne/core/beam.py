@@ -37,7 +37,7 @@ from mnemosyne.core.sqlite_config import configure_busy_timeout
 logger = logging.getLogger(__name__)
 
 _EPISODIC_EMBEDDING_UNSET = object()
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet, Collection
 from pathlib import Path
 
@@ -1400,6 +1400,21 @@ def _recall_scope_where(
     )
 
 
+def _recall_to_date_exclusive(to_date: str) -> str:
+    """Return a lexical bound covering every timestamp on the last day."""
+    day_text = str(to_date)
+    try:
+        day = date.fromisoformat(day_text)
+    except ValueError:
+        day = None
+    if day is None or day.isoformat() != day_text:
+        # Preserve the old inclusive cutoff for non-ISO inputs.
+        return f"{day_text}T23:59:59\0"
+    # Sort after every timestamp starting with this calendar date without
+    # admitting alternate date formats between it and the following date.
+    return f"{day_text}\uffff"
+
+
 def _polyphonic_scope_where(
     *,
     session_id: str,
@@ -1442,8 +1457,8 @@ def _polyphonic_scope_where(
         clauses.append("COALESCE(timestamp, '') >= ?")
         params.append(from_date)
     if to_date:
-        clauses.append("COALESCE(timestamp, '') <= ?")
-        params.append(f"{to_date}T23:59:59")
+        clauses.append("COALESCE(timestamp, '') < ?")
+        params.append(_recall_to_date_exclusive(to_date))
     return " AND ".join(clauses), params
 
 
@@ -1478,8 +1493,8 @@ def _episodic_recall_where(
         clauses.append("timestamp >= ?")
         params.append(f"{from_date}T00:00:00")
     if to_date:
-        clauses.append("timestamp <= ?")
-        params.append(f"{to_date}T23:59:59")
+        clauses.append("timestamp < ?")
+        params.append(_recall_to_date_exclusive(to_date))
     if source:
         clauses.append("source = ?")
         params.append(source)
@@ -10960,8 +10975,8 @@ class BeamMemory:
             wm_where_clauses.append("timestamp >= ?")
             wm_params.append(f"{from_date}T00:00:00")
         if to_date:
-            wm_where_clauses.append("timestamp <= ?")
-            wm_params.append(f"{to_date}T23:59:59")
+            wm_where_clauses.append("timestamp < ?")
+            wm_params.append(_recall_to_date_exclusive(to_date))
         if source:
             wm_where_clauses.append("source = ?")
             wm_params.append(source)
@@ -12162,8 +12177,9 @@ class BeamMemory:
     # 25: Count regular matches toward CJK supplement saturation.
     # 26: Recover eligible Kana substrings alongside episodic FTS hits.
     # 27: Count visible episodic FTS hits toward Kana supplement capacity.
+    # 28: Include the entire final day of a date-filtered recall.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 27
+    _ENHANCED_RECALL_CACHE_VERSION = 28
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
@@ -12926,6 +12942,7 @@ class BeamMemory:
         final = []
         cursor = self.conn.cursor()
 
+        to_date_exclusive = _recall_to_date_exclusive(to_date) if to_date else None
         for r in polyphonic_results:
             memory_id = r.memory_id
             if memory_id.startswith("cf_"):
@@ -12935,7 +12952,7 @@ class BeamMemory:
             row_dict = self._fetch_polyphonic_row(
                 cursor, memory_id, tier=r.metadata.get("_self_echo_tier"),
                 passes=lambda d: self._polyphonic_row_passes_filters(
-                    d, from_date=from_date, to_date=to_date,
+                    d, from_date=from_date, to_date_exclusive=to_date_exclusive,
                     source=source, topic=topic, author_id=author_id,
                     author_type=author_type, channel_id=channel_id,
                     veracity=veracity, memory_type=memory_type, now_iso=now_iso,
@@ -13069,7 +13086,7 @@ class BeamMemory:
 
     def _polyphonic_row_passes_filters(self, row_dict: Dict, *,
                                        from_date: Optional[str],
-                                       to_date: Optional[str],
+                                       to_date_exclusive: Optional[str],
                                        source: Optional[str],
                                        topic: Optional[str],
                                        author_id: Optional[str],
@@ -13107,7 +13124,7 @@ class BeamMemory:
         # Caller-supplied filters.
         if from_date and (row_dict.get("timestamp") or "") < from_date:
             return False
-        if to_date and (row_dict.get("timestamp") or "") > f"{to_date}T23:59:59":
+        if to_date_exclusive and (row_dict.get("timestamp") or "") >= to_date_exclusive:
             return False
         if source and row_dict.get("source") != source:
             return False

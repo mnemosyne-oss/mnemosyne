@@ -101,27 +101,27 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
 
     matching_private = private.remember(
         "An orchid from Borneo was recorded under a newly revised genus.",
-        source="decision",
+        source=" decision ",
         scope="global",
     )
     matching_shared = shared.remember(
         "The orchid exhibition opens downtown on Tuesday with a brass quartet.",
-        source="decision",
+        source=" decision ",
         scope="global",
     )
     wrong_source = shared.remember(
         "The carpenter carved an orchid into the cedar headboard as a wedding gift.",
-        source="decision-log",
+        source="decision",
         scope="global",
     )
     too_late = shared.remember(
         "Dried orchid roots form the base of a traditional summer drink.",
-        source="decision",
+        source=" decision ",
         scope="global",
     )
     too_early = shared.remember(
         "Our orchid label shows the location of the inventory binder.",
-        source="decision",
+        source=" decision ",
         scope="global",
     )
     assert all((matching_private, matching_shared, wrong_source, too_late, too_early))
@@ -161,6 +161,55 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
             matching_private, matching_shared,
         }
         assert filtered["explain"]["provider"]["shared_surface_untraced"] == 1
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("effective_filter", [
+    {"source": "decision"},
+    {"from_date": "2026-09-10"},
+    {"to_date": "2026-09-11"},
+])
+def test_filtered_standalone_recall_skips_canonical_enrichment(
+    provider_modules, tmp_path, effective_filter,
+):
+    from mnemosyne.core.beam import BeamMemory
+    from mnemosyne.core.canonical import CanonicalStore
+
+    provider = provider_modules["mnemosyne_hermes"].MnemosyneMemoryProvider()
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "memory.db")
+    provider._beam = memory
+    memory.canonical = CanonicalStore(db_path=memory.db_path, conn=memory.conn)
+    saved = memory.canonical.remember(
+        "default", "fact", "plant exhibit", "The orchid exhibition welcomes visitors on Thursday."
+    )
+    assert saved["status"] == "created"
+    private_id = memory.remember(
+        "The orchid exhibition announced an evening tour with a brass quartet.",
+        source="decision",
+        scope="global",
+    )
+    assert private_id
+    memory.conn.execute(
+        "UPDATE working_memory SET timestamp = ? WHERE id = ?",
+        ("2026-09-10T12:00:00+00:00", private_id),
+    )
+    memory.conn.commit()
+
+    def recall(filters):
+        payload = json.loads(provider.handle_tool_call(
+            "mnemosyne_recall", {"query": "orchid exhibition", **filters},
+        ))
+        return payload["results"]
+
+    try:
+        assert any(row["tier"] == "canonical" for row in recall({}))
+        assert any(row["tier"] == "canonical" for row in recall(
+            {"source": " ", "from_date": "", "to_date": "\t"}
+        ))
+        filtered = recall(effective_filter)
+        assert any(row.get("id") == private_id for row in filtered)
+        assert all(row["tier"] != "canonical" for row in filtered)
     finally:
         provider.shutdown()
 
