@@ -7,6 +7,12 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+### Deprecated
+- **`mnemosyne-browser` is deprecated and will be removed in a future release.** The optional memory browser dashboard now warns on startup. Use `mnemosyne recall` to search memories.
+
+### Security
+- **Memory browser escapes all rendered values (GHSA-g8jq-6cjq-ppw7).** The search query, the detail page id, and every stored memory field were written into HTML without escaping, so a crafted link or memory content could run script in the browser's origin and read every memory through `/api/search`. All values are now HTML-escaped, detail links are URL-encoded, responses carry a nonce-based Content-Security-Policy, and requests whose `Host` header is not local (or the explicit `--host`) are rejected to block DNS rebinding. Thanks to @orshih6 for the report.
+
 ### Added
 - **Hermes reports how background consolidation ended (#1289).** Auto-sleep and session-end log the outcome and elapsed time, including completions after the caller stops waiting. The diagnostic includes consolidation counts for known outcomes and the exception type on failure.
 - **Shared MCP self-hosting with Docker.** Builds the checked-out source with local embeddings as a non-root container, documents stopped backup/ownership migration for existing root-owned volumes, preserves data and model cache in volumes, and provides Streamable HTTP deployment examples for an existing proxy, direct LAN HTTP and optional Caddy HTTPS. Named bearer tokens identify trusted agents sharing one memory; they do not provide tenant isolation. Includes bounded embedding readiness, container acceptance checks, client recipes and a disabled manual image-publication workflow. Compose defaults change from public SSE to loopback-bound Streamable HTTP and require named tokens plus allowed Hosts; existing deployments must update their configuration.
