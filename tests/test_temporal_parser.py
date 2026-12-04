@@ -100,6 +100,9 @@ class TestTemporalParser(unittest.TestCase):
     ("29.02.2024", date(2024, 2, 29)),
     ("29 February 2024", date(2024, 2, 29)),
     ("2024/02/29", date(2024, 2, 29)),
+    ("30  November 2026", date(2026, 11, 30)),
+    ("30 \t November 2026", date(2026, 11, 30)),
+    ("30th  Nov 2026", date(2026, 11, 30)),
 ])
 def test_parse_explicit_day_formats(text, expected):
     from mnemosyne.core.temporal_parser import parse_nl_date
@@ -117,6 +120,9 @@ def test_parse_explicit_day_formats(text, expected):
     ("September 2026", date(2026, 9, 1)),
     ("Sep 2026", date(2026, 9, 1)),
     ("MAY 2026", date(2026, 5, 1)),
+    ("31  November 2026 then September 2026", date(2026, 9, 1)),
+    ("31st \t November 2026 then Sep 2026", date(2026, 9, 1)),
+    ("31  November 2026 then 29th \t February 2026 then Sep 2026", date(2026, 9, 1)),
 ])
 def test_parse_explicit_month_formats(text, expected):
     from mnemosyne.core.temporal_parser import parse_nl_date
@@ -139,6 +145,35 @@ def test_invalid_explicit_dates_fall_through(text):
     reference = datetime(2027, 12, 3)
     assert parse_nl_date(text, reference) is None
     assert parse_nl_date(f"{text}, today", reference) == parse_nl_date("today", reference)
+
+
+@pytest.mark.parametrize("text", [
+    "31  November 2026",
+    "31   November 2026",
+    "31\tNovember 2026",
+    "31 \t November 2026",
+    "31st  November 2026",
+    "32nd \t Sep 2026",
+    "33rd   September 2026",
+    "29th\t\tFebruary 2026",
+    "31  November 2026 then 29th \t February 2026",
+])
+def test_invalid_day_prefix_whitespace_falls_through(text):
+    from mnemosyne.core.temporal_parser import extract_temporal
+
+    reference = datetime(2027, 12, 3)
+    assert extract_temporal(f"{text}, today", reference) == {
+        "event_date": "2027-12-03",
+        "event_date_precision": "day",
+        "temporal_tags": ["2027-12-03", "friday"],
+        "primary_signal": "2027-12-03",
+    }
+    assert extract_temporal(text, reference) == {
+        "event_date": None,
+        "event_date_precision": "unknown",
+        "temporal_tags": [],
+        "primary_signal": None,
+    }
 
 
 @pytest.mark.parametrize("text", [
@@ -171,6 +206,27 @@ def test_existing_absolute_dates_keep_precedence(text, expected, prefix):
         [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
          expected.strftime("%A").lower()],
     )
+
+
+@pytest.mark.parametrize("text, tags", [
+    ("September 2026, today", ["2026-09"]),
+    ("September 2026, yesterday", ["2026-09"]),
+    ("Sep 2026, today", ["2026-09"]),
+    ("Sep 2026, yesterday", ["2026-09"]),
+    ("today morning, September 2026", ["2026-09", "morning"]),
+    ("yesterday morning, September 2026", ["2026-09", "morning"]),
+    ("today morning, Sep 2026", ["2026-09", "morning"]),
+    ("yesterday morning, Sep 2026", ["2026-09", "morning"]),
+])
+def test_explicit_month_keeps_precedence_over_relative_dates(text, tags):
+    from mnemosyne.core.temporal_parser import extract_temporal
+
+    assert extract_temporal(text, datetime(2027, 12, 3)) == {
+        "event_date": "2026-09-01",
+        "event_date_precision": "month",
+        "temporal_tags": tags,
+        "primary_signal": "2026-09",
+    }
 
 
 @pytest.mark.parametrize("text, expected_date, precision, tags", [

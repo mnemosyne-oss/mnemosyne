@@ -197,14 +197,15 @@ def parse_nl_date(
         except ValueError:
             pass
 
-    m = re.search(
+    day_first_matches = list(re.finditer(
         r'\b(\d{1,2})(?:st|nd|rd|th)?\s+'
         r'(january|february|march|april|may|june|july|august|'
         r'september|october|november|december|'
         r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\b',
         text_lower
-    )
-    if m:
+    ))
+    if day_first_matches:
+        m = day_first_matches[0]
         try:
             d = date(int(m.group(3)), MONTH_MAP[m.group(2)], int(m.group(1)))
             week_num = d.isocalendar()[1]
@@ -229,19 +230,20 @@ def parse_nl_date(
         except ValueError:
             pass
 
-    m = re.search(
+    for m in re.finditer(
         r'(?<!\d\s)(?<!\d(?:st|nd|rd|th)\s)(?<!\d\.\s)'
         r'\b(january|february|march|april|may|june|july|august|'
         r'september|october|november|december|'
         r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\b',
         text_lower
-    )
-    if m:
+    ):
+        if any(day_match.start() <= m.start() < day_match.end() for day_match in day_first_matches):
+            continue
         try:
             d = date(int(m.group(2)), MONTH_MAP[m.group(1)], 1)
             return (d, "month", [f"{d.year}-{d.month:02d}"])
         except ValueError:
-            pass
+            break
 
     # ---- Relative dates ----
     if re.search(r'\btoday\b', text_lower):
