@@ -1462,6 +1462,24 @@ def _polyphonic_scope_where(
     return " AND ".join(clauses), params
 
 
+def _recall_write_date_and_source(
+    from_date: Optional[str], to_date: Optional[str], source: Optional[str],
+) -> Tuple[List[str], List[Any]]:
+    """Build the write-time and exact-source predicates for linear recall."""
+    clauses = []
+    params = []
+    if from_date:
+        clauses.append("timestamp >= ?")
+        params.append(f"{from_date}T00:00:00")
+    if to_date:
+        clauses.append("timestamp < ?")
+        params.append(_recall_to_date_exclusive(to_date))
+    if source:
+        clauses.append("source = ?")
+        params.append(source)
+    return clauses, params
+
+
 def _episodic_recall_where(
     *,
     session_id: str,
@@ -1489,15 +1507,11 @@ def _episodic_recall_where(
     )
     clauses.append(scope_clause)
     params.extend(scope_params)
-    if from_date:
-        clauses.append("timestamp >= ?")
-        params.append(f"{from_date}T00:00:00")
-    if to_date:
-        clauses.append("timestamp < ?")
-        params.append(_recall_to_date_exclusive(to_date))
-    if source:
-        clauses.append("source = ?")
-        params.append(source)
+    date_source_clauses, date_source_params = _recall_write_date_and_source(
+        from_date, to_date, source,
+    )
+    clauses.extend(date_source_clauses)
+    params.extend(date_source_params)
     if topic:
         clauses.append("source = ?")
         params.append(topic)
@@ -10971,15 +10985,11 @@ class BeamMemory:
         if _echo_clause:
             wm_where_clauses.append(_echo_clause.removeprefix(" AND "))
             wm_params.extend(_echo_params)
-        if from_date:
-            wm_where_clauses.append("timestamp >= ?")
-            wm_params.append(f"{from_date}T00:00:00")
-        if to_date:
-            wm_where_clauses.append("timestamp < ?")
-            wm_params.append(_recall_to_date_exclusive(to_date))
-        if source:
-            wm_where_clauses.append("source = ?")
-            wm_params.append(source)
+        date_source_clauses, date_source_params = _recall_write_date_and_source(
+            from_date, to_date, source,
+        )
+        wm_where_clauses.extend(date_source_clauses)
+        wm_params.extend(date_source_params)
         if topic:
             # Topic stored in source field for now (pending dedicated topic column)
             wm_where_clauses.append("source = ?")
@@ -11313,25 +11323,28 @@ class BeamMemory:
                         "fact_match": True
                     })
             
-            # Also check episodic memory for fact matches
-            if channel_id:
-                fact_em_scope = _session_scope_filter("channel_id", cross_session=cross_session)
-                fact_em_params = [*_session_scope_params(self.session_id, channel_id, cross_session=cross_session)]
-            elif author_id or author_type:
-                fact_em_scope = "(1=1)"
-                fact_em_params = []
-            else:
-                fact_em_scope = _session_scope_filter(cross_session=cross_session)
-                fact_em_params = [*_session_scope_params(self.session_id, cross_session=cross_session)]
-            fact_em_params.extend([datetime.now(timezone.utc).isoformat()])
+            # Apply recall filters to the episodic row, not its fact annotation.
+            fact_em_scope, fact_em_params = _recall_scope_where(
+                session_id=self.session_id,
+                cross_session=cross_session,
+                author_id=author_id,
+                author_type=author_type,
+                channel_id=channel_id,
+            )
+            fact_em_where = " AND ".join((
+                fact_em_scope,
+                "(valid_until IS NULL OR julianday(valid_until) > julianday(?))",
+                "superseded_by IS NULL",
+                *date_source_clauses,
+            ))
+            fact_em_params.append(datetime.now(timezone.utc).isoformat())
+            fact_em_params.extend(date_source_params)
             em_fact_rows = _select_recall_rows_by_ids(
                 self.conn, f"""
                 SELECT id, content, source, timestamp, importance, recall_count, last_recalled, valid_until, superseded_by, scope, author_id, author_type, channel_id, veracity, memory_type
                 FROM episodic_memory
                 WHERE id IN ({{placeholders}})
-                  AND {fact_em_scope}
-                  AND (valid_until IS NULL OR julianday(valid_until) > julianday(?))
-                  AND superseded_by IS NULL
+                  AND {fact_em_where}
             """, fact_memory_ids, fact_em_params
             )
             
@@ -12178,8 +12191,9 @@ class BeamMemory:
     # 26: Recover eligible Kana substrings alongside episodic FTS hits.
     # 27: Count visible episodic FTS hits toward Kana supplement capacity.
     # 28: Include the entire final day of a date-filtered recall.
+    # 29: Apply write-date and source filters to episodic fact matches.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 28
+    _ENHANCED_RECALL_CACHE_VERSION = 29
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
