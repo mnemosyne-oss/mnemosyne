@@ -4126,6 +4126,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         for weight_key in ("vec_weight", "fts_weight", "importance_weight"):
             if weight_key in args:
                 recall_kwargs[weight_key] = args[weight_key]
+        # Optional filters beam.recall already accepts. Same rule as the
+        # weights: forward only non-blank caller values, so an omitted or ""
+        # argument never narrows the search.
+        for filter_key in ("from_date", "to_date", "source"):
+            value = args.get(filter_key)
+            if isinstance(value, str) and value.strip():
+                recall_kwargs[filter_key] = value.strip()
 
         recall_payload = self._beam.recall(query, **recall_kwargs)
         explain_payload = None
