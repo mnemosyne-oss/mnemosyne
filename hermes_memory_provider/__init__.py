@@ -3522,15 +3522,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         for weight_key in ("vec_weight", "fts_weight", "importance_weight"):
             if weight_key in args:
                 recall_kwargs[weight_key] = args[weight_key]
-        # Optional filters beam.recall already accepts. Same rule as the
-        # weights: forward only non-blank caller values, so an omitted or ""
-        # argument never narrows the search.
+        # Apply the same non-blank filters to both banks before ranking.
+        filter_kwargs = {}
         for filter_key in ("from_date", "to_date", "source"):
             value = args.get(filter_key)
             if isinstance(value, str) and value.strip():
-                recall_kwargs[filter_key] = value.strip()
+                filter_kwargs[filter_key] = value.strip()
 
-        recall_payload = self._beam.recall(query, **recall_kwargs)
+        recall_payload = self._beam.recall(query, **recall_kwargs, **filter_kwargs)
         explain_payload = None
         if explain:
             explain_payload = recall_payload.get("explain", {})
@@ -3554,7 +3553,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 logger.warning("Mnemosyne shared surface read failed: %s", exc)
             if self._surface_beam is not None:
                 try:
-                    surface_results = self._surface_beam.recall(query, top_k=top_k)
+                    surface_results = self._surface_beam.recall(
+                        query, top_k=top_k, **filter_kwargs
+                    )
                     for r in surface_results:
                         r["shared_surface"] = True
                         r["bank"] = self._shared_surface_bank

@@ -88,6 +88,83 @@ def _config_schema(module):
     return {entry["key"]: entry for entry in provider.get_config_schema()}
 
 
+@pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
+def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, tmp_path):
+    from mnemosyne.core.beam import BeamMemory
+
+    provider = provider_modules[provider_name].MnemosyneMemoryProvider()
+    private = BeamMemory(session_id="private", db_path=tmp_path / "private.db")
+    shared = BeamMemory(session_id="shared", db_path=tmp_path / "shared.db")
+    provider._beam = private
+    provider._shared_surface_read = True
+    provider._surface_beam = shared
+
+    matching_private = private.remember(
+        "An orchid from Borneo was recorded under a newly revised genus.",
+        source="decision",
+        scope="global",
+    )
+    matching_shared = shared.remember(
+        "The orchid exhibition opens downtown on Tuesday with a brass quartet.",
+        source="decision",
+        scope="global",
+    )
+    wrong_source = shared.remember(
+        "The carpenter carved an orchid into the cedar headboard as a wedding gift.",
+        source="decision-log",
+        scope="global",
+    )
+    too_late = shared.remember(
+        "Dried orchid roots form the base of a traditional summer drink.",
+        source="decision",
+        scope="global",
+    )
+    too_early = shared.remember(
+        "Our orchid label shows the location of the inventory binder.",
+        source="decision",
+        scope="global",
+    )
+    assert all((matching_private, matching_shared, wrong_source, too_late, too_early))
+    private.conn.execute(
+        "UPDATE working_memory SET timestamp = ? WHERE id = ?",
+        ("2026-09-10T12:00:00+00:00", matching_private),
+    )
+    shared.conn.executemany(
+        "UPDATE working_memory SET timestamp = ? WHERE id = ?",
+        [
+            ("2026-09-10T12:00:00+00:00", matching_shared),
+            ("2026-09-10T12:00:00+00:00", wrong_source),
+            ("2026-09-12T12:00:00+00:00", too_late),
+            ("2026-09-09T12:00:00+00:00", too_early),
+        ],
+    )
+    private.conn.commit()
+    shared.conn.commit()
+
+    args = {"query": "orchid", "limit": 10}
+    try:
+        unfiltered = json.loads(provider.handle_tool_call(
+            "mnemosyne_recall", {**args, "from_date": "", "source": " "}
+        ))
+        assert {row["id"] for row in unfiltered["results"]} == {
+            matching_private, matching_shared, wrong_source, too_late, too_early,
+        }
+
+        filtered = json.loads(provider.handle_tool_call("mnemosyne_recall", {
+            **args,
+            "from_date": "2026-09-10",
+            "to_date": "2026-09-11",
+            "source": " decision ",
+            "explain": True,
+        }))
+        assert {row["id"] for row in filtered["results"]} == {
+            matching_private, matching_shared,
+        }
+        assert filtered["explain"]["provider"]["shared_surface_untraced"] == 1
+    finally:
+        provider.shutdown()
+
+
 def test_import_module_restores_prior_package_identity():
     """_import_module must not leave an unrelated caller bound to a stale module.
 
