@@ -2083,6 +2083,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if self._beam is not None:
             return
         if (self._agent_context or "").strip() in self._skip_contexts:
+            if (
+                self._init_error is None
+                and self._unavailable_reason_code == "never_initialized"
+            ):
+                self._unavailable_reason_code = "skipped_context"
+                self._unavailable_reason = (
+                    f"skipped for non-primary context={self._agent_context}"
+                    "; set memory.mnemosyne.skip_contexts: [] "
+                    "(or a list without this context) to enable it for new sessions"
+                )
+                logger.debug(
+                    "Mnemosyne skipped: non-primary context=%s", self._agent_context
+                )
             return
         if self._init_error is not None:
             return
@@ -2948,6 +2961,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 self._unavailable_reason_code = "skipped_context"
                 self._unavailable_reason = (
                     f"skipped for non-primary context={self._agent_context}"
+                    "; set memory.mnemosyne.skip_contexts: [] "
+                    "(or a list without this context) to enable it for new sessions"
                 )
                 logger.debug(
                     "Mnemosyne skipped: non-primary context=%s", self._agent_context
