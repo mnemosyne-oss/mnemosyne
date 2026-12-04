@@ -55,6 +55,11 @@ def _assert_unavailable(payload, reason_code, context=None):
     assert payload["error"] == f"Mnemosyne unavailable: {payload['reason']}"
     if context is not None:
         assert f"context={context}" in payload["reason"]
+    if reason_code == "skipped_context":
+        assert payload["reason"].endswith(
+            "; set memory.mnemosyne.skip_contexts: [] "
+            "(or a list without this context) to enable it for new sessions"
+        )
 
 
 @pytest.mark.parametrize("context", SKIP_CONTEXTS)
