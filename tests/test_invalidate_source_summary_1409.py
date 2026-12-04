@@ -306,12 +306,12 @@ def test_enhanced_cache_drops_summary_from_concurrent_reader(
     ready, start, before_write, written, committed = (Event() for _ in range(5))
     original_put = beam.QueryCache.put_opaque
 
-    def sync_put(cache, key, rows):
+    def sync_put(cache, key, rows, *, expected_generation=None):
         if any(row["id"] == summary for row in rows):
             before_write.set()
             if refill_after_commit:
                 assert committed.wait(5)
-        original_put(cache, key, rows)
+        original_put(cache, key, rows, expected_generation=expected_generation)
         written.set()
 
     monkeypatch.setattr(beam.QueryCache, "put_opaque", sync_put)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import time
 from pathlib import Path
@@ -44,6 +45,92 @@ def _age_rows(db_path: Path, seconds: int, keys: list[str] | None = None) -> Non
 @pytest.fixture
 def cache_db(tmp_path: Path) -> Path:
     return tmp_path / "query_cache.db"
+
+
+@pytest.mark.parametrize("action", ["invalidate", "put_opaque", "put_semantic", "evict"])
+def test_cache_write_interrupt_ends_transaction(cache_db, monkeypatch, action):
+    class InterruptibleConnection(sqlite3.Connection):
+        interrupted_sql = None
+
+        def _maybe_interrupt(self, sql):
+            if self.interrupted_sql and sql.startswith(self.interrupted_sql):
+                assert self.in_transaction
+                raise KeyboardInterrupt("fixture interrupted cache write")
+
+        def execute(self, sql, parameters=()):
+            cursor = super().execute(sql, parameters)
+            self._maybe_interrupt(sql)
+            return cursor
+
+        def executemany(self, sql, parameters):
+            cursor = super().executemany(sql, parameters)
+            self._maybe_interrupt(sql)
+            return cursor
+
+    connect = sqlite3.connect
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a, **kw: connect(
+            *a, factory=InterruptibleConnection, **kw,
+        ))
+        cache = QueryCache(db_path=cache_db)
+
+    key = _opaque("weather forecast")
+    try:
+        cache.put_opaque(key, [{"id": "forecast"}])
+        before = cache.snapshot_generation()[1]
+        cache._conn.interrupted_sql = (
+            "DELETE FROM query_cache" if action in ("invalidate", "evict") else "INSERT OR REPLACE INTO query_cache"
+        )
+        with pytest.raises(KeyboardInterrupt, match="fixture interrupted"):
+            if action == "invalidate":
+                cache.invalidate()
+            elif action == "put_opaque":
+                cache.put_opaque(key, [{"id": "updated"}])
+            elif action == "put_semantic":
+                cache.put("other forecast", [{"id": "updated"}])
+            else:
+                cache.max_size = 1
+                cache.put_opaque(_opaque("other forecast"), [{"id": "updated"}])
+        assert not cache._conn.in_transaction
+        assert cache.snapshot_generation()[1] == before
+        peer = connect(cache_db, timeout=0)
+        try:
+            peer.execute("BEGIN IMMEDIATE")
+            result = peer.execute(
+                "SELECT results_json FROM query_cache WHERE normalized = ?", (key,),
+            ).fetchone()[0]
+            assert json.loads(result) == [{"id": "forecast"}]
+            peer.rollback()
+        finally:
+            peer.close()
+    finally:
+        cache.close()
+
+
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+def test_opaque_cache_respects_shared_generation(cache_db, monkeypatch, journal):
+    monkeypatch.setenv("MNEMOSYNE_JOURNAL_MODE", journal)
+    key = _opaque("weather forecast")
+    writer = QueryCache(db_path=cache_db)
+    writer.put_opaque(key, [{"id": "forecast-v1"}])
+    reader = QueryCache(db_path=cache_db)
+    try:
+        first_generation = reader.snapshot_generation()
+        assert reader.get_opaque(key) == [{"id": "forecast-v1"}]
+
+        writer.invalidate()
+        assert reader.get_opaque(key) is None
+        reader.put_opaque(key, [{"id": "forecast-v1"}], expected_generation=first_generation)
+        assert reader.get_opaque(key) is None
+        assert _rows(cache_db) == []
+
+        next_generation = reader.snapshot_generation()
+        reader.put_opaque(key, [{"id": "forecast-v2"}], expected_generation=next_generation)
+        assert reader.get_opaque(key) == [{"id": "forecast-v2"}]
+        assert _rows(cache_db) == [key]
+    finally:
+        reader.close()
+        writer.close()
 
 
 @pytest.mark.parametrize("journal", ["wal", "delete"])

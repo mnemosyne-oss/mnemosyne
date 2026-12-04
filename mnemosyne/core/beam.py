@@ -1547,6 +1547,7 @@ def _get_connection(db_path: Path = None) -> sqlite3.Connection:
         # "database is locked" after a hardcoded 5s.
         configure_busy_timeout(conn)
         conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA secure_delete=ON")
         if _SQLITE_VEC_AVAILABLE:
             try:
                 conn.enable_load_extension(True)
@@ -2536,6 +2537,25 @@ class _BeamConnection(sqlite3.Connection):
         self._savepoint_hook_marks.clear()
         super().rollback()
 
+    def __exit__(self, exc_type, exc_value, traceback):
+        # sqlite3 finishes the transaction in C when leaving `with conn:`.
+        # That path does not dispatch to our commit()/rollback() overrides.
+        had_transaction = self.in_transaction
+        try:
+            result = super().__exit__(exc_type, exc_value, traceback)
+        except BaseException:
+            if had_transaction:
+                self._after_commit_hooks.clear()
+                self._savepoint_hook_marks.clear()
+            raise
+        if had_transaction and not self.in_transaction:
+            self._savepoint_hook_marks.clear()
+            if exc_type is None:
+                self._drain_after_commit_hooks()
+            else:
+                self._after_commit_hooks.clear()
+        return result
+
     def cursor(self, factory=None):
         """Return a hook-aware cursor (see _BeamCursor).
 
@@ -2731,6 +2751,36 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
 
 
 _plain_savepoint_counter = itertools.count(1)
+
+
+@contextlib.contextmanager
+def _recall_credit_transaction(conn: sqlite3.Connection):
+    """Apply recall credits atomically, leaving caller-owned writes pending."""
+    owns_transaction = not conn.in_transaction
+    savepoint = (conn._next_savepoint_name("recall_credit")
+                 if isinstance(conn, _BeamConnection)
+                 else f"mnemosyne_recall_credit_{next(_plain_savepoint_counter)}")
+    try:
+        # An explicit BEGIN prevents RELEASE from bypassing commit deferral.
+        if owns_transaction:
+            conn.execute("BEGIN")
+        conn.execute(f"SAVEPOINT {savepoint}")
+        yield
+        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        if owns_transaction:
+            conn.commit()
+    except BaseException:
+        try:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        except sqlite3.Error:
+            pass  # The connection or savepoint may already be gone.
+        try:
+            if owns_transaction or not conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            pass  # Preserve the original failure, including interrupts.
+        raise
 
 
 @contextlib.contextmanager
@@ -4883,7 +4933,7 @@ def repair_vec_working(conn: sqlite3.Connection, *, dry_run: bool = False) -> Di
     return result
 
 
-def _invalidate_query_cache_for_conn(conn, operation: str) -> None:
+def _invalidate_query_cache_for_conn(conn, operation: str, *, raise_on_error: bool = False) -> None:
     """Best-effort enhanced-recall query-cache invalidation for a raw
     connection (no BeamMemory instance available). Resolves the main DB
     path from the connection and clears the sibling query_cache.db."""
@@ -4903,6 +4953,8 @@ def _invalidate_query_cache_for_conn(conn, operation: str) -> None:
         finally:
             cache.close()
     except Exception as exc:
+        if raise_on_error:
+            raise
         logger.warning(
             "%s: query-cache invalidation failed (%s): %s",
             operation, type(exc).__name__, exc,
@@ -7932,12 +7984,16 @@ class BeamMemory:
                 # which case its derived rows stay with that tier. Otherwise
                 # the derived voices and the legacy mirror go with the row,
                 # matching the explicit-forget contract (#1131, #1035, #1126).
-                for (mid,) in [(row[1],) for row in trimmed]:
+                facts_deleted = False
+                for _, mid in trimmed:
                     if self.conn.execute(
                         "SELECT 1 FROM episodic_memory WHERE id = ? LIMIT 1", (mid,)
                     ).fetchone() is None:
-                        BeamMemory._delete_derived_memory_rows(self.conn, mid)
+                        if BeamMemory._delete_derived_memory_rows(self.conn, mid):
+                            facts_deleted = True
                         BeamMemory._delete_orphaned_legacy_mirror(self.conn, mid)
+                if facts_deleted:
+                    BeamMemory._optimize_fts_table(self.conn, "fts_facts")
             # Inside the try: a failed commit (e.g. a deferred foreign key)
             # rolls all three deletes back instead of leaving them staged.
             if savepoint is None:
@@ -8062,13 +8118,13 @@ class BeamMemory:
                 )
         return rows
 
-    def _invalidate_query_cache(self) -> None:
+    def _invalidate_query_cache(self, *, raise_on_error: bool = False) -> None:
         """Clear the existing enhanced-recall cache without creating an empty one."""
         cache = getattr(self, "_query_cache", None)
         if cache is not None:
             cache.invalidate()
             return
-        _invalidate_query_cache_for_conn(self.conn, "beam")
+        _invalidate_query_cache_for_conn(self.conn, "beam", raise_on_error=raise_on_error)
 
     def _invalidate_query_cache_after_remember_commit(self) -> None:
         """Best-effort cache invalidation after ``remember()`` has committed."""
@@ -8096,6 +8152,90 @@ class BeamMemory:
                 "%s: query-cache invalidation failed after commit (%s): %s",
                 operation, type(exc).__name__, exc,
             )
+
+    def _checkpoint_query_cache_after_forget(self) -> None:
+        """Best-effort TRUNCATE checkpoint for any sibling query_cache.db."""
+        try:
+            cache = getattr(self, "_query_cache", None)
+            if cache is not None:
+                checkpoint = getattr(cache, "checkpoint_wal", None)
+                if checkpoint is not None:
+                    checkpoint()
+                return
+            if QueryCache is None:
+                return
+            db_rows = self.conn.execute("PRAGMA database_list").fetchall()
+            main_path = next((r[2] for r in db_rows if r[1] == "main"), None)
+            if not main_path:
+                return
+            cache_db = Path(main_path).parent / "query_cache.db"
+            if not cache_db.exists():
+                return
+            sibling_cache = QueryCache(db_path=cache_db)
+            try:
+                sibling_cache.checkpoint_wal()
+            finally:
+                sibling_cache.close()
+        except Exception as exc:
+            logger.debug(
+                "forget: query-cache WAL checkpoint skipped (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+
+    def _checkpoint_after_forget(self, operation: str) -> None:
+        """Best-effort TRUNCATE checkpoint so deleted text leaves the WAL."""
+        if self.conn.in_transaction:
+            return
+        prev_timeout = None
+        try:
+            row = self.conn.execute("PRAGMA busy_timeout").fetchone()
+            prev_timeout = int(row[0]) if row is not None else None
+            if prev_timeout is not None and prev_timeout > 25:
+                self.conn.execute("PRAGMA busy_timeout=25")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except Exception as exc:
+            logger.debug(
+                "%s: post-forget WAL checkpoint skipped (%s): %s",
+                operation,
+                type(exc).__name__,
+                exc,
+            )
+        finally:
+            if prev_timeout is not None and prev_timeout > 25:
+                try:
+                    self.conn.execute(f"PRAGMA busy_timeout={prev_timeout}")
+                except sqlite3.Error:
+                    pass
+
+    def _post_forget_commit_hook(self) -> None:
+        self._finalize_forget_after_commit("forget")
+
+    def _finalize_forget_after_commit(self, operation: str) -> None:
+        """Purge cached query rows and checkpoint WAL once the delete commits."""
+        if not self.conn.in_transaction:
+            try:
+                self._invalidate_query_cache(raise_on_error=True)
+            except Exception as exc:
+                logger.warning(
+                    "%s: memory deletion committed but query-cache erasure failed (%s). "
+                    "Stop all clients using this cache and follow the query-cache recovery "
+                    "procedure in the security guide.",
+                    operation,
+                    type(exc).__name__,
+                )
+            else:
+                self._checkpoint_query_cache_after_forget()
+            self._checkpoint_after_forget(operation)
+            return
+        # Schedule cleanup before the fallible early cache clear. The caller
+        # can still commit the deletion after handling a cache error. Rollback
+        # discards the hook with the deletion.
+        if isinstance(self.conn, _BeamConnection):
+            hook = self._post_forget_commit_hook
+            if hook not in self.conn._after_commit_hooks:
+                self.conn._after_commit_hooks.append(hook)
+        self._invalidate_query_cache()
 
     def invalidate(
         self, memory_id: str, replacement_id: str = None, *,
@@ -8725,13 +8865,14 @@ class BeamMemory:
             cursor.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
 
     @staticmethod
-    def _delete_derived_memory_rows(cursor, memory_id: str) -> None:
+    def _delete_derived_memory_rows(cursor, memory_id: str) -> bool:
         """Delete rows derived from a memory id that has no surviving parent.
 
         ``memoria_*`` rows carry ``source_memory_id`` and ``facts`` carries
         ``source_msg_id`` (the extraction paths store the memory id there).
         Neither was reached by the old cascade, so forgotten content stayed
         retrievable through the memoria and fact voices (#1131, #1035).
+        Return whether the caller should compact the facts search index.
         """
         existing = {
             row[0]
@@ -8752,7 +8893,74 @@ class BeamMemory:
                     f"DELETE FROM {table} WHERE source_memory_id = ?", (memory_id,)
                 )
         if "facts" in existing:
-            cursor.execute("DELETE FROM facts WHERE source_msg_id = ?", (memory_id,))
+            facts_cursor = cursor.execute(
+                "DELETE FROM facts WHERE source_msg_id = ?", (memory_id,)
+            )
+            return facts_cursor.rowcount > 0
+        return False
+
+    @staticmethod
+    def _forget_consolidated_fact_source(cursor, memory_id: str) -> None:
+        """Remove a known source and erase facts with no remaining source."""
+        tables = {
+            row[0]
+            for row in cursor.execute(
+                "SELECT name FROM sqlite_master WHERE name IN "
+                "('consolidated_facts', 'conflicts', 'conflict_probe_pending') AND type = 'table'"
+            ).fetchall()
+        }
+        if "consolidated_facts" not in tables:
+            return
+        for fact_id, raw_sources, mention_count in cursor.execute(
+            "SELECT id, sources_json, mention_count FROM consolidated_facts WHERE sources_json IS NOT NULL"
+        ).fetchall():
+            try:
+                sources = json.loads(raw_sources)
+            except (ValueError, TypeError, RecursionError):
+                continue  # Historical provenance cannot safely establish ownership.
+            if not isinstance(sources, list) or memory_id not in sources:
+                continue
+            # Repeated or unattributed mentions can make the count exceed the
+            # unique source list. Never erase the fact based on partial evidence.
+            fully_attributed = (
+                all(isinstance(source, str) and source for source in sources)
+                and mention_count == len(set(sources))
+            )
+            remaining = [source for source in sources if source != memory_id]
+            if remaining or not fully_attributed:
+                cursor.execute(
+                    "UPDATE consolidated_facts SET sources_json = ?, "
+                    "mention_count = mention_count - ? WHERE id = ?",
+                    (json.dumps(remaining), int(fully_attributed), fact_id),
+                )
+            else:
+                for table in ("conflicts", "conflict_probe_pending"):
+                    if table in tables:
+                        cursor.execute(
+                            f"DELETE FROM {table} WHERE fact_a_id = ? OR fact_b_id = ?",
+                            (fact_id, fact_id),
+                        )
+                cursor.execute("DELETE FROM consolidated_facts WHERE id = ?", (fact_id,))
+
+    @staticmethod
+    def _ensure_secure_delete(conn: sqlite3.Connection) -> None:
+        """Enable SQLite page zeroing before destructive forget deletes."""
+        try:
+            conn.execute("PRAGMA secure_delete=ON")
+        except sqlite3.Error:
+            pass
+
+    @staticmethod
+    def _optimize_fts_table(cursor, table_name: str) -> None:
+        """Merge FTS5 delete tombstones so deleted tokens leave shadow tables."""
+        if (
+            cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).fetchone()
+            is not None
+        ):
+            cursor.execute(f"INSERT INTO {table_name}({table_name}) VALUES('optimize')")
 
     @staticmethod
     def _delete_unambiguous_memory_children(cursor, memory_id: str) -> None:
@@ -8771,7 +8979,9 @@ class BeamMemory:
         ).fetchone()
         if gists_table is not None:
             cursor.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
-        BeamMemory._delete_derived_memory_rows(cursor, memory_id)
+        if BeamMemory._delete_derived_memory_rows(cursor, memory_id):
+            BeamMemory._optimize_fts_table(cursor, "fts_facts")
+        BeamMemory._forget_consolidated_fact_source(cursor, memory_id)
 
     def forget_working(self, memory_id: str) -> bool:
         """Delete an authorized working row without crossing tier ownership.
@@ -8790,6 +9000,7 @@ class BeamMemory:
                 # Freeze the parent set before ownership checks. Otherwise a
                 # concurrent same-ID insert can arrive before the cascade.
                 cursor.execute("BEGIN IMMEDIATE")
+            self._ensure_secure_delete(self.conn)
             authorized_row = cursor.execute(
                 "SELECT rowid FROM working_memory WHERE id = ? AND (session_id = ? OR scope = 'global')",
                 (memory_id, self.session_id),
@@ -8805,16 +9016,15 @@ class BeamMemory:
                 (memory_id, self.session_id),
             )
             wm_rows = cursor.rowcount
+            if wm_rows > 0:
+                self._optimize_fts_table(cursor, "fts_working")
             if wm_rows > 0 and competing_parent is None:
                 self._delete_unambiguous_memory_children(cursor, memory_id)
             if wm_rows > 0:
                 self._delete_orphaned_legacy_mirror(cursor, memory_id)
         forgotten = wm_rows > 0
         if forgotten:
-            if owns_transaction:
-                self._invalidate_query_cache_after_commit("forget_working")
-            else:
-                self._invalidate_query_cache()
+            self._finalize_forget_after_commit("forget_working")
         return forgotten
 
     def forget_episodic(self, memory_id: str) -> bool:
@@ -8832,6 +9042,7 @@ class BeamMemory:
             if owns_transaction:
                 # Keep the ownership probe and cascade under one write lock.
                 cursor.execute("BEGIN IMMEDIATE")
+            self._ensure_secure_delete(self.conn)
             authorized_row = cursor.execute(
                 "SELECT rowid FROM episodic_memory "
                 "WHERE id = ? AND (session_id = ? OR scope = 'global')",
@@ -8852,18 +9063,15 @@ class BeamMemory:
                 (memory_id, self.session_id),
             )
             episodic_rows = cursor.rowcount
+            if episodic_rows > 0:
+                self._optimize_fts_table(cursor, "fts_episodes")
             if episodic_rows > 0 and competing_parent is None:
                 self._delete_unambiguous_memory_children(cursor, memory_id)
             if episodic_rows > 0:
                 self._delete_orphaned_legacy_mirror(cursor, memory_id)
         forgotten = episodic_rows > 0
         if forgotten:
-            if owns_transaction:
-                self._invalidate_query_cache_after_commit("forget_episodic")
-            else:
-                # The deleted row is visible to reads in this transaction.
-                # Invalidate now; rollback can safely leave a cache miss.
-                self._invalidate_query_cache()
+            self._finalize_forget_after_commit("forget_episodic")
         return forgotten
 
     # ------------------------------------------------------------------
@@ -11839,17 +12047,7 @@ class BeamMemory:
             rec_scope_params = _session_scope_params(self.session_id, cross_session=cross_session)
         if _track_recall and (wm_ids or em_ids):
             conn = self.conn
-            owns_transaction = not conn.in_transaction
-            savepoint = (conn._next_savepoint_name("recall_credit")
-                         if isinstance(conn, _BeamConnection)
-                         else f"mnemosyne_recall_credit_{next(_plain_savepoint_counter)}")
-            try:
-                # Keep all batches atomic without undoing caller-owned writes.
-                # BEGIN prevents RELEASE from committing ahead of the existing
-                # commit below, including when that commit is deferred.
-                if owns_transaction:
-                    conn.execute("BEGIN")
-                conn.execute(f"SAVEPOINT {savepoint}")
+            with _recall_credit_transaction(conn):
                 for table, ids in (("working_memory", wm_ids), ("episodic_memory", em_ids)):
                     for chunk in _recall_id_batches(conn, ids, 1 + len(rec_scope_params)):
                         placeholders = ",".join("?" * len(chunk))
@@ -11858,20 +12056,6 @@ class BeamMemory:
                             SET recall_count = recall_count + 1, last_recalled = ?
                             WHERE id IN ({placeholders}) AND {rec_scope}
                         """, (now_iso, *chunk, *rec_scope_params))
-                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-            except BaseException:
-                try:
-                    conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-                    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-                except sqlite3.Error:
-                    pass  # A trigger may already have rolled back the transaction.
-                try:
-                    if owns_transaction or not conn.in_transaction:
-                        conn.rollback()
-                except sqlite3.Error:
-                    pass  # A closed connection's state query can also fail.
-                raise
-        self.conn.commit()
 
         if _track_recall:
             # [C4] Final tier-attribution records. Each counter holds the
@@ -12209,6 +12393,8 @@ class BeamMemory:
         if _os.environ.get("MNEMOSYNE_ENHANCED_RECALL", "0") != "1":
             return self.recall(query, top_k=top_k, **kwargs)
 
+        # A caller-owned snapshot may not match the shared cache generation.
+        use_cache = use_cache and not self.conn.in_transaction
 
         original_query = query
         expanded_query = query
@@ -12285,13 +12471,17 @@ class BeamMemory:
             recall_kwargs=kwargs,
             weights=weight_snapshot.as_tuple(),
         )
+        cache_obj = None
         cached = None
+        cache_generation = None
         if (cache_key is not None and use_cache and not explain
                 and QueryCache is not None):
             if not hasattr(self, '_query_cache'):
                 cache_db = self.db_path.parent / "query_cache.db"
                 self._query_cache = QueryCache(db_path=cache_db)
-            cached = self._query_cache.get_opaque(cache_key)
+            cache_obj = self._query_cache
+            cache_generation = cache_obj.snapshot_generation()
+            cached = cache_obj.get_opaque(cache_key)
 
         if cached is not None and self._cached_recall_rows_active(cached):
             # ``top_k`` is part of the v2 digest, so truncating here would
@@ -12394,10 +12584,10 @@ class BeamMemory:
         # 9. Cap after all augmentation, before persistence and public return.
         results = _cap_recall_results(results)
 
-        # 10. Cache results (skip entirely when the key could not be built)
-        if (cache_key is not None and use_cache and not explain
-                and hasattr(self, '_query_cache') and self._query_cache is not None):
-            self._query_cache.put_opaque(cache_key, results)
+        # 10. Cache results only when no concurrent forget/invalidation has
+        # advanced the cache generation since base recall began.
+        if cache_obj is not None:
+            cache_obj.put_opaque(cache_key, results, expected_generation=cache_generation)
 
         return results
 
@@ -12816,7 +13006,7 @@ class BeamMemory:
             # A failure between chunks, interrupts included, rolls back every
             # chunk: inside a caller's transaction only to a savepoint, so the
             # failed recall credits nothing even if the caller commits later.
-            with _guarded_transaction(self.conn):
+            with _recall_credit_transaction(self.conn):
                 for table, ids in (("episodic_memory", recalled_episodic_ids),
                                    ("working_memory", recalled_working_ids)):
                     for chunk in _recall_id_batches(self.conn, ids, 1 + len(rec_scope_params)):
@@ -12826,7 +13016,6 @@ class BeamMemory:
                             f"last_recalled = ? WHERE id IN ({placeholders}) AND {rec_scope}",
                             (now_iso, *chunk, *rec_scope_params),
                         )
-            self.conn.commit()
 
         # --- MEMORIA structured fact supplement (polyphonic path) ---
         try:
@@ -12865,12 +13054,18 @@ class BeamMemory:
         `self.conn` is the only mutable dependency and it's pinned at
         BeamMemory init.
         """
-        if getattr(self, "_polyphonic_engine", None) is None:
+        engine = getattr(self, "_polyphonic_engine", None)
+        if engine is None:
             from mnemosyne.core.polyphonic_recall import PolyphonicRecallEngine
-            self._polyphonic_engine = PolyphonicRecallEngine(
+            caller_transaction = self.conn.in_transaction
+            engine = PolyphonicRecallEngine(
                 db_path=self.db_path, conn=self.conn,
             )
-        return self._polyphonic_engine
+            # The caller can still roll back any schema setup during the first
+            # recall. Cache only an engine whose setup did not join that scope.
+            if not caller_transaction:
+                self._polyphonic_engine = engine
+        return engine
 
     def _polyphonic_row_passes_filters(self, row_dict: Dict, *,
                                        from_date: Optional[str],
