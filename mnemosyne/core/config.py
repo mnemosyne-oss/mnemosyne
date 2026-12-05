@@ -391,6 +391,7 @@ class BeamRuntimeConfig:
     """Typed runtime settings consumed by Beam on each configuration lookup."""
 
     cross_session: bool
+    polyphonic_recall: bool
 
 
 class MnemosyneConfig:
@@ -576,6 +577,8 @@ class MnemosyneConfig:
         """
         try:
             if not self._config_path.exists():
+                if self._yaml_cache or self._yaml_mtime != 0.0:
+                    self._load_yaml()
                 return
             if self._config_path.stat().st_mtime != self._yaml_mtime:
                 self._load_yaml()
@@ -710,7 +713,10 @@ class MnemosyneConfig:
 
     def resolve_beam_runtime(self) -> BeamRuntimeConfig:
         """Resolve Beam's hot-reloadable runtime settings with typed values."""
-        return BeamRuntimeConfig(cross_session=self.get_bool("cross_session", False))
+        return BeamRuntimeConfig(
+            cross_session=self.get_bool("cross_session", False),
+            polyphonic_recall=self.get_bool("polyphonic_recall", False),
+        )
 
     def set(self, key: str, value: Any) -> None:
         """Write a config value to config.yaml.

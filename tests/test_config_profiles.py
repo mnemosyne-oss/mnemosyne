@@ -403,6 +403,18 @@ class TestConfigReader:
         assert "ep_limit" in changed
         assert temp_config.get_int("ep_limit") == 99999
 
+    def test_deleted_yaml_restores_env_and_default_precedence(self, temp_config, monkeypatch):
+        """A removed config file stops contributing stale values on the next read."""
+        monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+        temp_config.set("polyphonic_recall", True)
+        assert temp_config.get_bool("polyphonic_recall") is True
+
+        temp_config.config_path.unlink()
+
+        assert temp_config.get_bool("polyphonic_recall") is False
+        monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1")
+        assert temp_config.get_bool("polyphonic_recall") is True
+
     def test_reload_returns_changed_keys(self, temp_config):
         temp_config.set("ep_limit", 10000)
         temp_config.set("wm_max_items", 5000)
