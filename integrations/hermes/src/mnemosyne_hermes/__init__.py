@@ -4141,8 +4141,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         for weight_key in ("vec_weight", "fts_weight", "importance_weight"):
             if weight_key in args:
                 recall_kwargs[weight_key] = args[weight_key]
+        # Apply the same non-blank filters to both banks before ranking.
+        filter_kwargs = {}
+        for filter_key in ("from_date", "to_date", "source"):
+            value = args.get(filter_key)
+            if isinstance(value, str) and value.strip():
+                filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
 
-        recall_payload = self._beam.recall(query, **recall_kwargs)
+        recall_payload = self._beam.recall(query, **recall_kwargs, **filter_kwargs)
         explain_payload = None
         if explain:
             explain_payload = recall_payload.get("explain", {})
@@ -4150,18 +4156,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         else:
             results = recall_payload
 
-        # Merge owner-scoped canonical facts into normal recall. Canonical rows
-        # are the adapter's compact profile/directive surface, so callers should
-        # not need to know a separate tool exists for ordinary profile/fact queries.
-        try:
-            store = getattr(self._beam, "canonical", None)
-            if store is None:
-                from mnemosyne.core.canonical import CanonicalStore
-                store = CanonicalStore(db_path=self._beam.db_path, conn=self._beam.conn)
-                self._beam.canonical = store
-            canonical_rows = _canonical_recall_rows(store, self._canonical_owner(), query, limit=max(2, min(top_k, 5)))
-        except Exception:
-            canonical_rows = []
+        # Canonical enrichment has category labels and validity dates. A
+        # filtered recall uses write-time tags and timestamps from Beam.
+        canonical_rows = []
+        if not filter_kwargs:
+            try:
+                store = getattr(self._beam, "canonical", None)
+                if store is None:
+                    from mnemosyne.core.canonical import CanonicalStore
+                    store = CanonicalStore(db_path=self._beam.db_path, conn=self._beam.conn)
+                    self._beam.canonical = store
+                canonical_rows = _canonical_recall_rows(store, self._canonical_owner(), query, limit=max(2, min(top_k, 5)))
+            except Exception:
+                canonical_rows = []
         if canonical_rows:
             results = list(results) + canonical_rows
             results.sort(key=lambda x: x.get("score") or 0.0, reverse=True)
@@ -4185,7 +4192,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 logger.warning("Mnemosyne shared surface read failed: %s", exc)
             if self._surface_beam is not None:
                 try:
-                    surface_results = self._surface_beam.recall(query, top_k=top_k)
+                    surface_results = self._surface_beam.recall(
+                        query, top_k=top_k, **filter_kwargs
+                    )
                     for r in surface_results:
                         r["shared_surface"] = True
                         r["bank"] = self._shared_surface_bank
