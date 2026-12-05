@@ -897,6 +897,8 @@ def _handle_triple_add(arguments: Dict[str, Any]) -> Dict[str, Any]:
             valid_from=arguments.get("valid_from"),
             source=arguments.get("source", "conversation"),
             confidence=arguments.get("confidence", 1.0),
+            valid_until=arguments.get("valid_until") or None,
+            supersede=arguments.get("supersede", True),
         )
         return {"status": "added", "triple_id": triple_id, "store": "triples"}
 
