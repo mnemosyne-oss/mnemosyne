@@ -9,6 +9,7 @@ rank was discarded) and surfaced with only the object as content. After the fix:
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import tempfile
 from contextlib import closing
@@ -281,6 +282,68 @@ def test_filtered_facts_follow_recall_session_visibility(filtered_fact_memory):
     assert recall_ids(True) == {"cf_own", "cf_shared", "cf_private"}
 
 
+@pytest.mark.parametrize(
+    ("write_filters", "excluded"),
+    [
+        pytest.param({}, set(), id="scope-only"),
+        pytest.param({"source": "decision"}, {"other-author"}, id="scope-and-source"),
+        pytest.param({"from_date": "2026-09-11"}, {"other-channel"}, id="scope-and-date"),
+        pytest.param(
+            {"source": "decision", "from_date": "2026-09-11"},
+            {"other-author", "other-channel"},
+            id="scope-source-and-date",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("scope_filters", "expected"),
+    [
+        ({"channel_id": "project"}, {"target", "other-author"}),
+        ({"author_id": "alice"}, {"target", "other-channel"}),
+        ({"author_type": "human"}, {"target", "other-channel"}),
+        ({"channel_id": "project", "author_id": "alice", "author_type": "human"}, {"target"}),
+    ],
+)
+def test_filtered_fact_merge_matches_channel_and_author_filters(
+    filtered_fact_memory, scope_filters, expected, write_filters, excluded,
+):
+    beam = filtered_fact_memory
+    sources = (
+        ("target", "A copy of the receipt was filed in the cabinet.", "other", "project", "alice", "human"),
+        ("other-author", "The final draft rests next to the window.", "test", "project", "bob", "agent"),
+        ("other-channel", "The key was returned to the cabinet yesterday.", "test", "elsewhere", "alice", "human"),
+    )
+    source_updates = []
+    for label, content, session, channel, author, author_type in sources:
+        source = "archive" if label == "other-author" else "decision"
+        timestamp = "2026-09-10T12:00:00" if label == "other-channel" else "2026-09-11T12:00:00"
+        if label == "target":
+            parent = beam.consolidate_to_episodic(content, [], source=source, scope="session")
+            table = "episodic_memory"
+        else:
+            parent = beam.remember(content, source=source, scope="session")
+            table = "working_memory"
+        assert parent
+        source_updates.append((table, (session, channel, author, author_type, timestamp, parent)))
+        _insert_fact(beam, label, "orchid", "catalogued", label, 0.8, source_msg_id=parent)
+        beam.veracity_consolidator.consolidate_fact("Orchid", "was filed as", label, "verified", parent)
+
+    # Backdate only after the writes so a later remember() cannot trim an earlier fixture.
+    for table, values in source_updates:
+        beam.conn.execute(
+            f"UPDATE {table} SET session_id=?, channel_id=?, author_id=?, author_type=?, timestamp=? WHERE id=?",
+            values,
+        )
+    beam.conn.commit()
+
+    recalled = beam.recall(
+        "orchid", top_k=10, _cross_session=False, _track_recall=False, **scope_filters, **write_filters,
+    )
+    assert {row["content"] for row in recalled if row["tier"] == "fact"} == {
+        f"{prefix} {label}" for prefix in ("orchid catalogued", "Orchid was filed as") for label in expected - excluded
+    }
+
+
 @pytest.mark.parametrize("tier", ["working", "episodic"])
 def test_filtered_fact_recall_requires_active_source_memories(filtered_fact_memory, tier):
     from mnemosyne.core.veracity_consolidation import VeracityConsolidator
@@ -346,7 +409,38 @@ def test_forget_removes_all_attributed_mentions_from_one_source(filtered_fact_me
     assert not beam.fact_recall("orchid")
 
 
-def test_enhanced_filtered_facts_are_rechecked_after_source_expires(filtered_fact_memory, monkeypatch):
+@pytest.mark.parametrize(
+    "bad_counts", ["malformed-json", "missing-key", "wrong-total", "boolean", "zero", "negative"],
+)
+def test_malformed_mention_counts_do_not_establish_provenance(filtered_fact_memory, bad_counts):
+    beam = filtered_fact_memory
+    parent = beam.remember("A copy of the receipt was filed in the cabinet.", source="decision")
+    other = beam.remember("The final draft rests next to the window.", source="decision")
+    assert parent and other
+    for source in (parent, other):
+        beam.veracity_consolidator.consolidate_fact("Orchid", "was filed as", "eligible", "verified", source)
+    invalid = {
+        "malformed-json": "{",
+        "missing-key": json.dumps({parent: 2}),
+        "wrong-total": json.dumps({parent: 2, other: 1}),
+        "boolean": json.dumps({parent: True, other: 1}),
+        "zero": json.dumps({parent: 0, other: 2}),
+        "negative": json.dumps({parent: -1, other: 3}),
+    }
+    beam.conn.execute("UPDATE consolidated_facts SET source_mentions_json=?", (invalid[bad_counts],))
+    beam.conn.commit()
+
+    assert not beam.fact_recall("orchid", source="decision")
+    assert beam.forget_working(parent)
+    [fact] = beam.veracity_consolidator.get_consolidated_facts("Orchid", min_confidence=0.3)
+    assert fact.sources == [other]
+    assert fact.mention_count == 2
+    assert not fact.all_mentions_attributed
+    assert not beam.fact_recall("orchid", source="decision")
+
+
+@pytest.mark.parametrize("filters", [{"source": "decision"}, {"author_id": "alice"}, {"channel_id": "test"}])
+def test_enhanced_filtered_facts_are_rechecked_after_source_expires(filtered_fact_memory, monkeypatch, filters):
     from datetime import datetime, timezone
 
     import mnemosyne.core.beam as beam_module
@@ -361,13 +455,13 @@ def test_enhanced_filtered_facts_are_rechecked_after_source_expires(filtered_fac
     beam = filtered_fact_memory
     monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
     monkeypatch.setattr(beam_module, "datetime", RecallClock)
-    parent = beam.remember("The signed copy is in the cabinet.", source="decision")
+    parent = beam.remember("The signed copy is in the cabinet.", source="decision", author_id="alice")
     assert parent
     beam.conn.execute(
         "UPDATE working_memory SET valid_until='2026-09-10T12:01:00Z' WHERE id=?", (parent,),
     )
     _insert_fact(beam, "signed", "orchid", "catalogued", "signed outcome", 0.8, source_msg_id=parent)
-    options = dict(source="decision", use_weibull=False, use_mmr=False, use_intent=False, use_synonyms=False)
+    options = dict(use_weibull=False, use_mmr=False, use_intent=False, use_synonyms=False, **filters)
     assert [row["id"] for row in beam.recall_enhanced("orchid", **options)] == ["cf_signed"]
     RecallClock.now_at = datetime(2026, 9, 10, 12, 1, tzinfo=timezone.utc)
     assert not beam.recall_enhanced("orchid", **options)
@@ -444,7 +538,8 @@ def test_failed_filtered_fact_read_closes_its_snapshot(filtered_fact_memory):
         assert not beam.fact_recall("orchid", source="decision")
         assert not beam.conn.in_transaction
     finally:
-        beam.conn.set_authorizer(None)
+        # Python 3.10 cannot clear an authorizer with None reliably.
+        beam.conn.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
     assert [row["fact_id"] for row in beam.fact_recall("orchid", source="decision")] == ["signed"]
 
 

@@ -127,7 +127,11 @@ def test_existing_consolidated_facts_keep_their_known_attribution(temp_db):
         }
         for label in ("known", "ambiguous"):
             consolidator.consolidate_fact("Orchid", "was filed as", label, "verified", "receipt")
-        reopened = VeracityConsolidator(conn=conn, db_path=temp_db, federation_probe=False)
+
+    with closing(sqlite3.connect(temp_db)) as reader:
+        reopened = VeracityConsolidator(
+            conn=reader, db_path=temp_db, federation_probe=False, _initialize_schema=False,
+        )
         assert {
             fact.id: (fact.mention_count, fact.sources, fact.all_mentions_attributed)
             for fact in reopened.get_consolidated_facts()

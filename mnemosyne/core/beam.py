@@ -8930,7 +8930,10 @@ class BeamMemory:
 
     @staticmethod
     def _forget_consolidated_fact_source(cursor, memory_id: str) -> None:
-        """Remove a known source and erase facts with no remaining source."""
+        """Remove a known source and erase a fully attributed fact when its last source is gone.
+
+        Keep facts with unattributed mentions even if their source list becomes empty.
+        """
         tables = {
             row[0]
             for row in cursor.execute(
@@ -12127,7 +12130,8 @@ class BeamMemory:
             try:
                 fact_rows = self.fact_recall(
                     query, top_k=max(top_k, 10), from_date=from_date, to_date=to_date,
-                    source=source, _cross_session=cross_session,
+                    source=source, channel_id=channel_id, author_id=author_id, author_type=author_type,
+                    _cross_session=cross_session,
                 )
                 for fr in fact_rows:
                     if _is_bare_literal_flag_collision(query_lower, fr["content"]):
@@ -12440,7 +12444,9 @@ class BeamMemory:
         if (
             _os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED") == "1"
             and _os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL") != "1"
-            and any(kwargs.get(name) for name in ("from_date", "to_date", "source"))
+            and any(kwargs.get(name) for name in (
+                "from_date", "to_date", "source", "channel_id", "author_id", "author_type",
+            ))
         ):
             use_cache = False
 
@@ -13237,7 +13243,9 @@ class BeamMemory:
     def fact_recall(
         self, query: str, top_k: int = 30, *,
         from_date: Optional[str] = None, to_date: Optional[str] = None,
-        source: Optional[str] = None, _cross_session: Optional[bool] = None,
+        source: Optional[str] = None, channel_id: Optional[str] = None,
+        author_id: Optional[str] = None, author_type: Optional[str] = None,
+        _cross_session: Optional[bool] = None,
     ) -> List[Dict]:
         """Search both the facts table and consolidated_facts for structured knowledge.
 
@@ -13248,23 +13256,21 @@ class BeamMemory:
         the veracity consolidator is available — covers the polyphonic fact voice
         source without requiring MNEMOSYNE_POLYPHONIC_RECALL=1.
 
-        Write-date and source filters require an active, visible backing memory that
-        satisfies them. Consolidated facts need all recorded mentions to be
-        attributed to matching sources. Stored IDs refer to current memory
-        rows and do not distinguish replacements that reuse the same ID.
+        Write-date, source, channel and author filters require an active,
+        visible backing memory that satisfies them. Consolidated facts need
+        all recorded mentions to be attributed to matching sources. Stored
+        IDs refer to current memory rows and do not distinguish replacements
+        that reuse the same ID.
         """
-        source_clauses, source_params = _recall_write_date_and_source(from_date, to_date, source)
-        if not source_clauses:
-            return self._search_facts(query, top_k, source_clauses, source_params)
+        if not any((from_date, to_date, source, channel_id, author_id, author_type)):
+            return self._search_facts(query, top_k, "", [])
 
         cross_session = _cross_session_enabled() if _cross_session is None else _cross_session
-        source_clauses.extend([
-            "superseded_by IS NULL",
-            "(valid_until IS NULL OR julianday(valid_until) > julianday(?))",
-        ])
-        source_params.append(datetime.now(timezone.utc).isoformat())
-        source_clauses.append(_session_scope_filter(cross_session=cross_session))
-        source_params.extend(_session_scope_params(self.session_id, cross_session=cross_session))
+        source_where, source_params = _episodic_recall_where(
+            session_id=self.session_id, now_iso=datetime.now(timezone.utc).isoformat(),
+            cross_session=cross_session, from_date=from_date, to_date=to_date, source=source,
+            channel_id=channel_id, author_id=author_id, author_type=author_type,
+        )
         # The candidate, hydration and provenance reads must share a snapshot.
         # End only the transaction we started and leave caller writes pending.
         conn = self.conn
@@ -13272,30 +13278,32 @@ class BeamMemory:
         if owns_snapshot:
             conn.execute("BEGIN")
         try:
-            return self._search_facts(query, top_k, source_clauses, source_params)
+            return self._search_facts(query, top_k, source_where, source_params)
         finally:
             if owns_snapshot:
                 conn.rollback()
 
     def _search_facts(
-        self, query: str, top_k: int, source_clauses: List[str], source_params: List[Any],
+        self, query: str, top_k: int, source_where: str, source_params: List[Any],
     ) -> List[Dict]:
         cursor = self.conn.cursor()
         results = []
         query_lower = query.lower()
         fts_from = "fts_facts"
         raw_source_filter = ""
-        if source_clauses:
+        if source_where:
             # For IDs present in both tiers, require both rows to match.
             source_matches = f"""
                 {{source_id}} IS NOT NULL AND trim({{source_id}}) <> ''
                 AND (
-                    SELECT MIN(COALESCE(({' AND '.join(source_clauses)}), 0))
+                    SELECT MIN(COALESCE(({source_where}), 0))
                     FROM (
-                        SELECT timestamp, source, session_id, scope, valid_until, superseded_by
+                        SELECT timestamp, source, session_id, scope, valid_until, superseded_by,
+                               channel_id, author_id, author_type
                         FROM working_memory WHERE id = {{source_id}}
                         UNION ALL
-                        SELECT timestamp, source, session_id, scope, valid_until, superseded_by
+                        SELECT timestamp, source, session_id, scope, valid_until, superseded_by,
+                               channel_id, author_id, author_type
                         FROM episodic_memory WHERE id = {{source_id}}
                     )
                 ) = 1
@@ -13406,11 +13414,11 @@ class BeamMemory:
             # Import lazily so the consolidator module is only loaded on-demand
             from mnemosyne.core.veracity_consolidation import VeracityConsolidator
             consolidator = VeracityConsolidator(
-                conn=self.conn, db_path=self.db_path, _initialize_schema=not source_clauses,
+                conn=self.conn, db_path=self.db_path, _initialize_schema=not source_where,
             )
             seen_subjects: set = set()
             source_eligibility: Dict[str, bool] = {}
-            if source_clauses:
+            if source_where:
                 # The same bound ID is used for every lookup in the predicate.
                 source_check_sql = "SELECT " + source_matches.format(source_id="?1")
 
@@ -13432,7 +13440,7 @@ class BeamMemory:
                     subject=subj, min_confidence=0.3
                 )
                 for cf in cfacts:
-                    if source_clauses and (
+                    if source_where and (
                         not cf.all_mentions_attributed
                         or not all(source_is_eligible(mid) for mid in cf.sources)
                     ):
