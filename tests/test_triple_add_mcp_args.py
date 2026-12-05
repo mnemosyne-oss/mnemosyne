@@ -63,8 +63,20 @@ def test_supersede_false_keeps_prior_values_open(triple_add):
 
 def test_supersede_defaults_to_closing_prior_value(triple_add):
     add, rows = triple_add
-    add(subject="alice", predicate="lives_in", object="Paris")
-    add(subject="alice", predicate="lives_in", object="Berlin")
-    (first, second) = rows("alice")
-    assert first[:2] == ("lives_in", "Paris") and first[2] is not None
-    assert second == ("lives_in", "Berlin", None)
+    add(subject="alice", predicate="lives_in", object="Paris", valid_from="2026-01-01")
+    add(subject="alice", predicate="lives_in", object="Berlin", valid_from="2026-06-01")
+    assert rows("alice") == [
+        ("lives_in", "Paris", "2026-06-01"),
+        ("lives_in", "Berlin", None),
+    ]
+
+
+def test_supersede_closes_a_prior_value_with_a_later_expiry(triple_add):
+    add, rows = triple_add
+    add(subject="alice", predicate="works_at", object="Acme",
+        valid_from="2026-01-01", valid_until="2027-01-01")
+    add(subject="alice", predicate="works_at", object="Beta", valid_from="2026-12-01")
+    assert rows("alice") == [
+        ("works_at", "Acme", "2026-12-01"),
+        ("works_at", "Beta", None),
+    ]
