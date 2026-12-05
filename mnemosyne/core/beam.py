@@ -8940,8 +8940,15 @@ class BeamMemory:
         }
         if "consolidated_facts" not in tables:
             return
-        for fact_id, raw_sources, mention_count in cursor.execute(
-            "SELECT id, sources_json, mention_count FROM consolidated_facts WHERE sources_json IS NOT NULL"
+        from mnemosyne.core.veracity_consolidation import _attributed_mention_counts
+
+        has_counts = any(
+            row[1] == "source_mentions_json" for row in cursor.execute("PRAGMA table_info(consolidated_facts)")
+        )
+        counts_column = "source_mentions_json" if has_counts else "NULL"
+        for fact_id, raw_sources, mention_count, stored_counts in cursor.execute(
+            f"SELECT id, sources_json, mention_count, {counts_column} "
+            "FROM consolidated_facts WHERE sources_json IS NOT NULL"
         ).fetchall():
             try:
                 sources = json.loads(raw_sources)
@@ -8949,18 +8956,17 @@ class BeamMemory:
                 continue  # Historical provenance cannot safely establish ownership.
             if not isinstance(sources, list) or memory_id not in sources:
                 continue
-            # Repeated or unattributed mentions can make the count exceed the
-            # unique source list. Never erase the fact based on partial evidence.
-            fully_attributed = (
-                all(isinstance(source, str) and source for source in sources)
-                and mention_count == len(set(sources))
-            )
+            # Never erase a fact when its mention history is only partly attributable.
+            counts = _attributed_mention_counts(sources, mention_count, stored_counts)
             remaining = [source for source in sources if source != memory_id]
-            if remaining or not fully_attributed:
+            if remaining or counts is None:
+                removed_mentions = counts.pop(memory_id) if counts is not None else 0
+                counts_update = ", source_mentions_json = ?" if has_counts else ""
+                counts_params = (json.dumps(counts or {}),) if has_counts else ()
                 cursor.execute(
                     "UPDATE consolidated_facts SET sources_json = ?, "
-                    "mention_count = mention_count - ? WHERE id = ?",
-                    (json.dumps(remaining), int(fully_attributed), fact_id),
+                    f"mention_count = mention_count - ?{counts_update} WHERE id = ?",
+                    (json.dumps(remaining), removed_mentions, *counts_params, fact_id),
                 )
             else:
                 for table in ("conflicts", "conflict_probe_pending"):
@@ -12429,6 +12435,14 @@ class BeamMemory:
 
         # A caller-owned snapshot may not match the shared cache generation.
         use_cache = use_cache and not self.conn.in_transaction
+        # Cached fact results do not carry the source rows needed to recheck
+        # eligibility after a source expires, including expiry without a write.
+        if (
+            _os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED") == "1"
+            and _os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL") != "1"
+            and any(kwargs.get(name) for name in ("from_date", "to_date", "source"))
+        ):
+            use_cache = False
 
         original_query = query
         expanded_query = query
@@ -13234,7 +13248,7 @@ class BeamMemory:
         the veracity consolidator is available — covers the polyphonic fact voice
         source without requiring MNEMOSYNE_POLYPHONIC_RECALL=1.
 
-        Write-date and source filters require a visible backing memory that
+        Write-date and source filters require an active, visible backing memory that
         satisfies them. Consolidated facts need all recorded mentions to be
         attributed to matching sources. Stored IDs refer to current memory
         rows and do not distinguish replacements that reuse the same ID.
@@ -13244,6 +13258,11 @@ class BeamMemory:
             return self._search_facts(query, top_k, source_clauses, source_params)
 
         cross_session = _cross_session_enabled() if _cross_session is None else _cross_session
+        source_clauses.extend([
+            "superseded_by IS NULL",
+            "(valid_until IS NULL OR julianday(valid_until) > julianday(?))",
+        ])
+        source_params.append(datetime.now(timezone.utc).isoformat())
         source_clauses.append(_session_scope_filter(cross_session=cross_session))
         source_params.extend(_session_scope_params(self.session_id, cross_session=cross_session))
         # The candidate, hydration and provenance reads must share a snapshot.
@@ -13273,9 +13292,11 @@ class BeamMemory:
                 AND (
                     SELECT MIN(COALESCE(({' AND '.join(source_clauses)}), 0))
                     FROM (
-                        SELECT timestamp, source, session_id, scope FROM working_memory WHERE id = {{source_id}}
+                        SELECT timestamp, source, session_id, scope, valid_until, superseded_by
+                        FROM working_memory WHERE id = {{source_id}}
                         UNION ALL
-                        SELECT timestamp, source, session_id, scope FROM episodic_memory WHERE id = {{source_id}}
+                        SELECT timestamp, source, session_id, scope, valid_until, superseded_by
+                        FROM episodic_memory WHERE id = {{source_id}}
                     )
                 ) = 1
             """
@@ -13412,10 +13433,8 @@ class BeamMemory:
                 )
                 for cf in cfacts:
                     if source_clauses and (
-                        not isinstance(cf.sources, list)
-                        or not cf.sources
-                        or not all(isinstance(mid, str) and source_is_eligible(mid) for mid in cf.sources)
-                        or cf.mention_count != len(set(cf.sources))
+                        not cf.all_mentions_attributed
+                        or not all(source_is_eligible(mid) for mid in cf.sources)
                     ):
                         continue
                     fact_text = f"{cf.subject} {cf.predicate} {cf.object}"

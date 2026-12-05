@@ -9,7 +9,9 @@ rank was discarded) and surfaced with only the object as content. After the fix:
 """
 from __future__ import annotations
 
+import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -277,6 +279,173 @@ def test_filtered_facts_follow_recall_session_visibility(filtered_fact_memory):
 
     assert recall_ids(False) == {"cf_own", "cf_shared"}
     assert recall_ids(True) == {"cf_own", "cf_shared", "cf_private"}
+
+
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+def test_filtered_fact_recall_requires_active_source_memories(filtered_fact_memory, tier):
+    from mnemosyne.core.veracity_consolidation import VeracityConsolidator
+
+    beam = filtered_fact_memory
+    active = beam.remember("A copy of the receipt was filed in the cabinet.", source="decision")
+    assert active
+    consolidator = VeracityConsolidator(conn=beam.conn, db_path=beam.db_path, federation_probe=False)
+    _insert_fact(beam, "active", "orchid", "catalogued", "active", 0.8, source_msg_id=active)
+    for reason in ("expired", "superseded"):
+        content = f"The signed {reason} paperwork was filed in the drawer."
+        parent = (
+            beam.remember(content, source="decision") if tier == "working"
+            else beam.consolidate_to_episodic(content, [], source="decision")
+        )
+        assert parent
+        beam.conn.execute(
+            f"UPDATE {tier}_memory SET valid_until=?, superseded_by=? WHERE id=?",
+            ("2000-01-01T00:00:00Z" if reason == "expired" else None,
+             active if reason == "superseded" else None, parent),
+        )
+        _insert_fact(beam, reason, "orchid", "catalogued", reason, 0.8, source_msg_id=parent)
+        consolidator.consolidate_fact("Orchid", "was filed as", reason, "verified", parent)
+
+    assert len(beam.fact_recall("orchid")) == 5
+    assert [row["fact_id"] for row in beam.fact_recall("orchid", source="decision")] == ["active"]
+
+
+def test_filtered_facts_keep_repeated_attributed_mentions(filtered_fact_memory):
+    from mnemosyne.core.veracity_consolidation import VeracityConsolidator
+
+    beam = filtered_fact_memory
+    parent = beam.remember("The final draft rests next to the window.", source="decision")
+    assert parent
+    consolidator = VeracityConsolidator(conn=beam.conn, db_path=beam.db_path, federation_probe=False)
+    for source in (parent, parent):
+        consolidator.consolidate_fact("Orchid", "was filed as", "eligible", "verified", source)
+    for source in (parent, parent, None):
+        consolidator.consolidate_fact("Orchid", "was filed as", "partial", "verified", source)
+
+    assert {row["content"] for row in beam.fact_recall("orchid")} == {
+        "Orchid was filed as eligible", "Orchid was filed as partial",
+    }
+    assert [row["content"] for row in beam.fact_recall("orchid", source="decision")] == [
+        "Orchid was filed as eligible",
+    ]
+
+
+def test_forget_removes_all_attributed_mentions_from_one_source(filtered_fact_memory):
+    beam = filtered_fact_memory
+    removed = beam.remember("A copy of the receipt was filed in the cabinet.", source="decision")
+    remaining = beam.remember("The final draft rests next to the window.", source="decision")
+    assert removed and remaining
+    for source in (removed, removed, remaining):
+        beam.veracity_consolidator.consolidate_fact("Orchid", "was filed as", "eligible", "verified", source)
+
+    assert beam.forget_working(removed)
+    [fact] = beam.veracity_consolidator.get_consolidated_facts("Orchid", min_confidence=0.3)
+    assert fact.sources == [remaining]
+    assert fact.mention_count == 1
+    assert beam.fact_recall("orchid", source="decision")
+    assert beam.forget_working(remaining)
+    assert not beam.fact_recall("orchid")
+
+
+def test_enhanced_filtered_facts_are_rechecked_after_source_expires(filtered_fact_memory, monkeypatch):
+    from datetime import datetime, timezone
+
+    import mnemosyne.core.beam as beam_module
+
+    class RecallClock(datetime):
+        now_at = datetime(2026, 9, 10, 12, tzinfo=timezone.utc)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.now_at.astimezone(tz) if tz else cls.now_at.replace(tzinfo=None)
+
+    beam = filtered_fact_memory
+    monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
+    monkeypatch.setattr(beam_module, "datetime", RecallClock)
+    parent = beam.remember("The signed copy is in the cabinet.", source="decision")
+    assert parent
+    beam.conn.execute(
+        "UPDATE working_memory SET valid_until='2026-09-10T12:01:00Z' WHERE id=?", (parent,),
+    )
+    _insert_fact(beam, "signed", "orchid", "catalogued", "signed outcome", 0.8, source_msg_id=parent)
+    options = dict(source="decision", use_weibull=False, use_mmr=False, use_intent=False, use_synonyms=False)
+    assert [row["id"] for row in beam.recall_enhanced("orchid", **options)] == ["cf_signed"]
+    RecallClock.now_at = datetime(2026, 9, 10, 12, 1, tzinfo=timezone.utc)
+    assert not beam.recall_enhanced("orchid", **options)
+
+
+@pytest.mark.parametrize("reason", ["source-tag", "expired"])
+def test_filtered_fact_sources_must_match_in_both_tiers(filtered_fact_memory, reason):
+    beam = filtered_fact_memory
+    working = beam.remember("The signed copy is in the cabinet.", source="decision")
+    episodic = beam.consolidate_to_episodic("The signed original is in the safe.", [], source="decision")
+    assert working and episodic
+    beam.conn.execute(
+        "UPDATE episodic_memory SET id=?, source=?, valid_until=? WHERE id=?",
+        (working, "archive" if reason == "source-tag" else "decision",
+         "2000-01-01T00:00:00Z" if reason == "expired" else None, episodic),
+    )
+    _insert_fact(beam, "signed", "orchid", "catalogued", "signed outcome", 0.8, source_msg_id=working)
+    beam.veracity_consolidator.consolidate_fact("Orchid", "was filed as", "eligible", "verified", working)
+
+    assert not beam.fact_recall("orchid", source="decision")
+    beam.conn.execute("UPDATE episodic_memory SET source='decision', valid_until=NULL WHERE id=?", (working,))
+    beam.conn.commit()
+    assert {row["content"] for row in beam.fact_recall("orchid", source="decision")} == {
+        "orchid catalogued signed outcome", "Orchid was filed as eligible",
+    }
+
+
+def test_filtered_fact_snapshot_is_consistent_across_a_peer_write(filtered_fact_memory):
+    from mnemosyne.core.veracity_consolidation import VeracityConsolidator
+
+    beam = filtered_fact_memory
+    assert beam.conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    parent = beam.remember("The signed copy is in the cabinet.", source="decision")
+    assert parent
+    _insert_fact(beam, "signed", "orchid", "catalogued", "signed outcome", 0.8, source_msg_id=parent)
+    consolidator = VeracityConsolidator(conn=beam.conn, db_path=beam.db_path, federation_probe=False)
+    consolidator.consolidate_fact("Orchid", "was filed as", "eligible", "verified", parent)
+    peer_writes = []
+
+    with closing(sqlite3.connect(beam.db_path, timeout=1)) as peer:
+        def write_before_hydration(sql):
+            if "WHERE rowid IN (" in sql and "FROM facts" in sql and not peer_writes:
+                peer.execute("UPDATE working_memory SET source='archive' WHERE id=?", (parent,))
+                peer.commit()
+                peer_writes.append(True)
+
+        beam.conn.set_trace_callback(write_before_hydration)
+        try:
+            snapshot = beam.fact_recall("orchid", source="decision")
+        finally:
+            beam.conn.set_trace_callback(None)
+
+    assert peer_writes == [True]
+    assert {row["content"] for row in snapshot} == {
+        "orchid catalogued signed outcome", "Orchid was filed as eligible",
+    }
+    assert not beam.fact_recall("orchid", source="decision")
+    assert not beam.conn.in_transaction
+
+
+def test_failed_filtered_fact_read_closes_its_snapshot(filtered_fact_memory):
+    beam = filtered_fact_memory
+    parent = beam.remember("The signed copy is in the cabinet.", source="decision")
+    assert parent
+    _insert_fact(beam, "signed", "orchid", "catalogued", "signed outcome", 0.8, source_msg_id=parent)
+
+    def deny_fact_reads(action, table, *_):
+        if action == sqlite3.SQLITE_READ and table in {"facts", "fts_facts"}:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    beam.conn.set_authorizer(deny_fact_reads)
+    try:
+        assert not beam.fact_recall("orchid", source="decision")
+        assert not beam.conn.in_transaction
+    finally:
+        beam.conn.set_authorizer(None)
+    assert [row["fact_id"] for row in beam.fact_recall("orchid", source="decision")] == ["signed"]
 
 
 @pytest.mark.parametrize("caller_transaction", [False, True])

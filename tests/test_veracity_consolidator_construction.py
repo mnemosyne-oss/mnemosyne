@@ -20,6 +20,7 @@ These tests pin both sites the maintainer called out:
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -100,3 +101,34 @@ def test_fact_recall_sees_consolidated_facts_via_shared_connection(temp_db):
         "consolidated fact not surfaced by fact_recall -- the local "
         "consolidator is not sharing the beam connection"
     )
+
+
+def test_existing_consolidated_facts_keep_their_known_attribution(temp_db):
+    from mnemosyne.core.veracity_consolidation import VeracityConsolidator
+
+    with closing(sqlite3.connect(temp_db)) as conn:
+        conn.execute("""
+            CREATE TABLE consolidated_facts (
+                id TEXT PRIMARY KEY, subject TEXT NOT NULL, predicate TEXT NOT NULL,
+                object TEXT NOT NULL, confidence REAL, mention_count INTEGER,
+                first_seen TEXT, last_seen TEXT, sources_json TEXT, veracity TEXT,
+                superseded_by TEXT, created_at TIMESTAMP, updated_at TIMESTAMP
+            )
+        """)
+        conn.executemany(
+            "INSERT INTO consolidated_facts(id, subject, predicate, object, confidence, mention_count, sources_json) "
+            "VALUES (?, 'Orchid', 'was filed as', ?, 0.8, ?, '[\"receipt\"]')",
+            [("known", "known", 1), ("ambiguous", "ambiguous", 2)],
+        )
+        conn.commit()
+        consolidator = VeracityConsolidator(conn=conn, db_path=temp_db, federation_probe=False)
+        assert {fact.object: fact.all_mentions_attributed for fact in consolidator.get_consolidated_facts()} == {
+            "known": True, "ambiguous": False,
+        }
+        for label in ("known", "ambiguous"):
+            consolidator.consolidate_fact("Orchid", "was filed as", label, "verified", "receipt")
+        reopened = VeracityConsolidator(conn=conn, db_path=temp_db, federation_probe=False)
+        assert {
+            fact.id: (fact.mention_count, fact.sources, fact.all_mentions_attributed)
+            for fact in reopened.get_consolidated_facts()
+        } == {"known": (2, ["receipt"], True), "ambiguous": (3, ["receipt"], False)}
