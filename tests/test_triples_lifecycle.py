@@ -42,6 +42,26 @@ def test_explicit_valid_until_expires(tmp_path: Path):
     assert query_triples(subject="project", predicate="status", as_of="2027-01-15", db_path=db) == []
 
 
+def test_supersede_shortens_a_later_explicit_expiry(tmp_path: Path):
+    db = tmp_path / "triples.db"
+    add_triple("alice", "works_at", "Acme", valid_from="2026-01-01",
+               valid_until="2027-01-01", db_path=db)
+    add_triple("alice", "works_at", "Beta", valid_from="2026-12-01", db_path=db)
+    assert _objs(query_triples(subject="alice", predicate="works_at",
+                               as_of="2026-12-05", db_path=db)) == ["Beta"]
+    assert _objs(query_triples(subject="alice", predicate="works_at",
+                               as_of="2026-11-30", db_path=db)) == ["Acme"]
+
+
+def test_supersede_never_extends_an_earlier_expiry(tmp_path: Path):
+    db = tmp_path / "triples.db"
+    add_triple("alice", "works_at", "Acme", valid_from="2026-01-01",
+               valid_until="2026-06-01", db_path=db)
+    add_triple("alice", "works_at", "Beta", valid_from="2026-12-01", db_path=db)
+    assert query_triples(subject="alice", predicate="works_at",
+                         as_of="2026-08-01", db_path=db) == []
+
+
 def test_end_by_object_then_by_subject_predicate(tmp_path: Path):
     db = tmp_path / "triples.db"
     add_triple("user", "speaks", "English", supersede=False, db_path=db)
