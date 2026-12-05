@@ -10,6 +10,7 @@ Every network test runs against a stub HTTP server on localhost. No live
 endpoint is contacted.
 """
 
+import builtins
 import json
 import logging
 import sqlite3
@@ -32,8 +33,9 @@ from mnemosyne.core.beam import BeamMemory
 class _Stub:
     """A minimal chat-completions endpoint that records what it was sent."""
 
-    def __init__(self, reply):
+    def __init__(self, reply, status=200):
         self.reply = reply
+        self.status = status
         self.requests = []
         outer = self
 
@@ -45,7 +47,7 @@ class _Stub:
                 length = int(self.headers.get("Content-Length") or 0)
                 outer.requests.append(json.loads(self.rfile.read(length).decode()))
                 body = json.dumps(outer.reply).encode()
-                self.send_response(200)
+                self.send_response(outer.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -286,6 +288,94 @@ class TestEmptyAnswer:
         reason = local_llm.last_llm_failure()
         assert reason.startswith("thinking-model: ")
         assert "(timeout=" in reason
+
+
+def _select_transport(monkeypatch, transport):
+    if transport != "urllib":
+        return
+    original_import = builtins.__import__
+
+    def without_httpx(name, *args, **kwargs):
+        if name == "httpx":
+            raise ImportError("exercise urllib fallback")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_httpx)
+
+
+@pytest.mark.parametrize("transport", ["httpx", "urllib"])
+@pytest.mark.parametrize("finish, accepted", [
+    ("length", False), ("stop", True), (None, True),
+])
+def test_nonempty_truncated_response_is_not_a_summary(monkeypatch, transport, finish, accepted):
+    reply = {"choices": [{"finish_reason": finish,
+                          "message": {"content": "Atlas is scheduled for"}}]}
+    stub = _Stub(reply)
+    try:
+        _select_transport(monkeypatch, transport)
+        text, status, exc = local_llm._call_remote_llm_with_model(
+            "memory one", "fixture", base_url=stub.base_url, api_key="",
+        )
+        assert status == 200
+        assert text == ("Atlas is scheduled for" if accepted else None)
+        if accepted:
+            assert exc is None
+        else:
+            assert exc is not None
+            assert "finish_reason=length" in str(exc)
+    finally:
+        stub.close()
+
+
+@pytest.mark.parametrize("transport", ["httpx", "urllib"])
+@pytest.mark.parametrize("finish, status, content, expected_method", [
+    ("stop", 200, "Atlas is scheduled for May 21, and Mira owns the rollback checklist.", "llm"),
+    ("length", 200, "Atlas is scheduled for", "aaak"),
+    ("stop", 200, "", "aaak"),
+    ("stop", 503, "", "aaak"),
+])
+def test_sleep_does_not_store_partial_remote_summary(
+    monkeypatch, tmp_path, transport, finish, status, content, expected_method,
+):
+    source = "Fictional Atlas release is May 21. Mira owns the rollback checklist."
+    reply = {"choices": [{"finish_reason": finish, "message": {"content": content}}]}
+    stub = _Stub(reply, status=status)
+    try:
+        _select_transport(monkeypatch, transport)
+        monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", False)
+        monkeypatch.setattr(local_llm, "_llm_available", False)
+        monkeypatch.setattr(local_llm, "LLM_BASE_URL", stub.base_url)
+        monkeypatch.setattr(local_llm, "LLM_API_KEY", "")
+        monkeypatch.setattr(local_llm, "LLM_REMOTE_MODEL", "fixture")
+        monkeypatch.setattr(local_llm, "LLM_FALLBACK_MODELS", [])
+        db = tmp_path / "bank.db"
+        bank = BeamMemory(session_id="fixture", db_path=db)
+        bank.agent_context = "cron"
+        try:
+            bank.remember(source, source="fixture", scope="session", importance=0.9)
+            original = bank.conn.execute("SELECT id, content FROM working_memory").fetchone()
+            result = bank.sleep(force=True)
+            with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as reader:
+                rows = reader.execute(
+                    "SELECT id, content, consolidated_at, consolidation_claimed_at FROM working_memory"
+                ).fetchall()
+                episodes = reader.execute("SELECT content FROM episodic_memory").fetchall()
+            assert result["method"] == expected_method
+            assert len(stub.requests) == 1
+            assert len(rows) == len(episodes) == 1
+            assert tuple(rows[0][:2]) == tuple(original)
+            assert rows[0][2] is not None and rows[0][3] is None
+            if expected_method == "llm":
+                assert episodes == [(content,)]
+            else:
+                assert "May 21" in episodes[0][0]
+                assert "Mira" in episodes[0][0]
+                assert episodes[0][0] != content
+        finally:
+            bank.conn.close()
+    finally:
+        stub.close()
 
 
 # ---------------------------------------------------------------------------
