@@ -1559,6 +1559,18 @@ def _get_connection(db_path: Path = None, *, read_only: bool = False) -> sqlite3
     return _thread_local.conn
 
 
+class ReadOnlySchemaError(sqlite3.OperationalError):
+    """A read-only open found a bank that needs a schema upgrade."""
+
+
+def _is_readonly_error(exc: sqlite3.OperationalError) -> bool:
+    """True when SQLite refused a write because the connection is read-only."""
+    name = getattr(exc, "sqlite_errorname", None)  # Python 3.11+
+    if name is not None:
+        return name == "SQLITE_READONLY"
+    return "readonly database" in str(exc)
+
+
 def _configure_connection(conn: sqlite3.Connection, *, read_only: bool = False) -> None:
     """Apply the pragmas, extensions and functions every Beam connection uses."""
     conn.row_factory = sqlite3.Row
@@ -6833,11 +6845,24 @@ class BeamMemory:
         if read_only:
             self.init_result = None
             self.conn = _get_connection(self.db_path, read_only=True)
+            try:
+                self._init_stores()
+            except sqlite3.OperationalError as exc:
+                # Store setup only writes when the bank lacks a newer table,
+                # index or column; a read-only open cannot add it.
+                if not _is_readonly_error(exc):
+                    raise
+                self.conn.close()
+                raise ReadOnlySchemaError(
+                    f"{self.db_path} predates the current schema and cannot be "
+                    "upgraded through a read-only open; open it once with "
+                    "read_only=False to upgrade it"
+                ) from exc
         else:
             self.init_result = init_beam(self.db_path)
             self.conn = _get_connection(self.db_path)
             self._ensure_schema()
-        self._init_stores()
+            self._init_stores()
 
     def _ensure_schema(self) -> None:
         # E6: ensure schema split + auto-migrate legacy TripleStore rows

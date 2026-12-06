@@ -69,6 +69,89 @@ def test_read_only_never_creates_a_missing_bank(tmp_path):
     assert not missing.exists()
 
 
+def test_read_only_rejects_a_bank_that_needs_a_schema_upgrade(bank):
+    from mnemosyne.core.beam import ReadOnlySchemaError
+
+    with sqlite3.connect(bank) as conn:
+        dropped = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND (name LIKE 'media%' OR name = 'canonical_facts')"
+        )]
+        for name in dropped:
+            conn.execute(f"DROP TABLE {name}")
+    assert dropped
+    before = _file_state(bank)
+    with pytest.raises(ReadOnlySchemaError, match="read_only=False"):
+        BeamMemory(session_id="writer", db_path=bank, read_only=True)
+    assert _file_state(bank) == before
+    with sqlite3.connect(bank) as conn:
+        assert not conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN (%s)" % ",".join("?" * len(dropped)),
+            dropped,
+        ).fetchall()
+
+
+@pytest.fixture
+def episodic_bank(tmp_path) -> Path:
+    """A bank whose only copy of the fact is an episodic summary."""
+    db = tmp_path / "episodic.db"
+    writer = BeamMemory(session_id="writer", db_path=db)
+    for i in range(6):
+        writer.remember(f"The release train leaves on Thursdays, note {i}.", source="test", scope="global")
+    writer.sleep(force=True)
+    for (memory_id,) in writer.conn.execute("SELECT id FROM working_memory").fetchall():
+        writer.forget_working(memory_id)
+    assert writer.conn.execute("SELECT COUNT(*) FROM episodic_memory").fetchone()[0] >= 1
+    writer.conn.close()
+    return db
+
+
+def test_read_only_recalls_episodic_memory(episodic_bank):
+    before = _file_state(episodic_bank)
+    reader = BeamMemory(session_id="writer", db_path=episodic_bank, read_only=True)
+    results = reader.recall("release train", top_k=5)
+    reader.conn.close()
+    assert any(r.get("tier") == "episodic" and "release train" in r["content"] for r in results)
+    assert _file_state(episodic_bank) == before
+
+
+def test_read_only_polyphonic_recall_matches_a_writable_reader(bank, tmp_path, monkeypatch):
+    """Polyphonic recall returns what a writable reader returns, and writes nothing.
+
+    Compared against a writable instance on a byte copy of the bank, since the
+    polyphonic voices (and so the result set) depend on whether embeddings are
+    available in the environment; read-only mode must not change them.
+    """
+    import shutil
+
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1")
+    twin = tmp_path / "twin.db"
+    shutil.copyfile(bank, twin)
+    writable = BeamMemory(session_id="writer", db_path=twin)
+    expected = [r["content"] for r in writable.recall("release train", top_k=5)]
+    writable.conn.close()
+
+    before = _file_state(bank)
+    reader = BeamMemory(session_id="writer", db_path=bank, read_only=True)
+    got = [r["content"] for r in reader.recall("release train", top_k=5)]
+    reader.conn.close()
+    assert got == expected
+    assert _file_state(bank) == before
+
+
+def test_writer_opened_first_keeps_its_connection(bank):
+    from mnemosyne.core.beam import _get_connection
+
+    writer = BeamMemory(session_id="writer", db_path=bank)
+    reader = BeamMemory(session_id="writer", db_path=bank, read_only=True)
+    assert reader.conn is not writer.conn
+    assert _get_connection(bank) is writer.conn
+    writer.remember("Writers keep their connection after a reader opens.", source="test", scope="global")
+    assert any("release train" in r["content"] for r in reader.recall("release train", top_k=5))
+    reader.conn.close()
+    writer.conn.close()
+
+
 def test_read_only_and_writer_on_one_path_do_not_share_a_connection(bank):
     reader = BeamMemory(session_id="writer", db_path=bank, read_only=True)
     writer = BeamMemory(session_id="writer", db_path=bank)
