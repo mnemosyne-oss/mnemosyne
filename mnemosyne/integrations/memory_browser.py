@@ -18,9 +18,12 @@ release. Use ``mnemosyne recall`` from the CLI instead.
 """
 
 import argparse
+import hmac
 import logging
+import os
 import secrets
 import sqlite3
+import sys
 import warnings
 from html import escape
 from urllib.parse import quote
@@ -38,6 +41,25 @@ DEPRECATION_MESSAGE = (
 )
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+TOKEN_ENV_VAR = "MNEMOSYNE_BROWSER_TOKEN"
+
+
+def is_loopback_host(host: str) -> bool:
+    """True when binding to this address is reachable only from the local machine."""
+    return host.strip().lower() in _LOCAL_HOSTS
+
+
+def _bearer_token(request: "Any") -> str:
+    """Return the presented token from the Authorization header or ?token=."""
+    header = request.headers.get("authorization", "") or ""
+    scheme, _, value = header.partition(" ")
+    if scheme.lower() == "bearer" and value.strip():
+        return value.strip()
+    return (request.query_params.get("token") or "").strip()
+
+
+def _token_matches(presented: str, expected: str) -> bool:
+    return bool(presented) and hmac.compare_digest(presented, expected)
 
 
 def _e(value: Any) -> str:
@@ -398,8 +420,18 @@ async def lifespan(app):
     logger.info("Mnemosyne Browser shutting down")
 
 
-def create_app(banks: List[str], default_bank: str, extra_hosts: Optional[List[str]] = None):
-    """Create the FastAPI application."""
+def create_app(
+    banks: List[str],
+    default_bank: str,
+    extra_hosts: Optional[List[str]] = None,
+    token: Optional[str] = None,
+):
+    """Create the FastAPI application.
+
+    ``token`` requires every request to present that bearer token. It is
+    mandatory for a non-loopback bind: the host check stops DNS rebinding,
+    but a host header is client-controlled, so it is not authentication.
+    """
     try:
         from fastapi import FastAPI, Request
         from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
@@ -416,6 +448,11 @@ def create_app(banks: List[str], default_bank: str, extra_hosts: Optional[List[s
         # cannot reach /api/search from another origin.
         if _host_name(request.headers.get("host", "")) not in allowed_hosts:
             return PlainTextResponse("Forbidden host", status_code=403)
+        if token and not _token_matches(_bearer_token(request), token):
+            return PlainTextResponse(
+                "Unauthorized", status_code=401,
+                headers={"WWW-Authenticate": 'Bearer realm="mnemosyne-browser"'},
+            )
         nonce = secrets.token_urlsafe(16)
         request.state.csp_nonce = nonce
         response = await call_next(request)
@@ -489,6 +526,12 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="Bind address")
     parser.add_argument("--bank", default="default", help="Default memory bank")
     parser.add_argument("--banks", nargs="*", default=["default"], help="Available memory banks")
+    parser.add_argument(
+        "--token",
+        default=None,
+        help=f"Bearer token required on every request. Required for a non-loopback --host; "
+             f"defaults to ${TOKEN_ENV_VAR}.",
+    )
     parser.add_argument("--verbose", "-v", action="store_true")
 
     args = parser.parse_args()
@@ -505,8 +548,25 @@ def main():
         print("Memory browser requires uvicorn. Install: pip install uvicorn")
         return
 
+    token = (args.token or os.environ.get(TOKEN_ENV_VAR) or "").strip()
+    if not is_loopback_host(args.host) and not token:
+        print(
+            f"Refusing to bind {args.host}: a non-loopback bind serves every memory "
+            f"bank without authentication. Set --token or ${TOKEN_ENV_VAR}.",
+            file=sys.stderr,
+        )
+        return 2
+    if token and not is_loopback_host(args.host):
+        logger.warning(
+            "Bearer token required, but the connection is plain HTTP; put this "
+            "behind TLS (or an SSH tunnel) before exposing it to a network."
+        )
+
     extra_hosts = [] if args.host in ("0.0.0.0", "::") else [args.host]
-    app = create_app(banks=args.banks, default_bank=args.bank, extra_hosts=extra_hosts)
+    app = create_app(
+        banks=args.banks, default_bank=args.bank,
+        extra_hosts=extra_hosts, token=token or None,
+    )
     logger.info("Memory browser starting on http://%s:%d", args.host, args.port)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info" if args.verbose else "warning")
 
