@@ -290,6 +290,7 @@ results = beam.recall("editor preferences", top_k=5)
 - **TripleStore** -- Temporal knowledge graph with version chains
 
 **Hybrid scoring:** 50% vector similarity + 30% FTS5 rank + 20% importance, all inside SQLite.
+With a write-date or source filter, linear recall applies the filter before filling the primary FTS candidate pool.
 
 **Binary vectors:** Information-theoretic binarization (MIB) compresses 384-dim float32 embeddings into 48 bytes -- 32x reduction. Hamming distance entirely within SQLite. No ANN indices, no external vector DB.
 

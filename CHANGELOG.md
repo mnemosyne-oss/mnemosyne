@@ -7,6 +7,9 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+### Fixed
+- **Keep matching memories in a full FTS pool (Refs #1447).** Linear recall with an explicit date or source filter fills the working and episodic FTS pools with eligible rows. When filters exclude every FTS match, recall uses the existing fallback rules without ranking the excluded rows. Enhanced recall refreshes cached results.
+
 ## [4.2.5] - 2026-12-06
 
 ### Deprecated
