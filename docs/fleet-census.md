@@ -53,6 +53,39 @@ report covers less than the deployment. `MNEMOSYNE_FLEET_CENSUS=0` disables the
 sleep-time census and therefore also disables that measurement. Neither
 setting repairs delayed consolidation work or proves a fleet-wide bound.
 
+## What the bound measures, and a fleet with no shared surface
+
+`bound` names the accepted-scope statement the census measures: home-to-home
+normalized conflict twins held by two or more non-shared banks. `bound_holds`
+is true only when no such twin exists and no discovered candidate was
+unreadable.
+
+The federation handshake probes in R3 §(e) order — shared surface first, root
+bank second, every other non-shared bank third — so a pair held by two home
+banks is accepted scope, and it is not by itself proof that the handshake is
+too narrow. It is a signal that the accepted scope needs an explanation: a
+genuinely shared fact that belongs on a surface, or a pair that should never
+have been recorded as a conflict.
+
+A fleet may have no shared surface at all. The surface is named from the fleet
+root rather than discovered, and a surface that is not a file is skipped rather
+than treated as a failure: refusing every insert because a surface was never
+created would be fail-closed in the wrong direction. When no surface exists,
+every bank in the fleet is a non-shared bank, the bound is measured
+exclusively against the home banks, and `surface_home_twins` is empty by
+construction rather than by health. An empty `surface_home_twins` is therefore
+not evidence of a healthy shared tier; confirm that the surface file exists
+before reading it that way.
+
+Whether the census and the shared tools describe the same file depends on the
+environment. `MNEMOSYNE_SHARED_DB_PATH` and `MNEMOSYNE_HOME` are the only
+settings that align them. With neither set, `fleet_census.shared_db_path()`
+resolves under the selected fleet root while `mcp_tools._shared_db_path()`
+resolves under `$HERMES_HOME/mnemosyne` — one candidate per profile. The census
+then probes a surface the shared tools never write, and a surface created only
+under the fleet root is never written by those tools either. Align the two
+variables fleet-wide before treating a surface as part of the fleet.
+
 These are source guarantees. Existing installed releases must contain the
 short-timeout correction to provide them. The regression suite
 `tests/test_fleet_conflict_census.py` exercises real foreign and real-bank
