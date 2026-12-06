@@ -1337,12 +1337,16 @@ def cmd_backup(args):
 
 def cmd_restore(args):
     """Restore the database MNEMOSYNE_BANK selects from a backup file."""
-    if not args:
-        _usage("Usage: mnemosyne restore <backup_file.db.gz>")
+    offline = bool(args and args[0] == "--offline")
+    if not args or (offline and len(args) != 2):
+        _usage("Usage: mnemosyne restore [--offline] <backup_file.db.gz>")
     from mnemosyne.dr.recovery import restore_backup
     db_path = _resolve_recovery_bank_db_path(require_database=False)
     try:
-        result = restore_backup(Path(args[0]), db_path)
+        if offline:
+            result = restore_backup(Path(args[1]), db_path, offline=True)
+        else:
+            result = restore_backup(Path(args[0]), db_path)
         status = "valid" if result["integrity_check"] else "corrupt"
         if not result["integrity_check"]:
             _fail("restore_failed", exit_code=1)
@@ -2317,7 +2321,7 @@ def run_cli():
         print("                                      Rebuild vector indexes with the active model")
         print("                                      --batch-size: positive inputs per request (default 64)")
         print("  backup [output_dir]                    Back up the bank selected by MNEMOSYNE_BANK")
-        print("  restore <backup.db.gz>                 Restore the bank selected by MNEMOSYNE_BANK")
+        print("  restore [--offline] <backup.db.gz>     Restore the bank selected by MNEMOSYNE_BANK")
         print("  verify [db_path] [--quick]             Verify database integrity")
         print("  backups [backup_dir]                   List available backups")
         print("  mcp [--transport stdio|sse|streamable-http|http] [--port 8080] [--path /mcp] [--json-response]")
