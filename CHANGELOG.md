@@ -11,6 +11,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **`mnemosyne-browser` is deprecated and will be removed in a future release.** The optional memory browser dashboard now warns on startup. Use `mnemosyne recall` to search memories.
 
 ### Security
+- **A non-loopback memory-browser bind now requires a bearer token (GHSA-7jmg-fvww-4h79, GHSA-2x89-cm6r-322h).** The dashboard serves every memory bank without authentication, and its `Host` check only stops DNS rebinding: a `Host` header is client-controlled, so any network client could still read the store. `mnemosyne-browser` now refuses to start on a non-loopback `--host` unless `--token` or `MNEMOSYNE_BROWSER_TOKEN` is set, and every request must then present that token as `Authorization: Bearer <token>` or `?token=`. The default loopback bind and its tokenless behavior are unchanged. The warning notes the connection is plain HTTP and needs TLS or an SSH tunnel.
 - **Memory browser escapes all rendered values (GHSA-g8jq-6cjq-ppw7).** The search query, the detail page id, and every stored memory field were written into HTML without escaping, so a crafted link or memory content could run script in the browser's origin and read every memory through `/api/search`. All values are now HTML-escaped, detail links are URL-encoded, responses carry a nonce-based Content-Security-Policy, and requests whose `Host` header is not local (or the explicit `--host`) are rejected to block DNS rebinding. Thanks to @orshih6 for the report.
 
 ### Added
