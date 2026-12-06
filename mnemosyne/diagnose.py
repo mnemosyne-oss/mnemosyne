@@ -304,6 +304,11 @@ def run_diagnostics(
             log("db", "vec_working_missing", str(after.get("missing_vec_working_rows", 0)))
             log("db", "vec_working_orphans", str(after.get("orphan_vec_working_rows", 0)))
             log("db", "working_embedding_rows", str(after.get("working_embedding_rows", 0)))
+            without_embedding = after.get("working_memory_without_embedding")
+            log(
+                "db", "working_memory_without_embedding",
+                str(without_embedding) if without_embedding is not None else "UNKNOWN",
+            )
         except Exception as exc:
             if repair_vec_working:
                 log("db", "vec_working_repair_status", "ERROR", str(exc))
@@ -356,6 +361,7 @@ def run_diagnostics(
     vec_working_missing = next((e for e in entries if e["check"] == "vec_working_missing"), None)
     vec_working_rows = next((e for e in entries if e["check"] == "vec_working_rows"), None)
     working_embedding_rows = next((e for e in entries if e["check"] == "working_embedding_rows"), None)
+    without_embedding = next((e for e in entries if e["check"] == "working_memory_without_embedding"), None)
     vec_working_repair_status = next((e for e in entries if e["check"] == "vec_working_repair_status"), None)
     vec_working_repair_inserted = next((e for e in entries if e["check"] == "vec_working_repair_inserted"), None)
     sqlite_quick_check = next((e for e in entries if e["check"] == "sqlite_quick_check"), None)
@@ -427,9 +433,17 @@ def run_diagnostics(
         missing = int(vec_working_missing["status"]) if vec_working_missing else 0
         rows = vec_working_rows["status"] if vec_working_rows else "0"
         fallback_rows = working_embedding_rows["status"] if working_embedding_rows else "0"
-        if vec_working_status["status"] == "complete":
+        if (
+            vec_working_status["status"] == "complete"
+            and without_embedding
+            and without_embedding["status"] == "0"
+        ):
             summary["key_findings"].append(
                 f"Working-memory sqlite-vec coverage complete: vec_working rows={rows}, fallback embeddings={fallback_rows}"
+            )
+        elif vec_working_status["status"] == "complete":
+            summary["key_findings"].append(
+                f"Working-memory sqlite-vec indexed stored embeddings: vec_working rows={rows}, fallback embeddings={fallback_rows}"
             )
         elif missing > 0:
             summary["key_findings"].append(
@@ -439,6 +453,14 @@ def run_diagnostics(
             summary["key_findings"].append(
                 "Working-memory vector recall is using memory_embeddings fallback; sqlite-vec vec_working is unavailable"
             )
+    if (
+        without_embedding
+        and without_embedding["status"].isdigit()
+        and int(without_embedding["status"]) > 0
+    ):
+        summary["key_findings"].append(
+            f"{without_embedding['status']} working-memory rows have no stored embedding; vec_working repair copies existing embeddings only"
+        )
 
     return summary
 
