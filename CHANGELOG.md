@@ -8,6 +8,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 ## [Unreleased]
 
 ### Fixed
+- **Restore a quiesced WAL bank after backup or verify (follow-up to #1304 and #1384).** `mnemosyne restore --offline` lets SQLite clean up leftover WAL sidecars before replacing the target. Stop all bank clients for the entire restore. The default and emergency restore still refuse existing WAL sidecars.
 - **Keep matching memories in a full FTS pool (Refs #1447).** Linear recall with an explicit date or source filter fills the working and episodic FTS pools with eligible rows. When filters exclude every FTS match, recall uses the existing fallback rules without ranking the excluded rows. Enhanced recall refreshes cached results.
 
 ## [4.2.5] - 2026-12-06
