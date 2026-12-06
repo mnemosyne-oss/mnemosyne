@@ -7,6 +7,12 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+### Deprecated
+- **`mnemosyne-browser` is deprecated and will be removed in a future release.** The optional memory browser dashboard now warns on startup. Use `mnemosyne recall` to search memories.
+
+### Security
+- **Memory browser escapes all rendered values (GHSA-g8jq-6cjq-ppw7).** The search query, the detail page id, and every stored memory field were written into HTML without escaping, so a crafted link or memory content could run script in the browser's origin and read every memory through `/api/search`. All values are now HTML-escaped, detail links are URL-encoded, responses carry a nonce-based Content-Security-Policy, and requests whose `Host` header is not local (or the explicit `--host`) are rejected to block DNS rebinding. Thanks to @orshih6 for the report.
+
 ### Added
 - **`mnemosyne_recall` tool exposes `from_date`, `to_date` and `source` (#1447).** `recall()` already accepted these filters but neither the Hermes nor the MCP tool could pass them. They are optional and forwarded only when non-blank, so existing calls are unchanged. `from_date`/`to_date` bound the write time (`timestamp`), not the event date (#1446). The upper date bound for ordinary memories includes the full final day, and nonblank source tags match verbatim. Standalone Hermes omits canonical enrichment on filtered calls. Episodic fact matches respect write dates and source tags. The opt-in fact merge checks active, visible source memories against these filters. Consolidation tracks repeated mentions per source so they can be returned when every mention is attributable. Older records with ambiguous attribution remain ineligible for filtered recall. Enhanced recall bypasses cached results on filtered calls with the linear fact merge enabled so expired sources are rechecked. Structured MEMORIA supplements retain their existing eligibility.
 - **Hermes reports how background consolidation ended (#1289).** Auto-sleep and session-end log the outcome and elapsed time, including completions after the caller stops waiting. The diagnostic includes consolidation counts for known outcomes and the exception type on failure.
