@@ -91,3 +91,40 @@ def test_supersede_closes_a_prior_value_with_a_later_expiry(triple_add):
         ("works_at", "Acme", "2026-12-01"),
         ("works_at", "Beta", None),
     ]
+
+
+def test_supersede_null_keeps_the_default(triple_add):
+    add, rows = triple_add
+    add(subject="alice", predicate="lives_in", object="Paris", valid_from="2026-01-01")
+    add(subject="alice", predicate="lives_in", object="Berlin",
+        valid_from="2026-06-01", supersede=None)
+    assert rows("alice") == [
+        ("lives_in", "Paris", "2026-06-01"),
+        ("lives_in", "Berlin", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "valid_from, valid_until",
+    [
+        ("2026-06-01", "2026-05-01"),  # expiry before the start
+        ("2026-06-01", "2026-06-01"),  # empty interval: valid_until is exclusive
+        (None, "2000-01-01"),          # no valid_from: the start is today
+        ("2026-06-01", "next year"),   # not an ISO date
+        ("2026-06-01", "2027-1-1"),    # not YYYY-MM-DD
+    ],
+)
+def test_unusable_valid_until_is_rejected_before_any_write(
+    triple_add, valid_from, valid_until
+):
+    add, rows = triple_add
+    from mnemosyne.mcp_tools import handle_tool_call
+
+    add(subject="alice", predicate="works_at", object="Acme", valid_from="2026-01-01")
+    arguments = {"subject": "alice", "predicate": "works_at", "object": "Beta",
+                 "valid_until": valid_until}
+    if valid_from is not None:
+        arguments["valid_from"] = valid_from
+    result = handle_tool_call("mnemosyne_triple_add", arguments)
+    assert result["error"] == "invalid_valid_until", result
+    assert rows("alice") == [("works_at", "Acme", None)]

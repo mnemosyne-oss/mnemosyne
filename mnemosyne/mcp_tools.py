@@ -829,6 +829,7 @@ def _handle_triple_add(arguments: Dict[str, Any]) -> Dict[str, Any]:
     For occurred_on, valid_from is stored as the annotation value (issue #111).
     """
     import logging
+    from datetime import date, datetime
     _log = logging.getLogger("mnemosyne.mcp.triple_add")
 
     from mnemosyne.core.annotations import ANNOTATION_KINDS, AnnotationStore
@@ -886,19 +887,44 @@ def _handle_triple_add(arguments: Dict[str, Any]) -> Dict[str, Any]:
                 )
             return {"status": "added", "annotation_id": row_id, "store": "annotations"}
 
+        # A triple is valid on day d when valid_from <= d < valid_until
+        # (string comparison, as TripleStore.query does). An expiry that is
+        # not a YYYY-MM-DD date, or not after the start, gives a row no query
+        # can see -- and supersede would still close the current fact.
+        valid_from = arguments.get("valid_from")
+        valid_until = arguments.get("valid_until") or None
+        if valid_until is not None:
+            start = valid_from or datetime.now().isoformat()[:10]
+            try:
+                is_date = (
+                    isinstance(valid_until, str)
+                    and date.fromisoformat(valid_until).isoformat() == valid_until
+                )
+            except ValueError:
+                is_date = False
+            if not is_date or valid_until <= start:
+                return {
+                    "error": "invalid_valid_until",
+                    "reason": (
+                        f"valid_until must be a YYYY-MM-DD date after the "
+                        f"start {start!r}; got {valid_until!r}"
+                    ),
+                }
+
         bank = _resolve_bank(arguments)
         mem = _create_instance(bank=bank)
         db_path = mem.beam.db_path if hasattr(mem.beam, "db_path") else mem.db_path
         kg = TripleStore(db_path=db_path)
+        supersede = arguments.get("supersede")
         triple_id = kg.add(
             subject=arguments["subject"],
             predicate=predicate,
             object=arguments["object"],
-            valid_from=arguments.get("valid_from"),
+            valid_from=valid_from,
             source=arguments.get("source", "conversation"),
             confidence=arguments.get("confidence", 1.0),
-            valid_until=arguments.get("valid_until") or None,
-            supersede=arguments.get("supersede", True),
+            valid_until=valid_until,
+            supersede=True if supersede is None else supersede,
         )
         return {"status": "added", "triple_id": triple_id, "store": "triples"}
 
