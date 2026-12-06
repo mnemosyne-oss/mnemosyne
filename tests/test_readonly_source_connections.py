@@ -133,12 +133,7 @@ def test_idle_wal_inspection_requires_quiesced_maintenance(tmp_path, operation):
         recovery.restore_backup(backup, db)
     assert "all processes" in str(caught.value)
     assert db.read_bytes() == before
-    # The fixture has stopped ALL clients. This maintenance is an explicit
-    # operator action, not a quiescence detector or part of read-only backup.
-    with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=0)) as maintenance:
-        assert maintenance.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
-    assert not any(p.exists() for p in sidecars)
-    assert recovery.restore_backup(backup, db)["restored"]
+    assert recovery.restore_backup(backup, db, offline=True)["restored"]
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT v FROM t").fetchall() == [("original",)]
 
@@ -173,6 +168,68 @@ def test_checkpoint_does_not_waive_live_store_sidecar_refusal(tmp_path, live_kin
         if peer is not None:
             peer.close()
         writer.close()
+
+
+@pytest.mark.parametrize("client", ["reader", "idle_reader", "writer"])
+def test_offline_restore_refuses_open_wal_clients(tmp_path, client):
+    db = tmp_path / "live.db"
+    with closing(sqlite3.connect(db)) as setup:
+        setup.execute("PRAGMA journal_mode=WAL")
+        setup.execute("CREATE TABLE t(v TEXT)")
+        setup.execute("INSERT INTO t VALUES ('committed')")
+        setup.commit()
+        backup = Path(recovery.create_backup(db, tmp_path / "backup")["backup_path"])
+
+    wal = db.with_name(db.name + "-wal")
+    uri = db.as_uri() + ("?mode=rw" if client == "writer" else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as peer:
+        if client == "reader":
+            peer.execute("BEGIN")
+        elif client == "writer":
+            peer.execute("BEGIN IMMEDIATE")
+            peer.execute("INSERT INTO t VALUES ('pending')")
+        assert peer.execute("SELECT COUNT(*) FROM t").fetchone()[0] == (2 if client == "writer" else 1)
+        if client != "writer":
+            assert wal.stat().st_size == 0
+
+        before = db.read_bytes()
+        with pytest.raises(recovery._RestoreTargetRefusedError, match="offline"):
+            recovery.restore_backup(backup, db, offline=True)
+        assert db.read_bytes() == before
+        assert wal.exists()
+        assert peer.execute("SELECT COUNT(*) FROM t").fetchone()[0] == (2 if client == "writer" else 1)
+
+
+def test_offline_restore_refuses_wal_reader_opened_after_maintenance(tmp_path, monkeypatch):
+    db = tmp_path / "live.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE t(v TEXT)")
+        conn.execute("INSERT INTO t VALUES ('committed')")
+        conn.commit()
+        backup = Path(recovery.create_backup(db, tmp_path / "backup")["backup_path"])
+    assert recovery.verify_integrity(db)
+
+    reader = None
+    prepare = recovery._prepare_offline_restore_target
+
+    def prepare_then_open(path):
+        nonlocal reader
+        prepare(path)
+        reader = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT v FROM t").fetchall() == [("committed",)]
+
+    monkeypatch.setattr(recovery, "_prepare_offline_restore_target", prepare_then_open)
+    before = db.read_bytes()
+    try:
+        with pytest.raises(recovery._RestoreTargetRefusedError, match="sidecar exists"):
+            recovery.restore_backup(backup, db, offline=True)
+        assert db.read_bytes() == before
+        assert not db.with_name(db.name + ".restore_preserved").exists()
+    finally:
+        if reader is not None:
+            reader.close()
 
 
 @pytest.mark.parametrize("format", ["sqlite3", "sql"])

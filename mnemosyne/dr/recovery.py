@@ -400,6 +400,35 @@ def _reject_active_sidecars(db_path: Path) -> None:
             )
 
 
+def _prepare_offline_restore_target(db_path: Path) -> None:
+    """Let SQLite clean up the target while all clients are stopped."""
+    if db_path.exists():
+        try:
+            uri = db_path.resolve().as_uri() + "?mode=rw"
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
+                # Exclusive *locking mode* is needed in WAL. An exclusive
+                # transaction alone can coexist with readers in normal mode.
+                if conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()[0] != "exclusive":
+                    raise _RestoreTargetRefusedError("Refusing offline restore: exclusive locking unavailable.")
+                conn.execute("BEGIN EXCLUSIVE")
+                conn.rollback()
+                # Rollback ends the write transaction but retains the file
+                # lock in exclusive locking mode until the connection closes.
+                if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
+                    raise _RestoreTargetRefusedError("Refusing offline restore: SQLite checkpoint is busy.")
+            # Exclusive WAL uses a private index and can leave the old SHM
+            # file behind. A normal read-write connection lets SQLite clean
+            # up that shared index when the last connection closes.
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
+                if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
+                    raise _RestoreTargetRefusedError("Refusing offline restore: SQLite checkpoint is busy.")
+        except sqlite3.Error as exc:
+            raise _RestoreTargetRefusedError(
+                f"Refusing offline restore: SQLite maintenance could not open or checkpoint {db_path} "
+                f"exclusively ({exc}). Keep all readers and writers stopped until restore finishes."
+            ) from exc
+
+
 def _acquire_writer_lock(db_path: Path) -> Optional[sqlite3.Connection]:
     """Acquire and HOLD an exclusive writer lock on the target.
 
@@ -643,7 +672,7 @@ def _virtual_ddl_from_master_row(stmt: str) -> Optional[str]:
     return ddl
 
 
-def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
+def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = False) -> Dict:
     """Restore database from a compressed backup. Fail-closed.
 
     Sequence:
@@ -655,17 +684,15 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
          valid backups.
       2. Verify the gzip file checksum and the decompressed dump checksum (when
          recorded).
-      3. Reject active WAL/SHM sidecars. Acquire and HOLD an exclusive SQLite
-         writer lock on the target from this point through ``os.replace`` so a
-         competing writer cannot enter the staging window.
+      3. By default, reject WAL/SHM sidecars and hold a SQLite writer lock
+         from this point through ``os.replace``. Offline restore instead
+         performs exclusive SQLite maintenance after validating the staged DB.
       4. Rebuild the dump into a uniquely-named staged DB in the target
          directory, load sqlite-vec where supported, and run
          ``PRAGMA integrity_check``. fsync the staged file.
-      5. Preserve the original as ``.restore_preserved``, ``os.replace`` the
-         staged file onto the target, then immediately release the old-inode
-         writer lock and re-acquire ``BEGIN IMMEDIATE`` on the replacement
-         inode (the held lock does not follow the path across replace). Fsync
-         the parent dir after re-acquisition.
+      5. Preserve the original as ``.restore_preserved`` and replace the
+         target with the staged file. Take a writer lock on the replacement
+         and release the old-inode lock, if any. Fsync the parent directory.
       6. Run ``PRAGMA integrity_check`` under the new-inode lock. If it fails,
          restore the preserved original in place, fsync, and raise — never
          report success after a failed post-replace check.
@@ -676,6 +703,9 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
     Args:
         backup_path: Path to the .gz backup file.
         db_path: Destination database path.
+        offline: Allow SQLite to clean up target sidecars after staging.
+            The caller must stop all readers and writers and prevent new
+            connections until the restore finishes.
 
     Returns:
         Dict with restore status and details. Raises on any validation
@@ -736,11 +766,11 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
             f"refusing to restore."
         )
 
-    # --- 2. Reject active sidecars ----------------------------------------
-    _reject_active_sidecars(db_path)
-
-    # --- 3. Acquire + hold the writer lock through replace ----------------
-    lock_conn = _acquire_writer_lock(db_path)
+    # --- 2/3. Check and lock the target for the default restore path -------
+    lock_conn = None
+    if not offline:
+        _reject_active_sidecars(db_path)
+        lock_conn = _acquire_writer_lock(db_path)
     staged_path = _unique_staged_path(db_path)
     preserved_path = db_path.with_name(db_path.name + ".restore_preserved")
     preserved_existed = db_path.exists()
@@ -927,8 +957,17 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
         _fsync_path(staged_path)
 
         # --- 5. Preserve original, atomic replace -------------------------
+        if offline:
+            if db_path.exists() != preserved_existed:
+                raise _RestoreTargetRefusedError(f"Refusing offline restore: target changed during staging: {db_path}.")
+            _prepare_offline_restore_target(db_path)
+            _reject_active_sidecars(db_path)
         if preserved_existed:
             shutil.copy2(db_path, preserved_path)
+        if offline:
+            # Refuse WAL/SHM that appeared after maintenance. The caller's
+            # offline window must still cover the file replacement itself.
+            _reject_active_sidecars(db_path)
         os.replace(staged_path, db_path)
         staged_path = None  # consumed by replace
         # Acquire writer lock on the replacement inode BEFORE releasing the
