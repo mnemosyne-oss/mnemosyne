@@ -2493,7 +2493,11 @@ def test_filtered_fts_match_presence_respects_read_scope(temp_db, table, key):
 
 
 def test_filtered_fts_presence_probe_shares_ranked_read_snapshot(temp_db, monkeypatch):
+    # A peer must commit while the reader's snapshot is still open.
+    monkeypatch.setenv("MNEMOSYNE_JOURNAL_MODE", "wal")
     memory = BeamMemory(session_id="test", db_path=temp_db)
+    if memory.conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+        pytest.skip("Concurrent reader and writer require SQLite WAL mode")
     staged_rows = beam_module._fts_staged_rows
 
     def insert_after_ranked_read(conn, *args, **kwargs):
