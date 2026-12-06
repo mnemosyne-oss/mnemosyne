@@ -219,8 +219,7 @@ class TripleStore:
         # multi-valued predicates pass supersede=False to keep prior values open.
         # A prior row that has started by valid_from and is still valid then
         # closes there; a later-starting row keeps its interval, and earlier
-        # expiries are never extended. A backdated row ends where the next
-        # later row begins, so the timeline holds one value at a time.
+        # expiries are never extended.
         if supersede:
             cursor.execute("""
                 UPDATE triples
@@ -228,12 +227,6 @@ class TripleStore:
                 WHERE subject = ? AND predicate = ? AND valid_from <= ?
                   AND (valid_until IS NULL OR valid_until > ?)
             """, (valid_from, subject, predicate, valid_from, valid_from))
-            next_start = cursor.execute("""
-                SELECT MIN(valid_from) FROM triples
-                WHERE subject = ? AND predicate = ? AND valid_from > ?
-            """, (subject, predicate, valid_from)).fetchone()[0]
-            if next_start is not None and (valid_until is None or valid_until > next_start):
-                valid_until = next_start
 
         # Insert new triple (now carries optional explicit valid_until)
         cursor.execute("""

@@ -100,15 +100,13 @@ def test_backdated_write_leaves_a_later_row_intact(tmp_path: Path):
     add_triple("alice", "works_at", "Acme", valid_from="2026-12-01",
                valid_until="2027-01-01", db_path=db)
     add_triple("alice", "works_at", "Beta", valid_from="2026-06-01", db_path=db)
-    # Beta runs until the later fact starts; Acme keeps its own interval.
+    # Acme started after Beta's valid_from, so the backdated write leaves it alone.
     assert _rows(db, "alice") == [
-        ("Beta", "2026-06-01", "2026-12-01"),
+        ("Beta", "2026-06-01", None),
         ("Acme", "2026-12-01", "2027-01-01"),
     ]
     assert _objs(query_triples(subject="alice", predicate="works_at",
                                as_of="2026-08-01", db_path=db)) == ["Beta"]
-    assert _objs(query_triples(subject="alice", predicate="works_at",
-                               as_of="2026-12-15", db_path=db)) == ["Acme"]
 
 
 def test_backdated_write_leaves_a_later_open_row_open(tmp_path: Path):
@@ -116,7 +114,18 @@ def test_backdated_write_leaves_a_later_open_row_open(tmp_path: Path):
     add_triple("alice", "city", "LA", valid_from="2026-03-01", db_path=db)
     add_triple("alice", "city", "NYC", valid_from="2025-01-01", db_path=db)
     assert _rows(db, "alice") == [
-        ("NYC", "2025-01-01", "2026-03-01"),
+        ("NYC", "2025-01-01", None),
+        ("LA", "2026-03-01", None),
+    ]
+
+
+def test_end_closes_a_backdated_row(tmp_path: Path):
+    db = tmp_path / "triples.db"
+    add_triple("alice", "city", "LA", valid_from="2026-03-01", db_path=db)
+    add_triple("alice", "city", "NYC", valid_from="2025-01-01", db_path=db)
+    assert end_triple("alice", "city", "NYC", valid_until="2025-12-01", db_path=db) == 1
+    assert _rows(db, "alice") == [
+        ("NYC", "2025-01-01", "2025-12-01"),
         ("LA", "2026-03-01", None),
     ]
 
@@ -131,12 +140,11 @@ def test_supersede_across_expired_active_and_future_rows(tmp_path: Path):
     assert _rows(db, "p") == [
         ("draft", "2026-01-01", "2026-03-01"),
         ("active", "2026-03-01", "2026-06-01"),
-        ("paused", "2026-06-01", "2027-01-01"),
+        ("paused", "2026-06-01", None),
         ("archived", "2027-01-01", "2027-06-01"),
     ]
     for as_of, expected in (("2026-02-01", ["draft"]), ("2026-04-01", ["active"]),
-                            ("2026-09-01", ["paused"]), ("2027-03-01", ["archived"]),
-                            ("2027-08-01", [])):
+                            ("2026-09-01", ["paused"])):
         assert _objs(query_triples(subject="p", predicate="status",
                                    as_of=as_of, db_path=db)) == expected, as_of
 

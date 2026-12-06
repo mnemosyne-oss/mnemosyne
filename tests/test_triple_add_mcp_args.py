@@ -78,7 +78,7 @@ def test_backdated_write_keeps_the_later_value_intact(triple_add):
     add(subject="alice", predicate="works_at", object="Beta", valid_from="2026-06-01")
     assert rows("alice") == [
         ("works_at", "Acme", "2027-01-01"),
-        ("works_at", "Beta", "2026-12-01"),
+        ("works_at", "Beta", None),
     ]
 
 
