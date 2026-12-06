@@ -417,21 +417,36 @@ def test_episodic_kana_capacity_counts_only_visible_ranked_hits(
             assert results[mid]["fts_score"] == round(1 - (ranks[rowids[mid]] - best) / (worst - best), 4)
 
 
-@pytest.mark.parametrize("tier", ["working", "episodic"])
-def test_filtered_kana_retains_supplement_when_only_excluded_rows_match_fts(
-    crowded_han_memory, tier,
+@pytest.mark.parametrize(
+    ("tier", "raw_hits"),
+    [("working", 75), ("episodic", 75), ("working", beam._CJK_SUPPLEMENT_RAW_LIMIT)],
+)
+def test_filtered_kana_supplement_depends_on_raw_pool_without_reusing_excluded_ranks(
+    crowded_han_memory, tier, raw_hits,
 ):
     memory = crowded_han_memory
     with memory.conn:
         memory.conn.executemany(
             f"INSERT INTO {tier}_memory(id,content,source,timestamp,session_id,scope,importance) "
             "VALUES (?,?,?,'2026-11-22T00:00:00Z','han-pool','global',0.8)",
-            [(f"archive-{i}", "甲カメラ", "archive") for i in range(75)]
+            [(f"archive-{i}", "甲カメラ", "archive") for i in range(raw_hits)]
             + [("target", "カメラアプリ", "decision")],
         )
 
-    results = memory.recall("カメラ", top_k=5, source="decision", _track_recall=False)
-    assert [(row["id"], row["tier"]) for row in results] == [("target", tier)]
+    payload = memory.recall("カメラ", top_k=5, source="decision", _track_recall=False, explain=True)
+    stages = {stage["name"]: stage for stage in payload["explain"]["stages"]}
+    if raw_hits == beam._CJK_SUPPLEMENT_RAW_LIMIT:
+        assert payload["results"] == []
+        assert stages["wm_primary"]["raw_count"] == 0
+        return
+    assert [(row["id"], row["tier"], row["fts_score"]) for row in payload["results"]] == [
+        ("target", tier, 0.0),
+    ]
+    if tier == "working":
+        assert stages["wm_primary"]["raw_count"] == 1
+    else:
+        assert stages["em_primary"]["raw_count"] == 0
+        assert stages["em_kana_supplement"]["kept_count"] == 1
 
 
 def test_episodic_kana_supplement_explained_without_counting_empty_pool_fallback(

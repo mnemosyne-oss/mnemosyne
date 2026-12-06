@@ -2439,6 +2439,93 @@ def test_filtered_fts_recovers_matching_row_from_full_pool(tmp_path, monkeypatch
     assert filtered[0]["fts_score"] > 0.0
 
 
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize("global_match", [False, True])
+def test_filtered_fts_uses_recent_fallback_only_without_a_global_match(
+    tmp_path, monkeypatch, tier, global_match,
+):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_FACT_RECALL_ENABLED", "0")
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "pool.db")
+
+    def save(content, source):
+        opts = dict(source=source, scope="global", importance=0.9)
+        if tier == "working":
+            return memory.remember(content, **opts)
+        return memory.consolidate_to_episodic(content, [], **opts)
+
+    if global_match:
+        assert save("An orchid was put on the wooden shelf.", "archive")
+    substring = save("The orchidarium was installed near the window.", "decision")
+    assert substring
+
+    rows = memory.recall("orchid", source="decision", top_k=5, _track_recall=False)
+    if global_match:
+        assert rows == []
+    else:
+        assert [(row["id"], row["fts_score"]) for row in rows] == [(substring, 0.0)]
+
+
+@pytest.mark.parametrize(("table", "key"), [("fts_working", "id"), ("fts_episodes", "rowid")])
+def test_filtered_fts_match_presence_respects_read_scope(temp_db, table, key):
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    memory_table = "working_memory" if table == "fts_working" else "episodic_memory"
+    memory.conn.execute(
+        f"INSERT INTO {memory_table} (id, session_id, scope, channel_id, source, content, timestamp)"
+        " VALUES ('fixture', 'writer', 'session', 'catalog', 'archive', 'orchid', '2026-09-10')",
+    )
+    memory.conn.commit()
+    for channel, expected in (("elsewhere", False), ("catalog", True)):
+        scope, params = beam_module._recall_scope_where(
+            session_id="reader", cross_session=False, channel_id=channel,
+        )
+        scope += " AND channel_id = ?"
+        params = (*params, channel)
+        rows, has_other_matches = beam_module._fts_primary_rows(
+            memory.conn, table, key, "orchid", 20, ['"orchid"'],
+            filter_before_limit=True, where_sql=f"{scope} AND source = ?",
+            where_params=(*params, "decision"), scope_sql=scope, scope_params=params,
+        )
+        assert rows == []
+        assert has_other_matches is expected
+        assert not memory.conn.in_transaction
+
+
+def test_filtered_fts_presence_probe_shares_ranked_read_snapshot(temp_db, monkeypatch):
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    staged_rows = beam_module._fts_staged_rows
+
+    def insert_after_ranked_read(conn, *args, **kwargs):
+        rows = staged_rows(conn, *args, **kwargs)
+        with sqlite3.connect(temp_db) as writer:
+            writer.execute(
+                "INSERT INTO working_memory (id, session_id, source, content, timestamp)"
+                " VALUES ('fixture', 'test', 'decision', 'orchid', '2026-09-10')",
+            )
+        return rows
+
+    def read():
+        return beam_module._fts_primary_rows(
+            memory.conn, "fts_working", "id", "orchid", 20, ['"orchid"'],
+            filter_before_limit=True, where_sql="source = ?", where_params=("decision",),
+            scope_sql=None, scope_params=(),
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(beam_module, "_fts_staged_rows", insert_after_ranked_read)
+        assert read() == ([], False)
+    assert not memory.conn.in_transaction
+    memory.conn.execute("BEGIN")
+    try:
+        rows, has_other_matches = read()
+        assert [row["id"] for row in rows] == ["fixture"]
+        assert not has_other_matches
+        assert memory.conn.in_transaction
+    finally:
+        memory.conn.rollback()
+
+
 class TestCrossSessionRecall:
     def test_global_memory_survives_consolidation_and_recall(self, temp_db, monkeypatch):
         """Regression for issue #7 Bug 2: global memories must survive sleep() and be recallable cross-session."""
