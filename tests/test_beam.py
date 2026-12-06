@@ -882,6 +882,57 @@ class TestFactAnnotationMatching:
         assert result == set()
 
 
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        ({"from_date": "2026-09-11"}, {"eligible", "later", "other-source"}),
+        ({"to_date": "2026-09-11"}, {"eligible", "earlier", "other-source"}),
+        ({"source": " decision "}, {"eligible", "earlier", "later"}),
+        (
+            {"from_date": "2026-09-11", "to_date": "2026-09-11", "source": " decision "},
+            {"eligible"},
+        ),
+    ],
+    ids=["from-date", "to-date", "exact-source", "combined"],
+)
+def test_episodic_fact_matches_obey_write_date_and_source(
+    temp_db, monkeypatch, filters, expected,
+):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    cases = (
+        ("eligible", "The guide stored the paper ledger in the north cabinet.",
+         "2026-09-11T23:59:59.500000+00:00", " decision "),
+        ("earlier", "The assistant placed the blue envelope on the reception desk.",
+         "2026-09-10T12:00:00+00:00", " decision "),
+        ("later", "The supervisor checked the backup copy before breakfast.",
+         "2026-09-12T00:00:00+00:00", " decision "),
+        ("other-source", "The secretary sealed the inventory folder in the office.",
+         "2026-09-11T12:00:00+00:00", "decision"),
+    )
+    ids = {}
+    for label, content, timestamp, source in cases:
+        mid = memory.consolidate_to_episodic(
+            content, [], source=source, scope="global", event_timestamp=timestamp,
+        )
+        assert mid
+        assert memory.annotations.add(
+            memory_id=mid, kind="fact", value="The orchid collection was catalogued.",
+        )
+        ids[label] = mid
+
+    # Only the annotations contain the query token. Verify that every
+    # fixture reaches the episodic fact branch before applying filters.
+    unfiltered = memory.recall("orchid", top_k=10, _track_recall=False)
+    assert {row["id"] for row in unfiltered} == set(ids.values())
+    assert all(row["tier"] == "episodic" and row.get("fact_match") for row in unfiltered)
+
+    filtered = memory.recall("orchid", top_k=10, _track_recall=False, **filters)
+    assert {row["id"] for row in filtered} == {ids[label] for label in expected}
+    assert all(row["tier"] == "episodic" and row.get("fact_match") for row in filtered)
+
+
 class TestBeamSchema:
     def test_init_creates_tables(self, temp_db):
         init_beam(temp_db)

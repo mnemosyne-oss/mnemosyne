@@ -1198,3 +1198,59 @@ class TestOnSessionEnd:
 
         # Must not raise
         provider.on_session_end(messages=[])
+
+
+def test_recall_schema_exposes_write_time_and_source_filters():
+    """#1447: from_date/to_date/source are accepted by beam.recall but were not
+    reachable from the tool; the Hermes schema must match the canonical one."""
+    from hermes_memory_provider import RECALL_SCHEMA
+    from mnemosyne.tool_schemas import RECALL_SCHEMA as canonical_recall_schema
+
+    props = RECALL_SCHEMA["parameters"]["properties"]
+    canonical_props = canonical_recall_schema["parameters"]["properties"]
+    for key in ("from_date", "to_date", "source"):
+        assert key in props
+        assert props[key]["type"] == "string"
+        assert props[key] == canonical_props[key]
+        assert "default" not in props[key]
+    assert RECALL_SCHEMA["parameters"]["required"] == ["query"]
+
+
+def test_handle_recall_forwards_filters_to_beam():
+    """#1447: date bounds are trimmed and the exact source tag is preserved."""
+    from hermes_memory_provider import MnemosyneMemoryProvider
+
+    provider = MnemosyneMemoryProvider()
+    beam = MagicMock()
+    beam.recall.return_value = []
+    provider._beam = beam
+
+    provider._handle_recall({
+        "query": "what did we decide",
+        "limit": 3,
+        "from_date": "2026-11-01",
+        "to_date": " 2026-11-30 ",
+        "source": " decision ",
+    })
+
+    kwargs = beam.recall.call_args.kwargs
+    assert kwargs.get("from_date") == "2026-11-01"
+    assert kwargs.get("to_date") == "2026-11-30"
+    assert kwargs.get("source") == " decision "
+
+
+def test_handle_recall_omits_filters_when_absent_or_blank():
+    """#1447: an omitted or blank filter must not narrow the search."""
+    from hermes_memory_provider import MnemosyneMemoryProvider
+
+    provider = MnemosyneMemoryProvider()
+    beam = MagicMock()
+    beam.recall.return_value = []
+    provider._beam = beam
+
+    for args in ({"query": "anything"},
+                 {"query": "anything", "from_date": "", "to_date": "  ", "source": None}):
+        provider._handle_recall(args)
+        kwargs = beam.recall.call_args.kwargs
+        for key in ("from_date", "to_date", "source"):
+            assert key not in kwargs, f"{key} forwarded for {args!r}: {kwargs!r}"

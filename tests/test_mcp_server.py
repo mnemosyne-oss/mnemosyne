@@ -654,6 +654,32 @@ class TestToolHandlers:
         assert kwargs["fts_weight"] == 0.3
         assert kwargs["importance_weight"] == 0.1
 
+    def test_handle_recall_forwards_filters(self, mock_mnemosyne):
+        """#1447: from_date/to_date/source reach Mnemosyne.recall(); blanks do not."""
+        with patch("mnemosyne.mcp_tools._create_instance", return_value=mock_mnemosyne):
+            handle_tool_call("mnemosyne_recall", {
+                "query": "test query",
+                "bank": "default",
+                "from_date": "2026-11-01",
+                "to_date": " 2026-11-30 ",
+                "source": " decision ",
+            })
+        _, kwargs = mock_mnemosyne.recall.call_args
+        assert kwargs["from_date"] == "2026-11-01"
+        assert kwargs["to_date"] == "2026-11-30"
+        assert kwargs["source"] == " decision "
+
+        with patch("mnemosyne.mcp_tools._create_instance", return_value=mock_mnemosyne):
+            handle_tool_call("mnemosyne_recall", {
+                "query": "test query",
+                "bank": "default",
+                "from_date": "",
+                "source": "  ",
+            })
+        _, kwargs = mock_mnemosyne.recall.call_args
+        for key in ("from_date", "to_date", "source"):
+            assert key not in kwargs
+
     def test_handle_recall_normalizes_blank_query_time(self, mock_mnemosyne):
         """Blank query_time reaches Mnemosyne.recall() as unset, not as "" (#555).
 
