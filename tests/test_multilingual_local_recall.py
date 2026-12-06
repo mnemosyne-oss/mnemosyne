@@ -10,6 +10,8 @@ from mnemosyne.core.beam import (
     _leading_hyphen_fragments,
     _lexical_relevance,
     _literal_flag_bonus,
+    _load_recall_synonyms_file,
+    _extend_recall_synonyms,
     _recall_tokens,
     _symbolic_code_tokens,
     BeamMemory,
@@ -28,6 +30,34 @@ def test_recall_tokens_preserve_unicode_words():
     assert "sto" not in tokens
     assert "ften" not in tokens
     assert "rgeramt" not in tokens
+
+
+def test_recall_synonym_file_normalizes_unicode_and_extends_builtins(tmp_path):
+    path = tmp_path / "synonyms.json"
+    path.write_text(
+        '{"Budget": ["Kosten", "preis", "Kosten"], '
+        '"monatlich": ["monthly", "monat"], "invalid": "not-a-list"}',
+        encoding="utf-8",
+    )
+
+    loaded = _load_recall_synonyms_file(str(path))
+
+    assert loaded == {
+        "budget": ("kosten", "preis"),
+        "monatlich": ("monthly", "monat"),
+    }
+    merged = _extend_recall_synonyms(
+        {"budget": ("cost",), "url": ("link",)}, loaded
+    )
+    assert merged["budget"] == ("cost", "kosten", "preis")
+    assert merged["url"] == ("link",)
+    assert merged["monatlich"] == ("monthly", "monat")
+
+
+def test_invalid_recall_synonym_file_falls_back_to_empty_extensions(tmp_path):
+    path = tmp_path / "synonyms.json"
+    path.write_text("not json", encoding="utf-8")
+    assert _load_recall_synonyms_file(str(path)) == {}
 
 
 def test_hyphenated_query_terms_expand_for_candidate_recall_and_lexical_gate():

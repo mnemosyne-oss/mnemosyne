@@ -7,6 +7,9 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+### Added
+- **Deployment-specific recall synonyms (Refs #1456).** Set `MNEMOSYNE_RECALL_SYNONYMS_FILE` to a JSON object mapping query tokens to synonym lists. Entries are Unicode-normalized with the recall tokenizer and appended to the built-in table at startup; omitted or invalid configuration leaves existing behavior unchanged.
+
 ### Fixed
 - **Keep matching memories in a full FTS pool (Refs #1447).** Linear recall with an explicit date or source filter fills the working and episodic FTS pools with eligible rows. When filters exclude every FTS match, recall uses the existing fallback rules without ranking the excluded rows. Enhanced recall refreshes cached results.
 
