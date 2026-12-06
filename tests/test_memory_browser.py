@@ -197,6 +197,11 @@ def test_cli_host_accepts_allowed_authority_only(
     from fastapi.testclient import TestClient
 
     monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    # A non-loopback bind now requires a bearer token; the loopback defaults do not.
+    token = None if memory_browser.is_loopback_host(configured_host) else "cli-token"
+    if token:
+        monkeypatch.setenv(memory_browser.TOKEN_ENV_VAR, token)
+    auth = {"authorization": f"Bearer {token}"} if token else {}
     with sqlite3.connect(memory_browser._resolve_db_path("default")) as conn:
         conn.execute(
             "CREATE TABLE working_memory (id TEXT, content TEXT, source TEXT, timestamp TEXT, importance REAL)"
@@ -219,12 +224,112 @@ def test_cli_host_accepts_allowed_authority_only(
 
     assert captured["host"] == configured_host
     with TestClient(captured["app"], base_url=f"http://{authority}") as client:
-        response = client.get("/api/search")
+        if token:
+            assert client.get("/api/search").status_code == 401
+        response = client.get("/api/search", headers=auth)
         assert response.status_code == 200
         assert [row["content"] for row in response.json()["results"]] == [
             "IPv6 authority sentinel",
         ]
         for foreign in ("[2001:db8::8]:8081", "attacker.example:8081"):
-            rejected = client.get("/api/search", headers={"host": foreign})
+            rejected = client.get("/api/search", headers={**auth, "host": foreign})
             assert rejected.status_code == 403
             assert "IPv6 authority sentinel" not in rejected.text
+
+
+def _token_client(tmp_path, monkeypatch, token="s3cret-token"):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    app = memory_browser.create_app(
+        banks=["default"], default_bank="default", token=token,
+    )
+    return TestClient(app, base_url="http://127.0.0.1:8081")
+
+
+@pytest.mark.parametrize("present", [
+    {},
+    {"authorization": "Bearer wrong-token"},
+    {"authorization": "Basic czNjcmV0LXRva2Vu"},
+])
+def test_token_gate_rejects_missing_or_wrong_credentials(tmp_path, monkeypatch, present):
+    client = _token_client(tmp_path, monkeypatch)
+
+    for path in ("/", "/api/search", "/api/stats"):
+        response = client.get(path, headers=present)
+        assert response.status_code == 401, (path, response.status_code)
+        assert "WWW-Authenticate" in response.headers
+        assert "Bearer" in response.headers["WWW-Authenticate"]
+
+
+def test_token_gate_accepts_header_and_query_forms(tmp_path, monkeypatch):
+    client = _token_client(tmp_path, monkeypatch)
+
+    header = client.get("/api/stats", headers={"authorization": "Bearer s3cret-token"})
+    assert header.status_code == 200
+
+    query = client.get("/api/stats", params={"token": "s3cret-token"})
+    assert query.status_code == 200
+
+    # A token must not be echoed back into the page or headers.
+    page = client.get("/", params={"token": "s3cret-token"})
+    assert page.status_code == 200
+    assert "s3cret-token" not in page.text
+
+
+def test_loopback_bind_stays_tokenless(tmp_path, monkeypatch):
+    """The default local-only bind keeps working with no token, as before."""
+    client = _client(tmp_path, monkeypatch)
+    assert client.get("/api/stats").status_code == 200
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.0.2.10", "10.0.0.5"])
+def test_non_loopback_bind_without_token_refuses_to_start(tmp_path, monkeypatch, host, capsys):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv(memory_browser.TOKEN_ENV_VAR, raising=False)
+    started = {}
+    monkeypatch.setitem(
+        sys.modules, "uvicorn",
+        SimpleNamespace(run=lambda app, **kwargs: started.setdefault("app", app)),
+    )
+    monkeypatch.setattr(sys, "argv", ["mnemosyne-browser", "--host", host])
+
+    with pytest.warns(DeprecationWarning, match="mnemosyne-browser is deprecated"):
+        exit_code = memory_browser.main()
+
+    assert exit_code == 2
+    assert "app" not in started
+    assert "Refusing to bind" in capsys.readouterr().err
+
+
+def test_non_loopback_bind_with_env_token_starts_gated(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv(memory_browser.TOKEN_ENV_VAR, "env-token")
+    captured = {}
+
+    def capture_server(app, **kwargs):
+        captured["app"] = app
+
+    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=capture_server))
+    monkeypatch.setattr(sys, "argv", ["mnemosyne-browser", "--host", "10.0.0.5"])
+
+    with pytest.warns(DeprecationWarning):
+        memory_browser.main()
+
+    assert captured["app"] is not None
+    with TestClient(captured["app"], base_url="http://10.0.0.5:8081") as client:
+        assert client.get("/api/stats").status_code == 401
+        ok = client.get("/api/stats", headers={"authorization": "Bearer env-token"})
+        assert ok.status_code == 200

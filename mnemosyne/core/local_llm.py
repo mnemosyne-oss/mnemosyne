@@ -925,10 +925,13 @@ def _call_remote_llm_with_model(
                 return (None, None, exc)
 
         choices = data.get("choices", []) if isinstance(data, dict) else []
-        if choices and choices[0].get("message", {}).get("content"):
-            return (choices[0]["message"]["content"], status, None)
         first = choices[0] if choices and isinstance(choices[0], dict) else {}
         message = first.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if content:
+            if first.get("finish_reason") == "length":
+                return (None, status, RuntimeError("finish_reason=length, content incomplete"))
+            return (content, status, None)
         usage = data.get("usage") if isinstance(data, dict) else None
         details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
         return (None, status, EmptyAnswer(

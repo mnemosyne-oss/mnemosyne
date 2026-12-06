@@ -7,10 +7,16 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+### Fixed
+- **Keep matching memories in a full FTS pool (Refs #1447).** Linear recall with an explicit date or source filter fills the working and episodic FTS pools with eligible rows. When filters exclude every FTS match, recall uses the existing fallback rules without ranking the excluded rows. Enhanced recall refreshes cached results.
+
+## [4.2.5] - 2026-12-06
+
 ### Deprecated
 - **`mnemosyne-browser` is deprecated and will be removed in a future release.** The optional memory browser dashboard now warns on startup. Use `mnemosyne recall` to search memories.
 
 ### Security
+- **A non-loopback memory-browser bind now requires a bearer token (GHSA-7jmg-fvww-4h79, GHSA-2x89-cm6r-322h).** The dashboard serves every memory bank without authentication, and its `Host` check only stops DNS rebinding: a `Host` header is client-controlled, so any network client could still read the store. `mnemosyne-browser` now refuses to start on a non-loopback `--host` unless `--token` or `MNEMOSYNE_BROWSER_TOKEN` is set, and every request must then present that token as `Authorization: Bearer <token>` or `?token=`. The default loopback bind and its tokenless behavior are unchanged. The warning notes the connection is plain HTTP and needs TLS or an SSH tunnel.
 - **Memory browser escapes all rendered values (GHSA-g8jq-6cjq-ppw7).** The search query, the detail page id, and every stored memory field were written into HTML without escaping, so a crafted link or memory content could run script in the browser's origin and read every memory through `/api/search`. All values are now HTML-escaped, detail links are URL-encoded, responses carry a nonce-based Content-Security-Policy, and requests whose `Host` header is not local (or the explicit `--host`) are rejected to block DNS rebinding. Thanks to @orshih6 for the report.
 
 ### Added
@@ -25,8 +31,8 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Faster fuzzy entity matching in recall (#1252).** Short entity comparisons use exact bit-vector edit distance, preserving match scores, tie order, and case and Unicode behavior.
 
 ### Fixed
+- **Reject truncated remote consolidation responses (Refs #1450).** A nonempty chat-completions answer with `finish_reason=length` no longer becomes an episodic summary. The existing complete-input fallback still runs. Complete and empty responses retain their previous behavior.
 - **Keep `veracity` on shared-memory writes (follow-up to #386, #398).** `mnemosyne_shared_remember` advertised `veracity` but never passed it on, so every shared row was stored as `unknown`. It now stores the given value, clamped like `mnemosyne_remember`; unknown labels still become `unknown`. Shared rows written with a real value rank differently, because `unknown` weighs 0.8, above `inferred` (0.7), `imported` (0.6) and `tool` (0.5). A new test fails when any tool schema advertises a property its handler never reads.
-- **Keep matching memories in a full FTS pool (Refs #1447).** Linear recall with an explicit date or source filter fills the working and episodic FTS pools with eligible rows. When filters exclude every FTS match, recall uses the existing fallback rules without ranking the excluded rows. Enhanced recall refreshes cached results.
 - **Report skipped Hermes memory contexts in tool diagnostics (#1261).** Both provider surfaces now distinguish context skips, initialization failures, and live-beam resets; standalone lazy tool initialization also records the context when its skip guard suppresses initialization. Skip diagnostics explain how to enable memory for new sessions with `memory.mnemosyne.skip_contexts: []` (or a list without the skipped context). The skip policy and silent system prompt for a deliberate first skip are unchanged.
 - **Purge forgotten text from SQLite free pages, FTS segments, and WAL files (#1413).** Bank and query-cache connections enable `PRAGMA secure_delete = ON`, and `forget` compacts affected FTS5 indexes and attempts a bounded `PRAGMA wal_checkpoint(TRUNCATE)` after commit. Enhanced recall checks the shared cache generation on opaque reads and writes. The security guide covers recovery if clearing the cache fails and explains how to rebuild existing files with pages freed before `secure_delete` was enabled. Operational audit IDs are preserved.
 - **Check numeric metadata in strict write mode (follow-up to #1436).** The existing detector checks finite numbers in their metadata key context. Accepted numbers keep their JSON types.
