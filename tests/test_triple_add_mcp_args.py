@@ -71,6 +71,17 @@ def test_supersede_defaults_to_closing_prior_value(triple_add):
     ]
 
 
+def test_backdated_write_keeps_the_later_value_intact(triple_add):
+    add, rows = triple_add
+    add(subject="alice", predicate="works_at", object="Acme",
+        valid_from="2026-12-01", valid_until="2027-01-01")
+    add(subject="alice", predicate="works_at", object="Beta", valid_from="2026-06-01")
+    assert rows("alice") == [
+        ("works_at", "Acme", "2027-01-01"),
+        ("works_at", "Beta", "2026-12-01"),
+    ]
+
+
 def test_supersede_closes_a_prior_value_with_a_later_expiry(triple_add):
     add, rows = triple_add
     add(subject="alice", predicate="works_at", object="Acme",
