@@ -7,6 +7,9 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+### Fixed
+- **Report working-memory rows without compatibility embeddings (Refs #1465).** Diagnose now counts rows without an entry in `memory_embeddings`, including when the sqlite-vec table is unavailable. Its complete-coverage finding applies to all working rows only when that count is zero. The existing `vec_working` backfill and embedding-disabled behavior are unchanged.
+
 ## [4.2.5] - 2026-12-06
 
 ### Deprecated

@@ -4826,6 +4826,7 @@ def vec_working_coverage(conn: sqlite3.Connection) -> Dict[str, Any]:
         "vec_type": "none",
         "working_memory_rows": 0,
         "working_embedding_rows": 0,
+        "working_memory_without_embedding": None,
         "vec_working_rows": 0,
         "missing_vec_working_rows": 0,
         "orphan_vec_working_rows": 0,
@@ -4846,6 +4847,9 @@ def vec_working_coverage(conn: sqlite3.Connection) -> Dict[str, Any]:
             FROM working_memory wm
             JOIN memory_embeddings me ON me.memory_id = wm.id
         """).fetchone()[0])
+        coverage["working_memory_without_embedding"] = (
+            coverage["working_memory_rows"] - coverage["working_embedding_rows"]
+        )
     except Exception as exc:
         coverage["memory_embeddings_error"] = f"{type(exc).__name__}: {exc}"
 
