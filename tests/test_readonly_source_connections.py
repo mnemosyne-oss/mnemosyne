@@ -114,13 +114,15 @@ def test_corrupt_verify_points_to_wal_restore_procedure(tmp_path, capsys):
 
 @pytest.mark.parametrize("operation", ["verify", "sqlite3", "sql"])
 def test_idle_wal_inspection_requires_quiesced_maintenance(tmp_path, operation):
-    db = tmp_path / "idle.db"
+    db = tmp_path / "idle # archive.db"
     with closing(sqlite3.connect(db)) as writer:
         assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
         writer.execute("CREATE TABLE t(v TEXT)")
         writer.execute("INSERT INTO t VALUES ('original')")
         writer.commit()
         backup = Path(recovery.create_backup(db, tmp_path / "fixture")["backup_path"])
+        writer.execute("INSERT INTO t VALUES ('target only')")
+        writer.commit()
     sidecars = [db.with_name(db.name + suffix) for suffix in ("-wal", "-shm")]
     assert not any(p.exists() for p in sidecars)
     before = db.read_bytes()
@@ -134,6 +136,8 @@ def test_idle_wal_inspection_requires_quiesced_maintenance(tmp_path, operation):
     assert "all processes" in str(caught.value)
     assert db.read_bytes() == before
     assert recovery.restore_backup(backup, db, offline=True)["restored"]
+    assert not any(path.exists() for path in sidecars)
+    assert not (tmp_path / "idle ").exists()
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT v FROM t").fetchall() == [("original",)]
 
@@ -230,6 +234,24 @@ def test_offline_restore_refuses_wal_reader_opened_after_maintenance(tmp_path, m
     finally:
         if reader is not None:
             reader.close()
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_offline_restore_requires_existing_wal_target(tmp_path, exists):
+    source = tmp_path / "source.db"
+    _make_simple_db(source)
+    backup = Path(recovery.create_backup(source, tmp_path / "backup")["backup_path"])
+    target = tmp_path / "target.db"
+    if exists:
+        _make_simple_db(target)
+    before = target.read_bytes() if exists else None
+
+    with pytest.raises(recovery._RestoreTargetRefusedError, match="existing WAL database"):
+        recovery.restore_backup(backup, target, offline=True)
+
+    assert target.exists() is exists
+    if exists:
+        assert target.read_bytes() == before
 
 
 @pytest.mark.parametrize("format", ["sqlite3", "sql"])

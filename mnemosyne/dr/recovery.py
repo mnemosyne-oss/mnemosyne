@@ -402,34 +402,37 @@ def _reject_active_sidecars(db_path: Path) -> None:
 
 def _prepare_offline_restore_target(db_path: Path) -> None:
     """Let SQLite clean up the target while all clients are stopped."""
-    if db_path.exists():
-        try:
-            uri = db_path.resolve().as_uri() + "?mode=rw"
-            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
-                # Exclusive *locking mode* is needed in WAL. An exclusive
-                # transaction alone can coexist with readers in normal mode.
-                if conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()[0] != "exclusive":
-                    raise _RestoreTargetRefusedError("Refusing offline restore: exclusive locking unavailable.")
-                conn.execute("BEGIN EXCLUSIVE")
-                conn.rollback()
-                # Rollback ends the write transaction but retains the file
-                # lock in exclusive locking mode until the connection closes.
-                if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
-                    raise _RestoreTargetRefusedError("Refusing offline restore: SQLite checkpoint is busy.")
-            # Exclusive WAL uses a private index and can leave the old SHM
-            # file behind. A normal read-write connection lets SQLite clean
-            # up that shared index when the last connection closes.
-            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
-                if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
-                    raise _RestoreTargetRefusedError("Refusing offline restore: SQLite checkpoint is busy.")
-        except sqlite3.Error as exc:
-            raise _RestoreTargetRefusedError(
-                f"Refusing offline restore: SQLite maintenance could not open or checkpoint {db_path} "
-                f"exclusively ({exc}). Keep all readers and writers stopped until restore finishes."
-            ) from exc
+    if not db_path.is_file():
+        raise _RestoreTargetRefusedError("Offline restore requires an existing WAL database.")
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=rw"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
+            # Exclusive *locking mode* is needed in WAL. An exclusive
+            # transaction alone can coexist with readers in normal mode.
+            if conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()[0] != "exclusive":
+                raise _RestoreTargetRefusedError("Refusing offline restore: exclusive locking unavailable.")
+            conn.execute("BEGIN EXCLUSIVE")
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                raise _RestoreTargetRefusedError("Offline restore requires an existing WAL database.")
+            conn.rollback()
+            # Rollback ends the write transaction but retains the file
+            # lock in exclusive locking mode until the connection closes.
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
+                raise _RestoreTargetRefusedError("Refusing offline restore: SQLite checkpoint is busy.")
+        # Exclusive WAL uses a private index and can leave the old SHM
+        # file behind. A normal read-write connection lets SQLite clean
+        # up that shared index when the last connection closes.
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
+                raise _RestoreTargetRefusedError("Refusing offline restore: SQLite checkpoint is busy.")
+    except sqlite3.Error as exc:
+        raise _RestoreTargetRefusedError(
+            f"Refusing offline restore: SQLite maintenance could not open or checkpoint {db_path} "
+            f"exclusively ({exc}). Keep all readers and writers stopped until restore finishes."
+        ) from exc
 
 
-def _acquire_writer_lock(db_path: Path) -> Optional[sqlite3.Connection]:
+def _acquire_writer_lock(db_path: Path, *, uri: Optional[str] = None) -> Optional[sqlite3.Connection]:
     """Acquire and HOLD an exclusive writer lock on the target.
 
     A probe that begins and immediately rolls back does not cover the staging
@@ -444,7 +447,7 @@ def _acquire_writer_lock(db_path: Path) -> Optional[sqlite3.Connection]:
     """
     if not db_path.exists():
         return None
-    lock_conn = sqlite3.connect(f"file:{db_path}?mode=rwc", uri=True)
+    lock_conn = sqlite3.connect(uri or f"file:{db_path}?mode=rwc", uri=True)
     try:
         lock_conn.execute("PRAGMA busy_timeout=0")
         lock_conn.execute("BEGIN IMMEDIATE")
@@ -713,6 +716,8 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
     """
     _, _, default_db = get_default_paths()
     db_path = Path(db_path or default_db)
+    if offline:
+        db_path = db_path.resolve()
     backup_path = Path(backup_path)
 
     if not backup_path.exists():
@@ -972,7 +977,10 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
         staged_path = None  # consumed by replace
         # Acquire writer lock on the replacement inode BEFORE releasing the
         # old-inode lock, ensuring no window where both inodes are unlocked.
-        new_lock = _reacquire_writer_lock(db_path)
+        if offline:
+            new_lock = _acquire_writer_lock(db_path, uri=db_path.as_uri() + "?mode=rw")
+        else:
+            new_lock = _reacquire_writer_lock(db_path)
         lock_conn = _release_writer_lock(lock_conn)
         lock_conn = new_lock
         _fsync_dir(db_path.parent)

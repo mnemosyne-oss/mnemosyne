@@ -1337,22 +1337,22 @@ def cmd_backup(args):
 
 def cmd_restore(args):
     """Restore the database MNEMOSYNE_BANK selects from a backup file."""
-    offline = "--offline" in args
-    paths = [arg for arg in args if arg != "--offline"]
-    if len(paths) != 1 or paths[0].startswith("--"):
+    offline = bool(args and args[0] == "--offline")
+    if not args or (offline and len(args) != 2):
         _usage("Usage: mnemosyne restore [--offline] <backup_file.db.gz>")
-    from mnemosyne.dr.recovery import _RestoreTargetRefusedError, restore_backup
+    from mnemosyne.dr.recovery import restore_backup
     db_path = _resolve_recovery_bank_db_path(require_database=False)
     try:
-        result = restore_backup(Path(paths[0]), db_path, offline=offline)
+        if offline:
+            result = restore_backup(Path(args[1]), db_path, offline=True)
+        else:
+            result = restore_backup(Path(args[0]), db_path)
         status = "valid" if result["integrity_check"] else "corrupt"
         if not result["integrity_check"]:
             _fail("restore_failed", exit_code=1)
         print(f"Restored from: {result['backup_used']}")
         print(f"  Database:     {result['database_path']}")
         print(f"  Integrity:    {status}")
-    except _RestoreTargetRefusedError as exc:
-        _fail(str(exc) if offline else "restore_failed", exit_code=1)
     except Exception:
         _fail("restore_failed", exit_code=1)
 
