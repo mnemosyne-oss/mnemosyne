@@ -73,6 +73,8 @@ Stop **all processes that can open the selected store**, including gateways, rea
 mnemosyne restore --offline <backup.db.gz>
 ```
 
+`--offline` requires an existing WAL-mode database. Use ordinary `restore` for a missing database in an existing bank or for a database in rollback-journal mode.
+
 With `--offline`, restore validates the backup and staged database, then uses a bounded SQLite checkpoint to let SQLite remove the sidecars. If SQLite cannot acquire exclusive access or any sidecar remains, restore stops before replacing the target. The option assumes an offline maintenance window throughout the operation, including after the maintenance connection closes. Keep clients stopped even when the checkpoint succeeds.
 
 For manual maintenance with the actual database path, use:

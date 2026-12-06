@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -113,14 +115,17 @@ def test_corrupt_verify_points_to_wal_restore_procedure(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("operation", ["verify", "sqlite3", "sql"])
-def test_idle_wal_inspection_requires_quiesced_maintenance(tmp_path, operation):
+@pytest.mark.parametrize("backup_format", ["sqlite3", "sql"])
+def test_idle_wal_inspection_requires_quiesced_maintenance(tmp_path, operation, backup_format):
     db = tmp_path / "idle # archive.db"
     with closing(sqlite3.connect(db)) as writer:
         assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
         writer.execute("CREATE TABLE t(v TEXT)")
         writer.execute("INSERT INTO t VALUES ('original')")
         writer.commit()
-        backup = Path(recovery.create_backup(db, tmp_path / "fixture")["backup_path"])
+        backup = Path(
+            recovery.create_backup(db, tmp_path / "fixture", format=backup_format)["backup_path"]
+        )
         writer.execute("INSERT INTO t VALUES ('target only')")
         writer.commit()
     sidecars = [db.with_name(db.name + suffix) for suffix in ("-wal", "-shm")]
@@ -234,6 +239,74 @@ def test_offline_restore_refuses_wal_reader_opened_after_maintenance(tmp_path, m
     finally:
         if reader is not None:
             reader.close()
+
+
+def test_offline_restore_preserves_committed_wal_only_rows(tmp_path):
+    db = tmp_path / "target.db"
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        conn.execute("CREATE TABLE t(v TEXT)")
+        conn.execute("INSERT INTO t VALUES ('backup row')")
+        conn.commit()
+        backup = Path(recovery.create_backup(db, tmp_path / "backups")["backup_path"])
+    checkpointed = db.read_bytes()
+    # Exit after commit without a normal SQLite close or last-client checkpoint.
+    subprocess.run(
+        [
+            sys.executable, "-c",
+            "import os, sqlite3, sys\n"
+            "db = sqlite3.connect(sys.argv[1])\n"
+            "db.execute('PRAGMA wal_autocheckpoint=0')\n"
+            "db.execute(\"INSERT INTO t VALUES ('wal-only row')\")\n"
+            "db.commit()\n"
+            "os._exit(0)\n",
+            str(db),
+        ],
+        check=True, timeout=15,
+    )
+    assert db.read_bytes() == checkpointed
+    assert db.with_name(db.name + "-wal").stat().st_size > 32
+
+    result = recovery.restore_backup(backup, db, offline=True)
+
+    assert result["restored"]
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT v FROM t").fetchall() == [("backup row",)]
+    with closing(sqlite3.connect(result["preserved_original"])) as conn:
+        assert conn.execute("SELECT v FROM t ORDER BY v").fetchall() == [
+            ("backup row",), ("wal-only row",),
+        ]
+
+
+def test_offline_restore_refuses_sidecar_created_after_preserving_target(tmp_path, monkeypatch):
+    db = tmp_path / "target.db"
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        conn.execute("CREATE TABLE t(v TEXT)")
+        conn.execute("INSERT INTO t VALUES ('backup row')")
+        conn.commit()
+        backup = Path(recovery.create_backup(db, tmp_path / "backups")["backup_path"])
+        conn.execute("INSERT INTO t VALUES ('target only')")
+        conn.commit()
+
+    preserved = db.with_name(db.name + ".restore_preserved")
+    sidecar = db.with_name(db.name + "-shm")
+    before = db.read_bytes()
+    copy2 = recovery.shutil.copy2
+
+    def copy_then_create_sidecar(source, target, *args, **kwargs):
+        copied = copy2(source, target, *args, **kwargs)
+        if source == db and target == preserved:
+            assert not sidecar.exists()
+            sidecar.touch()
+        return copied
+
+    monkeypatch.setattr(recovery.shutil, "copy2", copy_then_create_sidecar)
+    with pytest.raises(recovery._RestoreTargetRefusedError, match="sidecar exists"):
+        recovery.restore_backup(backup, db, offline=True)
+
+    assert sidecar.exists()
+    assert db.read_bytes() == preserved.read_bytes() == before
 
 
 @pytest.mark.parametrize("exists", [False, True])
