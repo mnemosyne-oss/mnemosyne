@@ -6140,6 +6140,9 @@ def _fts_staged_rows(
     query: str,
     k: int,
     expansion_terms: List[str],
+    *,
+    where_sql: Optional[str] = None,
+    where_params: Tuple[Any, ...] = (),
 ) -> List[Dict]:
     """Fill the bounded candidate budget with exact hits before expansions.
 
@@ -6180,13 +6183,21 @@ def _fts_staged_rows(
     literal hits without enlarging the pool. Thirds and halves need no
     per-corpus constant.
     """
-    match_sql = (
-        f"SELECT {id_col}, rank FROM {table} WHERE {table} MATCH ?"
-        f" ORDER BY rank, {id_col} LIMIT ?"
-    )
+    match_sql = f"SELECT {id_col}, rank FROM {table} WHERE {table} MATCH ?"
+    if where_sql:
+        memory_table = "working_memory" if table == "fts_working" else "episodic_memory"
+        # Test eligibility against the underlying row before capping each
+        # stage. Keep the MATCH expression and its BM25 corpus unchanged.
+        match_sql += (
+            f" AND EXISTS (SELECT 1 FROM {memory_table}"
+            f" WHERE {memory_table}.{id_col} = {table}.{id_col} AND ({where_sql}))"
+        )
+    match_sql += f" ORDER BY rank, {id_col} LIMIT"
     precise_terms = _fts_precise_terms(query)
     if not precise_terms or precise_terms == expansion_terms:
-        rows = conn.execute(match_sql, (" OR ".join(expansion_terms), k)).fetchall()
+        rows = conn.execute(
+            f"{match_sql} {int(k)}", (" OR ".join(expansion_terms), *where_params)
+        ).fetchall()
         return [{id_col: r[id_col], "rank": r["rank"]} for r in rows]
     exact_terms = _fts_precise_terms(query, widen=False)
 
@@ -6199,7 +6210,7 @@ def _fts_staged_rows(
     ):
         if len(ordered_ids) >= budget:
             continue
-        for r in conn.execute(match_sql, (" OR ".join(terms), budget)).fetchall():
+        for r in conn.execute(f"{match_sql} {int(budget)}", (" OR ".join(terms), *where_params)):
             rid = r[id_col]
             if rid in seen_ids:
                 continue
@@ -6241,6 +6252,7 @@ def _fts_search(
     conn: sqlite3.Connection, query: str, k: int = 20,
     *, where_sql: Optional[str] = None, where_params: Tuple[Any, ...] = (),
     vector_rowids: Collection[int] = (),
+    filter_before_limit: bool = False,
 ) -> List[Dict]:
     """Search FTS5 episodes and fill spare slots for eligible Kana substrings.
 
@@ -6262,7 +6274,15 @@ def _fts_search(
         if _has_cyrillic(query):
             return _cyrillic_like_search(conn, query, k=k, working=False)
         return []
-    rows = _fts_staged_rows(conn, "fts_episodes", "rowid", query, k, terms)
+    rows = _fts_staged_rows(
+        conn, "fts_episodes", "rowid", query, k, terms,
+        where_sql=where_sql if filter_before_limit else None,
+        where_params=where_params if filter_before_limit else (),
+    )
+    if not rows and filter_before_limit and (_has_cjk(query) or _has_cyrillic(query)):
+        # Preserve supplement/fallback routing when MATCH found only
+        # ineligible rows. Hydration still applies the full recall filters.
+        rows = _fts_staged_rows(conn, "fts_episodes", "rowid", query, k, terms)
     if not rows and _has_cjk(query):
         return _cjk_like_search(conn, query, k=k, working=False)
     if not rows and _has_cyrillic(query):
@@ -6469,6 +6489,7 @@ def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, wher
 def _fts_search_working(
     conn: sqlite3.Connection, query: str, k: int = 20,
     *, where_sql: Optional[str] = None, where_params: Tuple[Any, ...] = (),
+    filter_before_limit: bool = False,
 ) -> List[Dict]:
     """Search FTS5 working memory and return ids with ranks."""
     terms = _fts_query_terms(query)
@@ -6478,7 +6499,15 @@ def _fts_search_working(
         if _has_cyrillic(query):
             return _cyrillic_like_search(conn, query, k=k, working=True)
         return []
-    rows = _fts_staged_rows(conn, "fts_working", "id", query, k, terms)
+    rows = _fts_staged_rows(
+        conn, "fts_working", "id", query, k, terms,
+        where_sql=where_sql if filter_before_limit else None,
+        where_params=where_params if filter_before_limit else (),
+    )
+    if not rows and filter_before_limit and (_has_cjk(query) or _has_cyrillic(query)):
+        # Preserve supplement/fallback routing when MATCH found only
+        # ineligible rows. Hydration still applies the full recall filters.
+        rows = _fts_staged_rows(conn, "fts_working", "id", query, k, terms)
     if not rows and _has_cjk(query):
         return _cjk_like_search(conn, query, k=k, working=True)
     if not rows and _has_cyrillic(query):
@@ -11020,11 +11049,15 @@ class BeamMemory:
             wm_params.append(channel_id)
         
         wm_where = " AND ".join(wm_where_clauses)
+        # Explicit date/source filters can exclude the entire global FTS
+        # window. Fill the bounded pool from eligible rows for these calls.
+        filter_fts_before_limit = bool(from_date or to_date or source)
 
         try:
             wm_fts = _fts_search_working(
                 self.conn, query, k=max(top_k * 3, 50) + _echo_overfetch,
                 where_sql=wm_where, where_params=tuple(wm_params),
+                filter_before_limit=filter_fts_before_limit,
             )
         except Exception:
             wm_fts = []
@@ -11604,6 +11637,7 @@ class BeamMemory:
         fts_rows = _fts_search(
             self.conn, query, k=max(top_k * 3, 20),
             where_sql=em_where, where_params=em_params, vector_rowids=vec_results,
+            filter_before_limit=filter_fts_before_limit,
         )
         ranked_fts = [row for row in fts_rows if not row.get("cjk_supplement")]
         kana_supplement_ids = {row["rowid"] for row in fts_rows if row.get("cjk_supplement")}
@@ -12206,8 +12240,9 @@ class BeamMemory:
     # 28: Include the entire final day of a date-filtered recall.
     # 29: Apply write-date and source filters to episodic fact matches.
     # 30: Apply write-date and source filters to the opt-in fact merge.
+    # 31: Filter linear FTS candidates by eligibility before the pool limit.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 30
+    _ENHANCED_RECALL_CACHE_VERSION = 31
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.

@@ -275,7 +275,7 @@ def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     )
 
 
-@pytest.mark.parametrize("previous_version", range(6, 30))
+@pytest.mark.parametrize("previous_version", range(6, 31))
 def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     enhanced, monkeypatch, tmp_path: Path, previous_version: int
 ):
@@ -302,6 +302,7 @@ def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     Version 27 predates end-of-day inclusion in date-filtered recall.
     Version 28 predates date and source filtering of episodic fact matches.
     Version 29 predates date and source filtering of the opt-in fact merge.
+    Version 30 predates filtering linear FTS candidates before the pool limit.
     The ``v2:`` key prefix stays fixed for QueryCache.
     """
     memory, calls = enhanced

@@ -417,6 +417,23 @@ def test_episodic_kana_capacity_counts_only_visible_ranked_hits(
             assert results[mid]["fts_score"] == round(1 - (ranks[rowids[mid]] - best) / (worst - best), 4)
 
 
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+def test_filtered_kana_retains_supplement_when_only_excluded_rows_match_fts(
+    crowded_han_memory, tier,
+):
+    memory = crowded_han_memory
+    with memory.conn:
+        memory.conn.executemany(
+            f"INSERT INTO {tier}_memory(id,content,source,timestamp,session_id,scope,importance) "
+            "VALUES (?,?,?,'2026-11-22T00:00:00Z','han-pool','global',0.8)",
+            [(f"archive-{i}", "甲カメラ", "archive") for i in range(75)]
+            + [("target", "カメラアプリ", "decision")],
+        )
+
+    results = memory.recall("カメラ", top_k=5, source="decision", _track_recall=False)
+    assert [(row["id"], row["tier"]) for row in results] == [("target", tier)]
+
+
 def test_episodic_kana_supplement_explained_without_counting_empty_pool_fallback(
     crowded_han_memory, monkeypatch,
 ):

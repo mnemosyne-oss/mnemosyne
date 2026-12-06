@@ -2395,6 +2395,49 @@ class TestProviderContextSafety:
         assert count == 0
 
 
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize("filter_key", ["from_date", "to_date", "source"])
+def test_filtered_fts_recovers_matching_row_from_full_pool(tmp_path, monkeypatch, tier, filter_key):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "pool.db")
+    if tier == "working":
+        save = memory.remember
+    else:
+        def save(content, **kwargs):
+            return memory.consolidate_to_episodic(content, [], **kwargs)
+
+    wanted = save(
+        "A gardener moved the orchid to a new wooden shelf in the conservatory.",
+        source="decision",
+        scope="global",
+    )
+    distractors = [
+        save(
+            f"Orchid orchid orchid, archived inventory label number {index}.",
+            source="archive",
+            scope="global",
+        )
+        for index in range(75)
+    ]
+    assert wanted and all(distractors) and len(set(distractors)) == 75
+    distractor_date = "2026-09-12" if filter_key == "to_date" else "2026-09-09"
+    memory.conn.executemany(
+        f"UPDATE {tier}_memory SET timestamp = ? WHERE id = ?",
+        [(f"{distractor_date}T12:00:00+00:00", key) for key in distractors]
+        + [("2026-09-10T12:00:00+00:00", wanted)],
+    )
+    memory.conn.commit()
+
+    unfiltered = memory.recall("orchid", top_k=5)
+    assert unfiltered
+    assert {row["id"] for row in unfiltered} <= set(distractors)
+
+    filter_value = "decision" if filter_key == "source" else "2026-09-10"
+    filtered = memory.recall("orchid", top_k=5, **{filter_key: filter_value})
+    assert [(row["id"], row["tier"]) for row in filtered] == [(wanted, tier)]
+
+
 class TestCrossSessionRecall:
     def test_global_memory_survives_consolidation_and_recall(self, temp_db, monkeypatch):
         """Regression for issue #7 Bug 2: global memories must survive sleep() and be recallable cross-session."""
