@@ -495,6 +495,7 @@ def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
     if kind not in {"meta", "preference", "correction", "identity"}:
         return {"error": "kind must be one of: meta, preference, correction, identity"}
     importance = max(0.0, min(float(arguments.get("importance", 0.8)), 1.0))
+    veracity = arguments.get("veracity", "unknown")
     metadata = arguments.get("metadata") or {}
     if not isinstance(metadata, dict):
         return {"error": "metadata must be an object"}
@@ -521,6 +522,7 @@ def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
             metadata=meta,
             scope="global",
             memory_id=stable_id,
+            veracity=veracity,
             _write_policy_content=content,
         )
     except MemoryIdConflictError:
