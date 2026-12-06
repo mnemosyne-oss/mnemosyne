@@ -7,6 +7,9 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+### Added
+- **`BeamMemory(read_only=True)` for readers that must not write.** Opens the bank with a SQLite `mode=ro` URI on a dedicated, uncached connection, skips schema setup and migrations, and records no recall credit, so SQLite refuses every write to the bank: recall and `get_context()` leave the file and `recall_count` unchanged, the per-session instances `sleep_all_sessions()` opens and the conflict-verdict cache flush open the bank read-only too, `remember()` raises `OperationalError`, a missing bank is never created, and a bank that predates the current schema is rejected with `ReadOnlySchemaError` (open it once writable to upgrade it) instead of a raw write error. The thread's cached writer connection is unaffected, and the default (writable) path is unchanged.
+
 ### Fixed
 - **Keep matching memories in a full FTS pool (Refs #1447).** Linear recall with an explicit date or source filter fills the working and episodic FTS pools with eligible rows. When filters exclude every FTS match, recall uses the existing fallback rules without ranking the excluded rows. Enhanced recall refreshes cached results.
 
