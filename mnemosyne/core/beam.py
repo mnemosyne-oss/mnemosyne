@@ -7022,7 +7022,9 @@ class BeamMemory:
         if EpisodicGraph is not None:
             try:
                 self.episodic_graph = EpisodicGraph(conn=self.conn, db_path=self.db_path)
-            except Exception:
+            except Exception as exc:
+                if self.read_only and _is_readonly_error(exc):
+                    raise
                 logger.info("Regex extraction failed, skipping", exc_info=True)
 
         # Phase 4: Veracity consolidator (shared connection)
@@ -7030,7 +7032,9 @@ class BeamMemory:
         if VeracityConsolidator is not None:
             try:
                 self.veracity_consolidator = VeracityConsolidator(conn=self.conn, db_path=self.db_path)
-            except Exception:
+            except Exception as exc:
+                if self.read_only and _is_readonly_error(exc):
+                    raise
                 logger.info("Regex extraction failed, skipping", exc_info=True)
 
     # ------------------------------------------------------------------
@@ -8234,7 +8238,10 @@ class BeamMemory:
             session_rows = [dict(row) for row in cursor.fetchall()]
 
         rows = global_rows + session_rows
-        if not rows:
+        if not rows or self.read_only:
+            # A read-only instance records no recall credit, as in recall().
+            for row in rows:
+                row.pop("last_recalled", None)
             return rows
 
         # Batch bump recall_count + last_recalled in a single UPDATE
@@ -15118,6 +15125,7 @@ class BeamMemory:
                     db_path=self.db_path,
                     author_id=self.author_id,
                     author_type=self.author_type,
+                    read_only=self.read_only,
                 )
                 result = beam.sleep(dry_run=dry_run, force=force, _fleet_census=False)
                 result = dict(result)
@@ -15626,7 +15634,10 @@ class BeamMemory:
         """
         import sqlite3 as _sqlite3
 
-        conn = _sqlite3.connect(str(self.db_path), timeout=5.0)
+        if self.read_only:
+            conn = _sqlite3.connect(f"{self.db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)
+        else:
+            conn = _sqlite3.connect(str(self.db_path), timeout=5.0)
         try:
             self._csverdict_ensure_schema(conn)
             now = datetime.now(timezone.utc)
