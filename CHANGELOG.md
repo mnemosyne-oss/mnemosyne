@@ -7,6 +7,8 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+## [4.2.5] - 2026-12-06
+
 ### Deprecated
 - **`mnemosyne-browser` is deprecated and will be removed in a future release.** The optional memory browser dashboard now warns on startup. Use `mnemosyne recall` to search memories.
 
