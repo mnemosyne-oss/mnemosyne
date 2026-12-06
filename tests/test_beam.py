@@ -2436,6 +2436,7 @@ def test_filtered_fts_recovers_matching_row_from_full_pool(tmp_path, monkeypatch
     filter_value = "decision" if filter_key == "source" else "2026-09-10"
     filtered = memory.recall("orchid", top_k=5, **{filter_key: filter_value})
     assert [(row["id"], row["tier"]) for row in filtered] == [(wanted, tier)]
+    assert filtered[0]["fts_score"] > 0.0
 
 
 class TestCrossSessionRecall:
