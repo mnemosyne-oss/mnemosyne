@@ -9911,6 +9911,9 @@ class BeamMemory:
                   "sequence": 0, "timeline": 0, "negation": 0, "decision": 0}
         lang = self.detect_language(content)
         if _env_truthy("MNEMOSYNE_DISABLE_REGEX_EXTRACTION"):
+            # Preserve the commit boundary before remember() can call the LLM.
+            # The normal commit still honors any enclosing deferral scope.
+            self.conn.commit()
             return {**counts, "_lang": lang}
 
         session = self.session_id

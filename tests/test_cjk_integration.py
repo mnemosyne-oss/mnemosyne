@@ -400,6 +400,66 @@ class TestRegexExtractionToggle:
         assert count_enabled > 0
 
 
+    @pytest.mark.parametrize(("content", "language"), [
+        ("First verify the inventory before delivery.", "en"),
+        ("Ich möchte die Größe der Testbank prüfen.", "de"),
+    ])
+    def test_disabled_extractor_returns_zero_counts_and_language(
+        self, tmp_path, monkeypatch, content, language,
+    ):
+        from mnemosyne.core.beam import BeamMemory
+
+        monkeypatch.setenv("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "1")
+        bank = BeamMemory(db_path=tmp_path / "toggle.db")
+        try:
+            assert bank.extract_and_store_facts(content) == {
+                "metric": 0, "date": 0, "version": 0, "entity": 0,
+                "sequence": 0, "timeline": 0, "negation": 0, "decision": 0,
+                "_lang": language,
+            }
+        finally:
+            bank.conn.close()
+
+    @pytest.mark.parametrize("duplicate", [False, True])
+    def test_disabled_memoria_releases_write_lock_before_llm(
+        self, tmp_path, monkeypatch, duplicate,
+    ):
+        from mnemosyne.core import beam as beam_module
+
+        monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+        monkeypatch.setenv("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "1")
+        db_path = tmp_path / "llm-lock.db"
+        bank = beam_module.BeamMemory(session_id="test", db_path=db_path)
+        content = "The Atlas inventory is ready for delivery."
+        calls = []
+
+        def extract(beam, memory_id, text, source, write_policy):
+            with closing(sqlite3.connect(db_path, timeout=0)) as writer, writer:
+                writer.execute("INSERT INTO extraction_probe VALUES (?)", (memory_id,))
+            calls.append(memory_id)
+
+        try:
+            if duplicate:
+                first_id = bank.remember(content, source="test")
+                assert first_id
+
+            # Optional enrichment may produce nothing. The LLM stage must
+            # still start without a lock from the ordinary remember() write.
+            monkeypatch.setattr(bank, "episodic_graph", None)
+            monkeypatch.setattr(bank.annotations, "add", lambda **kwargs: None)
+            monkeypatch.setattr(beam_module, "_extract_and_store_facts", extract)
+            bank.conn.execute("CREATE TABLE extraction_probe (memory_id TEXT)")
+            bank.conn.execute("BEGIN IMMEDIATE")
+
+            memory_id = bank.remember(content, source="test", extract=True)
+            assert memory_id
+            if duplicate:
+                assert memory_id == first_id
+            assert calls == [memory_id]
+            assert not bank.conn.in_transaction
+        finally:
+            bank.conn.close()
+
     @pytest.mark.parametrize("disabled", [False, True])
     @pytest.mark.parametrize("regex_kg", [False, True])
     @pytest.mark.parametrize("write_path", ["single", "repeat", "batch"])
