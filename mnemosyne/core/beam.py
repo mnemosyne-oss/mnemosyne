@@ -7346,7 +7346,7 @@ class BeamMemory:
                     with _enrichment_transaction(self.conn):
                         if extract_entities:
                             _extract_and_store_entities(self, existing_id, content)
-                        # Phase 2: MEMORIA regex-based extraction (always-on, zero-LLM-cost).
+                        # Phase 2: MEMORIA regex-based extraction (default-on, zero-LLM-cost).
                         # Populates memoria_facts, memoria_timelines, memoria_kg for the
                         # structured retrieval router. Runs silently on every remember()
                         # so the MEMORIA tables stay current regardless of extract=True.
@@ -7458,7 +7458,7 @@ class BeamMemory:
                 if extract_entities:
                     _extract_and_store_entities(self, memory_id, content)
 
-                # Phase 2: MEMORIA regex-based extraction (always-on, zero-LLM-cost).
+                # Phase 2: MEMORIA regex-based extraction (default-on, zero-LLM-cost).
                 # Populates memoria_facts, memoria_timelines, memoria_kg for the
                 # structured retrieval router. Runs on every remember() call.
                 try:
@@ -9902,16 +9902,22 @@ class BeamMemory:
     def extract_and_store_facts(self, content: str, message_idx: int = 0,
                                 source_memory_id: Optional[str] = None) -> dict:
         """Extract structured facts from a message and store in facts/timelines/kg tables.
-        Uses regex patterns matching the BEAM benchmark oracles.
-        Language-aware: detects language and uses language-specific patterns.
+        Uses language-specific regex patterns matching the BEAM benchmark oracles.
+        MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION disables this entire MEMORIA writer,
+        including the optional MNEMOSYNE_REGEX_KG rules.
+        MNEMOSYNE_DISABLE_REGEX_EXTRACTION disables only instructions and preferences.
         Returns dict of counts per fact_type."""
         import re as _re
         counts = {"metric": 0, "date": 0, "version": 0, "entity": 0,
                   "sequence": 0, "timeline": 0, "negation": 0, "decision": 0}
-        session = self.session_id
-
-        # Language detection
         lang = self.detect_language(content)
+        if _env_truthy("MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION"):
+            # Preserve the commit boundary before remember() can call the LLM.
+            # The normal commit still honors any enclosing deferral scope.
+            self.conn.commit()
+            return {**counts, "_lang": lang}
+
+        session = self.session_id
         pat = self.MULTILINGUAL_PATTERNS.get(lang, self.MULTILINGUAL_PATTERNS['en'])
 
         # Metrics: numbers with units — use finditer for position info
@@ -10081,8 +10087,7 @@ class BeamMemory:
                               source_memory_id=source_memory_id)
             counts["sequence"] += 1
 
-        _disable_regex_extraction = os.environ.get("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "").strip().lower() in ("1", "true", "yes", "on")
-        if not _disable_regex_extraction:
+        if not _env_truthy("MNEMOSYNE_DISABLE_REGEX_EXTRACTION"):
             # Instructions (IF support): language-aware
             _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
             _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
