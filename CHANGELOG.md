@@ -8,6 +8,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 ## [Unreleased]
 
 ### Added
+- **Opt-in dense-scale merge for the canonical arm of explicit recall (Refs #1227, #1422).** Set `MNEMOSYNE_RECALL_CANONICAL_SEMANTIC=1` to score canonical facts by cosine similarity to the query (same embedder as the beam), admit a row only when it is at least as close as the weakest beam hit, and insert admitted rows into the beam order without comparing raw scores across arms. Falls back to the existing merge when no comparison is possible. Default off.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
 ### Fixed

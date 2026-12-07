@@ -981,6 +981,150 @@ def _canonical_recall_rows(store: Any, owner_id: str, query: str, *, limit: int 
     return candidates[:limit]
 
 
+# --- Canonical arm scored on the beam's dense scale (opt-in) ---------------
+#
+# Explicit recall merges two arms by raw `score`. `_canonical_recall_rows`
+# scores from token overlap alone, in a fixed 0.72..1.0 band, while beam rows
+# carry a fused semantic+lexical score (about 0.2..0.6 on real stores), so a
+# canonical row wins a top slot by scale, not by relevance. The one signal
+# both arms can report on the same scale is dense similarity: beam rows
+# already carry `dense_score`; this helper gives canonical rows the same
+# number (cosine of the query and the fact body, same embedder), admits a row
+# only when it is at least as close to the query as the weakest beam hit it
+# would sit beside (self-calibrating, no new threshold), and inserts admitted
+# rows into the beam order without reordering the beam rows.
+
+_CANONICAL_VECTOR_CACHE: Dict[Tuple[str, str, str, str], Any] = {}
+_CANONICAL_VECTOR_CACHE_MAX = 4096
+_CANONICAL_EMBED_BATCH = 16
+
+
+def _recall_canonical_semantic_enabled() -> bool:
+    """Opt-in: score the canonical arm on the beam's dense scale."""
+    val = os.environ.get("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def _canonical_dense_rows(
+    store: Any,
+    owner_id: str,
+    query: str,
+    beam_results: List[Dict[str, Any]],
+    *,
+    limit: int = 3,
+    embedder: Any = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Return owner canonical facts that are semantically close enough to rank
+    beside `beam_results`, each carrying `dense_score` (cosine to the query).
+
+    Returns None when a dense comparison is not possible (no embedder, no
+    query vector, dimension mismatch, or no beam row with a `dense_score` to
+    calibrate against); the caller then keeps the existing merge. Never raises.
+    """
+    try:
+        import hashlib
+        import numpy as np
+
+        if embedder is None:
+            from mnemosyne.core import embeddings as embedder  # type: ignore
+        beam_dense = [
+            float(r["dense_score"]) for r in beam_results
+            if isinstance(r.get("dense_score"), (int, float))
+        ]
+        if not beam_dense:
+            return None
+        floor = min(beam_dense)
+
+        rows = [r for r in store.list(owner_id) if str(r.get("body") or "").strip()]
+        if not rows:
+            return []
+        qv = embedder.embed_query(query)
+        if qv is None:
+            return None
+        qv = np.asarray(qv, dtype="float64").reshape(-1)
+        qn = float(np.linalg.norm(qv))
+        if qn == 0.0:
+            return None
+        qv = qv / qn
+
+        keys = [
+            (str(owner_id), str(r.get("category") or ""), str(r.get("name") or ""),
+             hashlib.sha1(str(r["body"]).encode("utf-8")).hexdigest())
+            for r in rows
+        ]
+        missing = [i for i, k in enumerate(keys) if k not in _CANONICAL_VECTOR_CACHE]
+        for start in range(0, len(missing), _CANONICAL_EMBED_BATCH):
+            chunk = missing[start:start + _CANONICAL_EMBED_BATCH]
+            vecs = embedder.embed([str(rows[i]["body"]) for i in chunk])
+            if vecs is None or len(vecs) != len(chunk):
+                return None
+            for i, v in zip(chunk, vecs):
+                v = np.asarray(v, dtype="float64").reshape(-1)
+                n = float(np.linalg.norm(v))
+                if n == 0.0 or v.shape[0] != qv.shape[0]:
+                    return None
+                if len(_CANONICAL_VECTOR_CACHE) >= _CANONICAL_VECTOR_CACHE_MAX:
+                    _CANONICAL_VECTOR_CACHE.clear()
+                _CANONICAL_VECTOR_CACHE[keys[i]] = v / n
+        sims = [float(np.dot(_CANONICAL_VECTOR_CACHE[k], qv)) for k in keys]
+    except Exception:
+        return None
+
+    out: List[Dict[str, Any]] = []
+    for idx in sorted(range(len(rows)), key=lambda i: sims[i], reverse=True)[:limit]:
+        if sims[idx] < floor:
+            continue
+        row = rows[idx]
+        out.append({
+            "content": str(row["body"]).strip(),
+            "source": f"canonical:{row.get('category') or 'fact'}",
+            "timestamp": row.get("valid_from") or row.get("created_at") or "",
+            "importance": 0.95,
+            "score": sims[idx],
+            "dense_score": sims[idx],
+            "keyword_score": 0.0,
+            "fact_match": True,
+            "trust_tier": "CANONICAL",
+            "tier": "canonical",
+            "canonical_category": row.get("category"),
+            "canonical_name": row.get("name"),
+            "canonical_owner": row.get("owner_id"),
+        })
+    return out
+
+
+def _merge_canonical_by_dense(
+    beam_results: List[Dict[str, Any]], dense_rows: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Insert dense-scored canonical rows into the beam order.
+
+    Beam rows keep their order. Each canonical row goes before the first beam
+    row with a lower dense_score (a beam row with no dense_score counts as the
+    floor), and takes that row's `score` so a later stable sort by `score`
+    keeps the order. Raw `score` is never compared across the two arms.
+    """
+    merged = list(beam_results)
+    beam_dense = [
+        float(r["dense_score"]) for r in merged
+        if isinstance(r.get("dense_score"), (int, float))
+    ]
+    floor = min(beam_dense) if beam_dense else 0.0
+    for row in sorted(dense_rows, key=lambda r: r["dense_score"], reverse=True):
+        pos = len(merged)
+        for i, r in enumerate(merged):
+            d = r.get("dense_score")
+            d = float(d) if isinstance(d, (int, float)) else floor
+            if row["dense_score"] > d:
+                pos = i
+                break
+        neighbour = merged[pos] if pos < len(merged) else (merged[-1] if merged else None)
+        if neighbour is not None and isinstance(neighbour.get("score"), (int, float)):
+            row = dict(row, score=float(neighbour["score"]))
+        merged.insert(pos, row)
+    return merged
+
+
+
 def _p1b_home_key(home: Any = None) -> str:
     """Home key for call-time binding resolution (P1b, 2026-09-20 incident)."""
     try:
@@ -4159,6 +4303,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # Canonical enrichment has category labels and validity dates. A
         # filtered recall uses write-time tags and timestamps from Beam.
         canonical_rows = []
+        dense_canonical = None
         if not filter_kwargs:
             try:
                 store = getattr(self._beam, "canonical", None)
@@ -4166,10 +4311,24 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     from mnemosyne.core.canonical import CanonicalStore
                     store = CanonicalStore(db_path=self._beam.db_path, conn=self._beam.conn)
                     self._beam.canonical = store
-                canonical_rows = _canonical_recall_rows(store, self._canonical_owner(), query, limit=max(2, min(top_k, 5)))
+                if _recall_canonical_semantic_enabled():
+                    dense_canonical = _canonical_dense_rows(
+                        store, self._canonical_owner(), query, list(results),
+                        limit=max(2, min(top_k, 5)),
+                    )
+                if dense_canonical is None:
+                    canonical_rows = _canonical_recall_rows(store, self._canonical_owner(), query, limit=max(2, min(top_k, 5)))
             except Exception:
                 canonical_rows = []
-        if canonical_rows:
+        if dense_canonical is not None:
+            # Opt-in path: canonical rows carry the beam's dense scale, so the
+            # merge never compares raw scores across arms.
+            results = _semantic_dedup_prefetch(
+                _merge_canonical_by_dense(list(results), dense_canonical)
+            )[:top_k]
+            if explain_payload is not None:
+                explain_payload.setdefault("provider", {})["canonical_dense_admitted"] = len(dense_canonical)
+        elif canonical_rows:
             results = list(results) + canonical_rows
             results.sort(key=lambda x: x.get("score") or 0.0, reverse=True)
             results = _semantic_dedup_prefetch(results)[:top_k]
