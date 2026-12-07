@@ -15,7 +15,7 @@ def host(monkeypatch):
     def forbidden(*args,**kwargs):
         pytest.fail("an attempted host call must not fall through to the remote URL")
     monkeypatch.setattr(llm,"_call_remote_llm",forbidden)
-    monkeypatch.setattr(llm,"_call_local_llm",lambda prompt:None)
+    monkeypatch.setattr(llm,"_call_local_llm",lambda prompt, **kwargs:None)
     def install(fn):
         set_host_llm_backend(CallableLLMBackend("test",fn))
     set_host_llm_backend(CallableLLMBackend("initial",lambda *a,**k:None))
@@ -35,13 +35,13 @@ def test_host_summary_preserves_factual_sentences(host,text):
 
 def test_empty_sanitized_host_output_uses_local_fallback(host,monkeypatch):
     host(lambda *a,**k:"Memories:")
-    monkeypatch.setattr(llm,"_call_local_llm",lambda prompt:"Alex paid $14.99.")
+    monkeypatch.setattr(llm,"_call_local_llm",lambda prompt, **kwargs:"Alex paid $14.99.")
     assert llm.summarize_memories(["Alex paid $14.99."])=="Alex paid $14.99."
 
 
 def test_local_fallback_uses_same_consolidation_sanitizer(host,monkeypatch):
     host(lambda *a,**k:None)
-    monkeypatch.setattr(llm,"_call_local_llm",lambda prompt:"1. Memories: Alex bought a GPU.")
+    monkeypatch.setattr(llm,"_call_local_llm",lambda prompt, **kwargs:"1. Memories: Alex bought a GPU.")
     assert llm.summarize_memories(["Alex bought a GPU."])=="Alex bought a GPU."
 
 
@@ -119,7 +119,7 @@ def test_summary_sanitization_uses_actual_backend_paths(monkeypatch, backend, ca
     monkeypatch.delenv("MNEMOSYNE_FORCE_LOCAL",raising=False)
     if backend=="direct-local":
         monkeypatch.setattr(llm,"LLM_BASE_URL","")
-        monkeypatch.setattr(llm,"_call_local_llm",lambda prompt:raw)
+        monkeypatch.setattr(llm,"_call_local_llm",lambda prompt, **kwargs:raw)
     else:
         monkeypatch.setattr(llm,"LLM_BASE_URL","http://summary.example.test/v1")
         original=httpx.Client
@@ -127,7 +127,7 @@ def test_summary_sanitization_uses_actual_backend_paths(monkeypatch, backend, ca
             assert request.url.host=="summary.example.test"
             return httpx.Response(200,json={"choices":[{"message":{"content":raw}}]})
         monkeypatch.setattr(httpx,"Client",lambda **kwargs:original(transport=httpx.MockTransport(respond),**kwargs))
-        monkeypatch.setattr(llm,"_call_local_llm",lambda prompt:"Local recovery includes Alex's complete fact.")
+        monkeypatch.setattr(llm,"_call_local_llm",lambda prompt, **kwargs:"Local recovery includes Alex's complete fact.")
         if case=="empty":expected="Local recovery includes Alex's complete fact."
     assert llm.summarize_memories(["Alex paid $14.99."])==expected
 

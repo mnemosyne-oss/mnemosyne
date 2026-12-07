@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 import types
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
 
 import pytest
 
@@ -213,11 +215,15 @@ def test_sleep_does_not_store_truncated_host_or_local_summary(
         if backend == "bundled":
             adapter = _import_adapter()
         else:
-            from mnemosyne_hermes import hermes_llm_adapter as adapter
+            checkout = Path(__file__).resolve().parents[1]
+            source = checkout / "integrations/hermes/src/mnemosyne_hermes/hermes_llm_adapter.py"
+            spec = spec_from_file_location("standalone_hermes_llm_adapter", source)
+            adapter = module_from_spec(spec)
+            spec.loader.exec_module(adapter)
         fake_agent_module.call_llm = complete
         # The canonical helper must not salvage explicitly partial content.
         fake_agent_module.extract_content_or_reasoning = lambda reply: content
-        monkeypatch.setattr(local_llm, "_call_local_llm", lambda prompt: None)
+        monkeypatch.setattr(local_llm, "_call_local_llm", lambda prompt, **kwargs: None)
         assert adapter.register_hermes_host_llm()
 
     memory = BeamMemory(session_id="test", db_path=tmp_path / "memory.db")
@@ -236,6 +242,26 @@ def test_sleep_does_not_store_truncated_host_or_local_summary(
             assert episodes[0][0] == original
     finally:
         memory.conn.close()
+
+
+def test_shmr_keeps_local_response_on_explicit_token_limit(monkeypatch):
+    from mnemosyne import extraction
+    from mnemosyne.core import local_llm, shmr
+
+    content = "A local answer longer than ten characters."
+
+    def no_cloud(*args, **kwargs):
+        pytest.fail("SHMR must keep the existing local response")
+
+    model = types.SimpleNamespace(create_chat_completion=lambda **kwargs: {
+        "choices": [{"finish_reason": "length", "message": {"content": content}}],
+    })
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
+    monkeypatch.setattr(local_llm, "_llm_backend", "llamacpp")
+    monkeypatch.setattr(local_llm, "_load_llm", lambda: model)
+    monkeypatch.setattr(extraction, "ExtractionClient", no_cloud)
+
+    assert shmr._call_llm("Synthetic question.") == content
 
 
 @pytest.mark.parametrize("finish_reason, expected", [("length", None), ("stop", "response")])
