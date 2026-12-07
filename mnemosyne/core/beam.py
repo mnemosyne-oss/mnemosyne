@@ -1541,15 +1541,30 @@ if VEC_TYPE not in ("float32", "int8", "bit"):
     VEC_TYPE = "float32"
 
 
-def _get_connection(db_path: Path = None) -> sqlite3.Connection:
+def _get_connection(db_path: Path = None, *, read_only: bool = False) -> sqlite3.Connection:
     """Get thread-local database connection with extensions loaded.
 
     Returns a `_BeamConnection` (sqlite3.Connection subclass) so
     `remember_batch`'s enrichment loop can defer commits via
     `_deferred_commits`. Connection is otherwise identical to a
     plain sqlite3.Connection.
+
+    ``read_only=True`` returns a new connection opened with a ``mode=ro``
+    URI, so SQLite itself refuses every write; it is owned by the caller
+    and never cached, leaving the thread's writer connection untouched.
+    The bank must already exist. It runs in autocommit mode: otherwise the
+    sqlite3 module opens a transaction before each refused write, nothing
+    rolls it back, and every later read sees the snapshot of the first one.
     """
     path = (Path(db_path) if db_path else _default_db_path()).expanduser().resolve()
+    if read_only:
+        conn = sqlite3.connect(
+            f"{path.as_uri()}?mode=ro", uri=True,
+            check_same_thread=False, factory=_BeamConnection,
+            isolation_level=None,
+        )
+        _configure_connection(conn, read_only=True)
+        return conn
     needs_reconnect = (
         not hasattr(_thread_local, 'conn')
         or _thread_local.conn is None
@@ -1569,33 +1584,53 @@ def _get_connection(db_path: Path = None) -> sqlite3.Connection:
             check_same_thread=False,
             factory=_BeamConnection,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA journal_mode={journal_mode()}")
-        # Configurable so deployments with long consolidation write windows
-        # can let tool calls ride them out instead of failing with
-        # "database is locked" after a hardcoded 5s.
-        configure_busy_timeout(conn)
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA secure_delete=ON")
-        if _SQLITE_VEC_AVAILABLE:
-            try:
-                conn.enable_load_extension(True)
-                sqlite_vec.load(conn)
-                conn._mnemosyne_vec_loaded = True
-            except Exception:
-                conn._mnemosyne_vec_loaded = False
-                logger.warning(
-                    "sqlite-vec package is installed but load_extension() failed. "
-                    "Vector search will be unavailable. This usually means the "
-                    "Python build does not support extension loading."
-                )
-        else:
-            conn._mnemosyne_vec_loaded = False
-        _register_cjk_bigram(conn)
+        _configure_connection(conn)
         _thread_local.conn = conn
         _thread_local.db_path = str(path)
         collect_connection_cycles()
     return _thread_local.conn
+
+
+class ReadOnlySchemaError(sqlite3.OperationalError):
+    """A read-only open found a bank that needs a schema upgrade."""
+
+
+def _is_readonly_error(exc: sqlite3.OperationalError) -> bool:
+    """True when SQLite refused a write because the connection is read-only."""
+    name = getattr(exc, "sqlite_errorname", None)  # Python 3.11+
+    if name is not None:
+        return name == "SQLITE_READONLY"
+    return "readonly database" in str(exc)
+
+
+def _configure_connection(conn: sqlite3.Connection, *, read_only: bool = False) -> None:
+    """Apply the pragmas, extensions and functions every Beam connection uses."""
+    conn.row_factory = sqlite3.Row
+    if not read_only:
+        # A read-only connection cannot change the journal mode; it reads
+        # whatever mode the writer set.
+        conn.execute(f"PRAGMA journal_mode={journal_mode()}")
+    # Configurable so deployments with long consolidation write windows
+    # can let tool calls ride them out instead of failing with
+    # "database is locked" after a hardcoded 5s.
+    configure_busy_timeout(conn)
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA secure_delete=ON")
+    if _SQLITE_VEC_AVAILABLE:
+        try:
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            conn._mnemosyne_vec_loaded = True
+        except Exception:
+            conn._mnemosyne_vec_loaded = False
+            logger.warning(
+                "sqlite-vec package is installed but load_extension() failed. "
+                "Vector search will be unavailable. This usually means the "
+                "Python build does not support extension loading."
+            )
+    else:
+        conn._mnemosyne_vec_loaded = False
+    _register_cjk_bigram(conn)
 
 
 def close_thread_connection(db_path=None, *, allow_main_thread: bool = False) -> bool:
@@ -6887,7 +6922,8 @@ class BeamMemory:
     def __init__(self, session_id: str = "default", db_path: Path = None,
                  author_id: str = None, author_type: str = None,
                  channel_id: str = None, use_cloud: bool = False,
-                 event_emitter: "Optional[Callable[[Any], None]]" = None):
+                 event_emitter: "Optional[Callable[[Any], None]]" = None,
+                 read_only: bool = False):
         # Auto-seed config.yaml on first BeamMemory init (Hermes provider path)
         from mnemosyne.core.config import get_config
         get_config()  # idempotent — no-op if config.yaml already exists
@@ -6919,9 +6955,32 @@ class BeamMemory:
         self._extraction_buffer = []  # Buffer for batch extraction
         self._event_emitter = event_emitter  # Streaming event callback
         self.db_path = self.db_path.expanduser().resolve()
-        self.init_result = init_beam(self.db_path)
-        self.conn = _get_connection(self.db_path)
+        # read_only: open with a mode=ro URI and skip every schema setup and
+        # migration step below, so SQLite refuses any write to this bank.
+        self.read_only = read_only
+        if read_only:
+            self.init_result = None
+            self.conn = _get_connection(self.db_path, read_only=True)
+            try:
+                self._init_stores()
+            except sqlite3.OperationalError as exc:
+                # Store setup only writes when the bank lacks a newer table,
+                # index or column; a read-only open cannot add it.
+                if not _is_readonly_error(exc):
+                    raise
+                self.conn.close()
+                raise ReadOnlySchemaError(
+                    f"{self.db_path} predates the current schema and cannot be "
+                    "upgraded through a read-only open; open it once with "
+                    "read_only=False to upgrade it"
+                ) from exc
+        else:
+            self.init_result = init_beam(self.db_path)
+            self.conn = _get_connection(self.db_path)
+            self._ensure_schema()
+            self._init_stores()
 
+    def _ensure_schema(self) -> None:
         # E6: ensure schema split + auto-migrate legacy TripleStore rows
         # to AnnotationStore. Honors MNEMOSYNE_AUTO_MIGRATE=0 for operators
         # who want explicit control. See:
@@ -6938,6 +6997,7 @@ class BeamMemory:
             logger.info("Regex extraction failed, skipping", exc_info=True)
         self._ensure_e6_schema_with_migration()
 
+    def _init_stores(self) -> None:
         # E6: shared AnnotationStore handle reusing this BeamMemory's
         # thread-local connection. Production call sites use `self.annotations`
         # instead of constructing fresh AnnotationStore(...) per call --
@@ -6965,7 +7025,9 @@ class BeamMemory:
         if EpisodicGraph is not None:
             try:
                 self.episodic_graph = EpisodicGraph(conn=self.conn, db_path=self.db_path)
-            except Exception:
+            except Exception as exc:
+                if self.read_only and _is_readonly_error(exc):
+                    raise
                 logger.info("Regex extraction failed, skipping", exc_info=True)
 
         # Phase 4: Veracity consolidator (shared connection)
@@ -6973,7 +7035,9 @@ class BeamMemory:
         if VeracityConsolidator is not None:
             try:
                 self.veracity_consolidator = VeracityConsolidator(conn=self.conn, db_path=self.db_path)
-            except Exception:
+            except Exception as exc:
+                if self.read_only and _is_readonly_error(exc):
+                    raise
                 logger.info("Regex extraction failed, skipping", exc_info=True)
 
     # ------------------------------------------------------------------
@@ -8177,7 +8241,10 @@ class BeamMemory:
             session_rows = [dict(row) for row in cursor.fetchall()]
 
         rows = global_rows + session_rows
-        if not rows:
+        if not rows or self.read_only:
+            # A read-only instance records no recall credit, as in recall().
+            for row in rows:
+                row.pop("last_recalled", None)
             return rows
 
         # Batch bump recall_count + last_recalled in a single UPDATE
@@ -10859,6 +10926,9 @@ class BeamMemory:
             Flag unset or "0" (default): the existing linear scorer
             below runs unchanged. Zero behavior change for production.
         """
+        if self.read_only:
+            # A read-only bank cannot record recall credit.
+            _track_recall = False
         cross_session = _cross_session_enabled() if _cross_session is None else _cross_session
 
         # E5 feature flag -- read per call so operators can toggle
@@ -15058,6 +15128,7 @@ class BeamMemory:
                     db_path=self.db_path,
                     author_id=self.author_id,
                     author_type=self.author_type,
+                    read_only=self.read_only,
                 )
                 result = beam.sleep(dry_run=dry_run, force=force, _fleet_census=False)
                 result = dict(result)
@@ -15566,7 +15637,10 @@ class BeamMemory:
         """
         import sqlite3 as _sqlite3
 
-        conn = _sqlite3.connect(str(self.db_path), timeout=5.0)
+        if self.read_only:
+            conn = _sqlite3.connect(f"{self.db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)
+        else:
+            conn = _sqlite3.connect(str(self.db_path), timeout=5.0)
         try:
             self._csverdict_ensure_schema(conn)
             now = datetime.now(timezone.utc)
