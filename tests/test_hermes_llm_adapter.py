@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import sys
 import types
-from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
-from mnemosyne.core import llm_backends
 from mnemosyne.core.llm_backends import get_host_llm_backend
 
 
@@ -184,6 +181,69 @@ def test_extract_content_returns_none_for_unrecognized_shape(fake_agent_module):
     assert adapter._extract_content(object()) is None
     assert adapter._extract_content(None) is None
     assert adapter._extract_content({"unrelated": "shape"}) is None
+
+
+@pytest.mark.parametrize("backend", ["bundled", "standalone", "llamacpp"])
+@pytest.mark.parametrize("finish_reason", ["length", "stop"])
+def test_sleep_does_not_store_truncated_host_or_local_summary(
+    tmp_path, monkeypatch, fake_agent_module, backend, finish_reason,
+):
+    from mnemosyne.core import local_llm
+    from mnemosyne.core.beam import BeamMemory
+
+    original = "The Atlas review is on May 21. Mira owns the checklist."
+    partial = "The Atlas review is on"
+    content = partial if finish_reason == "length" else original
+    response = {"choices": [{"finish_reason": finish_reason, "message": {"content": content}}]}
+    calls = []
+
+    def complete(**kwargs):
+        calls.append(True)
+        return response
+
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
+    monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", backend != "llamacpp")
+    monkeypatch.setattr(local_llm, "LLM_BASE_URL", "")
+    if backend == "llamacpp":
+        monkeypatch.setattr(local_llm, "_llm_backend", "llamacpp")
+        monkeypatch.setattr(local_llm, "_llm_available", True)
+        model = types.SimpleNamespace(create_chat_completion=complete)
+        monkeypatch.setattr(local_llm, "_load_llm", lambda: model)
+    else:
+        if backend == "bundled":
+            adapter = _import_adapter()
+        else:
+            from mnemosyne_hermes import hermes_llm_adapter as adapter
+        fake_agent_module.call_llm = complete
+        # The canonical helper must not salvage explicitly partial content.
+        fake_agent_module.extract_content_or_reasoning = lambda reply: content
+        monkeypatch.setattr(local_llm, "_call_local_llm", lambda prompt: None)
+        assert adapter.register_hermes_host_llm()
+
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "memory.db")
+    memory.agent_context = "cron"
+    try:
+        assert memory.remember(original, source="fixture", importance=0.9)
+        result = memory.sleep(force=True)
+        episodes = memory.conn.execute("SELECT content FROM episodic_memory").fetchall()
+        assert len(calls) == len(episodes) == 1
+        if finish_reason == "length":
+            assert result["method"] == "aaak"
+            assert episodes[0][0] != partial
+            assert "May 21" in episodes[0][0] and "Mira" in episodes[0][0]
+        else:
+            assert result["method"] == "llm"
+            assert episodes[0][0] == original
+    finally:
+        memory.conn.close()
+
+
+@pytest.mark.parametrize("finish_reason, expected", [("length", None), ("stop", "response")])
+def test_extract_content_respects_finish_reason_on_objects(fake_agent_module, finish_reason, expected):
+    fake_agent_module.extract_content_or_reasoning = lambda reply: "response"
+    choice = types.SimpleNamespace(finish_reason=finish_reason)
+    response = types.SimpleNamespace(choices=[choice])
+    assert _import_adapter()._extract_content(response) == expected
 
 
 # ---------------------------------------------------------------------------

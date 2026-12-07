@@ -445,7 +445,7 @@ def _call_local_llm(prompt: str) -> Optional[str]:
                 temperature=0.3,
             )
             choices = response.get("choices", [])
-            if choices:
+            if choices and choices[0].get("finish_reason") != "length":
                 return choices[0].get("message", {}).get("content", "")
             return None
         else:
