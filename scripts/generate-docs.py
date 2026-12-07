@@ -254,6 +254,7 @@ CONFIG_DESCRIPTIONS = {
     "temporal_halflife_hours": "Hours until the temporal recall boost decays by half.",
     "recency_halflife": "Hours until the recency decay factor halves.",
     "recall_extra_stopwords": "Extra comma or space separated stopwords for lexical recall.",
+    "recall_synonyms_file": "Path to a JSON object whose token-to-list entries extend built-in query synonyms at startup.",
     "cross_session": "Allow recall to return memories from other sessions.",
 
     # Recall engines

@@ -7,6 +7,9 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+### Added
+- **Deployment-specific recall synonyms (Refs #1456).** Set `MNEMOSYNE_RECALL_SYNONYMS_FILE` to a JSON object mapping query tokens to synonym lists. Entries are Unicode-normalized with the recall tokenizer and appended to the built-in table at startup; omitted or invalid configuration leaves existing behavior unchanged.
+
 ### Fixed
 - **Reject truncated Hermes host and llama.cpp responses (follow-up to #1450).** Consolidation discards partial responses with explicit `finish_reason=length` and uses its existing fallback.
 - **Restore a quiesced WAL bank after backup or verify (follow-up to #1304 and #1384).** `mnemosyne restore --offline` lets SQLite clean up leftover WAL sidecars before replacing the target. Stop all bank clients for the entire restore. The default and emergency restore still refuse existing WAL sidecars.

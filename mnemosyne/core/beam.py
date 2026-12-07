@@ -3786,6 +3786,56 @@ _RECALL_SYNONYMS: Dict[str, tuple[str, ...]] = {
 }
 
 
+def _load_recall_synonyms_file(path: str) -> Dict[str, tuple[str, ...]]:
+    """Load deployment-specific query synonyms from a JSON object."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("Ignoring MNEMOSYNE_RECALL_SYNONYMS_FILE=%s: %s", path, exc)
+        return {}
+    if not isinstance(data, dict):
+        logger.warning("Ignoring recall synonyms file %s: expected a JSON object", path)
+        return {}
+
+    loaded: Dict[str, tuple[str, ...]] = {}
+    for raw_token, raw_values in data.items():
+        key_parts = _RECALL_TOKEN_RE.findall(raw_token.lower()) if isinstance(raw_token, str) else []
+        if len(key_parts) != 1 or not isinstance(raw_values, list):
+            logger.warning("Ignoring recall synonym entry %r: expected one token and a list", raw_token)
+            continue
+        values: List[str] = []
+        for raw_value in raw_values:
+            parts = _RECALL_TOKEN_RE.findall(raw_value.lower()) if isinstance(raw_value, str) else []
+            if len(parts) != 1:
+                logger.warning("Ignoring recall synonym %r for %r: expected one token", raw_value, raw_token)
+                continue
+            if parts[0] != key_parts[0] and parts[0] not in values:
+                values.append(parts[0])
+        if values:
+            loaded[key_parts[0]] = tuple(values)
+    return loaded
+
+
+def _extend_recall_synonyms(
+    builtin: Dict[str, tuple[str, ...]], extra: Dict[str, tuple[str, ...]]
+) -> Dict[str, tuple[str, ...]]:
+    """Append deployment synonyms without removing built-in entries."""
+    merged = {token: list(values) for token, values in builtin.items()}
+    for token, values in extra.items():
+        target = merged.setdefault(token, [])
+        for value in values:
+            if value != token and value not in target:
+                target.append(value)
+    return {token: tuple(values) for token, values in merged.items()}
+
+
+_recall_synonyms_path = os.environ.get("MNEMOSYNE_RECALL_SYNONYMS_FILE", "").strip()
+if _recall_synonyms_path:
+    _RECALL_SYNONYMS = _extend_recall_synonyms(
+        _RECALL_SYNONYMS, _load_recall_synonyms_file(_recall_synonyms_path)
+    )
+
+
 def _is_meaningful_recall_token(token: str) -> bool:
     """Return whether a token is eligible for lexical recall matching.
 
