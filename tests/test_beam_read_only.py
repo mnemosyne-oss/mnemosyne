@@ -273,3 +273,22 @@ def test_read_only_conflict_apply_does_not_cache_a_reject(tmp_path, monkeypatch)
         assert not conn.execute(
             "SELECT name FROM sqlite_master WHERE name = 'cross_session_verdict_cache'"
         ).fetchall()
+
+
+def test_a_refused_write_does_not_pin_the_reader_to_old_data(bank):
+    # A failed write must not leave a transaction open: the reader's next
+    # read would fix a snapshot, and later commits by others would stay
+    # invisible to it until a commit or rollback ran.
+    reader = BeamMemory(session_id="writer", db_path=bank, read_only=True)
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        reader.scratchpad_write("This must not be stored.")
+    assert not reader.conn.in_transaction
+    assert reader.scratchpad_read() == []
+
+    writer = BeamMemory(session_id="writer", db_path=bank)
+    writer.scratchpad_write("Written after the reader's failed write.")
+    writer.conn.close()
+
+    notes = [n["content"] for n in reader.scratchpad_read()]
+    reader.conn.close()
+    assert notes == ["Written after the reader's failed write."]

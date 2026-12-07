@@ -1552,13 +1552,16 @@ def _get_connection(db_path: Path = None, *, read_only: bool = False) -> sqlite3
     ``read_only=True`` returns a new connection opened with a ``mode=ro``
     URI, so SQLite itself refuses every write; it is owned by the caller
     and never cached, leaving the thread's writer connection untouched.
-    The bank must already exist.
+    The bank must already exist. It runs in autocommit mode: otherwise the
+    sqlite3 module opens a transaction before each refused write, nothing
+    rolls it back, and every later read sees the snapshot of the first one.
     """
     path = (Path(db_path) if db_path else _default_db_path()).expanduser().resolve()
     if read_only:
         conn = sqlite3.connect(
             f"{path.as_uri()}?mode=ro", uri=True,
             check_same_thread=False, factory=_BeamConnection,
+            isolation_level=None,
         )
         _configure_connection(conn, read_only=True)
         return conn
