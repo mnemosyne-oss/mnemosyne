@@ -1,6 +1,8 @@
 """Working-memory embedding coverage is distinct from ANN backfill coverage."""
 
 import json
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -17,14 +19,19 @@ def _entry(summary, check):
 def test_diagnose_reports_unembedded_working_rows(
     tmp_path, monkeypatch, embedded, fallback_only
 ):
-    pytest.importorskip("sqlite_vec")
+    if fallback_only:
+        monkeypatch.setattr(beam_module, "_SQLITE_VEC_AVAILABLE", False)
+    else:
+        pytest.importorskip("sqlite_vec")
     monkeypatch.setattr(diagnose, "LOG_DIR", tmp_path / "logs")
     monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
     monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
     db_path = tmp_path / "working.db"
     beam = beam_module.BeamMemory(db_path=db_path, session_id="coverage-test")
-    if not beam_module._wm_vec_available(beam.conn):
+    if not fallback_only and not beam_module._wm_vec_available(beam.conn):
         pytest.skip("sqlite-vec working table unavailable")
+    if fallback_only:
+        assert not beam_module._wm_vec_available(beam.conn)
     for i in range(10):
         beam.conn.execute(
             "INSERT INTO working_memory (id, content, source, timestamp, session_id, scope, importance) "
@@ -36,8 +43,6 @@ def test_diagnose_reports_unembedded_working_rows(
     for i in range(embedded):
         beam_module._store_working_embedding(beam.conn, f"synthetic-{i}", vector)
     beam.conn.commit()
-    if fallback_only:
-        monkeypatch.setattr(beam_module, "_wm_vec_available", lambda _conn: False)
 
     coverage = beam_module.vec_working_coverage(beam.conn)
     assert coverage["working_memory_rows"] == 10
@@ -108,6 +113,38 @@ def test_repair_does_not_create_missing_embeddings(tmp_path, monkeypatch):
     assert beam.conn.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0] == 1
 
 
+def test_coverage_counts_share_a_snapshot_during_concurrent_insert(tmp_path, monkeypatch):
+    monkeypatch.setattr(beam_module, "_SQLITE_VEC_AVAILABLE", False)
+    db_path = tmp_path / "concurrent.db"
+    with closing(sqlite3.connect(db_path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        writer.executescript("""
+            CREATE TABLE working_memory (id TEXT PRIMARY KEY);
+            CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY);
+            INSERT INTO working_memory VALUES ('first');
+            INSERT INTO memory_embeddings VALUES ('first');
+        """)
+
+        class ConcurrentInsertConnection(sqlite3.Connection):
+            inserted = False
+
+            def execute(self, query, *args, **kwargs):
+                cursor = super().execute(query, *args, **kwargs)
+                if not self.inserted and "FROM working_memory" in query:
+                    self.inserted = True
+                    with writer:
+                        writer.execute("INSERT INTO working_memory VALUES ('second')")
+                        writer.execute("INSERT INTO memory_embeddings VALUES ('second')")
+                return cursor
+
+        with closing(sqlite3.connect(db_path, factory=ConcurrentInsertConnection)) as reader:
+            coverage = beam_module.vec_working_coverage(reader)
+
+        assert writer.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0] == 2
+        assert coverage["working_memory_without_embedding"] == 0
+        assert coverage["working_memory_rows"] == coverage["working_embedding_rows"] == 1
+
+
 def test_coverage_count_is_unknown_if_embedding_query_fails(tmp_path):
     beam = beam_module.BeamMemory(db_path=tmp_path / "query.db")
     beam.conn.execute(
@@ -127,14 +164,40 @@ def test_coverage_count_is_unknown_if_embedding_query_fails(tmp_path):
     assert coverage["working_memory_rows"] == 1
 
 
+def test_coverage_reports_working_count_failure(tmp_path):
+    beam = beam_module.BeamMemory(db_path=tmp_path / "query.db")
+
+    class FailingWorkingQuery:
+        def execute(self, query, *args):
+            if "FROM working_memory" in query:
+                raise RuntimeError("synthetic working count failure")
+            return beam.conn.execute(query, *args)
+
+    coverage = beam_module.vec_working_coverage(FailingWorkingQuery())
+    assert coverage["status"] == "error"
+    assert coverage["error"] == "working_memory count failed: RuntimeError: synthetic working count failure"
+    assert coverage["working_memory_without_embedding"] is None
+
+
 def test_diagnose_does_not_invent_zero_when_coverage_query_fails(tmp_path, monkeypatch):
+    pytest.importorskip("sqlite_vec")
     monkeypatch.setattr(diagnose, "LOG_DIR", tmp_path / "logs")
     db_path = tmp_path / "query.db"
-    beam_module.BeamMemory(db_path=db_path)
+    beam = beam_module.BeamMemory(db_path=db_path)
+    if not beam_module._wm_vec_available(beam.conn):
+        pytest.skip("sqlite-vec working table unavailable")
+    beam.conn.execute(
+        "INSERT INTO working_memory (id, content, source) VALUES ('indexed', 'synthetic', 'test')"
+    )
+    vector = [1.0] + [0.0] * (beam_module.EMBEDDING_DIM - 1)
+    beam_module._store_working_embedding(beam.conn, "indexed", vector)
+    beam.conn.commit()
     original = beam_module.vec_working_coverage
 
     def failed_query(conn):
         result = original(conn)
+        assert result["status"] == "complete"
+        assert result["working_memory_rows"] == 1
         result["memory_embeddings_error"] = "synthetic count failure"
         result["working_memory_without_embedding"] = None
         return result
@@ -142,4 +205,6 @@ def test_diagnose_does_not_invent_zero_when_coverage_query_fails(tmp_path, monke
     monkeypatch.setattr(beam_module, "vec_working_coverage", failed_query)
     summary = diagnose.run_diagnostics(db_path=db_path)
     assert _entry(summary, "working_memory_without_embedding")["status"] == "UNKNOWN"
+    assert any("sqlite-vec indexed stored embeddings" in f for f in summary["key_findings"])
+    assert not any("sqlite-vec coverage complete" in f for f in summary["key_findings"])
     assert not any("working-memory rows have no stored embedding" in f for f in summary["key_findings"])

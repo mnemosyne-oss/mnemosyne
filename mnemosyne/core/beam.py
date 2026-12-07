@@ -4833,24 +4833,28 @@ def vec_working_coverage(conn: sqlite3.Connection) -> Dict[str, Any]:
         "status": "unavailable",
     }
     try:
-        coverage["working_memory_rows"] = int(
-            conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0]
-        )
-    except Exception as exc:
-        coverage["status"] = "error"
-        coverage["error"] = f"working_memory count failed: {type(exc).__name__}: {exc}"
-        return coverage
-
-    try:
-        coverage["working_embedding_rows"] = int(conn.execute("""
-            SELECT COUNT(*)
+        # A single statement reads both counters from the same SQLite snapshot.
+        working_rows, embedded_rows = conn.execute("""
+            SELECT COUNT(*), COUNT(me.memory_id)
             FROM working_memory wm
-            JOIN memory_embeddings me ON me.memory_id = wm.id
-        """).fetchone()[0])
-        coverage["working_memory_without_embedding"] = (
-            coverage["working_memory_rows"] - coverage["working_embedding_rows"]
-        )
+            LEFT JOIN memory_embeddings me ON me.memory_id = wm.id
+        """).fetchone()
+        coverage["working_memory_rows"] = int(working_rows)
+        coverage["working_embedding_rows"] = int(embedded_rows)
+        coverage["working_memory_without_embedding"] = int(working_rows - embedded_rows)
     except Exception as exc:
+        # If embeddings are unavailable, the independent working total is
+        # still useful; keep the missing count unknown rather than guessing.
+        try:
+            coverage["working_memory_rows"] = int(
+                conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0]
+            )
+        except Exception as count_exc:
+            coverage["status"] = "error"
+            coverage["error"] = (
+                f"working_memory count failed: {type(count_exc).__name__}: {count_exc}"
+            )
+            return coverage
         coverage["memory_embeddings_error"] = f"{type(exc).__name__}: {exc}"
 
     try:
