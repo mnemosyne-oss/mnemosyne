@@ -185,7 +185,7 @@ def test_extract_content_returns_none_for_unrecognized_shape(fake_agent_module):
     assert adapter._extract_content({"unrelated": "shape"}) is None
 
 
-@pytest.mark.parametrize("backend", ["bundled", "standalone", "llamacpp"])
+@pytest.mark.parametrize("backend", ["bundled", "standalone", "llamacpp", "hermes-to-llamacpp"])
 @pytest.mark.parametrize("finish_reason", ["length", "stop"])
 def test_sleep_does_not_store_truncated_host_or_local_summary(
     tmp_path, monkeypatch, fake_agent_module, backend, finish_reason,
@@ -195,24 +195,34 @@ def test_sleep_does_not_store_truncated_host_or_local_summary(
 
     original = "The Atlas review is on May 21. Mira owns the checklist."
     partial = "The Atlas review is on"
-    content = partial if finish_reason == "length" else original
+    uses_fallback = backend == "hermes-to-llamacpp"
+    local_summary = "Mira owns the checklist for the May 21 Atlas review."
+    expected_summary = local_summary if uses_fallback else original
+    content = partial if finish_reason == "length" else expected_summary
     response = {"choices": [{"finish_reason": finish_reason, "message": {"content": content}}]}
     calls = []
 
     def complete(**kwargs):
-        calls.append(True)
+        calls.append("local" if backend == "llamacpp" or uses_fallback else "host")
         return response
+
+    def truncated_host(**kwargs):
+        calls.append("host")
+        return {"choices": [{"finish_reason": "length", "message": {"content": partial}}]}
+
+    def no_cloud(*args, **kwargs):
+        pytest.fail("Consolidation must skip the remote tier after trying Hermes")
 
     monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
     monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", backend != "llamacpp")
     monkeypatch.setattr(local_llm, "LLM_BASE_URL", "")
-    if backend == "llamacpp":
+    if backend == "llamacpp" or uses_fallback:
         monkeypatch.setattr(local_llm, "_llm_backend", "llamacpp")
         monkeypatch.setattr(local_llm, "_llm_available", True)
         model = types.SimpleNamespace(create_chat_completion=complete)
         monkeypatch.setattr(local_llm, "_load_llm", lambda: model)
-    else:
-        if backend == "bundled":
+    if backend != "llamacpp":
+        if backend == "bundled" or uses_fallback:
             adapter = _import_adapter()
         else:
             checkout = Path(__file__).resolve().parents[1]
@@ -220,10 +230,15 @@ def test_sleep_does_not_store_truncated_host_or_local_summary(
             spec = spec_from_file_location("standalone_hermes_llm_adapter", source)
             adapter = module_from_spec(spec)
             spec.loader.exec_module(adapter)
-        fake_agent_module.call_llm = complete
+        fake_agent_module.call_llm = truncated_host if uses_fallback else complete
         # The canonical helper must not salvage explicitly partial content.
-        fake_agent_module.extract_content_or_reasoning = lambda reply: content
-        monkeypatch.setattr(local_llm, "_call_local_llm", lambda prompt, **kwargs: None)
+        fake_agent_module.extract_content_or_reasoning = lambda reply: reply["choices"][0]["message"]["content"]
+        if uses_fallback:
+            monkeypatch.setattr(local_llm, "LLM_BASE_URL", "https://remote.invalid/v1")
+            monkeypatch.delenv("MNEMOSYNE_FORCE_LOCAL", raising=False)
+            monkeypatch.setattr(local_llm, "_call_remote_llm", no_cloud)
+        else:
+            monkeypatch.setattr(local_llm, "_call_local_llm", lambda prompt, **kwargs: None)
         assert adapter.register_hermes_host_llm()
 
     memory = BeamMemory(session_id="test", db_path=tmp_path / "memory.db")
@@ -232,14 +247,16 @@ def test_sleep_does_not_store_truncated_host_or_local_summary(
         assert memory.remember(original, source="fixture", importance=0.9)
         result = memory.sleep(force=True)
         episodes = memory.conn.execute("SELECT content FROM episodic_memory").fetchall()
-        assert len(calls) == len(episodes) == 1
+        expected_calls = ["host", "local"] if uses_fallback else ["local" if backend == "llamacpp" else "host"]
+        assert calls == expected_calls
+        assert len(episodes) == 1
         if finish_reason == "length":
             assert result["method"] == "aaak"
             assert episodes[0][0] != partial
             assert "May 21" in episodes[0][0] and "Mira" in episodes[0][0]
         else:
             assert result["method"] == "llm"
-            assert episodes[0][0] == original
+            assert episodes[0][0] == expected_summary
     finally:
         memory.conn.close()
 
