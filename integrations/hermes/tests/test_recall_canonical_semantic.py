@@ -14,12 +14,13 @@ from __future__ import annotations
 import json
 import re
 
-import numpy as np
 import pytest
 
-from mnemosyne_hermes import (
-    MnemosyneMemoryProvider,
+np = pytest.importorskip("numpy")
+
+from mnemosyne_hermes import (  # noqa: E402
     _CANONICAL_VECTOR_CACHE,
+    MnemosyneMemoryProvider,
     _canonical_dense_rows,
     _merge_canonical_by_dense,
 )
