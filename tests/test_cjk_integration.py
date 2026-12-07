@@ -11,6 +11,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -397,6 +398,91 @@ class TestRegexExtractionToggle:
         bm.extract_and_store_facts(text, message_idx=2)
         count_enabled = bm.conn.execute("SELECT COUNT(*) FROM memoria_preferences").fetchone()[0]
         assert count_enabled > 0
+
+
+    @pytest.mark.parametrize("disabled", [False, True])
+    @pytest.mark.parametrize("regex_kg", [False, True])
+    @pytest.mark.parametrize("write_path", ["single", "repeat", "batch"])
+    @pytest.mark.parametrize(("content", "expected", "kg_expected"), [
+        pytest.param("The dashboard latency reached 250ms under load.",
+                     {"fact:metric"}, set(), id="metric"),
+        pytest.param("Registry reference for the Atlas team: 2026-05-21.",
+                     {"fact:iso_date"}, set(), id="iso-date"),
+        pytest.param("Atlas release is scheduled for 2026-05-21.",
+                     {"fact:iso_date", "timeline"}, set(), id="timeline"),
+        pytest.param("Atlas handover is scheduled for March 29, 2026.",
+                     {"fact:named_date"}, set(), id="named-date"),
+        pytest.param("Atlas depends on PostgreSQL v14.2 for storage.",
+                     {"fact:version"}, set(), id="direct-version"),
+        pytest.param("Atlas depends on Python version 3.11 for processing.",
+                     {"fact:version"}, set(), id="explicit-version"),
+        pytest.param("First synchronize the warehouse inventory.",
+                     {"fact:sequence"}, set(), id="sequence"),
+        pytest.param("I never return the full payload without validating it first.",
+                     {"instruction"}, {"kg:negation"}, id="negation"),
+        pytest.param("We selected nginx as the reverse proxy.",
+                     set(), {"kg:decision"}, id="decision"),
+        pytest.param("The atlas API requires mandatory review before deployment.",
+                     set(), {"kg:requires"}, id="entity-action"),
+        pytest.param("Always verify the inventory before delivery.",
+                     {"instruction"}, set(), id="instruction"),
+        pytest.param("I prefer a compact keyboard for writing.",
+                     {"preference"}, set(), id="preference"),
+    ])
+    def test_regex_off_prevents_memoria_writes_and_preserves_input(
+        self, tmp_path, monkeypatch, disabled, regex_kg, write_path, content,
+        expected, kg_expected,
+    ):
+        from mnemosyne.core.beam import BeamMemory
+
+        monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+        monkeypatch.setenv("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", " YeS " if disabled else "0")
+        monkeypatch.setenv("MNEMOSYNE_REGEX_KG", "1" if regex_kg else "0")
+        db_path = tmp_path / "toggle.db"
+        bank = BeamMemory(session_id="memoria-toggle", db_path=db_path)
+        try:
+            if write_path == "batch":
+                [memory_id] = bank.remember_batch([{"content": content, "source": "test"}])
+            else:
+                memory_id = bank.remember(content, source="test")
+                if write_path == "repeat":
+                    assert bank.remember(content, source="test") == memory_id
+            assert memory_id
+
+            with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as reader:
+                original = reader.execute(
+                    "SELECT id, content FROM working_memory WHERE id = ?", (memory_id,),
+                ).fetchall()
+                assert original == [(memory_id, content)]
+                rows = reader.execute("""
+                    SELECT 'fact:' || CASE WHEN fact_type = 'date' THEN key ELSE fact_type END
+                    FROM memoria_facts WHERE source_memory_id = :id
+                    UNION ALL SELECT 'timeline' FROM memoria_timelines WHERE source_memory_id = :id
+                    UNION ALL SELECT 'kg:' || predicate FROM memoria_kg WHERE source_memory_id = :id
+                    UNION ALL SELECT 'instruction' FROM memoria_instructions WHERE source_memory_id = :id
+                    UNION ALL SELECT 'preference' FROM memoria_preferences WHERE source_memory_id = :id
+                """, {"id": memory_id}).fetchall()
+
+            wanted = (expected | (kg_expected if regex_kg else set())) if not disabled else set()
+            assert {row[0] for row in rows} == wanted
+        finally:
+            bank.conn.close()
+
+    def test_memoria_opt_out_leaves_separate_episodic_graph_writer_enabled(self, tmp_path, monkeypatch):
+        from mnemosyne.core.beam import BeamMemory
+
+        monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+        monkeypatch.setenv("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "1")
+        bank = BeamMemory(db_path=tmp_path / "graph.db")
+        try:
+            memory_id = bank.remember("Atlas uses Copper telemetry.", source="test")
+            rows = bank.conn.execute(
+                "SELECT subject, predicate, object FROM facts WHERE source_msg_id = ?",
+                (memory_id,),
+            ).fetchall()
+            assert [tuple(row) for row in rows] == [("Atlas", "uses", "Copper")]
+        finally:
+            bank.conn.close()
 
 
 class TestPublicRecallEdgeCases:

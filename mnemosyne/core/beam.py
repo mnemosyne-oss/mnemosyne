@@ -7346,7 +7346,7 @@ class BeamMemory:
                     with _enrichment_transaction(self.conn):
                         if extract_entities:
                             _extract_and_store_entities(self, existing_id, content)
-                        # Phase 2: MEMORIA regex-based extraction (always-on, zero-LLM-cost).
+                        # Phase 2: MEMORIA regex-based extraction (default-on, zero-LLM-cost).
                         # Populates memoria_facts, memoria_timelines, memoria_kg for the
                         # structured retrieval router. Runs silently on every remember()
                         # so the MEMORIA tables stay current regardless of extract=True.
@@ -7458,7 +7458,7 @@ class BeamMemory:
                 if extract_entities:
                     _extract_and_store_entities(self, memory_id, content)
 
-                # Phase 2: MEMORIA regex-based extraction (always-on, zero-LLM-cost).
+                # Phase 2: MEMORIA regex-based extraction (default-on, zero-LLM-cost).
                 # Populates memoria_facts, memoria_timelines, memoria_kg for the
                 # structured retrieval router. Runs on every remember() call.
                 try:
@@ -9902,16 +9902,18 @@ class BeamMemory:
     def extract_and_store_facts(self, content: str, message_idx: int = 0,
                                 source_memory_id: Optional[str] = None) -> dict:
         """Extract structured facts from a message and store in facts/timelines/kg tables.
-        Uses regex patterns matching the BEAM benchmark oracles.
-        Language-aware: detects language and uses language-specific patterns.
+        Uses language-specific regex patterns matching the BEAM benchmark oracles.
+        MNEMOSYNE_DISABLE_REGEX_EXTRACTION disables this entire MEMORIA writer,
+        including the optional MNEMOSYNE_REGEX_KG rules.
         Returns dict of counts per fact_type."""
         import re as _re
         counts = {"metric": 0, "date": 0, "version": 0, "entity": 0,
                   "sequence": 0, "timeline": 0, "negation": 0, "decision": 0}
-        session = self.session_id
-
-        # Language detection
         lang = self.detect_language(content)
+        if _env_truthy("MNEMOSYNE_DISABLE_REGEX_EXTRACTION"):
+            return {**counts, "_lang": lang}
+
+        session = self.session_id
         pat = self.MULTILINGUAL_PATTERNS.get(lang, self.MULTILINGUAL_PATTERNS['en'])
 
         # Metrics: numbers with units — use finditer for position info
@@ -10081,52 +10083,50 @@ class BeamMemory:
                               source_memory_id=source_memory_id)
             counts["sequence"] += 1
 
-        _disable_regex_extraction = os.environ.get("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "").strip().lower() in ("1", "true", "yes", "on")
-        if not _disable_regex_extraction:
-            # Instructions (IF support): language-aware
-            _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
-            _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
-            _instr_re = pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS)
-            for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
-                instr = m.group(0).strip()
-                topic = m.group(1).strip()[:60]
-                # Skip known false positives
-                _instr_lower = instr.lower()
-                if any(fp in _instr_lower for fp in _INSTRUCTION_FALSE_POSITIVES):
-                    continue
-                # Skip bare "should"/"sollte"/"dovrebbe"/"dovresti" questions not directed at anyone
-                if _re.match(r'^(?:should|sollte|dovrebbe|dovresti)\s+(?:i|we|it|they|he|she|the|ich|wir|es|man|der|die|das|io|noi|lui|lei|loro)\b', instr, _re.IGNORECASE):
-                    continue
-                self.conn.execute(
-                    "INSERT INTO memoria_instructions (session_id, message_idx, instruction, topic, context_snippet, source_memory_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (session, message_idx, instr[:200], topic, self._context_snippet(content, m.start()), source_memory_id))
-                counts["instruction"] = counts.get("instruction", 0) + 1
+        # Instructions (IF support): language-aware
+        _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
+        _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
+        _instr_re = pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS)
+        for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
+            instr = m.group(0).strip()
+            topic = m.group(1).strip()[:60]
+            # Skip known false positives
+            _instr_lower = instr.lower()
+            if any(fp in _instr_lower for fp in _INSTRUCTION_FALSE_POSITIVES):
+                continue
+            # Skip bare "should"/"sollte"/"dovrebbe"/"dovresti" questions not directed at anyone
+            if _re.match(r'^(?:should|sollte|dovrebbe|dovresti)\s+(?:i|we|it|they|he|she|the|ich|wir|es|man|der|die|das|io|noi|lui|lei|loro)\b', instr, _re.IGNORECASE):
+                continue
+            self.conn.execute(
+                "INSERT INTO memoria_instructions (session_id, message_idx, instruction, topic, context_snippet, source_memory_id) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (session, message_idx, instr[:200], topic, self._context_snippet(content, m.start()), source_memory_id))
+            counts["instruction"] = counts.get("instruction", 0) + 1
 
-            # Preferences (PF support): evolving user tastes — language-aware
-            for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
-                pref = m.group(0).strip()
-                topic = m.group(1).strip()[:60]
-                # Extract a clean topic key from the preference for dedup
-                _topic_key = ' '.join(
-                    w for w in _re.findall(r'[a-zA-Z]{4,}', topic)
-                    if w.lower() not in _FACT_MATCH_STOPWORDS
-                )[:30] or topic[:20]
-                # Check for evolution: did this topic already have a preference?
-                existing = self.conn.execute(
-                    "SELECT preference, topic FROM memoria_preferences "
-                    "WHERE session_id = ? AND (topic LIKE ? OR preference LIKE ?) "
-                    "ORDER BY message_idx DESC LIMIT 1",
-                    (session, f'%{_topic_key}%', f'%{_topic_key}%')
-                ).fetchone()
-                evolution = None
-                if existing:
-                    evolution = f"was: {existing[0][:120]}"
-                self.conn.execute(
-                    "INSERT INTO memoria_preferences (session_id, message_idx, preference, topic, evolution, context_snippet, source_memory_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (session, message_idx, pref[:200], topic, evolution, self._context_snippet(content, m.start()), source_memory_id))
-                counts["preference"] = counts.get("preference", 0) + 1
+        # Preferences (PF support): evolving user tastes — language-aware
+        for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
+            pref = m.group(0).strip()
+            topic = m.group(1).strip()[:60]
+            # Extract a clean topic key from the preference for dedup
+            _topic_key = ' '.join(
+                w for w in _re.findall(r'[a-zA-Z]{4,}', topic)
+                if w.lower() not in _FACT_MATCH_STOPWORDS
+            )[:30] or topic[:20]
+            # Check for evolution: did this topic already have a preference?
+            existing = self.conn.execute(
+                "SELECT preference, topic FROM memoria_preferences "
+                "WHERE session_id = ? AND (topic LIKE ? OR preference LIKE ?) "
+                "ORDER BY message_idx DESC LIMIT 1",
+                (session, f'%{_topic_key}%', f'%{_topic_key}%')
+            ).fetchone()
+            evolution = None
+            if existing:
+                evolution = f"was: {existing[0][:120]}"
+            self.conn.execute(
+                "INSERT INTO memoria_preferences (session_id, message_idx, preference, topic, evolution, context_snippet, source_memory_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session, message_idx, pref[:200], topic, evolution, self._context_snippet(content, m.start()), source_memory_id))
+            counts["preference"] = counts.get("preference", 0) + 1
 
         self.conn.commit()
         counts["_lang"] = lang  # Tag extraction with detected language
