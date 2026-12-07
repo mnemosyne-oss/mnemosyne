@@ -6141,6 +6141,16 @@ def _cyrillic_like_search(
     return [{result_key: rid, "rank": -score} for rid, score in scored[:k]]
 
 
+def _fts_row_filter(table: str, id_col: str, where_sql: Optional[str]) -> str:
+    if not where_sql:
+        return ""
+    memory_table = "working_memory" if table == "fts_working" else "episodic_memory"
+    return (
+        f" AND EXISTS (SELECT 1 FROM {memory_table}"
+        f" WHERE {memory_table}.{id_col} = {table}.{id_col} AND ({where_sql}))"
+    )
+
+
 def _fts_staged_rows(
     conn: sqlite3.Connection,
     table: str,
@@ -6148,6 +6158,9 @@ def _fts_staged_rows(
     query: str,
     k: int,
     expansion_terms: List[str],
+    *,
+    where_sql: Optional[str] = None,
+    where_params: Tuple[Any, ...] = (),
 ) -> List[Dict]:
     """Fill the bounded candidate budget with exact hits before expansions.
 
@@ -6188,13 +6201,15 @@ def _fts_staged_rows(
     literal hits without enlarging the pool. Thirds and halves need no
     per-corpus constant.
     """
-    match_sql = (
-        f"SELECT {id_col}, rank FROM {table} WHERE {table} MATCH ?"
-        f" ORDER BY rank, {id_col} LIMIT ?"
-    )
+    match_sql = f"SELECT {id_col}, rank FROM {table} WHERE {table} MATCH ?"
+    # Apply row eligibility before capping each stage, on the same BM25 corpus.
+    match_sql += _fts_row_filter(table, id_col, where_sql)
+    match_sql += f" ORDER BY rank, {id_col} LIMIT"
     precise_terms = _fts_precise_terms(query)
     if not precise_terms or precise_terms == expansion_terms:
-        rows = conn.execute(match_sql, (" OR ".join(expansion_terms), k)).fetchall()
+        rows = conn.execute(
+            f"{match_sql} {int(k)}", (" OR ".join(expansion_terms), *where_params)
+        ).fetchall()
         return [{id_col: r[id_col], "rank": r["rank"]} for r in rows]
     exact_terms = _fts_precise_terms(query, widen=False)
 
@@ -6207,7 +6222,7 @@ def _fts_staged_rows(
     ):
         if len(ordered_ids) >= budget:
             continue
-        for r in conn.execute(match_sql, (" OR ".join(terms), budget)).fetchall():
+        for r in conn.execute(f"{match_sql} {int(budget)}", (" OR ".join(terms), *where_params)):
             rid = r[id_col]
             if rid in seen_ids:
                 continue
@@ -6245,10 +6260,52 @@ def _fts_staged_rows(
     return rows
 
 
+class _FTSRowsWithExcludedMatches(list[Dict]):
+    """Eligible supplemental rows when the primary MATCH found only excluded rows."""
+
+
+def _fts_primary_rows(
+    conn: sqlite3.Connection, table: str, id_col: str, query: str, k: int, terms: List[str],
+    *, filter_before_limit: bool, where_sql: Optional[str], where_params: Tuple[Any, ...],
+    scope_sql: Optional[str], scope_params: Tuple[Any, ...],
+) -> Tuple[List[Dict], bool]:
+    """Return ranked rows and whether only out-of-filter matches were visible."""
+    if not filter_before_limit:
+        return _fts_staged_rows(conn, table, id_col, query, k, terms), False
+
+    # Keep ranking and the presence probe in one read snapshot. An existing
+    # caller transaction already provides that snapshot and stays untouched.
+    own_snapshot = not conn.in_transaction
+    if own_snapshot:
+        conn.execute("BEGIN")
+    try:
+        rows = _fts_staged_rows(
+            conn, table, id_col, query, k, terms, where_sql=where_sql, where_params=where_params,
+        )
+        if rows:
+            return rows, False
+        # The widened precise terms cover the exact stage too. MATCH here
+        # ignores the date/source filters, but honors caller visibility.
+        presence = f"SELECT 1 FROM {table} WHERE {table} MATCH ?"
+        presence += _fts_row_filter(table, id_col, scope_sql) + " LIMIT 1"
+        precise = _fts_precise_terms(query)
+        for probe_terms in (terms, precise if precise != terms else ()):
+            if probe_terms and conn.execute(
+                presence, (" OR ".join(probe_terms), *scope_params),
+            ).fetchone() is not None:
+                return rows, True
+        return rows, False
+    finally:
+        if own_snapshot:
+            conn.rollback()
+
+
 def _fts_search(
     conn: sqlite3.Connection, query: str, k: int = 20,
     *, where_sql: Optional[str] = None, where_params: Tuple[Any, ...] = (),
     vector_rowids: Collection[int] = (),
+    filter_before_limit: bool = False,
+    scope_sql: Optional[str] = None, scope_params: Tuple[Any, ...] = (),
 ) -> List[Dict]:
     """Search FTS5 episodes and fill spare slots for eligible Kana substrings.
 
@@ -6270,12 +6327,20 @@ def _fts_search(
         if _has_cyrillic(query):
             return _cyrillic_like_search(conn, query, k=k, working=False)
         return []
-    rows = _fts_staged_rows(conn, "fts_episodes", "rowid", query, k, terms)
-    if not rows and _has_cjk(query):
-        return _cjk_like_search(conn, query, k=k, working=False)
-    if not rows and _has_cyrillic(query):
-        return _cyrillic_like_search(conn, query, k=k, working=False)
-    return _supplement_kana_episodic(conn, query, rows, k, where_sql, where_params, vector_rowids)
+    rows, only_excluded = _fts_primary_rows(
+        conn, "fts_episodes", "rowid", query, k, terms,
+        filter_before_limit=filter_before_limit, where_sql=where_sql, where_params=where_params,
+        scope_sql=scope_sql, scope_params=scope_params,
+    )
+    if not rows and not only_excluded:
+        if _has_cjk(query):
+            return _cjk_like_search(conn, query, k=k, working=False)
+        if _has_cyrillic(query):
+            return _cyrillic_like_search(conn, query, k=k, working=False)
+    rows = _supplement_kana_episodic(
+        conn, query, rows, k, where_sql, where_params, vector_rowids, only_excluded=only_excluded,
+    )
+    return _FTSRowsWithExcludedMatches(rows) if only_excluded else rows
 
 
 _CJK_SUPPLEMENT_CAP = 16
@@ -6286,15 +6351,19 @@ _CJK_SUPPLEMENT_MAX_PAIRS = 32
 _CJK_SUPPLEMENT_MAX_RUNS = 4
 
 
-def _cjk_supplement_fts_exclusions(conn, query, rows, k, terms):
+def _cjk_supplement_fts_exclusions(
+    conn, query, rows, k, terms, *, only_excluded=False, scope_sql=None, scope_params=(),
+):
     """Return exclusions and Han overflow evidence, or decline a saturated regular pool."""
     ranked_ids = {row["id"] for row in rows}
-    precise_terms = _fts_precise_terms(query) if len(rows) < k else None
+    # An empty eligible pool can still hide a saturated raw MATCH.
+    precise_terms = _fts_precise_terms(query) if len(rows) < k and not only_excluded else None
     if precise_terms is not None and (not precise_terms or precise_terms == terms):
         return ranked_ids, set(), ()
 
-    match_sql = "SELECT id FROM fts_working WHERE fts_working MATCH ? LIMIT ?"
-    raw = conn.execute(match_sql, (" OR ".join(terms), _CJK_SUPPLEMENT_RAW_LIMIT)).fetchall()
+    match_sql = "SELECT id FROM fts_working WHERE fts_working MATCH ?"
+    match_sql += _fts_row_filter("fts_working", "id", scope_sql) + " LIMIT ?"
+    raw = conn.execute(match_sql, (" OR ".join(terms), *scope_params, _CJK_SUPPLEMENT_RAW_LIMIT)).fetchall()
     raw_saturated = len(raw) == _CJK_SUPPLEMENT_RAW_LIMIT
     raw_ids = {row["id"] for row in raw}
     overflow = raw_ids - ranked_ids
@@ -6313,7 +6382,7 @@ def _cjk_supplement_fts_exclusions(conn, query, rows, k, terms):
     regular_terms = [term for term in terms if term not in han_expansion]
     regular_terms.extend(f'"{_cjk_bigram(run)}"' for run in dict.fromkeys(han_runs))
     regular = conn.execute(
-        match_sql, (" OR ".join(regular_terms), _CJK_SUPPLEMENT_RAW_LIMIT),
+        match_sql, (" OR ".join(regular_terms), *scope_params, _CJK_SUPPLEMENT_RAW_LIMIT),
     ).fetchall()
     if len(regular) == _CJK_SUPPLEMENT_RAW_LIMIT:
         return None
@@ -6381,10 +6450,10 @@ def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=(), *,
 _KANA_PHRASE_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc]+")
 
 
-def _supplement_kana_episodic(conn, query, rows, k, where_sql, where_params, vector_rowids):
+def _supplement_kana_episodic(conn, query, rows, k, where_sql, where_params, vector_rowids, *, only_excluded=False):
     """Keep exact Kana substrings reachable when partial FTS results exist."""
     phrase = query.strip()
-    if (not rows or k <= 0 or not 2 <= len(phrase) <= _CJK_SUPPLEMENT_MAX_PAIRS + 1
+    if ((not rows and not only_excluded) or k <= 0 or not 2 <= len(phrase) <= _CJK_SUPPLEMENT_MAX_PAIRS + 1
             or not _KANA_PHRASE_RE.fullmatch(phrase)):
         return rows
 
@@ -6418,10 +6487,13 @@ def _supplement_kana_episodic(conn, query, rows, k, where_sql, where_params, vec
     ]
 
 
-def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, where_params=()):
+def _supplement_cjk_working(
+    conn, query, rows, k, terms, *, where_sql=None, where_params=(), only_excluded=False,
+    scope_sql=None, scope_params=(),
+):
     """Recover strong CJK rows outside a nonempty FTS pool, with bounded work."""
     cap = min(k, _CJK_SUPPLEMENT_CAP)
-    if cap <= 0 or not rows or not _has_cjk(query):
+    if cap <= 0 or (not rows and not only_excluded) or not _has_cjk(query):
         return rows
     groups = [
         tuple(dict.fromkeys(run[i:i + 2] for i in range(len(run) - 1)))
@@ -6440,7 +6512,10 @@ def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, wher
         for group in groups
     ]
     try:
-        exclusions = _cjk_supplement_fts_exclusions(conn, query, rows, k, terms)
+        exclusions = _cjk_supplement_fts_exclusions(
+            conn, query, rows, k, terms, only_excluded=only_excluded,
+            scope_sql=scope_sql, scope_params=scope_params,
+        )
         if exclusions is None:
             return rows
         seen, han_overflow, han_chars = exclusions
@@ -6477,23 +6552,32 @@ def _supplement_cjk_working(conn, query, rows, k, terms, *, where_sql=None, wher
 def _fts_search_working(
     conn: sqlite3.Connection, query: str, k: int = 20,
     *, where_sql: Optional[str] = None, where_params: Tuple[Any, ...] = (),
+    filter_before_limit: bool = False, like_overfetch: int = 0,
+    scope_sql: Optional[str] = None, scope_params: Tuple[Any, ...] = (),
 ) -> List[Dict]:
     """Search FTS5 working memory and return ids with ranks."""
     terms = _fts_query_terms(query)
     if not terms:
         if _has_cjk(query):
-            return _cjk_like_search(conn, query, k=k, working=True)
+            return _cjk_like_search(conn, query, k=k + like_overfetch, working=True)
         if _has_cyrillic(query):
-            return _cyrillic_like_search(conn, query, k=k, working=True)
+            return _cyrillic_like_search(conn, query, k=k + like_overfetch, working=True)
         return []
-    rows = _fts_staged_rows(conn, "fts_working", "id", query, k, terms)
-    if not rows and _has_cjk(query):
-        return _cjk_like_search(conn, query, k=k, working=True)
-    if not rows and _has_cyrillic(query):
-        return _cyrillic_like_search(conn, query, k=k, working=True)
-    return _supplement_cjk_working(
-        conn, query, rows, k, terms, where_sql=where_sql, where_params=where_params,
+    rows, only_excluded = _fts_primary_rows(
+        conn, "fts_working", "id", query, k, terms,
+        filter_before_limit=filter_before_limit, where_sql=where_sql, where_params=where_params,
+        scope_sql=scope_sql, scope_params=scope_params,
     )
+    if not rows and not only_excluded:
+        if _has_cjk(query):
+            return _cjk_like_search(conn, query, k=k + like_overfetch, working=True)
+        if _has_cyrillic(query):
+            return _cyrillic_like_search(conn, query, k=k + like_overfetch, working=True)
+    rows = _supplement_cjk_working(
+        conn, query, rows, k, terms, where_sql=where_sql, where_params=where_params, only_excluded=only_excluded,
+        scope_sql=scope_sql, scope_params=scope_params,
+    )
+    return _FTSRowsWithExcludedMatches(rows) if only_excluded else rows
 
 
 def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
@@ -10970,8 +11054,6 @@ class BeamMemory:
         _em_fallback_kept = 0
         _wm_fallback_used = False
         _em_fallback_used = False
-        _wm_had_candidates = False
-        _em_had_candidates = False
 
         # ---- Working memory (FTS5 fast path) ----
         # A proof resolves to ONE owned row ID, never every equal-content
@@ -10987,16 +11069,23 @@ class BeamMemory:
         ]
         wm_params = [datetime.now(timezone.utc).isoformat()]
         
-        # Session scope: channel filter only when explicitly specified.
-        # Author-only searches have no session/channel restriction.
-        if channel_id:
-            wm_where_clauses.append(_session_scope_filter("channel_id", cross_session=cross_session))
-            wm_params.extend(_session_scope_params(self.session_id, channel_id, cross_session=cross_session))
-        elif author_id or author_type:
-            wm_where_clauses.append("(1=1)")
-        else:
-            wm_where_clauses.append(_session_scope_filter(cross_session=cross_session))
-            wm_params.extend(_session_scope_params(self.session_id, cross_session=cross_session))
+        scope_clause, scope_params = _recall_scope_where(
+            session_id=self.session_id, cross_session=cross_session,
+            author_id=author_id, author_type=author_type, channel_id=channel_id,
+        )
+        wm_where_clauses.append(scope_clause)
+        wm_params.extend(scope_params)
+
+        # The filtered FTS probes still honor visibility and the requested
+        # channel or author when checking for matches outside date/source.
+        fts_scope = [scope_clause]
+        fts_scope_params = list(scope_params)
+        for column, value in (("channel_id", channel_id), ("author_id", author_id), ("author_type", author_type)):
+            if value:
+                fts_scope.append(f"{column} = ?")
+                fts_scope_params.append(value)
+        fts_scope_sql = " AND ".join(fts_scope) if fts_scope != ["(1=1)"] else None
+        fts_scope_params = tuple(fts_scope_params)
 
         _echo_clause, _echo_params = exclusion_sql(_excluded_wm_ids)
         if _echo_clause:
@@ -11028,11 +11117,21 @@ class BeamMemory:
             wm_params.append(channel_id)
         
         wm_where = " AND ".join(wm_where_clauses)
+        # Explicit date/source filters can exclude the entire global FTS
+        # window. Fill the bounded pool from eligible rows for these calls.
+        filter_fts_before_limit = bool(from_date or to_date or source)
+        wm_fts_budget = max(top_k * 3, 50)
+        if not filter_fts_before_limit:
+            wm_fts_budget += _echo_overfetch
 
         try:
             wm_fts = _fts_search_working(
-                self.conn, query, k=max(top_k * 3, 50) + _echo_overfetch,
+                self.conn, query, k=wm_fts_budget,
                 where_sql=wm_where, where_params=tuple(wm_params),
+                filter_before_limit=filter_fts_before_limit,
+                like_overfetch=_echo_overfetch if filter_fts_before_limit else 0,
+                scope_sql=fts_scope_sql if filter_fts_before_limit else None,
+                scope_params=fts_scope_params if filter_fts_before_limit else (),
             )
         except Exception:
             wm_fts = []
@@ -11080,15 +11179,10 @@ class BeamMemory:
                         wm_ids.add(vr["id"])  # Merge vector results with FTS5 results
             except Exception:
                 logger.info("Regex extraction failed, skipping", exc_info=True)
-        # Track whether the FTS+vec layer produced any candidates
-        # at all (signal source for the truly_empty gate later).
-        if wm_ids:
-            _wm_had_candidates = True
-        # If both FTS and vec produced nothing, the WM fallback at
-        # the else-branch below fires. Recording the fallback signal
-        # uses a boolean (per-call), not a per-row count -- that
-        # avoids double-counting against the kept-row accumulators.
-        _wm_fallback_used = not wm_ids
+        wm_matches_excluded = isinstance(wm_fts, _FTSRowsWithExcludedMatches)
+        # A visible MATCH still suppresses the recent-row fallback even
+        # when eligibility filters remove every ranked candidate.
+        _wm_fallback_used = not wm_ids and not wm_matches_excluded
         if _wm_fallback_used:
             if _track_recall:
                 _recall_diag.record_fallback_used(wm=True)
@@ -11102,7 +11196,7 @@ class BeamMemory:
                   AND {wm_where}
             """, wm_ids, wm_params
             )
-        else:
+        elif _wm_fallback_used:
             # Fallback: fetch recent items and score in Python (old path)
             cursor = self.conn.cursor()
             cursor.execute(f"""
@@ -11116,6 +11210,9 @@ class BeamMemory:
             # [C4] _wm_fallback_kept incremented per-row inside the
             # scoring loop above. record_fallback_used was already
             # called when wm_ids was empty.
+
+        else:
+            rows = []
 
         _wm_after_filter_count = len(rows)
 
@@ -11612,6 +11709,8 @@ class BeamMemory:
         fts_rows = _fts_search(
             self.conn, query, k=max(top_k * 3, 20),
             where_sql=em_where, where_params=em_params, vector_rowids=vec_results,
+            filter_before_limit=filter_fts_before_limit,
+            scope_sql=fts_scope_sql, scope_params=fts_scope_params,
         )
         ranked_fts = [row for row in fts_rows if not row.get("cjk_supplement")]
         kana_supplement_ids = {row["rowid"] for row in fts_rows if row.get("cjk_supplement")}
@@ -11624,8 +11723,7 @@ class BeamMemory:
                 fts_results[fr["rowid"]] = normalized
 
         episodic_rowids = set(vec_results) | set(fts_results) | kana_supplement_ids
-        if episodic_rowids:
-            _em_had_candidates = True
+        em_matches_excluded = isinstance(fts_rows, _FTSRowsWithExcludedMatches)
         # [C4] em_fts/em_vec kept counts are accumulated per-row
         # inside the scoring loop below so the counters reflect
         # post-filter results, not pre-filter candidate sets.
@@ -11764,7 +11862,7 @@ class BeamMemory:
                 )
 
         # Fallback: if no episodic matches from vec/FTS, scan recent episodic entries
-        if not episodic_rowids:
+        if not episodic_rowids and not em_matches_excluded:
             _em_fallback_used = True
             # [C4] Record EM fallback firing so operators see how
             # often recall comes from the weak-signal substring path
@@ -12214,8 +12312,10 @@ class BeamMemory:
     # 28: Include the entire final day of a date-filtered recall.
     # 29: Apply write-date and source filters to episodic fact matches.
     # 30: Apply write-date and source filters to the opt-in fact merge.
+    # 31: Filter linear FTS candidates by eligibility before the pool limit.
+    # 32: Preserve FTS fallback routing when every ranked match is excluded.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 30
+    _ENHANCED_RECALL_CACHE_VERSION = 32
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
