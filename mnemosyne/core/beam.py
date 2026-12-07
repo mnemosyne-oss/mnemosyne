@@ -4078,6 +4078,55 @@ def _contains_spaceless_cjk(text: str) -> bool:
     return any(_is_cjk_char(ch) for ch in text)
 
 
+def _env_bounded_float(name: str, default: float) -> float:
+    """Parse a bounded float env var in [0.0, 1.0], returning *default* on unset/invalid."""
+    env = os.environ.get(name)
+    if env is None:
+        return default
+    try:
+        value = float(env)
+    except ValueError:
+        return default
+    if not math.isfinite(value):
+        return default
+    return min(max(value, 0.0), 1.0)
+
+
+def _wm_vec_weight() -> float:
+    """Working-memory vector blend weight (``MNEMOSYNE_WM_VEC_WEIGHT``, default 0.20)."""
+    return _env_bounded_float("MNEMOSYNE_WM_VEC_WEIGHT", 0.20)
+
+
+def _wm_sem_gate() -> float:
+    """Working-memory semantic gate threshold (``MNEMOSYNE_WM_SEM_GATE``, default 0.0 = off)."""
+    return _env_bounded_float("MNEMOSYNE_WM_SEM_GATE", 0.0)
+
+
+def _wm_cjk_bigram_enabled() -> bool:
+    """Whether CJK lexical fallback uses character-bigram Jaccard (``MNEMOSYNE_WM_CJK_BIGRAM``)."""
+    return _env_truthy("MNEMOSYNE_WM_CJK_BIGRAM")
+
+
+def _cjk_bigram_relevance(query_lower: str, content_lower: str) -> float:
+    """Character-bigram Jaccard similarity over CJK characters in [0.0, 1.0].
+
+    Replaces the unigram character-set overlap fallback when
+    ``MNEMOSYNE_WM_CJK_BIGRAM`` is enabled, preventing common kana/particles
+    from saturating lexical relevance on unrelated Japanese/CJK text.
+    """
+    q_chars = [ch for ch in query_lower if _is_cjk_char(ch)]
+    c_chars = [ch for ch in content_lower if _is_cjk_char(ch)]
+    if not q_chars or not c_chars:
+        return 0.0
+    if len(q_chars) < 2 or len(c_chars) < 2:
+        q_set = set(q_chars)
+        c_set = set(c_chars)
+        return len(q_set & c_set) / len(q_set | c_set)
+    q_bg = {q_chars[i] + q_chars[i + 1] for i in range(len(q_chars) - 1)}
+    c_bg = {c_chars[i] + c_chars[i + 1] for i in range(len(c_chars) - 1)}
+    return len(q_bg & c_bg) / len(q_bg | c_bg)
+
+
 def _cjk_fts_terms(text: str) -> List[str]:
     """Generate FTS-safe terms for CJK text.
 
@@ -4425,8 +4474,11 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
 
     if score == 0.0:
         if query_cjk:
-            content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
-            score = len(query_cjk & content_cjk) / len(query_cjk)
+            if _wm_cjk_bigram_enabled():
+                score = _cjk_bigram_relevance(query_lower, content_lower)
+            else:
+                content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
+                score = len(query_cjk & content_cjk) / len(query_cjk)
         elif query.has_cyrillic:
             # Cyrillic inflected forms (тёмная/тёмную, резервная/резервное)
             # defeat exact token matching. _cyrillic_score uses trigram
@@ -11223,6 +11275,8 @@ class BeamMemory:
             rng = 1.0
 
         min_relevance = _minimum_recall_relevance(query_words)
+        sem_gate = _wm_sem_gate()
+        wm_vec_weight = _wm_vec_weight()
         single_token_relevance = 1.0 / max(len(query_words), 1)
         matched_query_tokens: Set[str] = set()
         multi_hit_word_set = set(query_words) if len(query_words) >= 4 else None
@@ -11259,8 +11313,10 @@ class BeamMemory:
                 relevance = row_lexical
                 row_min_relevance = single_token_relevance if broad_multi_hit_query else min_relevance
             vec_sim = wm_vec_sims.get(row["id"], 0.0)
+            sem_pass = sem_gate > 0.0 and vec_sim >= sem_gate
             if (
                 relevance >= row_min_relevance
+                or sem_pass
                 or (wm_ranks and len(query_words) <= 1 and relevance > 0)
             ):
                 decay = _recency_decay(row["timestamp"])
@@ -11270,9 +11326,8 @@ class BeamMemory:
                 rc_share = (1.0 - iw) * 0.4
                 base_score = relevance * kw_share + row["importance"] * iw + (relevance ** 2) * 0.08
                 # Blend vector similarity into working memory score (weighted toward keyword precision)
-                vec_sim = wm_vec_sims.get(row["id"], 0.0)
-                if vec_sim > 0:
-                    base_score = base_score * 0.80 + vec_sim * 0.20
+                if vec_sim > 0 and wm_vec_weight > 0.0:
+                    base_score = base_score * (1.0 - wm_vec_weight) + vec_sim * wm_vec_weight
                 score = base_score * (rc_share + (1.0 - rc_share) * decay)
                 score += _current_state_recency_bonus(query_words, row["content"])
                 # A literal leading-hyphen flag match ("--force") must not be

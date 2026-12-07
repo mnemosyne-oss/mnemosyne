@@ -1,0 +1,176 @@
+"""Tests for Japanese/CJK working-memory recall scoring and gating (#1401)."""
+
+from datetime import datetime
+
+import numpy as np
+import pytest
+
+from mnemosyne.core import beam as beam_module
+from mnemosyne.core.beam import (
+    BeamMemory,
+    _cjk_bigram_relevance,
+    _lexical_relevance,
+    _recall_tokens,
+    _wm_cjk_bigram_enabled,
+    _wm_sem_gate,
+    _wm_vec_weight,
+)
+
+
+def _insert_wm(memory: BeamMemory, mem_id: str, content: str, importance: float = 0.5) -> None:
+    now = datetime.now().isoformat()
+    memory.conn.execute(
+        """
+        INSERT INTO working_memory
+            (id, session_id, content, source, timestamp, importance, recall_count, scope)
+        VALUES (?, ?, ?, 'fact', ?, ?, 0, 'session')
+        """,
+        (mem_id, memory.session_id, content, now, importance),
+    )
+    memory.conn.commit()
+
+
+def test_env_knobs_defaults_and_bounds(monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_WM_VEC_WEIGHT", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_WM_CJK_BIGRAM", raising=False)
+
+    assert _wm_vec_weight() == 0.20
+    assert _wm_sem_gate() == 0.0
+    assert _wm_cjk_bigram_enabled() is False
+
+    monkeypatch.setenv("MNEMOSYNE_WM_VEC_WEIGHT", "0.55")
+    monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.95")
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    assert _wm_vec_weight() == 0.55
+    assert _wm_sem_gate() == 0.95
+    assert _wm_cjk_bigram_enabled() is True
+
+    monkeypatch.setenv("MNEMOSYNE_WM_VEC_WEIGHT", "1.8")
+    monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "-0.4")
+    assert _wm_vec_weight() == 1.0
+    assert _wm_sem_gate() == 0.0
+
+    for bad in ("not-a-number", "nan", "inf", "-inf"):
+        monkeypatch.setenv("MNEMOSYNE_WM_VEC_WEIGHT", bad)
+        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", bad)
+        assert _wm_vec_weight() == 0.20
+        assert _wm_sem_gate() == 0.0
+
+
+def test_cjk_bigram_relevance_suppresses_kana_saturation(monkeypatch):
+    nonsense_query = "月面の養蜂場で使う耐火レンガの選定"
+    unrelated_note = "昨日の会議で決定した手順を確認して記録を残す"
+
+    # Default (unigram char-set) saturates on shared kana (の/で/を/etc.)
+    monkeypatch.delenv("MNEMOSYNE_WM_CJK_BIGRAM", raising=False)
+    tokens = _recall_tokens(nonsense_query.lower())
+    unigram_score = _lexical_relevance(tokens, unrelated_note, nonsense_query.lower())
+    assert unigram_score >= 0.15
+
+    # With CJK bigram enabled, unrelated sentences sharing only kana score ~0
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    bigram_score = _lexical_relevance(tokens, unrelated_note, nonsense_query.lower())
+    assert bigram_score == 0.0
+
+    # Related sentence sharing actual domain bigrams scores meaningfully above 0
+    related_note = "月面基地で使われる耐火レンガの断熱性能を評価した"
+    related_score = _lexical_relevance(tokens, related_note, nonsense_query.lower())
+    assert related_score >= 0.15
+
+
+def test_cjk_bigram_relevance_edge_cases():
+    assert _cjk_bigram_relevance("", "テスト") == 0.0
+    assert _cjk_bigram_relevance("english", "日本語") == 0.0
+    assert _cjk_bigram_relevance("猫", "猫が好き") > 0.0
+
+
+def test_wm_recall_cjk_bigram_rejects_unrelated_japanese_query(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    memory = BeamMemory(session_id="jp-test", db_path=tmp_path / "jp.db")
+    try:
+        _insert_wm(
+            memory,
+            "unrelated-1",
+            "昨日の会議で決定した手順を確認して記録を残す",
+            importance=0.9,
+        )
+        hits = memory.recall("月面の養蜂場で使う耐火レンガの選定", top_k=5)
+        assert [h["id"] for h in hits] == []
+    finally:
+        memory.conn.close()
+
+
+def test_wm_recall_sem_gate_admits_zero_lexical_paraphrase(tmp_path, monkeypatch):
+    memory = BeamMemory(session_id="jp-sem", db_path=tmp_path / "jp_sem.db")
+    try:
+        _insert_wm(
+            memory,
+            "paraphrase-target",
+            "サーバ設定の起動コマンドを変更した",
+            importance=0.5,
+        )
+        monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+        monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+        q_vec = np.zeros(beam_module.EMBEDDING_DIM, dtype=np.float32)
+        q_vec[0] = 1.0
+        monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _q: q_vec)
+        monkeypatch.setattr(
+            beam_module,
+            "_wm_vec_search",
+            lambda _conn, _emb, **_kw: [{"id": "paraphrase-target", "sim": 0.96}],
+        )
+
+        # Without semantic gate, zero-lexical paraphrase is dropped
+        monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
+        assert memory.recall("完全に別の言い回し", top_k=5) == []
+
+        # With semantic gate <= sim, high-similarity vector hit is admitted
+        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.95")
+        hits = memory.recall("完全に別の言い回し", top_k=5)
+        assert [h["id"] for h in hits] == ["paraphrase-target"]
+        assert hits[0]["dense_score"] == pytest.approx(0.96, abs=1e-4)
+    finally:
+        memory.conn.close()
+
+
+def test_wm_recall_vec_weight_controls_ranking(tmp_path, monkeypatch):
+    memory = BeamMemory(session_id="jp-vec", db_path=tmp_path / "jp_vec.db")
+    try:
+        _insert_wm(
+            memory,
+            "high-imp-low-vec",
+            "耐火レンガの一般的な記録",
+            importance=0.95,
+        )
+        _insert_wm(
+            memory,
+            "low-imp-high-vec",
+            "耐火レンガの断熱設計メモ",
+            importance=0.10,
+        )
+        monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+        monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+        q_vec = np.zeros(beam_module.EMBEDDING_DIM, dtype=np.float32)
+        q_vec[0] = 1.0
+        monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _q: q_vec)
+        monkeypatch.setattr(
+            beam_module,
+            "_wm_vec_search",
+            lambda _conn, _emb, **_kw: [
+                {"id": "low-imp-high-vec", "sim": 0.98},
+                {"id": "high-imp-low-vec", "sim": 0.50},
+            ],
+        )
+
+        # Default 0.20 weight: importance dominates
+        monkeypatch.delenv("MNEMOSYNE_WM_VEC_WEIGHT", raising=False)
+        hits_default = memory.recall("耐火レンガ", top_k=5)
+        assert [h["id"] for h in hits_default] == ["high-imp-low-vec", "low-imp-high-vec"]
+
+        # Higher vector weight (0.70): vector similarity dominates
+        monkeypatch.setenv("MNEMOSYNE_WM_VEC_WEIGHT", "0.70")
+        hits_weighted = memory.recall("耐火レンガ", top_k=5)
+        assert [h["id"] for h in hits_weighted] == ["low-imp-high-vec", "high-imp-low-vec"]
+    finally:
+        memory.conn.close()
