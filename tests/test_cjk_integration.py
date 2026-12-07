@@ -380,7 +380,7 @@ class TestIdempotentInit:
 
 
 class TestRegexExtractionToggle:
-    """Verify MNEMOSYNE_DISABLE_REGEX_EXTRACTION opt-in toggle."""
+    """Verify the narrow and full MEMORIA regex opt-outs."""
 
     def test_disable_regex_extraction_toggle(self, tmp_path, monkeypatch):
         from mnemosyne.core.beam import BeamMemory
@@ -389,6 +389,7 @@ class TestRegexExtractionToggle:
         bm = BeamMemory(db_path=db)
         text = "I prefer you need a closer look at this configuration."
 
+        monkeypatch.delenv("MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION", raising=False)
         monkeypatch.setenv("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "1")
         bm.extract_and_store_facts(text, message_idx=1)
         count_disabled = bm.conn.execute("SELECT COUNT(*) FROM memoria_preferences").fetchone()[0]
@@ -409,7 +410,7 @@ class TestRegexExtractionToggle:
     ):
         from mnemosyne.core.beam import BeamMemory
 
-        monkeypatch.setenv("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "1")
+        monkeypatch.setenv("MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION", "1")
         bank = BeamMemory(db_path=tmp_path / "toggle.db")
         try:
             assert bank.extract_and_store_facts(content) == {
@@ -427,7 +428,7 @@ class TestRegexExtractionToggle:
         from mnemosyne.core import beam as beam_module
 
         monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
-        monkeypatch.setenv("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "1")
+        monkeypatch.setenv("MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION", "1")
         db_path = tmp_path / "llm-lock.db"
         bank = beam_module.BeamMemory(session_id="test", db_path=db_path)
         content = "The Atlas inventory is ready for delivery."
@@ -460,7 +461,8 @@ class TestRegexExtractionToggle:
         finally:
             bank.conn.close()
 
-    @pytest.mark.parametrize("disabled", [False, True])
+    @pytest.mark.parametrize("memoria_disabled", [False, True])
+    @pytest.mark.parametrize("instructions_disabled", [False, True])
     @pytest.mark.parametrize("regex_kg", [False, True])
     @pytest.mark.parametrize("write_path", ["single", "repeat", "batch"])
     @pytest.mark.parametrize(("content", "expected", "kg_expected"), [
@@ -489,14 +491,15 @@ class TestRegexExtractionToggle:
         pytest.param("I prefer a compact keyboard for writing.",
                      {"preference"}, set(), id="preference"),
     ])
-    def test_regex_off_prevents_memoria_writes_and_preserves_input(
-        self, tmp_path, monkeypatch, disabled, regex_kg, write_path, content,
-        expected, kg_expected,
+    def test_regex_switches_preserve_input_and_control_memoria_writes(
+        self, tmp_path, monkeypatch, memoria_disabled, instructions_disabled,
+        regex_kg, write_path, content, expected, kg_expected,
     ):
         from mnemosyne.core.beam import BeamMemory
 
         monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
-        monkeypatch.setenv("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", " YeS " if disabled else "0")
+        monkeypatch.setenv("MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION", " YeS " if memoria_disabled else "0")
+        monkeypatch.setenv("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "1" if instructions_disabled else "0")
         monkeypatch.setenv("MNEMOSYNE_REGEX_KG", "1" if regex_kg else "0")
         db_path = tmp_path / "toggle.db"
         bank = BeamMemory(session_id="memoria-toggle", db_path=db_path)
@@ -523,8 +526,31 @@ class TestRegexExtractionToggle:
                     UNION ALL SELECT 'preference' FROM memoria_preferences WHERE source_memory_id = :id
                 """, {"id": memory_id}).fetchall()
 
-            wanted = (expected | (kg_expected if regex_kg else set())) if not disabled else set()
+            wanted = expected | kg_expected if regex_kg else expected
+            if memoria_disabled:
+                wanted = set()
+            elif instructions_disabled:
+                wanted = wanted - {"instruction", "preference"}
             assert {row[0] for row in rows} == wanted
+        finally:
+            bank.conn.close()
+
+    def test_full_opt_out_keeps_existing_memoria_rows(self, tmp_path, monkeypatch):
+        from mnemosyne.core.beam import BeamMemory
+
+        monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+        monkeypatch.delenv("MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION", raising=False)
+        bank = BeamMemory(db_path=tmp_path / "existing.db")
+        try:
+            content = "The dashboard latency reached 250ms under load."
+            memory_id = bank.remember(content, source="test")
+            query = "SELECT id, value FROM memoria_facts WHERE source_memory_id = ?"
+            existing = bank.conn.execute(query, (memory_id,)).fetchall()
+            assert [row["value"] for row in existing] == ["250ms"]
+
+            monkeypatch.setenv("MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION", "1")
+            assert bank.remember(content, source="test") == memory_id
+            assert bank.conn.execute(query, (memory_id,)).fetchall() == existing
         finally:
             bank.conn.close()
 
@@ -532,7 +558,7 @@ class TestRegexExtractionToggle:
         from mnemosyne.core.beam import BeamMemory
 
         monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
-        monkeypatch.setenv("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "1")
+        monkeypatch.setenv("MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION", "1")
         bank = BeamMemory(db_path=tmp_path / "graph.db")
         try:
             memory_id = bank.remember("Atlas uses Copper telemetry.", source="test")

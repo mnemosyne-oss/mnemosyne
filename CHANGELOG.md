@@ -7,8 +7,10 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+### Added
+- **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
+
 ### Fixed
-- **Honor the MEMORIA regex opt-out for every rule (Refs #1452).** `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` stops new MEMORIA regex facts, timelines, instructions, preferences, and legacy regex KG rows, even when `MNEMOSYNE_REGEX_KG` is enabled. The original memory still gets stored.
 - **Reject truncated Hermes host and llama.cpp responses (follow-up to #1450).** Consolidation discards partial responses with explicit `finish_reason=length` and uses its existing fallback.
 - **Restore a quiesced WAL bank after backup or verify (follow-up to #1304 and #1384).** `mnemosyne restore --offline` lets SQLite clean up leftover WAL sidecars before replacing the target. Stop all bank clients for the entire restore. The default and emergency restore still refuse existing WAL sidecars.
 - **Keep matching memories in a full FTS pool (Refs #1447).** Linear recall with an explicit date or source filter fills the working and episodic FTS pools with eligible rows. When filters exclude every FTS match, recall uses the existing fallback rules without ranking the excluded rows. Enhanced recall refreshes cached results.
