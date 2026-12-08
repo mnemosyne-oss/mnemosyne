@@ -4107,6 +4107,22 @@ def _wm_cjk_bigram_enabled() -> bool:
     return _env_truthy("MNEMOSYNE_WM_CJK_BIGRAM")
 
 
+def _cjk_bigram_score(
+    q_chars: FrozenSet[str], q_bigrams: FrozenSet[str], content_lower: str
+) -> float:
+    """Score ``content_lower`` against precomputed query CJK character and bigram sets."""
+    if not q_chars:
+        return 0.0
+    c_chars = [ch for ch in content_lower if _is_cjk_char(ch)]
+    if not c_chars:
+        return 0.0
+    if not q_bigrams or len(c_chars) < 2:
+        c_set = set(c_chars)
+        return len(q_chars & c_set) / len(q_chars | c_set)
+    c_bg = {c_chars[i] + c_chars[i + 1] for i in range(len(c_chars) - 1)}
+    return len(q_bigrams & c_bg) / len(q_bigrams | c_bg)
+
+
 def _cjk_bigram_relevance(query_lower: str, content_lower: str) -> float:
     """Character-bigram Jaccard similarity over CJK characters in [0.0, 1.0].
 
@@ -4115,16 +4131,14 @@ def _cjk_bigram_relevance(query_lower: str, content_lower: str) -> float:
     from saturating lexical relevance on unrelated Japanese/CJK text.
     """
     q_chars = [ch for ch in query_lower if _is_cjk_char(ch)]
-    c_chars = [ch for ch in content_lower if _is_cjk_char(ch)]
-    if not q_chars or not c_chars:
+    if not q_chars:
         return 0.0
-    if len(q_chars) < 2 or len(c_chars) < 2:
-        q_set = set(q_chars)
-        c_set = set(c_chars)
-        return len(q_set & c_set) / len(q_set | c_set)
-    q_bg = {q_chars[i] + q_chars[i + 1] for i in range(len(q_chars) - 1)}
-    c_bg = {c_chars[i] + c_chars[i + 1] for i in range(len(c_chars) - 1)}
-    return len(q_bg & c_bg) / len(q_bg | c_bg)
+    q_bg = (
+        frozenset(q_chars[i] + q_chars[i + 1] for i in range(len(q_chars) - 1))
+        if len(q_chars) >= 2
+        else frozenset()
+    )
+    return _cjk_bigram_score(frozenset(q_chars), q_bg, content_lower)
 
 
 def _cjk_fts_terms(text: str) -> List[str]:
@@ -4168,7 +4182,8 @@ class _LexicalQuery:
     token_has_hangul: Tuple[bool, ...]
     lexical_unit_count: int
     query_cjk: FrozenSet[str]
-    cjk_bigram_query: Optional[str]
+    cjk_bigram_chars: Optional[FrozenSet[str]]
+    cjk_bigrams: FrozenSet[str]
     short_han_terms: FrozenSet[str]
     short_stems: FrozenSet[str]
     has_hangul: bool
@@ -4230,7 +4245,12 @@ def _substring_overlap(query: "_LexicalQuery", token: str, content: "_LexicalCon
     )
 
 
-def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -> _LexicalQuery:
+def _prepare_lexical_query(
+    query_tokens: Sequence[str],
+    query_lower: str = "",
+    *,
+    cjk_bigram: bool = False,
+) -> _LexicalQuery:
     """Build the row-independent inputs of ``_lexical_relevance()``."""
     query_cjk = {ch for ch in query_lower if _is_cjk_char(ch)}
     query_tokens = list(query_tokens)
@@ -4281,8 +4301,9 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         if len(token) < 3 and not _has_hangul(token)
     )
     has_hangul = _has_hangul(query_lower)
-    cjk_bigram_query = None
-    if query_cjk and _wm_cjk_bigram_enabled():
+    cjk_bigram_chars: Optional[FrozenSet[str]] = None
+    cjk_bigrams: FrozenSet[str] = frozenset()
+    if query_cjk and cjk_bigram:
         cjk_bigram_query = query_lower
         if has_hangul:
             # Use the same token boundaries and particle stripping as lexical recall.
@@ -4290,6 +4311,12 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
             cjk_bigram_query = _RECALL_TOKEN_RE.sub(
                 lambda match: _strip_ko_josa(match[0]) if _has_hangul(match[0]) else match[0],
                 query_lower,
+            )
+        q_chars = [ch for ch in cjk_bigram_query if _is_cjk_char(ch)]
+        cjk_bigram_chars = frozenset(q_chars)
+        if len(q_chars) >= 2:
+            cjk_bigrams = frozenset(
+                q_chars[i] + q_chars[i + 1] for i in range(len(q_chars) - 1)
             )
     return _LexicalQuery(
         query_lower=query_lower,
@@ -4299,7 +4326,8 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         token_has_hangul=tuple(_has_hangul(token) for token in query_tokens),
         lexical_unit_count=lexical_unit_count,
         query_cjk=frozenset(query_cjk),
-        cjk_bigram_query=cjk_bigram_query,
+        cjk_bigram_chars=cjk_bigram_chars,
+        cjk_bigrams=cjk_bigrams,
         short_han_terms=short_han_terms,
         short_stems=short_stems,
         has_hangul=has_hangul,
@@ -4361,7 +4389,10 @@ def _lexical_relevance(query_tokens: List[str], content: str, query_lower: str =
     return the same float.
     """
     return _lexical_relevance_for_query(
-        _prepare_lexical_query(query_tokens, query_lower), content
+        _prepare_lexical_query(
+            query_tokens, query_lower, cjk_bigram=_wm_cjk_bigram_enabled()
+        ),
+        content,
     )
 
 
@@ -4487,8 +4518,10 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
 
     if score == 0.0:
         if query_cjk:
-            if query.cjk_bigram_query is not None:
-                score = _cjk_bigram_relevance(query.cjk_bigram_query, content_lower)
+            if query.cjk_bigram_chars is not None:
+                score = _cjk_bigram_score(
+                    query.cjk_bigram_chars, query.cjk_bigrams, content_lower
+                )
             else:
                 content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
                 score = len(query_cjk & content_cjk) / len(query_cjk)
@@ -11336,14 +11369,19 @@ class BeamMemory:
         # One content preparation per row serves both the multi-hit pre-pass
         # and the score of that row below. An unmatchable query scores every
         # row 0.0 without tokenizing any content.
+        wm_lexical_query = (
+            _prepare_lexical_query(query_words, query_lower, cjk_bigram=True)
+            if lexical_query.query_cjk and _wm_cjk_bigram_enabled()
+            else lexical_query
+        )
         wm_lexical: List[float] = []
         for candidate_row in rows:
-            if not lexical_query.matchable:
+            if not wm_lexical_query.matchable:
                 wm_lexical.append(0.0)
                 continue
             candidate_content = _prepare_lexical_content(candidate_row["content"])
             wm_lexical.append(
-                _prepared_lexical_relevance(lexical_query, candidate_content)
+                _prepared_lexical_relevance(wm_lexical_query, candidate_content)
             )
             if multi_hit_word_set is not None:
                 matched_query_tokens.update(

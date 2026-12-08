@@ -1,6 +1,7 @@
 """Tests for Japanese/CJK working-memory recall scoring and gating (#1401)."""
 
 from datetime import datetime
+import json
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ from mnemosyne.core.beam import (
     _lexical_relevance,
     _recall_tokens,
     _wm_cjk_bigram_enabled,
+    _wm_full_embedding_cosine,
     _wm_sem_gate,
     _wm_vec_weight,
 )
@@ -233,6 +235,20 @@ def test_bit_semantic_gate_verifies_bounded_candidates_with_full_embeddings(tmp_
         ]:
             _insert_wm(memory, memory_id, content)
             beam_module._store_working_embedding(memory.conn, memory_id, vector.tolist())
+        # Invalid full embeddings in memory_embeddings must be rejected by the bit gate.
+        invalid_full_embeddings = {
+            "bad-json": "{not-json",
+            "wrong-dim": json.dumps([1.0, 0.0]),
+            "zero-norm": json.dumps([0.0] * beam_module.EMBEDDING_DIM),
+            "non-finite": json.dumps([float("nan")] + [0.0] * (beam_module.EMBEDDING_DIM - 1)),
+        }
+        for bad_id, bad_json in invalid_full_embeddings.items():
+            _insert_wm(memory, bad_id, "無関係な作業記録を残す。")
+            beam_module._store_working_embedding(memory.conn, bad_id, query_vector.tolist())
+            memory.conn.execute(
+                "UPDATE memory_embeddings SET embedding_json = ? WHERE memory_id = ?",
+                (bad_json, bad_id),
+            )
         # Strong matches remain subject to the normal WM eligibility filters.
         for excluded_id in ("expired", "foreign", "conversation", "consolidated"):
             _insert_wm(memory, excluded_id, "印刷機整備は明日実施する。")
@@ -253,5 +269,120 @@ def test_bit_semantic_gate_verifies_bounded_candidates_with_full_embeddings(tmp_
         hits = memory.recall(query, _track_recall=False)
         assert [hit["id"] for hit in hits] == ["target"]
         assert hits[0]["dense_score"] == 1.0  # The legacy ranking score is intact.
+    finally:
+        memory.conn.close()
+
+
+def test_wm_full_embedding_cosine_rejects_invalid_vectors():
+    query_unit = np.zeros(beam_module.EMBEDDING_DIM, dtype=np.float32)
+    query_unit[0] = 1.0
+
+    valid = np.zeros(beam_module.EMBEDDING_DIM, dtype=np.float32)
+    valid[0] = 2.0
+    assert _wm_full_embedding_cosine(json.dumps(valid.tolist()), query_unit) == pytest.approx(1.0)
+
+    assert _wm_full_embedding_cosine("{not-json", query_unit) is None
+    assert _wm_full_embedding_cosine(json.dumps([1.0, 0.0]), query_unit) is None
+    assert _wm_full_embedding_cosine(json.dumps([0.0] * beam_module.EMBEDDING_DIM), query_unit) is None
+    assert _wm_full_embedding_cosine(
+        json.dumps([float("nan")] + [0.0] * (beam_module.EMBEDDING_DIM - 1)), query_unit
+    ) is None
+    assert _wm_full_embedding_cosine(
+        json.dumps([float("inf")] + [0.0] * (beam_module.EMBEDDING_DIM - 1)), query_unit
+    ) is None
+
+
+@pytest.mark.parametrize("vec_type", ["int8", "float32"])
+def test_sqlite_vec_semantic_gate_admission_by_backend(tmp_path, monkeypatch, vec_type):
+    pytest.importorskip("sqlite_vec")
+    monkeypatch.setattr(beam_module, "VEC_TYPE", vec_type)
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
+    memory = BeamMemory(session_id="test", db_path=tmp_path / f"{vec_type}.db")
+    try:
+        if not beam_module._wm_vec_available(memory.conn):
+            pytest.skip("sqlite-vec working table unavailable")
+        assert beam_module._effective_vec_type(memory.conn, "vec_working") == vec_type
+        query_vector = np.zeros(beam_module.EMBEDDING_DIM, dtype=np.float32)
+        query_vector[0] = 1.0
+        orthogonal = np.zeros(beam_module.EMBEDDING_DIM, dtype=np.float32)
+        orthogonal[1] = 1.0
+
+        _insert_wm(memory, "target", "印刷機整備は明日実施する。")
+        beam_module._store_working_embedding(memory.conn, "target", query_vector.tolist())
+        _insert_wm(memory, "noise", "駅前広場では演奏会が始まった。")
+        beam_module._store_working_embedding(memory.conn, "noise", orthogonal.tolist())
+        memory.conn.commit()
+
+        monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+        monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _query: query_vector)
+        query = "東北沿岸地図を保管"
+        assert memory.recall(query, _track_recall=False) == []
+
+        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.95")
+        hits = memory.recall(query, _track_recall=False)
+        assert [hit["id"] for hit in hits] == ["target"]
+    finally:
+        memory.conn.close()
+
+
+def test_json_fallback_semantic_gate_admission(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
+    monkeypatch.setattr(beam_module, "_wm_vec_available", lambda _conn: False)
+    memory = BeamMemory(session_id="json-fallback", db_path=tmp_path / "json_fallback.db")
+    try:
+        query_vector = np.zeros(beam_module.EMBEDDING_DIM, dtype=np.float32)
+        query_vector[0] = 1.0
+        orthogonal = np.zeros(beam_module.EMBEDDING_DIM, dtype=np.float32)
+        orthogonal[1] = 1.0
+
+        _insert_wm(memory, "target", "印刷機整備は明日実施する。")
+        beam_module._store_working_embedding(memory.conn, "target", query_vector.tolist())
+        _insert_wm(memory, "noise", "駅前広場では演奏会が始まった。")
+        beam_module._store_working_embedding(memory.conn, "noise", orthogonal.tolist())
+        memory.conn.commit()
+
+        monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+        monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _query: query_vector)
+        query = "東北沿岸地図を保管"
+        assert memory.recall(query, _track_recall=False) == []
+
+        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.95")
+        hits = memory.recall(query, _track_recall=False)
+        assert [hit["id"] for hit in hits] == ["target"]
+    finally:
+        memory.conn.close()
+
+
+def test_episodic_recall_unchanged_by_wm_cjk_bigram(tmp_path, monkeypatch):
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: False)
+    memory = BeamMemory(session_id="ep-cjk", db_path=tmp_path / "ep_cjk.db")
+    try:
+        ts = datetime.now().isoformat()
+        memory.conn.execute(
+            "INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "ep-beekeeping",
+                "月面基地の養蜂場を運営する。採蜜記録と巣箱温度を毎日確認している。",
+                "consolidation",
+                ts,
+                "ep-cjk",
+                0.5,
+            ),
+        )
+        memory.conn.commit()
+
+        monkeypatch.delenv("MNEMOSYNE_WM_CJK_BIGRAM", raising=False)
+        hits_off = memory.recall("月面 養蜂", top_k=5, _track_recall=False)
+
+        monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+        hits_on = memory.recall("月面 養蜂", top_k=5, _track_recall=False)
+
+        assert [h["id"] for h in hits_off] == ["ep-beekeeping"]
+        assert [(h["id"], h["score"]) for h in hits_on] == [
+            (h["id"], h["score"]) for h in hits_off
+        ]
     finally:
         memory.conn.close()
