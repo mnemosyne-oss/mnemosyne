@@ -9200,24 +9200,61 @@ class BeamMemory:
                 cursor.execute("DELETE FROM consolidated_facts WHERE id = ?", (fact_id,))
 
     @staticmethod
+    def _enable_fts5_secure_delete(conn: sqlite3.Connection, table_name: str) -> bool:
+        """Enable FTS5 secure-delete (SQLite >= 3.42.0) so deletes purge tokens in-place."""
+        if sqlite3.sqlite_version_info < (3, 42, 0):
+            return False
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).fetchone()
+            if exists is None:
+                return False
+            conn.execute(
+                f"INSERT INTO {table_name}({table_name}, rank) VALUES('secure-delete', 1)"
+            )
+            return True
+        except sqlite3.Error:
+            return False
+
+    @staticmethod
+    def _fts5_secure_delete_enabled(cursor, table_name: str) -> bool:
+        """Return True when FTS5 secure-delete is active on *table_name*."""
+        if sqlite3.sqlite_version_info < (3, 42, 0):
+            return False
+        try:
+            row = cursor.execute(
+                f"SELECT v FROM {table_name}_config WHERE k = 'secure-delete'"
+            ).fetchone()
+            return row is not None and str(row[0]) == "1"
+        except sqlite3.Error:
+            return False
+
+    @staticmethod
     def _ensure_secure_delete(conn: sqlite3.Connection) -> None:
-        """Enable SQLite page zeroing before destructive forget deletes."""
+        """Enable SQLite page zeroing and FTS5 secure-delete before forget deletes."""
         try:
             conn.execute("PRAGMA secure_delete=ON")
         except sqlite3.Error:
             pass
+        for fts_table in ("fts_working", "fts_episodes", "fts_facts"):
+            BeamMemory._enable_fts5_secure_delete(conn, fts_table)
 
     @staticmethod
     def _optimize_fts_table(cursor, table_name: str) -> None:
-        """Merge FTS5 delete tombstones so deleted tokens leave shadow tables."""
+        """Merge FTS5 delete tombstones unless FTS5 secure-delete already purged them."""
         if (
             cursor.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
                 (table_name,),
             ).fetchone()
-            is not None
+            is None
         ):
-            cursor.execute(f"INSERT INTO {table_name}({table_name}) VALUES('optimize')")
+            return
+        if BeamMemory._fts5_secure_delete_enabled(cursor, table_name):
+            return
+        cursor.execute(f"INSERT INTO {table_name}({table_name}) VALUES('optimize')")
 
     @staticmethod
     def _delete_unambiguous_memory_children(cursor, memory_id: str) -> None:
