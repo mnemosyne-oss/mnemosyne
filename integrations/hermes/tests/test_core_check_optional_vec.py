@@ -99,6 +99,34 @@ def test_core_check_imports_beam_and_not_sqlite_vec(tmp_path, monkeypatch):
     monkeypatch.setattr(install.subprocess, "run", fake_run)
     version = install.check_mnemosyne_core_for_hermes_python(tmp_path / "python")
     assert version == "4.0.0"
+    assert "-I" in seen["cmd"]
     script = seen["cmd"][-1]
     assert "import mnemosyne.core.beam" in script
     assert "sqlite_vec" not in script
+
+
+def test_core_check_ignores_a_checkout_in_the_working_directory(tmp_path, monkeypatch):
+    """A source tree beside the installer must not pass for an installed Core.
+
+    ``python -c`` puts the working directory first on ``sys.path``. Run from a
+    Mnemosyne checkout, the probe would import that tree even when the Hermes
+    interpreter has no Core at all, and the installer would skip bootstrap.
+    """
+    from mnemosyne_hermes import install
+
+    environment = tmp_path / "runtime"
+    venv.EnvBuilder(with_pip=False).create(environment)
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    checkout = tmp_path / "checkout"
+    (checkout / "mnemosyne" / "core").mkdir(parents=True)
+    (checkout / "mnemosyne" / "__init__.py").write_text(
+        "__version__ = '9.9.9'\n", encoding="utf-8"
+    )
+    (checkout / "mnemosyne" / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (checkout / "mnemosyne" / "core" / "beam.py").write_text(
+        "class BeamMemory:\n    pass\n", encoding="utf-8"
+    )
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.chdir(checkout)
+
+    assert install.check_mnemosyne_core_for_hermes_python(python) is None

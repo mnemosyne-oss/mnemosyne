@@ -1238,7 +1238,7 @@ def check_mnemosyne_core_for_hermes_python(hermes_python: Path) -> Optional[str]
     """
     try:
         result = subprocess.run(
-            [str(hermes_python), "-c",
+            [str(hermes_python), "-I", "-c",
              "import mnemosyne; print(mnemosyne.__version__); "
              "import mnemosyne.core.beam"],
             capture_output=True, text=True, timeout=10,
