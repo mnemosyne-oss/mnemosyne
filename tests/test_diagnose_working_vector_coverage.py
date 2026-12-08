@@ -42,6 +42,14 @@ def test_diagnose_reports_unembedded_working_rows(
     vector = [1.0] + [0.0] * (beam_module.EMBEDDING_DIM - 1)
     for i in range(embedded):
         beam_module._store_working_embedding(beam.conn, f"synthetic-{i}", vector)
+    # This compatibility table can also contain embeddings outside working memory.
+    beam.conn.execute(
+        "INSERT INTO episodic_memory (id, content, source) VALUES ('episode-only', 'episode', 'test')"
+    )
+    beam.conn.executemany(
+        "INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, 'test')",
+        [(memory_id, json.dumps(vector)) for memory_id in ("episode-only", "orphan")],
+    )
     beam.conn.commit()
 
     coverage = beam_module.vec_working_coverage(beam.conn)
