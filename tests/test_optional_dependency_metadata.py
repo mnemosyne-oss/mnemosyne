@@ -302,6 +302,10 @@ def test_lockfile_selects_what_the_manifests_select(extras):
         entry for entry in lock["package"] if entry["name"] == "mnemosyne-memory"
     )
     optional = package["optional-dependencies"]
+    resolved = {}
+    for entry in lock["package"]:
+        if "version" in entry:
+            resolved.setdefault(entry["name"], set()).add(entry["version"])
     for extra in COVERED_EXTRAS:
         for platform in PLATFORMS:
             environment = _environment(platform, extra)
@@ -317,13 +321,20 @@ def test_lockfile_selects_what_the_manifests_select(extras):
             if "onnxruntime" in EXPECTED[extra][platform]:
                 assert [entry["name"] for entry in active].count("onnxruntime") == 1
             for entry in active:
-                if "version" not in entry:
-                    continue
-                specifiers = _manifest_specifiers(extras[extra], platform, extra, entry["name"])
+                if "version" in entry:
+                    version = entry["version"]
+                else:
+                    candidates = resolved.get(entry["name"], set())
+                    assert len(candidates) == 1, (entry["name"], candidates)
+                    version = next(iter(candidates))
+                specifiers = _manifest_specifiers(
+                    extras[extra], platform, extra, entry["name"]
+                )
                 assert len(specifiers) == 1, (extra, platform, entry["name"])
-                assert specifiers[0].contains(Version(entry["version"])), (
+                assert specifiers[0].contains(Version(version)), (
                     extra,
                     platform,
-                    entry,
+                    entry["name"],
+                    version,
                 )
 
