@@ -326,6 +326,48 @@ def test_sqlite_vec_semantic_gate_admission_by_backend(tmp_path, monkeypatch, ve
         memory.conn.close()
 
 
+
+def test_int8_semantic_gate_verifies_saturated_legacy_vectors(tmp_path, monkeypatch):
+    pytest.importorskip("sqlite_vec")
+    monkeypatch.setattr(beam_module, "VEC_TYPE", "int8")
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.95")
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "int8-legacy.db")
+    try:
+        if not beam_module._wm_vec_available(memory.conn):
+            pytest.skip("sqlite-vec working table unavailable")
+        assert beam_module._effective_vec_type(memory.conn, "vec_working") == "int8"
+        query_vector = np.resize(
+            np.array([3.0, 1.0], dtype=np.float32), beam_module.EMBEDDING_DIM
+        )
+        clipped = np.full(beam_module.EMBEDDING_DIM, 126, dtype=np.int8).tobytes()
+        for memory_id, content, full_vector in (
+            ("target", "印刷機整備は明日実施する。", query_vector),
+            ("legacy-noise", "駅前広場では演奏会が始まった。", np.ones_like(query_vector)),
+        ):
+            _insert_wm(memory, memory_id, content)
+            beam_module._store_working_embedding(memory.conn, memory_id, full_vector.tolist())
+            rowid = memory.conn.execute(
+                "SELECT rowid FROM working_memory WHERE id = ?", (memory_id,)
+            ).fetchone()[0]
+            memory.conn.execute("DELETE FROM vec_working WHERE rowid = ?", (rowid,))
+            memory.conn.execute(
+                "INSERT INTO vec_working (rowid, embedding) VALUES (?, vec_int8(?))",
+                (rowid, clipped),
+            )
+        memory.conn.commit()
+
+        monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+        monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _query: query_vector)
+        ranking = beam_module._wm_vec_search(memory.conn, query_vector)
+        assert {hit["id"]: hit["sim"] for hit in ranking} == {"target": 1.0, "legacy-noise": 1.0}
+        hits = memory.recall("東北沿岸地図を保管", _track_recall=False)
+        assert [hit["id"] for hit in hits] == ["target"]
+        assert hits[0]["dense_score"] == 1.0
+    finally:
+        memory.conn.close()
+
+
 def test_json_fallback_semantic_gate_admission(tmp_path, monkeypatch):
     monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
     monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)

@@ -6829,8 +6829,9 @@ def _wm_vec_search_sqlite(conn: sqlite3.Connection, query_embedding, k: int = 20
     # rows), and the compatibility scan truncates by cosine too.
     results.sort(key=lambda item: item["sim"], reverse=True)
     results = results[:k]
-    if vec_type == "bit" and verify_gate_cosine and results:
-        # Sign-only distance ranks bit candidates but cannot establish a cosine threshold.
+    if vec_type in ("bit", "int8") and verify_gate_cosine and results:
+        # Bit distances and the saturated int8 sign-based boost are ranking
+        # signals. Use full vectors to enforce the cosine threshold.
         try:
             full_rows = _select_recall_rows_by_ids(
                 conn,
