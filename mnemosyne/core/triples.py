@@ -217,12 +217,16 @@ class TripleStore:
         cursor = self.conn.cursor()
         # supersede flag gates the auto-close;
         # multi-valued predicates pass supersede=False to keep prior values open.
+        # A prior row that has started by valid_from and is still valid then
+        # closes there; a later-starting row keeps its interval, and earlier
+        # expiries are never extended.
         if supersede:
             cursor.execute("""
                 UPDATE triples
                 SET valid_until = ?
-                WHERE subject = ? AND predicate = ? AND valid_until IS NULL
-            """, (valid_from, subject, predicate))
+                WHERE subject = ? AND predicate = ? AND valid_from <= ?
+                  AND (valid_until IS NULL OR valid_until > ?)
+            """, (valid_from, subject, predicate, valid_from, valid_from))
 
         # Insert new triple (now carries optional explicit valid_until)
         cursor.execute("""

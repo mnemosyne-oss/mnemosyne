@@ -23,9 +23,7 @@ _HELPER_READS = {"bank": "_resolve_bank(arguments)"}
 
 # Known handlers that drop an advertised property. Each entry is a defect with
 # its own fix; it is listed so this guard still catches every new one.
-_KNOWN_DROPPED = {
-    "mnemosyne_triple_add": {"valid_until", "supersede"},
-}
+_KNOWN_DROPPED: dict[str, set[str]] = {}
 
 
 @pytest.fixture
