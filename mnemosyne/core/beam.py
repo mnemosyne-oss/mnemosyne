@@ -4168,6 +4168,7 @@ class _LexicalQuery:
     token_has_hangul: Tuple[bool, ...]
     lexical_unit_count: int
     query_cjk: FrozenSet[str]
+    cjk_bigram_query: Optional[str]
     short_han_terms: FrozenSet[str]
     short_stems: FrozenSet[str]
     has_hangul: bool
@@ -4279,6 +4280,17 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         token for token in query_tokens
         if len(token) < 3 and not _has_hangul(token)
     )
+    has_hangul = _has_hangul(query_lower)
+    cjk_bigram_query = None
+    if query_cjk and _wm_cjk_bigram_enabled():
+        cjk_bigram_query = query_lower
+        if has_hangul:
+            # Use the same token boundaries and particle stripping as lexical recall.
+            # Keep raw Han and Kana, including short terms absent from recall tokens.
+            cjk_bigram_query = _RECALL_TOKEN_RE.sub(
+                lambda match: _strip_ko_josa(match[0]) if _has_hangul(match[0]) else match[0],
+                query_lower,
+            )
     return _LexicalQuery(
         query_lower=query_lower,
         tokens=tuple(query_tokens),
@@ -4287,9 +4299,10 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         token_has_hangul=tuple(_has_hangul(token) for token in query_tokens),
         lexical_unit_count=lexical_unit_count,
         query_cjk=frozenset(query_cjk),
+        cjk_bigram_query=cjk_bigram_query,
         short_han_terms=short_han_terms,
         short_stems=short_stems,
-        has_hangul=_has_hangul(query_lower),
+        has_hangul=has_hangul,
         has_cyrillic=_has_cyrillic(query_lower),
     )
 
@@ -4474,8 +4487,8 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
 
     if score == 0.0:
         if query_cjk:
-            if _wm_cjk_bigram_enabled():
-                score = _cjk_bigram_relevance(query_lower, content_lower)
+            if query.cjk_bigram_query is not None:
+                score = _cjk_bigram_relevance(query.cjk_bigram_query, content_lower)
             else:
                 content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
                 score = len(query_cjk & content_cjk) / len(query_cjk)
@@ -6626,7 +6639,8 @@ def _fts_search_working(
 
 def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
                    *, where_sql: Optional[str] = None,
-                   where_params: Tuple[Any, ...] = ()) -> List[Dict]:
+                   where_params: Tuple[Any, ...] = (),
+                   verify_gate_cosine: bool = False) -> List[Dict]:
     """Vector search against working_memory.
 
     Prefer the dedicated sqlite-vec ``vec_working`` table when available.
@@ -6642,7 +6656,8 @@ def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
 
     sqlite_results = _wm_vec_search_sqlite(conn, query_embedding, k=k,
                                            where_sql=where_sql,
-                                           where_params=where_params)
+                                           where_params=where_params,
+                                           verify_gate_cosine=verify_gate_cosine)
     if sqlite_results:
         return sqlite_results
     return _wm_vec_search_fallback(conn, query_embedding, k=k,
@@ -6652,7 +6667,8 @@ def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
 
 def _wm_vec_search_sqlite(conn: sqlite3.Connection, query_embedding, k: int = 20,
                           *, where_sql: str,
-                          where_params: Tuple[Any, ...] = ()) -> List[Dict]:
+                          where_params: Tuple[Any, ...] = (),
+                          verify_gate_cosine: bool = False) -> List[Dict]:
     """Search working-memory vectors via the dedicated sqlite-vec table."""
     if not _wm_vec_available(conn):
         return []
@@ -6779,7 +6795,40 @@ def _wm_vec_search_sqlite(conn: sqlite3.Connection, query_embedding, k: int = 20
     # exact cosine whose order can differ from the window's (legacy non-unit
     # rows), and the compatibility scan truncates by cosine too.
     results.sort(key=lambda item: item["sim"], reverse=True)
-    return results[:k]
+    results = results[:k]
+    if vec_type == "bit" and verify_gate_cosine and results:
+        # Sign-only distance ranks bit candidates but cannot establish a cosine threshold.
+        try:
+            full_rows = _select_recall_rows_by_ids(
+                conn,
+                "SELECT memory_id AS id, embedding_json FROM memory_embeddings "
+                "WHERE memory_id IN ({placeholders})",
+                [result["id"] for result in results],
+            )
+        except sqlite3.Error:
+            full_rows = []
+        gate_sims = {
+            row["id"]: _wm_full_embedding_cosine(row["embedding_json"], emb_arr)
+            for row in full_rows
+        }
+        for result in results:
+            result["gate_sim"] = gate_sims.get(result["id"])
+    return results
+
+
+def _wm_full_embedding_cosine(embedding_json: str, query_unit) -> Optional[float]:
+    """Score a stored full embedding against a normalized query."""
+    try:
+        vec = np.array(json.loads(embedding_json), dtype=np.float32)
+        if vec.shape != query_unit.shape:
+            return None
+        vec_norm = np.linalg.norm(vec)
+        if not np.isfinite(vec_norm) or vec_norm == 0:
+            return None
+        sim = float(np.dot(query_unit, vec / vec_norm))
+        return sim if np.isfinite(sim) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _wm_vec_search_fallback(conn: sqlite3.Connection, query_embedding, k: int = 20,
@@ -11215,6 +11264,8 @@ class BeamMemory:
 
         # ---- Working memory (vector search) ----
         wm_vec_sims = {}
+        wm_gate_sims = {}
+        sem_gate = _wm_sem_gate()
         if embeddings_available:
             try:
                 emb_result = _get_query_embedding()
@@ -11222,9 +11273,12 @@ class BeamMemory:
                     wm_vec = _wm_vec_search(self.conn, emb_result,
                                               k=max(top_k, 20) if _BEAM_MODE else max(top_k * 3, 50),
                                               where_sql=wm_vec_where,
-                                              where_params=tuple(wm_params))
+                                              where_params=tuple(wm_params),
+                                              verify_gate_cosine=sem_gate > 0.0)
                     for vr in wm_vec:
                         wm_vec_sims[vr["id"]] = vr["sim"]
+                        if sem_gate > 0.0:
+                            wm_gate_sims[vr["id"]] = vr.get("gate_sim", vr["sim"])
                         wm_ids.add(vr["id"])  # Merge vector results with FTS5 results
             except Exception:
                 logger.info("Regex extraction failed, skipping", exc_info=True)
@@ -11275,7 +11329,6 @@ class BeamMemory:
             rng = 1.0
 
         min_relevance = _minimum_recall_relevance(query_words)
-        sem_gate = _wm_sem_gate()
         wm_vec_weight = _wm_vec_weight()
         single_token_relevance = 1.0 / max(len(query_words), 1)
         matched_query_tokens: Set[str] = set()
@@ -11313,7 +11366,8 @@ class BeamMemory:
                 relevance = row_lexical
                 row_min_relevance = single_token_relevance if broad_multi_hit_query else min_relevance
             vec_sim = wm_vec_sims.get(row["id"], 0.0)
-            sem_pass = sem_gate > 0.0 and vec_sim >= sem_gate
+            gate_sim = wm_gate_sims.get(row["id"])
+            sem_pass = gate_sim is not None and gate_sim >= sem_gate
             if (
                 relevance >= row_min_relevance
                 or sem_pass
@@ -12508,6 +12562,9 @@ class BeamMemory:
                 "associative_graph": self.episodic_graph is not None,
                 "embeddings_available": _embeddings.available(),
                 "em_vec_admit": EM_VEC_ADMIT,
+                "wm_cjk_bigram": _wm_cjk_bigram_enabled(),
+                "wm_vec_weight": _wm_vec_weight(),
+                "wm_sem_gate": _wm_sem_gate(),
                 "recall_content_cap": RECALL_CONTENT_CAP,
                 "embedding_model": getattr(_embeddings, "_DEFAULT_MODEL", None),
                 "embedding_dimension": getattr(_embeddings, "EMBEDDING_DIM", None),

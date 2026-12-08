@@ -101,6 +101,28 @@ def test_wm_recall_cjk_bigram_rejects_unrelated_japanese_query(tmp_path, monkeyp
         memory.conn.close()
 
 
+
+@pytest.mark.parametrize(
+    ("content", "expected_ids"),
+    [
+        ("Ag = 은 (silver).", []),
+        ("백업 기록을 매일 확인한다.", ["note"]),
+    ],
+)
+def test_wm_recall_cjk_bigram_keeps_hangul_particle_stripping(
+    tmp_path, monkeypatch, content, expected_ids,
+):
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: False)
+    memory = BeamMemory(session_id="ko-test", db_path=tmp_path / "ko.db")
+    try:
+        _insert_wm(memory, "note", content)
+        hits = memory.recall("백업은", top_k=5, _track_recall=False)
+        assert [hit["id"] for hit in hits] == expected_ids
+    finally:
+        memory.conn.close()
+
+
 def test_wm_recall_sem_gate_admits_zero_lexical_paraphrase(tmp_path, monkeypatch):
     memory = BeamMemory(session_id="jp-sem", db_path=tmp_path / "jp_sem.db")
     try:
@@ -125,8 +147,10 @@ def test_wm_recall_sem_gate_admits_zero_lexical_paraphrase(tmp_path, monkeypatch
         monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
         assert memory.recall("完全に別の言い回し", top_k=5) == []
 
-        # With semantic gate <= sim, high-similarity vector hit is admitted
-        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.95")
+        # Equality is inclusive, but a score just below the gate is rejected.
+        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.9601")
+        assert memory.recall("完全に別の言い回し", top_k=5) == []
+        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.96")
         hits = memory.recall("完全に別の言い回し", top_k=5)
         assert [h["id"] for h in hits] == ["paraphrase-target"]
         assert hits[0]["dense_score"] == pytest.approx(0.96, abs=1e-4)
@@ -168,9 +192,66 @@ def test_wm_recall_vec_weight_controls_ranking(tmp_path, monkeypatch):
         hits_default = memory.recall("耐火レンガ", top_k=5)
         assert [h["id"] for h in hits_default] == ["high-imp-low-vec", "low-imp-high-vec"]
 
+        # A zero weight must produce the same scores as disabling embeddings.
+        monkeypatch.setenv("MNEMOSYNE_WM_VEC_WEIGHT", "0")
+        with_vectors = memory.recall("耐火レンガ", top_k=5, _track_recall=False)
+        with monkeypatch.context() as no_embeddings:
+            no_embeddings.setattr(beam_module._embeddings, "available", lambda: False)
+            without_vectors = memory.recall("耐火レンガ", top_k=5, _track_recall=False)
+        assert [(hit["id"], hit["score"]) for hit in with_vectors] == [
+            (hit["id"], hit["score"]) for hit in without_vectors
+        ]
+
         # Higher vector weight (0.70): vector similarity dominates
         monkeypatch.setenv("MNEMOSYNE_WM_VEC_WEIGHT", "0.70")
         hits_weighted = memory.recall("耐火レンガ", top_k=5)
         assert [h["id"] for h in hits_weighted] == ["low-imp-high-vec", "high-imp-low-vec"]
+    finally:
+        memory.conn.close()
+
+
+def test_bit_semantic_gate_verifies_bounded_candidates_with_full_embeddings(tmp_path, monkeypatch):
+    pytest.importorskip("sqlite_vec")
+    monkeypatch.setattr(beam_module, "VEC_TYPE", "bit")
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "bit.db")
+    try:
+        if not beam_module._wm_vec_available(memory.conn):
+            pytest.skip("sqlite-vec working table unavailable")
+        assert beam_module._effective_vec_type(memory.conn, "vec_working") == "bit"
+        query_vector = np.full(beam_module.EMBEDDING_DIM, 0.0001, dtype=np.float32)
+        query_vector[0] = 1.0
+        near_orthogonal = np.full_like(query_vector, 0.0001)
+        near_orthogonal[1] = 1.0
+        assert float(np.dot(query_vector, near_orthogonal)) < 0.001
+
+        for memory_id, content, vector in [
+            ("target", "印刷機整備は明日実施する。", query_vector),
+            ("same-sign-noise", "駅前広場では演奏会が始まった。", near_orthogonal),
+            ("bit-only", "深海調査の実験装置は停止した。", query_vector),
+        ]:
+            _insert_wm(memory, memory_id, content)
+            beam_module._store_working_embedding(memory.conn, memory_id, vector.tolist())
+        # Strong matches remain subject to the normal WM eligibility filters.
+        for excluded_id in ("expired", "foreign", "conversation", "consolidated"):
+            _insert_wm(memory, excluded_id, "印刷機整備は明日実施する。")
+            beam_module._store_working_embedding(memory.conn, excluded_id, query_vector.tolist())
+        memory.conn.execute("UPDATE working_memory SET valid_until = '2000-01-01' WHERE id = 'expired'")
+        memory.conn.execute("UPDATE working_memory SET session_id = 'other' WHERE id = 'foreign'")
+        memory.conn.execute("UPDATE working_memory SET source = 'conversation' WHERE id = 'conversation'")
+        memory.conn.execute("UPDATE working_memory SET consolidated_at = '2026-01-01' WHERE id = 'consolidated'")
+        memory.conn.execute("DELETE FROM memory_embeddings WHERE memory_id = 'bit-only'")
+        memory.conn.commit()
+
+        monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+        monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _query: query_vector)
+        query = "東北沿岸地図を保管"
+        assert memory.recall(query, _track_recall=False) == []
+
+        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.95")
+        hits = memory.recall(query, _track_recall=False)
+        assert [hit["id"] for hit in hits] == ["target"]
+        assert hits[0]["dense_score"] == 1.0  # The legacy ranking score is intact.
     finally:
         memory.conn.close()
