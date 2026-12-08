@@ -277,6 +277,7 @@ def _get_connection(db_path = None) -> sqlite3.Connection:
         _thread_local.conn.execute(f"PRAGMA journal_mode={journal_mode()}")
         _thread_local.conn.execute("PRAGMA busy_timeout=5000")
         _thread_local.conn.execute("PRAGMA foreign_keys=ON")
+        _thread_local.conn.execute("PRAGMA secure_delete=ON")
         # Load sqlite-vec extension for vector search (matches beam._get_connection)
         try:
             import sqlite_vec
@@ -637,12 +638,22 @@ class Mnemosyne:
         write and control its id -- media ingest, importers -- should call
         BeamMemory.remember directly rather than going through here.
         """
-        from mnemosyne.core.filters import admit_memory_write, current_write_policy
+        from mnemosyne.core.filters import (
+            admit_memory_metadata,
+            admit_memory_write,
+            current_write_policy,
+        )
 
         policy = current_write_policy()
         if not admit_memory_write(
             content, write_kind=_write_kind, policy=policy
         )[0]:
+            return None
+        # Screen metadata before sanitization writes blob files; beam.remember
+        # re-checks it, but by then an orphan blob would already be on disk.
+        if not admit_memory_metadata(
+            metadata, write_kind=_write_kind, policy=policy
+        ):
             return None
 
         # BEAM write first (generates its own ID). Extract flags are passed
@@ -897,6 +908,7 @@ class Mnemosyne:
         """Delete a memory by ID from legacy, working, or episodic storage."""
         emit_invalidation = True
         with _deferred_commits(self.conn, immediate=True):
+            self.beam._ensure_secure_delete(self.conn)
             cursor = self.conn.cursor()
             # Authorize from the authoritative BEAM row before deleting either
             # representation. A global row may be removed cross-session, but
@@ -924,8 +936,13 @@ class Mnemosyne:
                         "DELETE FROM memories WHERE id = ? AND session_id = ?",
                         (memory_id, self.session_id),
                     )
+                    legacy_deleted = cursor.rowcount > 0
                     self.conn.commit()
                     result = self.beam.forget_episodic(memory_id)
+                    if legacy_deleted and not result:
+                        if not self.beam._memory_has_surviving_parent(cursor, memory_id):
+                            self.beam._forget_consolidated_fact_source(cursor, memory_id)
+                        self.beam._finalize_forget_after_commit("forget_legacy")
                     emit_invalidation = result
             else:
                 cursor.execute(

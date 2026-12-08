@@ -265,6 +265,42 @@ __version__ = "0.7.8"
 
 logger = logging.getLogger(__name__)
 
+
+def _log_sleep_outcome(
+    hook: str, started: float, result: Any = None, *, error: Optional[Exception] = None
+) -> None:
+    """Report a background sleep outcome without logging result or exception text."""
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    if error is not None:
+        logger.warning(
+            "Mnemosyne %s worker finished: outcome=failed elapsed_ms=%.0f error_type=%s",
+            hook, elapsed_ms, type(error).__name__,
+        )
+        return
+
+    if not isinstance(result, dict):
+        result = {}
+    outcome = result.get("status")
+    # Core's no-op response can omit both counts.
+    default_count = 0 if outcome == "no_op" else None
+    items = result.get("items_consolidated", default_count)
+    summaries = result.get("summaries_created", default_count)
+    if (
+        outcome not in ("consolidated", "no_op")
+        or type(items) is not int
+        or type(summaries) is not int
+        or min(items, summaries) < 0
+    ):
+        logger.info("Mnemosyne %s worker finished: outcome=unknown elapsed_ms=%.0f", hook, elapsed_ms)
+        return
+
+    logger.info(
+        "Mnemosyne %s worker finished: outcome=%s elapsed_ms=%.0f "
+        "items_consolidated=%d summaries_created=%d",
+        hook, outcome, elapsed_ms, items, summaries,
+    )
+
+
 # Fail-loud contract for the silent-degradation defect measured in production
 # (2026-10-13): when fastembed is missing, every embedding write is skipped by
 # the `if available():` guard and nothing logs, so a gateway can run for weeks
@@ -577,6 +613,29 @@ _PREFETCH_CANONICAL_GENERIC_TOKEN_DEFAULTS = _PREFETCH_LEXICAL_GENERIC_TOKENS | 
     "mich", "muss", "müssen", "nach", "neue", "neuem", "neuen", "neuer",
     "neues", "nicht", "noch", "nur", "oder", "sich", "sind", "soll", "und",
     "vom", "von", "vor", "was", "wenn", "werden", "wie", "wird", "zum", "zur",
+} | {
+    # English closed-class words (#1263 follow-up, #1137 short-checkpoint
+    # control). Tokens of two characters or fewer and the shared prefetch
+    # stopwords (``the``, ``and``, ``from``, ``would`` ...) never reach this
+    # set because tokenization drops them. Words that are also common nouns,
+    # names or dates in personal banks (``will``, ``may``, ``well``,
+    # ``done``, ``mine``, ``don``) and spatial prepositions that carry topic
+    # (``over``, ``off``, ``out``) are deliberately absent. Contraction stems
+    # are the left-hand side that tokenization leaves behind for ``isn't``,
+    # ``didn't`` and similar forms.
+    "all", "also", "any", "been", "being", "both", "can", "cannot", "did",
+    "does", "doing", "each", "either", "else", "even", "ever", "every",
+    "few", "had", "has", "having", "her", "here", "hers", "herself", "him",
+    "himself", "his", "its", "itself", "just", "let", "many", "might",
+    "most", "much", "must", "myself", "neither", "nor", "not", "now",
+    "only", "other", "others", "our", "ours", "ourselves", "own", "quite",
+    "rather", "really", "same", "she", "should", "some", "such", "that",
+    "their", "theirs", "themselves", "then", "there", "these", "this",
+    "those", "though", "too", "very", "was", "were", "whether", "who",
+    "whom", "whose", "with", "within", "without", "yet", "your", "yours",
+    "yourselves", "yeah", "okay", "maybe", "please",
+    "doesn", "didn", "isn", "aren", "wasn", "weren", "hasn", "haven",
+    "hadn", "couldn", "shouldn", "wouldn",
 }
 
 # Explicit recall keeps the pre-hardening default generic-token contract while
@@ -2024,6 +2083,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if self._beam is not None:
             return
         if (self._agent_context or "").strip() in self._skip_contexts:
+            if (
+                self._init_error is None
+                and self._unavailable_reason_code == "never_initialized"
+            ):
+                self._unavailable_reason_code = "skipped_context"
+                self._unavailable_reason = (
+                    f"skipped for non-primary context={self._agent_context}"
+                    "; set memory.mnemosyne.skip_contexts: [] "
+                    "(or a list without this context) to enable it for new sessions"
+                )
+                logger.debug(
+                    "Mnemosyne skipped: non-primary context=%s", self._agent_context
+                )
             return
         if self._init_error is not None:
             return
@@ -2889,6 +2961,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 self._unavailable_reason_code = "skipped_context"
                 self._unavailable_reason = (
                     f"skipped for non-primary context={self._agent_context}"
+                    "; set memory.mnemosyne.skip_contexts: [] "
+                    "(or a list without this context) to enable it for new sessions"
                 )
                 logger.debug(
                     "Mnemosyne skipped: non-primary context=%s", self._agent_context
@@ -3597,6 +3671,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 beam_lock = self._ensure_beam_access_lock()
 
                 def _sleep_isolated():
+                    started = time.perf_counter()
                     try:
                         BeamClass = _get_beam_class()
                         with beam_lock:
@@ -3612,9 +3687,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                             # would sweep every session in a shared-surface DB,
                             # collapsing a replica's entire mcp_{bank} backlog
                             # into a gist on one write (issue #771).
-                            sleep_beam.sleep()
+                            result = sleep_beam.sleep()
                     except Exception as inner:
-                        logger.debug("Mnemosyne auto-sleep worker failed: %s", inner)
+                        _log_sleep_outcome("auto-sleep", started, error=inner)
+                    else:
+                        _log_sleep_outcome("auto-sleep", started, result)
                     finally:
                         _release_thread_connection(sleep_args.get("db_path"))
 
@@ -4064,8 +4141,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         for weight_key in ("vec_weight", "fts_weight", "importance_weight"):
             if weight_key in args:
                 recall_kwargs[weight_key] = args[weight_key]
+        # Apply the same non-blank filters to both banks before ranking.
+        filter_kwargs = {}
+        for filter_key in ("from_date", "to_date", "source"):
+            value = args.get(filter_key)
+            if isinstance(value, str) and value.strip():
+                filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
 
-        recall_payload = self._beam.recall(query, **recall_kwargs)
+        recall_payload = self._beam.recall(query, **recall_kwargs, **filter_kwargs)
         explain_payload = None
         if explain:
             explain_payload = recall_payload.get("explain", {})
@@ -4073,18 +4156,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         else:
             results = recall_payload
 
-        # Merge owner-scoped canonical facts into normal recall. Canonical rows
-        # are the adapter's compact profile/directive surface, so callers should
-        # not need to know a separate tool exists for ordinary profile/fact queries.
-        try:
-            store = getattr(self._beam, "canonical", None)
-            if store is None:
-                from mnemosyne.core.canonical import CanonicalStore
-                store = CanonicalStore(db_path=self._beam.db_path, conn=self._beam.conn)
-                self._beam.canonical = store
-            canonical_rows = _canonical_recall_rows(store, self._canonical_owner(), query, limit=max(2, min(top_k, 5)))
-        except Exception:
-            canonical_rows = []
+        # Canonical enrichment has category labels and validity dates. A
+        # filtered recall uses write-time tags and timestamps from Beam.
+        canonical_rows = []
+        if not filter_kwargs:
+            try:
+                store = getattr(self._beam, "canonical", None)
+                if store is None:
+                    from mnemosyne.core.canonical import CanonicalStore
+                    store = CanonicalStore(db_path=self._beam.db_path, conn=self._beam.conn)
+                    self._beam.canonical = store
+                canonical_rows = _canonical_recall_rows(store, self._canonical_owner(), query, limit=max(2, min(top_k, 5)))
+            except Exception:
+                canonical_rows = []
         if canonical_rows:
             results = list(results) + canonical_rows
             results.sort(key=lambda x: x.get("score") or 0.0, reverse=True)
@@ -4108,7 +4192,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 logger.warning("Mnemosyne shared surface read failed: %s", exc)
             if self._surface_beam is not None:
                 try:
-                    surface_results = self._surface_beam.recall(query, top_k=top_k)
+                    surface_results = self._surface_beam.recall(
+                        query, top_k=top_k, **filter_kwargs
+                    )
                     for r in surface_results:
                         r["shared_surface"] = True
                         r["bank"] = self._shared_surface_bank
@@ -5660,18 +5746,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 beam_lock = self._ensure_beam_access_lock()
 
             def _sleep_with_logging():
-                # Wrap the target so exceptions get logged at the same
-                # severity the previous synchronous version used, instead
-                # of bubbling out as an uncaught daemon-thread traceback.
+                started = time.perf_counter()
                 try:
                     with beam_lock:
                         BeamClass = _get_beam_class()
                         sleep_beam = BeamClass(**sleep_args)
                         sleep_beam.canonical_owner_id = canonical_owner_id
                         sleep_beam.agent_context = agent_context
-                        sleep_beam.sleep()
+                        result = sleep_beam.sleep()
                 except Exception as inner:
-                    logger.debug("Mnemosyne session-end sleep failed: %s", inner)
+                    _log_sleep_outcome("session-end", started, error=inner)
+                else:
+                    _log_sleep_outcome("session-end", started, result)
                 finally:
                     _release_thread_connection(sleep_args.get("db_path"))
 

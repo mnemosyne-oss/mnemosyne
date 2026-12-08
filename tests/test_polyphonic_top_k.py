@@ -59,6 +59,53 @@ def test_polyphonic_recall_returns_full_top_k(beam, seed, tier, top_k):
     assert {r["tier"] for r in results} == {tier}
 
 
+@pytest.mark.parametrize("polyphonic", ["0", "1"], ids=["linear", "polyphonic"])
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize("end_date", ["2026-09-11", "2026-12-31", "9999-12-31"])
+def test_to_date_includes_the_last_fractional_second(
+    beam, monkeypatch, polyphonic, tier, end_date,
+):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", polyphonic)
+    if tier == "working":
+        save = beam.remember
+    else:
+        def save(content, **kwargs):
+            return beam.consolidate_to_episodic(content, [], **kwargs)
+
+    written = [
+        save("The orchid exhibition opens downtown on Tuesday with a brass quartet.", source="decision"),
+        save("A gardener moved the orchid to a new wooden shelf in the conservatory.", source="decision"),
+    ]
+    assert all(written) and len(set(written)) == 2
+    timestamps = [f"{end_date}T23:59:59.500000+00:00", f"{end_date} 23:59:59.750Z"]
+    expected = set(written)
+    if end_date != "9999-12-31":
+        following_date = "2027-01-01" if end_date == "2026-12-31" else "2026-09-12"
+        next_day = save("The museum displays an orchid cut from cedar on a velvet cushion.", source="decision")
+        assert next_day
+        written.append(next_day)
+        timestamps.append(f"{following_date} 00:00:00")
+        date_only = save("A botanical journal records each orchid in the national archive.", source="decision")
+        assert date_only
+        written.append(date_only)
+        timestamps.append(following_date)
+    if end_date == "2026-12-31":
+        week_date = save("The local orchid club keeps field observations in a red binder.", source="decision")
+        assert week_date
+        written.append(week_date)
+        # ISO week 53 of 2026 ends on January 3, 2027. Imported rows may
+        # retain this input even though the recall filters use calendar dates.
+        timestamps.append("2026-W53-7")
+    beam.conn.executemany(
+        f"UPDATE {tier}_memory SET timestamp = ? WHERE id = ?",
+        zip(timestamps, written),
+    )
+    beam.conn.commit()
+
+    assert {row["id"] for row in beam.recall("orchid", top_k=10)} == set(written)
+    assert {row["id"] for row in beam.recall("orchid", top_k=10, to_date=end_date)} == expected
+
+
 @pytest.mark.parametrize("top_k", [1, 50, ELIGIBLE])
 def test_memoria_supplement_does_not_displace_memories(beam, monkeypatch, top_k):
     # The MEMORIA entry is added on top of the top_k memories. It has no
@@ -190,14 +237,19 @@ def _fail_on_second_tracking_chunk(beam, monkeypatch, error):
     return updates
 
 
-def test_successful_tracking_still_commits_a_caller_transaction(beam):
-    beam.remember("quokka note", source="user", dedupe=False)
-    # The first recall builds the engine, whose table setup commits.
+def test_successful_tracking_leaves_commit_to_the_caller(beam):
+    memory_id = beam.remember("quokka note", source="user", dedupe=False)
+    # Warm the engine so this tests the tracking path only.
     beam.recall("quokka", top_k=1, _track_recall=False)
     beam.conn.execute("BEGIN")
+    count_sql = "SELECT recall_count FROM working_memory WHERE id = ?"
+    before = beam.conn.execute(count_sql, (memory_id,)).fetchone()[0]
 
-    assert beam.recall("quokka", top_k=1)
+    assert [row["id"] for row in beam.recall("quokka", top_k=1)] == [memory_id]
 
+    assert beam.conn.in_transaction
+    assert beam.conn.execute(count_sql, (memory_id,)).fetchone()[0] == before + 1
+    beam.conn.commit()
     assert not beam.conn.in_transaction
 
 
@@ -244,7 +296,7 @@ ERRORS = pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt], ids
 @contextlib.contextmanager
 def _transaction_scope(beam, ownership):
     """Run a failing recall as the transaction's owner, or under a caller with a pending write."""
-    # The first recall builds the engine, whose table setup commits.
+    # Warm the engine so failures exercise tracking, not initialization.
     beam.recall("unrelated opaque query", top_k=1, _track_recall=False)
 
     def write_marker():
@@ -284,7 +336,7 @@ def _assert_failure_contained(beam, *, kept):
 
 def test_recall_with_no_results_leaves_a_caller_transaction_open(beam):
     # Nothing was credited, so there is nothing for the tracking step to commit.
-    # The first recall builds the engine, whose table setup commits.
+    # Warm the engine so this tests the no-result path only.
     beam.recall("unrelated opaque query", top_k=1, _track_recall=False)
     beam.conn.execute("BEGIN")
 
@@ -292,6 +344,31 @@ def test_recall_with_no_results_leaves_a_caller_transaction_open(beam):
 
     assert beam.conn.in_transaction
     beam.conn.rollback()
+
+
+def test_direct_engine_restores_schema_after_caller_rollback(monkeypatch, tmp_path):
+    monkeypatch.setenv("MNEMOSYNE_VOICE_TEMPORAL", "0")
+    db_path = tmp_path / "direct-engine.db"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("BEGIN")
+        engine = PolyphonicRecallEngine(db_path=db_path, conn=conn)
+        assert engine.recall("library hours") == []
+        assert conn.in_transaction
+        conn.rollback()
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'gists'").fetchone() is None
+
+        # A new caller transaction can also roll back the repaired schema.
+        conn.execute("BEGIN")
+        assert engine.recall("library hours") == []
+        assert conn.in_transaction
+        conn.rollback()
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'gists'").fetchone() is None
+
+        assert engine.recall("library hours") == []
+        assert not conn.in_transaction
+        with contextlib.closing(sqlite3.connect(db_path)) as observer:
+            assert observer.execute("SELECT COUNT(*) FROM gists").fetchone()[0] == 0
+            assert observer.execute("SELECT COUNT(*) FROM consolidated_facts").fetchone()[0] == 0
 
 
 def test_guarded_transaction_commits_what_it_owns(beam):

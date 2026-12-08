@@ -246,6 +246,30 @@ def aggregate_veracity(source_veracities) -> str:
     return min(most_common, key=lambda v: VERACITY_WEIGHTS[v])
 
 
+def _attributed_mention_counts(
+    sources: object, mention_count: int, stored_counts: Optional[str],
+) -> Optional[Dict[str, int]]:
+    """Return exact counts only when the row accounts for every mention."""
+    if not isinstance(sources, list) or not sources or not all(isinstance(s, str) and s for s in sources):
+        return None
+    unique_sources = set(sources)
+    if stored_counts is None:
+        # Older rows tracked unique IDs. At least one mention came from each.
+        return dict.fromkeys(unique_sources, 1) if mention_count == len(unique_sources) else None
+    try:
+        counts = json.loads(stored_counts)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if (
+        isinstance(counts, dict)
+        and counts.keys() == unique_sources
+        and all(type(count) is int and count > 0 for count in counts.values())
+        and sum(counts.values()) == mention_count
+    ):
+        return counts
+    return None
+
+
 @dataclass
 class ConsolidatedFact:
     """A fact that has been through consolidation."""
@@ -267,6 +291,7 @@ class ConsolidatedFact:
     # legacy-format rows in mixed-format DBs keep their stored IDs as
     # RRF fusion keys instead of being recomputed to the new hash form.
     id: Optional[str] = None
+    all_mentions_attributed: bool = False
 
 
 class VeracityConsolidator:
@@ -280,7 +305,8 @@ class VeracityConsolidator:
     """
     
     def __init__(self, db_path: Path = None, conn=None,
-                 federation_probe: Optional[bool] = None):
+                 federation_probe: Optional[bool] = None, *,
+                 _initialize_schema: bool = True):
         """Build a consolidator.
 
         federation_probe: whether to run the cross-bank federation handshake
@@ -338,10 +364,13 @@ class VeracityConsolidator:
         # /review (Codex structured P2 GATE FAIL) caught the same-conn race.
         self._write_lock = threading.RLock()
 
-        self._init_tables()
+        # A caller reading inside a snapshot must not bootstrap schema there.
+        if _initialize_schema:
+            self._init_tables()
     
     def _init_tables(self):
         """Initialize consolidation schema."""
+        owns_transaction = not self.conn.in_transaction
         cursor = self.conn.cursor()
         
         # Consolidated facts table
@@ -356,12 +385,20 @@ class VeracityConsolidator:
                 first_seen TEXT,
                 last_seen TEXT,
                 sources_json TEXT,
+                source_mentions_json TEXT,
                 veracity TEXT DEFAULT 'unknown',
                 superseded_by TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        if not any(row[1] == "source_mentions_json" for row in cursor.execute("PRAGMA table_info(consolidated_facts)")):
+            try:
+                cursor.execute("ALTER TABLE consolidated_facts ADD COLUMN source_mentions_json TEXT")
+            except sqlite3.OperationalError as exc:
+                # Another initializer may have added the nullable column first.
+                if "duplicate column name: source_mentions_json" not in str(exc).lower():
+                    raise
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_cf_subject ON consolidated_facts(subject)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_cf_predicate ON consolidated_facts(predicate)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_cf_object ON consolidated_facts(object)")
@@ -399,7 +436,8 @@ class VeracityConsolidator:
                 "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
             )
         
-        self.conn.commit()
+        if owns_transaction:
+            self.conn.commit()
     
     @contextlib.contextmanager
     def _serialized_write(self):
@@ -548,16 +586,21 @@ class VeracityConsolidator:
                 new_count = row["mention_count"] + 1
 
                 sources = json.loads(row["sources_json"] or "[]")
+                counts = _attributed_mention_counts(sources, row["mention_count"], row["source_mentions_json"])
                 if source and source not in sources:
                     sources.append(source)
+                if counts is not None and source:
+                    counts[source] = counts.get(source, 0) + 1
+                else:
+                    counts = None
 
                 cursor.execute("""
                     UPDATE consolidated_facts
                     SET confidence = ?, mention_count = ?, last_seen = ?,
-                        sources_json = ?, veracity = ?, updated_at = ?
+                        sources_json = ?, source_mentions_json = ?, veracity = ?, updated_at = ?
                     WHERE id = ?
                 """, (new_confidence, new_count, now, json.dumps(sources),
-                      veracity, now, row["id"]))
+                      json.dumps(counts or {}), veracity, now, row["id"]))
 
                 return ConsolidatedFact(
                     subject=subject,
@@ -568,7 +611,8 @@ class VeracityConsolidator:
                     first_seen=row["first_seen"],
                     last_seen=now,
                     sources=sources,
-                    veracity=veracity
+                    veracity=veracity,
+                    all_mentions_attributed=counts is not None,
                 )
 
             else:
@@ -595,10 +639,10 @@ class VeracityConsolidator:
                 cursor.execute("""
                     INSERT INTO consolidated_facts
                     (id, subject, predicate, object, confidence, mention_count,
-                     first_seen, last_seen, sources_json, veracity)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     first_seen, last_seen, sources_json, source_mentions_json, veracity)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (fact_id, subject, predicate, object, base_confidence, 1,
-                      now, now, json.dumps(sources), veracity))
+                      now, now, json.dumps(sources), json.dumps({source: 1} if source else {}), veracity))
 
                 # Queue conflicts, do NOT probe here. Each pair is
                 # enqueued inside this transaction (atomic with the
@@ -621,7 +665,8 @@ class VeracityConsolidator:
                     first_seen=now,
                     last_seen=now,
                     sources=sources,
-                    veracity=veracity
+                    veracity=veracity,
+                    all_mentions_attributed=bool(source),
                 )
 
         if queued_new_pair:
@@ -859,7 +904,7 @@ class VeracityConsolidator:
         try:
             self.conn.execute(self._PENDING_PAIR_TABLE_DDL)
             queued = self.conn.execute(
-                "SELECT fact_a_id, fact_b_id, conflict_type "
+                "SELECT fact_a_id, fact_b_id, conflict_type, created_at "
                 "FROM conflict_probe_pending ORDER BY created_at"
             ).fetchall()
         except sqlite3.Error:
@@ -873,6 +918,7 @@ class VeracityConsolidator:
             fact_a_id = item["fact_a_id"]
             fact_b_id = item["fact_b_id"]
             conflict_type = item["conflict_type"]
+            queued_pair = (fact_a_id, fact_b_id, conflict_type, item["created_at"])
             try:
                 decision = self._federation_gate(fact_a_id, fact_b_id)
             except Exception:
@@ -886,25 +932,38 @@ class VeracityConsolidator:
                 )
                 continue
             try:
+                settled_pair = 0
                 with self._serialized_write():
                     cursor = self.conn.cursor()
-                    if decision is not None:
+                    pending = cursor.execute(
+                        "SELECT EXISTS (SELECT 1 FROM consolidated_facts WHERE id = p.fact_a_id) "
+                        "AND EXISTS (SELECT 1 FROM consolidated_facts WHERE id = p.fact_b_id) "
+                        "FROM conflict_probe_pending AS p WHERE fact_a_id = ? AND fact_b_id = ? "
+                        "AND conflict_type = ? AND created_at = ?",
+                        queued_pair,
+                    ).fetchone()
+                    if pending is None:
+                        continue  # The pair was removed or replaced while probing.
+                    endpoints_exist = bool(pending[0])
+                    if endpoints_exist and decision is not None:
                         self._record_federation_audit(decision)
-                    if decision is None or decision.proceed:
+                    if endpoints_exist and (decision is None or decision.proceed):
                         cursor.execute(
                             "INSERT INTO conflicts "
                             "(fact_a_id, fact_b_id, conflict_type) "
                             "VALUES (?, ?, ?)",
                             (fact_a_id, fact_b_id, conflict_type),
                         )
-                    if decision is None or not decision.refused:
+                    if not endpoints_exist or decision is None or not decision.refused:
                         cursor.execute(
                             "DELETE FROM conflict_probe_pending "
                             "WHERE fact_a_id = ? AND fact_b_id = ? "
-                            "AND conflict_type = ?",
-                            (fact_a_id, fact_b_id, conflict_type),
+                            "AND conflict_type = ? AND created_at = ?",
+                            queued_pair,
                         )
-                        settled += 1
+                        if endpoints_exist:
+                            settled_pair = cursor.rowcount
+                settled += settled_pair
             except sqlite3.Error:
                 logger.warning(
                     "federation handshake: could not settle queued pair "
@@ -1055,6 +1114,8 @@ class VeracityConsolidator:
         
         facts = []
         for row in cursor.fetchall():
+            sources = json.loads(row["sources_json"] or "[]")
+            stored_counts = row["source_mentions_json"] if "source_mentions_json" in row.keys() else None
             facts.append(ConsolidatedFact(
                 subject=row["subject"],
                 predicate=row["predicate"],
@@ -1063,7 +1124,7 @@ class VeracityConsolidator:
                 mention_count=row["mention_count"],
                 first_seen=row["first_seen"],
                 last_seen=row["last_seen"],
-                sources=json.loads(row["sources_json"] or "[]"),
+                sources=sources,
                 veracity=row["veracity"],
                 superseded=row["superseded_by"] is not None,
                 # Preserve the stored id (pre-fix legacy or post-fix
@@ -1071,6 +1132,9 @@ class VeracityConsolidator:
                 # use it for RRF keys instead of recomputing -- keeps
                 # mixed-format DBs internally consistent.
                 id=row["id"],
+                all_mentions_attributed=_attributed_mention_counts(
+                    sources, row["mention_count"], stored_counts,
+                ) is not None,
             ))
         
         return facts

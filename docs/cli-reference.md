@@ -65,9 +65,19 @@ Backup snapshots contain local memory data, and their `.gz.json` metadata may di
 
 ### Restoring a WAL store
 
-Backup and verification open the source read-only. SQLite can leave `-wal` and `-shm` files after the last read-only connection closes, even for an idle store. Restore refuses these files because their presence alone cannot establish whether readers or writers are still using the database. This can require an explicit maintenance step after backup or verification; automatic sidecar cleanup is not provided.
+Backup and verification open the source read-only. SQLite can leave `-wal` and `-shm` files after the last read-only connection closes, even for an idle store. The default restore and emergency restore refuse these files because their presence alone cannot establish whether readers or writers are still using the database.
 
-Stop **all processes that can open the selected store**, including gateways, readers, workers and scheduled jobs. Keep them stopped throughout maintenance and restore. Then run this with the actual database path:
+Stop **all processes that can open the selected store**, including gateways, readers, workers and scheduled jobs. Keep them stopped until the restore finishes. Then run:
+
+```bash
+mnemosyne restore --offline <backup.db.gz>
+```
+
+`--offline` requires an existing WAL-mode database. Use ordinary `restore` for a missing database in an existing bank or for a database in rollback-journal mode.
+
+With `--offline`, restore validates the backup and staged database, then uses a bounded SQLite checkpoint to let SQLite remove the sidecars. If SQLite cannot acquire exclusive access or any sidecar remains, restore stops before replacing the target. The option assumes an offline maintenance window throughout the operation, including after the maintenance connection closes. Keep clients stopped even when the checkpoint succeeds.
+
+For manual maintenance with the actual database path, use:
 
 ```bash
 python - /absolute/path/to/mnemosyne.db <<'PY'

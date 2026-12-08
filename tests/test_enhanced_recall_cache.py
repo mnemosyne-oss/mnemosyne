@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
+import sqlite3
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -76,6 +79,144 @@ def _close_memory(memory: BeamMemory | None) -> None:
         memory.conn.close()
 
 
+def test_transactional_enhanced_recall_keeps_shared_cache_separate(enhanced):
+    memory, calls = enhanced
+    warmed = _call(memory, "weather forecast")
+    assert _call(memory, "weather forecast") == warmed
+    assert len(calls) == 1
+
+    memory.conn.execute("BEGIN")
+    try:
+        assert _call(memory, "weather forecast") != warmed
+        _call(memory, "train timetable")
+        assert len(calls) == 3
+    finally:
+        memory.conn.rollback()
+
+    assert _call(memory, "weather forecast") == warmed
+    assert len(calls) == 3
+    _call(memory, "train timetable")
+    assert len(calls) == 4
+
+
+def test_real_enhanced_recall_respects_rollback_without_warming_shared_cache(
+    monkeypatch, tmp_path: Path,
+):
+    monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="session-a", db_path=tmp_path / "memories.db")
+    try:
+        committed = memory.remember("orchestra rehearsal schedule")
+        memory.conn.execute("BEGIN IMMEDIATE")
+        with beam_module._deferred_commits(memory.conn, immediate=True):
+            draft = memory.remember("bookshop timetable revision")
+            results = _call(memory, "bookshop timetable", _track_recall=False)
+            assert draft in {row["id"] for row in results}
+            assert not (tmp_path / "query_cache.db").exists()
+        memory.conn.rollback()
+
+        results = _call(memory, "bookshop timetable", _track_recall=False)
+        assert draft not in {row["id"] for row in results}
+        results = _call(memory, "orchestra rehearsal", _track_recall=False)
+        assert committed in {row["id"] for row in results}
+        assert (tmp_path / "query_cache.db").is_file()
+    finally:
+        if memory.conn.in_transaction:
+            memory.conn.rollback()
+        _close_memory(memory)
+
+
+def test_enhanced_recall_does_not_store_results_from_an_old_cache_generation(
+    enhanced, monkeypatch,
+):
+    memory, calls = enhanced
+    cache_path = memory.db_path.parent / "query_cache.db"
+    memory._query_cache = QueryCache(db_path=cache_path)
+    peer = QueryCache(db_path=cache_path)
+    base_recall = memory.recall
+
+    def recall_during_cache_refresh(query, top_k, **kwargs):
+        rows = base_recall(query, top_k=top_k, **kwargs)
+        peer.invalidate()
+        return rows
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(memory, "recall", recall_during_cache_refresh)
+            assert _call(memory, "weather forecast") == [
+                {"id": "result-1", "content": "weather forecast", "score": 1.0},
+            ]
+
+        # Inspect both stores before a second lookup can replace the entry.
+        assert memory._query_cache.stats()["size"] == 0
+        with closing(sqlite3.connect(cache_path)) as observer:
+            assert observer.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0] == 0
+
+        fresh = _call(memory, "weather forecast")
+        assert _call(memory, "weather forecast") == fresh
+        assert len(calls) == 2
+        with closing(sqlite3.connect(cache_path)) as observer:
+            assert observer.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0] == 1
+    finally:
+        peer.close()
+
+
+@pytest.mark.parametrize("engine", ["linear", "linear-facts", "polyphonic-warm", "polyphonic-cold"])
+@pytest.mark.parametrize("track_recall", [False, True], ids=["read-only", "tracked"])
+def test_enhanced_recall_preserves_caller_transaction(
+    monkeypatch, tmp_path: Path, engine: str, track_recall: bool,
+):
+    monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1" if engine.startswith("polyphonic") else "0")
+    monkeypatch.setenv("MNEMOSYNE_VOICE_TEMPORAL", "1")
+    monkeypatch.setenv("MNEMOSYNE_FACT_RECALL_ENABLED", "1" if engine == "linear-facts" else "0")
+    memory = BeamMemory(session_id="session-a", db_path=tmp_path / "memories.db")
+    try:
+        memory_id = memory.remember("Recent rehearsal schedule for the orchestra", importance=1.0)
+        query = "recent orchestra rehearsal"
+        memory.conn.execute("CREATE TABLE recall_transaction_fixture (value INTEGER)")
+        memory.conn.commit()
+        if engine != "polyphonic-cold":
+            assert memory_id in {row["id"] for row in _call(memory, query, _track_recall=track_recall)}
+            assert memory._query_cache.stats()["size"] == 1
+        baseline = memory.conn.execute(
+            "SELECT recall_count FROM working_memory WHERE id = ?", (memory_id,),
+        ).fetchone()[0]
+        assert baseline == (0 if engine == "polyphonic-cold" else int(track_recall))
+
+        memory.conn.execute("BEGIN IMMEDIATE")
+        memory.conn.execute("INSERT INTO recall_transaction_fixture VALUES (1)")
+        results = _call(memory, query, _track_recall=track_recall)
+        assert memory_id in {row["id"] for row in results}
+        assert memory.conn.in_transaction
+        assert memory.conn.execute(
+            "SELECT recall_count FROM working_memory WHERE id = ?", (memory_id,),
+        ).fetchone()[0] == baseline + int(track_recall)
+        memory.conn.rollback()
+
+        with closing(sqlite3.connect(memory.db_path)) as observer:
+            assert observer.execute("SELECT value FROM recall_transaction_fixture").fetchall() == []
+            assert observer.execute(
+                "SELECT recall_count FROM working_memory WHERE id = ?", (memory_id,),
+            ).fetchone()[0] == baseline
+
+        if engine == "polyphonic-cold":
+            assert getattr(memory, "_polyphonic_engine", None) is None
+            results = _call(memory, query, _track_recall=track_recall)
+            assert memory_id in {row["id"] for row in results}
+            assert not memory.conn.in_transaction
+            assert memory._polyphonic_engine is not None
+            with closing(sqlite3.connect(memory.db_path)) as observer:
+                assert observer.execute(
+                    "SELECT recall_count FROM working_memory WHERE id = ?", (memory_id,),
+                ).fetchone()[0] == baseline + int(track_recall)
+    finally:
+        if memory.conn.in_transaction:
+            memory.conn.rollback()
+        _close_memory(memory)
+
+
 def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     enhanced, monkeypatch, caplog
 ):
@@ -84,11 +225,15 @@ def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     cache_calls = []
 
     class CacheSpy:
+        def snapshot_generation(self):
+            cache_calls.append(("snapshot",))
+            return (0, None)
+
         def get_opaque(self, key):
             cache_calls.append(("get", key))
 
-        def put_opaque(self, key, results):
-            cache_calls.append(("put", key, results))
+        def put_opaque(self, key, results, *, expected_generation):
+            cache_calls.append(("put", key, results, expected_generation))
 
         def close(self):
             pass
@@ -130,7 +275,7 @@ def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     )
 
 
-@pytest.mark.parametrize("previous_version", [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21])
+@pytest.mark.parametrize("previous_version", range(6, 32))
 def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     enhanced, monkeypatch, tmp_path: Path, previous_version: int
 ):
@@ -149,8 +294,17 @@ def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     Version 18 predates Cyrillic ё/е normalization.
     Version 19 predates the bounded CJK supplement.
     Version 20 predates Python 3.10 UTC-Z temporal admission.
-    Version 21 predates the full polyphonic top_k. The ``v2:`` key prefix stays fixed
-    for QueryCache's opaque-key path.
+    Version 21 predates the full polyphonic top_k, and version 22 predates
+    the CJK FTS index upgrade. Version 23 predates recovery of unranked Han
+    expansion hits. Version 24 predates saturation based on regular FTS
+    matches. Version 25 predates supplemental episodic Kana recall.
+    Version 26 predates counting only visible ranked hits toward its cap.
+    Version 27 predates end-of-day inclusion in date-filtered recall.
+    Version 28 predates date and source filtering of episodic fact matches.
+    Version 29 predates date and source filtering of the opt-in fact merge.
+    Version 30 predates filtering linear FTS candidates before the pool limit.
+    Version 31 predates checking unfiltered MATCH presence when the eligible pool is empty.
+    The ``v2:`` key prefix stays fixed for QueryCache.
     """
     memory, calls = enhanced
 
@@ -176,6 +330,30 @@ def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     again = _call(memory, "alpha query")
     assert len(calls) == 2
     assert again == fresh
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["opted-out", "opted-in"])
+def test_raw_fact_fallback_invalidates_only_opted_in_legacy_cache(enhanced, monkeypatch, enabled):
+    memory, calls = enhanced
+    monkeypatch.setenv("MNEMOSYNE_FACT_RECALL_ENABLED", "1" if enabled else "0")
+    query = "where does Bob work"
+
+    def dump_legacy_key(payload, **options):
+        # Recreate the prior Boolean with every other part of the production key fixed.
+        payload["active"]["fact_recall"] = enabled
+        return json.dumps(payload, **options)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(beam_module, "json", SimpleNamespace(dumps=dump_legacy_key))
+        legacy_results = _call(memory, query)
+
+    current_results = _call(memory, query)
+    if enabled:
+        assert current_results != legacy_results
+    else:
+        assert current_results == legacy_results
+    assert _call(memory, query) == current_results
+    assert len(calls) == (2 if enabled else 1)
 
 
 def test_successful_invalidate_clears_persisted_enhanced_recall_cache(monkeypatch, tmp_path: Path):
@@ -517,6 +695,18 @@ def test_dedup_invalidates_before_enrichment(monkeypatch, tmp_path: Path):
         _close_memory(memory)
 
 
+def _publish_peer_cache_entry(cache_path: Path) -> int:
+    # Simulate another client publishing an unrelated result from its own
+    # snapshot. Recalls on the enrichment connection bypass the shared cache.
+    peer = QueryCache(db_path=cache_path)
+    try:
+        key = "v2:" + hashlib.sha256(b"peer weather forecast").hexdigest()
+        peer.put_opaque(key, [{"id": "forecast"}])
+        return peer._conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0]
+    finally:
+        peer.close()
+
+
 def test_remember_finally_invalidates_cache_refilled_during_enrichment(monkeypatch, tmp_path: Path):
     """Post-commit enrichment cannot leave a newly warmed result behind."""
     monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
@@ -538,9 +728,7 @@ def test_remember_finally_invalidates_cache_refilled_during_enrichment(monkeypat
 
         def refill_during_enrichment(*args):
             _call(memory, query, top_k=3)
-            refilled_rows.append(
-                memory._query_cache._conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0]
-            )
+            refilled_rows.append(_publish_peer_cache_entry(tmp_path / "query_cache.db"))
 
         monkeypatch.setattr(memory, "_ingest_graph_and_veracity", refill_during_enrichment)
 
@@ -571,9 +759,7 @@ def test_new_remember_finally_invalidates_cache_refilled_during_enrichment(monke
 
         def refill_during_enrichment(*args):
             _call(memory, query, top_k=3)
-            refilled_rows.append(
-                memory._query_cache._conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0]
-            )
+            refilled_rows.append(_publish_peer_cache_entry(tmp_path / "query_cache.db"))
 
         monkeypatch.setattr(memory, "_ingest_graph_and_veracity", refill_during_enrichment)
 
@@ -611,11 +797,7 @@ def test_new_remember_finally_invalidates_cache_refilled_during_enrichment_excep
         def refill_then_raise(memory_id, *args):
             refilled = _call(writer, query, top_k=3)
             assert memory_id in {result["id"] for result in refilled}
-            refilled_rows.append(
-                writer._query_cache._conn.execute(
-                    "SELECT COUNT(*) FROM query_cache"
-                ).fetchone()[0]
-            )
+            refilled_rows.append(_publish_peer_cache_entry(tmp_path / "query_cache.db"))
             raise RuntimeError("new enrichment failed after cache refill")
 
         monkeypatch.setattr(writer, "_ingest_graph_and_veracity", refill_then_raise)
@@ -673,11 +855,7 @@ def test_dedup_remember_finally_invalidates_cache_refilled_during_enrichment_exc
         def refill_then_raise(enriched_id, *args):
             refilled = _call(writer, query, top_k=3)
             assert enriched_id in {result["id"] for result in refilled}
-            refilled_rows.append(
-                writer._query_cache._conn.execute(
-                    "SELECT COUNT(*) FROM query_cache"
-                ).fetchone()[0]
-            )
+            refilled_rows.append(_publish_peer_cache_entry(tmp_path / "query_cache.db"))
             raise RuntimeError("dedup enrichment failed after cache refill")
 
         monkeypatch.setattr(writer, "_ingest_graph_and_veracity", refill_then_raise)
@@ -778,14 +956,19 @@ def test_post_commit_mutations_survive_query_cache_invalidation_failure(
     """#594: a committed public mutation is never reported as a cache failure."""
     memory = BeamMemory(session_id="session-a", db_path=tmp_path / "memories.db")
 
-    def fail_invalidation():
+    def fail_invalidation(cache):
         raise RuntimeError("cache unavailable")
 
     try:
         memory_id = memory.remember(
             f"issue 594 {operation} cache invalidation failure sentinel", source="test"
         )
-        monkeypatch.setattr(memory, "_invalidate_query_cache", fail_invalidation)
+        cache = QueryCache(db_path=tmp_path / "query_cache.db")
+        if operation == "forget_working":
+            cache.close()  # Finalization must report errors from the sibling cache path.
+        else:
+            memory._query_cache = cache
+        monkeypatch.setattr(QueryCache, "invalidate", fail_invalidation)
 
         with caplog.at_level(logging.WARNING, logger=beam_module.__name__):
             if operation == "invalidate":
@@ -802,10 +985,14 @@ def test_post_commit_mutations_survive_query_cache_invalidation_failure(
                 ).fetchone()
                 assert row is None
 
-        assert (
-            f"{operation}: query-cache invalidation failed after commit "
-            "(RuntimeError): cache unavailable"
-        ) in caplog.text
+        if operation == "forget_working":
+            assert "memory deletion committed but query-cache erasure failed (RuntimeError)" in caplog.text
+            assert "query-cache recovery procedure in the security guide" in caplog.text
+        else:
+            assert (
+                f"{operation}: query-cache invalidation failed after commit "
+                "(RuntimeError): cache unavailable"
+            ) in caplog.text
     finally:
         _close_memory(memory)
 
@@ -846,6 +1033,63 @@ def test_mutations_keep_cache_invalidation_errors_before_caller_commit(
             assert row["valid_until"] is None
         else:
             assert memory.get(memory_id) is not None
+    finally:
+        if memory.conn.in_transaction:
+            memory.conn.rollback()
+        _close_memory(memory)
+
+
+@pytest.mark.parametrize("outcome", ["commit", "rollback"])
+@pytest.mark.parametrize("exit_style", ["explicit", "context"])
+def test_forget_cleanup_follows_outer_transaction_after_cache_error(
+    monkeypatch, tmp_path: Path, outcome: str, exit_style: str,
+):
+    monkeypatch.setenv("MNEMOSYNE_JOURNAL_MODE", "wal")
+    memory = BeamMemory(session_id="session-a", db_path=tmp_path / "memories.db")
+    try:
+        memory_id = memory.remember("A fixture for the cleanup lifecycle")
+        cache = memory._query_cache = QueryCache(db_path=tmp_path / "query_cache.db")
+        cache.put("weather forecast", [{"id": "forecast"}])
+        cache_wal = tmp_path / "query_cache.db-wal"
+        assert cache_wal.stat().st_size > 0
+        invalidation_attempts = []
+        real_invalidation = cache.invalidate
+
+        def invalidate_once_unavailable():
+            invalidation_attempts.append(memory.conn.in_transaction)
+            if len(invalidation_attempts) == 1:
+                raise RuntimeError("temporary cache failure")
+            real_invalidation()
+
+        monkeypatch.setattr(cache, "invalidate", invalidate_once_unavailable)
+        connection_context = memory.conn if exit_style == "context" else nullcontext()
+        expected_exit = (
+            pytest.raises(ValueError, match="rollback fixture")
+            if exit_style == "context" and outcome == "rollback" else nullcontext()
+        )
+        with expected_exit, connection_context:
+            memory.conn.execute("BEGIN IMMEDIATE")
+            with pytest.raises(RuntimeError, match="temporary cache failure"):
+                memory.forget_working(memory_id)
+            assert invalidation_attempts == [True]
+            assert cache._conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0] == 1
+            if exit_style == "explicit":
+                (memory.conn.commit if outcome == "commit" else memory.conn.rollback)()
+            elif outcome == "rollback":
+                raise ValueError("rollback fixture")
+
+        cached_rows = cache._conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()[0]
+        if outcome == "commit":
+            assert invalidation_attempts == [True, False]
+            assert cached_rows == 0
+            assert cache_wal.stat().st_size == 0
+            assert memory.get(memory_id) is None
+        else:
+            assert memory.get(memory_id) is not None
+            assert cached_rows == 1
+            memory.conn.execute("BEGIN")
+            memory.conn.commit()
+            assert invalidation_attempts == [True]
     finally:
         if memory.conn.in_transaction:
             memory.conn.rollback()

@@ -137,7 +137,15 @@ This is how Hermes builds memory from what it says *and* what it does.
 
 Explicit `mnemosyne_recall` is intentional — agents decide when to recall, what scope, and how many results. In addition, the provider performs **automatic pre-turn prefetch**: before an LLM call it injects relevant memories into the prompt as a `## Mnemosyne Context` block. Prefetch is deliberately conservative and is not "automatic retrieval dumping context into every prompt." For ordinary working/episodic memories, it applies a lexical gate — a memory must share multiple distinctive non-generic terms with the query and meet a minimum query-coverage fraction — before silent injection. Linear recall results must additionally clear per-signal signal and score floors, which favors distilled facts and preferences over raw transcripts. Under `MNEMOSYNE_POLYPHONIC_RECALL=1`, results ranked by the polyphonic engine (RRF over vector/graph/fact/temporal voices) pass the lexical gate without the linear score floors, so raw `[USER]` conversation transcripts surface in prefetch too.
 
-Automatic **canonical prefetch** has a separate admission and ranking path. Its default generic-token set excludes a bounded German function-word vocabulary, including `für`, `muss`, and the forms `neue`, `neuen`, `neuer`, `neuem`, and `neues`. These matches do not count as distinctive evidence. This is not universal language detection or compound matching: names made entirely of excluded words, such as `Oder` or `Die Neue`, can be omitted from automatic context. Explicit canonical recall/search remains available for those names under its existing defaults.
+For explicit `mnemosyne_recall`, nonblank `from_date`, `to_date` and `source`
+filter ordinary memories in the private bank and in the shared bank when
+shared reads are enabled. Dates refer to when the memory was written.
+`to_date` includes the whole final day, and a nonblank `source` matches the
+stored tag verbatim. Structured MEMORIA supplements can still appear in
+filtered results. Standalone Hermes omits canonical enrichment on filtered
+calls. Use `mnemosyne_recall_canonical` to query canonical facts directly.
+
+Automatic **canonical prefetch** has a separate admission and ranking path. Its default generic-token set excludes a bounded German function-word vocabulary, including `für`, `muss`, and the forms `neue`, `neuen`, `neuer`, `neuem`, and `neues`, and a bounded English closed-class vocabulary such as `with`, `that`, `can`, `too`, `not` and contraction stems like `isn` (from `isn't`). These matches do not count as distinctive evidence. English words that double as names, nouns or dates in personal banks (`will`, `may`, `well`, `done`, `mine`, `don`) stay eligible. This is not universal language detection or compound matching: names made entirely of excluded words, such as `Oder` or `Die Neue`, can be omitted from automatic context. Explicit canonical recall/search remains available for those names under its existing defaults.
 
 Admitted canonical facts rank by **owner-local IDF-weighted distinctive query coverage**: terms occurring in many of that owner's canonical facts contribute less evidence, but frequent technical terms remain eligible. Other owners' facts do not affect these weights. Canonical facts covering at least `MNEMOSYNE_PREFETCH_MIN_QUERY_COVERAGE` of the distinctive query terms (default `0.30`, measured without IDF weighting for this priority check) precede ordinary results. Weaker admitted canonical facts compete with ordinary results by adjusted score. Priority and semantic deduplication are applied before the three-candidate canonical limit, so weaker rows with higher IDF scores cannot exclude every qualifying fact before the merge, and near duplicates do not consume slots needed by distinct facts. Within each priority group, the provider's adjusted score, including source quality, orders candidates before deduplication, so a lower-quality prefixed variant cannot displace the better body. Canonical deduplication stops once the requested number of distinct candidates is collected. A rare single-token canonical match can be admitted subject to the rarity/coverage rules below. Its admission coverage counts distinctive query terms only, so excluded generic words cannot carry it over the threshold. Multiple distinctive matches can be admitted below the coverage threshold without receiving priority.
 
@@ -204,6 +212,16 @@ the lifecycle, and a handle whose `close()` raised stays cached so a later call
 can retry. The module first shipped in Core `4.0.0b6`; the standalone `0.7.7` package
 requires Core `4.0.0` final. Legacy pairs retained through explicit
 adoption can predate that module; their cleanup keeps the fail-soft fallback.
+
+Hermes logs the consolidation outcome, elapsed time, and available counts in
+a `worker finished` message. Non-error outcomes require `INFO` logging.
+A pass can report `outcome=consolidated` with both counts at zero if Core
+lost all source claims during the pass.
+A `consolidation deferred` warning means the worker thread was still alive
+when the caller's join timed out. The worker may log its outcome before or
+after that warning. In the standalone provider, explicit SQLite connection
+cleanup follows the outcome log. If the process exits before the worker
+logs its outcome, there may be no final entry.
 
 ---
 

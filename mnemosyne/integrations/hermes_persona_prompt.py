@@ -74,7 +74,7 @@ class HermesPersonaPromptMixin:
                 and self._persona_cache.get("content") is not None
             ):
                 return self._persona_cache["content"]
-            raw = persona_file.read_text()
+            raw = persona_file.read_text(encoding="utf-8")
             words = raw.split()
             max_words = max(0, int(self.PERSONA_TOKEN_CAP * 0.75))
             if len(words) > max_words:

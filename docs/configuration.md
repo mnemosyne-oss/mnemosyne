@@ -206,6 +206,18 @@ SELECT scope, session_id, COUNT(*) FROM working_memory GROUP BY scope, session_i
 
 Use `scope="global"` for durable facts that must be recallable everywhere.
 
+### MEMORIA regex extraction
+
+These environment variables are off by default. Values of `1`, `true`, `yes`, and `on` enable each switch.
+
+| Variable | Effect |
+| --- | --- |
+| `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` | Skips automatic MEMORIA instruction and preference extraction. |
+| `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION` | Skips all automatic MEMORIA regex extraction, including metrics, dates, timelines, versions, sequences, instructions, preferences, and legacy regex KG. This switch overrides `MNEMOSYNE_REGEX_KG`. |
+| `MNEMOSYNE_REGEX_KG` | Enables the legacy MEMORIA regex rules for negations, decisions, and entity-action pairs. |
+
+Both opt-outs affect future extraction. Original working-memory writes still succeed, and existing derived rows remain available under the ordinary recall rules. These switches apply to the MEMORIA regex writer. Episodic Graph, LLM extraction, and Hermes identity capture use separate paths.
+
 ## Vector Compression & Embedding Model
 
 ```bash

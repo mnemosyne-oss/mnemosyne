@@ -26,6 +26,10 @@ class _RestoreRefusedError(RuntimeError):
     """An unusable backup or unsafe target deliberately refused by restore."""
 
 
+class _RestoreTargetRefusedError(_RestoreRefusedError):
+    """A target condition that an older backup cannot resolve."""
+
+
 def get_default_paths():
     """Get default Mnemosyne paths.
 
@@ -386,7 +390,7 @@ def _reject_active_sidecars(db_path: Path) -> None:
     for suffix in ("-wal", "-shm"):
         sidecar = db_path.with_name(db_path.name + suffix)
         if sidecar.exists():
-            raise _RestoreRefusedError(
+            raise _RestoreTargetRefusedError(
                 f"Refusing to restore while a sidecar exists: {sidecar}. "
                 "It may be active or a leftover from read-only backup/verification. "
                 "Stop all processes using this store, including readers; then run "
@@ -396,7 +400,39 @@ def _reject_active_sidecars(db_path: Path) -> None:
             )
 
 
-def _acquire_writer_lock(db_path: Path) -> Optional[sqlite3.Connection]:
+def _prepare_offline_restore_target(db_path: Path) -> None:
+    """Let SQLite clean up the target while all clients are stopped."""
+    if not db_path.is_file():
+        raise _RestoreTargetRefusedError("Offline restore requires an existing WAL database.")
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=rw"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
+            # Exclusive *locking mode* is needed in WAL. An exclusive
+            # transaction alone can coexist with readers in normal mode.
+            if conn.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()[0] != "exclusive":
+                raise _RestoreTargetRefusedError("Refusing offline restore: exclusive locking unavailable.")
+            conn.execute("BEGIN EXCLUSIVE")
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                raise _RestoreTargetRefusedError("Offline restore requires an existing WAL database.")
+            conn.rollback()
+            # Rollback ends the write transaction but retains the file
+            # lock in exclusive locking mode until the connection closes.
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
+                raise _RestoreTargetRefusedError("Refusing offline restore: SQLite checkpoint is busy.")
+        # Exclusive WAL uses a private index and can leave the old SHM
+        # file behind. A normal read-write connection lets SQLite clean
+        # up that shared index when the last connection closes.
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
+                raise _RestoreTargetRefusedError("Refusing offline restore: SQLite checkpoint is busy.")
+    except sqlite3.Error as exc:
+        raise _RestoreTargetRefusedError(
+            f"Refusing offline restore: SQLite maintenance could not open or checkpoint {db_path} "
+            f"exclusively ({exc}). Keep all readers and writers stopped until restore finishes."
+        ) from exc
+
+
+def _acquire_writer_lock(db_path: Path, *, uri: Optional[str] = None) -> Optional[sqlite3.Connection]:
     """Acquire and HOLD an exclusive writer lock on the target.
 
     A probe that begins and immediately rolls back does not cover the staging
@@ -411,13 +447,13 @@ def _acquire_writer_lock(db_path: Path) -> Optional[sqlite3.Connection]:
     """
     if not db_path.exists():
         return None
-    lock_conn = sqlite3.connect(f"file:{db_path}?mode=rwc", uri=True)
+    lock_conn = sqlite3.connect(uri or f"file:{db_path}?mode=rwc", uri=True)
     try:
         lock_conn.execute("PRAGMA busy_timeout=0")
         lock_conn.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as exc:
         lock_conn.close()
-        raise _RestoreRefusedError(
+        raise _RestoreTargetRefusedError(
             f"Refusing to restore: a live writer appears to hold {db_path} "
             f"({exc}). Stop all Mnemosyne processes before restoring."
         ) from exc
@@ -578,6 +614,35 @@ def _is_shadow_stmt(stmt: str, shadow_tables: Set[str]) -> bool:
 
 
 _SQL_STRING_LITERAL = r"'(?:[^']|'')*'"
+_SQL_DDL_TOKEN = re.compile(rf"/\*.*?\*/|--[^\n]*|{_SQL_IDENTIFIER}|[^\s]", re.DOTALL)
+
+
+def _fts5_options(ddl: str) -> list[str]:
+    """Return tokens starting at the opening parenthesis of FTS5 DDL."""
+    tokens = [
+        match.lower()
+        for match in _SQL_DDL_TOKEN.findall(ddl)
+        if not match.startswith(("/*", "--"))
+    ]
+    if "(" not in tokens:
+        return []
+    options_start = tokens.index("(")
+    if tokens[options_start - 1].strip("\"'`[]") != "fts5":
+        return []
+    return tokens[options_start:]
+
+
+def _is_contentless_fts5(options: list[str]) -> bool:
+    """Detect FTS5's empty content option in already accepted SQLite DDL."""
+    # FTS5 accepts a prefix of "content" and interprets an omitted value
+    # as empty. The DDL has already been parsed successfully by SQLite.
+    for index in range(len(options) - 3):
+        delimiter, key, equals, value = options[index:index + 4]
+        if delimiter in ("(", ",") and "content".startswith(key) and equals == "=":
+            return value in (",", ")", "''", '""', "``", "[]")
+    return False
+
+
 _VT_MASTER_RE = re.compile(
     r"^\s*INSERT\s+INTO\s+['\"]?sqlite_master['\"]?\s*"
     r"\(\s*type\s*,\s*name\s*,\s*tbl_name\s*,\s*rootpage\s*,\s*sql\s*\)\s*"
@@ -610,7 +675,7 @@ def _virtual_ddl_from_master_row(stmt: str) -> Optional[str]:
     return ddl
 
 
-def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
+def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = False) -> Dict:
     """Restore database from a compressed backup. Fail-closed.
 
     Sequence:
@@ -622,17 +687,15 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
          valid backups.
       2. Verify the gzip file checksum and the decompressed dump checksum (when
          recorded).
-      3. Reject active WAL/SHM sidecars. Acquire and HOLD an exclusive SQLite
-         writer lock on the target from this point through ``os.replace`` so a
-         competing writer cannot enter the staging window.
+      3. By default, reject WAL/SHM sidecars and hold a SQLite writer lock
+         from this point through ``os.replace``. Offline restore instead
+         performs exclusive SQLite maintenance after validating the staged DB.
       4. Rebuild the dump into a uniquely-named staged DB in the target
          directory, load sqlite-vec where supported, and run
          ``PRAGMA integrity_check``. fsync the staged file.
-      5. Preserve the original as ``.restore_preserved``, ``os.replace`` the
-         staged file onto the target, then immediately release the old-inode
-         writer lock and re-acquire ``BEGIN IMMEDIATE`` on the replacement
-         inode (the held lock does not follow the path across replace). Fsync
-         the parent dir after re-acquisition.
+      5. Preserve the original as ``.restore_preserved`` and replace the
+         target with the staged file. Take a writer lock on the replacement
+         and release the old-inode lock, if any. Fsync the parent directory.
       6. Run ``PRAGMA integrity_check`` under the new-inode lock. If it fails,
          restore the preserved original in place, fsync, and raise — never
          report success after a failed post-replace check.
@@ -643,6 +706,9 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
     Args:
         backup_path: Path to the .gz backup file.
         db_path: Destination database path.
+        offline: Allow SQLite to clean up target sidecars after staging.
+            The caller must stop all readers and writers and prevent new
+            connections until the restore finishes.
 
     Returns:
         Dict with restore status and details. Raises on any validation
@@ -650,6 +716,8 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
     """
     _, _, default_db = get_default_paths()
     db_path = Path(db_path or default_db)
+    if offline:
+        db_path = db_path.resolve()
     backup_path = Path(backup_path)
 
     if not backup_path.exists():
@@ -703,11 +771,11 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
             f"refusing to restore."
         )
 
-    # --- 2. Reject active sidecars ----------------------------------------
-    _reject_active_sidecars(db_path)
-
-    # --- 3. Acquire + hold the writer lock through replace ----------------
-    lock_conn = _acquire_writer_lock(db_path)
+    # --- 2/3. Check and lock the target for the default restore path -------
+    lock_conn = None
+    if not offline:
+        _reject_active_sidecars(db_path)
+        lock_conn = _acquire_writer_lock(db_path)
     staged_path = _unique_staged_path(db_path)
     preserved_path = db_path.with_name(db_path.name + ".restore_preserved")
     preserved_existed = db_path.exists()
@@ -768,6 +836,7 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
                 }
                 shadow_tables: Set[str] = set()
                 snapshot_virtual_tables: Set[str] = set()
+                fts5_snapshots: Set[str] = set()
                 executed = 0
 
                 def _replay_stmt(raw_stmt: str) -> None:
@@ -820,10 +889,18 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
                         }
                         owned = {name.translate(_SQLITE_NAME_LOWER) for name in created}
                         shadow_tables.update(owned)
-                        if owned and (is_bootstrap or owned & declared_tables):
+                        fts5_options = _fts5_options(virtual_ddl)
+                        # A contentless FTS logical row carries NULL instead
+                        # of indexed text, so replay needs the physical index.
+                        if owned and (
+                            is_bootstrap or owned & declared_tables
+                            or _is_contentless_fts5(fts5_options)
+                        ):
                             if not owned <= declared_tables:
                                 raise _RestoreRefusedError("Incomplete virtual-table snapshot in legacy SQL dump")
                             snapshot_virtual_tables.add(resolved_target)
+                            if fts5_options:
+                                fts5_snapshots.add(resolved_target)
                             # Module constructors seed tables such as FTS
                             # config/data; the dump supplies their exact rows.
                             for name in created:
@@ -843,6 +920,17 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
                         "Refusing to restore: legacy SQL dump replayed zero "
                         "statements (empty or comments-only payload)."
                     )
+                # SQLite before 3.44 does not inspect FTS5 virtual tables
+                # during PRAGMA integrity_check. Validate replayed indexes
+                # before they can replace the target.
+                for name in sorted(fts5_snapshots):
+                    quoted = '"' + name.replace('"', '""') + '"'
+                    try:
+                        tmp_db.execute(f"INSERT INTO main.{quoted}({quoted}) VALUES ('integrity-check')")
+                    except sqlite3.DatabaseError as exc:
+                        raise _RestoreRefusedError(
+                            f"Invalid FTS5 index in legacy SQL dump for table {name!r}: {exc}"
+                        ) from exc
                 integrity = tmp_db.execute("PRAGMA integrity_check").fetchone()[0]
                 if integrity != "ok":
                     raise _RestoreRefusedError(
@@ -874,13 +962,25 @@ def restore_backup(backup_path: Path, db_path: Path = None) -> Dict:
         _fsync_path(staged_path)
 
         # --- 5. Preserve original, atomic replace -------------------------
+        if offline:
+            if db_path.exists() != preserved_existed:
+                raise _RestoreTargetRefusedError(f"Refusing offline restore: target changed during staging: {db_path}.")
+            _prepare_offline_restore_target(db_path)
+            _reject_active_sidecars(db_path)
         if preserved_existed:
             shutil.copy2(db_path, preserved_path)
+        if offline:
+            # Refuse WAL/SHM that appeared after maintenance. The caller's
+            # offline window must still cover the file replacement itself.
+            _reject_active_sidecars(db_path)
         os.replace(staged_path, db_path)
         staged_path = None  # consumed by replace
         # Acquire writer lock on the replacement inode BEFORE releasing the
         # old-inode lock, ensuring no window where both inodes are unlocked.
-        new_lock = _reacquire_writer_lock(db_path)
+        if offline:
+            new_lock = _acquire_writer_lock(db_path, uri=db_path.as_uri() + "?mode=rw")
+        else:
+            new_lock = _reacquire_writer_lock(db_path)
         lock_conn = _release_writer_lock(lock_conn)
         lock_conn = new_lock
         _fsync_dir(db_path.parent)
@@ -959,6 +1059,10 @@ def emergency_restore(backup_dir: Path = None, db_path: Path = None) -> Dict:
             )
         raise FileNotFoundError("No backups found in " + str(backup_dir))
 
+    # A blocked target applies to all candidates. Keep the check in
+    # restore_backup too, since sidecars may appear after this preflight.
+    _reject_active_sidecars(Path(db_path))
+
     # Try each backup until one works. A candidate refusal (e.g. a missing or
     # checksum-mismatched metadata sidecar) means THAT backup is unusable —
     # it must not stop the search for an older valid one. Refusals are
@@ -972,6 +1076,8 @@ def emergency_restore(backup_dir: Path = None, db_path: Path = None) -> Dict:
             result = restore_backup(backup, db_path)
             if result["integrity_check"]:
                 return {"restored": True, "backup_used": str(backup), "attempts": attempt}
+        except _RestoreTargetRefusedError:
+            raise
         except _RestoreRefusedError as exc:
             if newest_refusal is None:
                 newest_refusal = (attempt, backup, exc)
