@@ -28,7 +28,7 @@ import operator
 from dataclasses import dataclass, field
 
 from mnemosyne.core._connection_gc import collect_connection_cycles
-from mnemosyne.core.config import resolve_beam_runtime
+from mnemosyne.core.config import resolve_beam_runtime, peek
 from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
 from mnemosyne.core.journal import journal_mode
 from mnemosyne.core.recall_provenance import append_recall_provenance
@@ -37,8 +37,8 @@ from mnemosyne.core.sqlite_config import configure_busy_timeout
 logger = logging.getLogger(__name__)
 
 _EPISODIC_EMBEDDING_UNSET = object()
-from datetime import datetime, timedelta, timezone
-from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet
+from datetime import date, datetime, timedelta, timezone
+from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet, Collection
 from pathlib import Path
 
 
@@ -60,6 +60,108 @@ def _recall_id_batches(conn, ids, reserved=0):
         yield distinct[start:start + size]
 
 
+class _SleepClaimLost(Exception):
+    """sleep() no longer owns the claim on rows it was about to summarize."""
+
+
+# A claim older than this is a candidate for recovery. The age is only a
+# trigger: the recovery itself hands the claim over with a compare-and-swap on
+# the exact stamp it observed, and every claim holder re-checks that stamp at
+# its summary-write and claim-clear boundaries, so a slow-but-alive holder
+# loses ownership cleanly instead of racing the new one.
+_ORPHAN_STALE_AFTER_S = 3600
+
+
+def _orphan_cutoff() -> str:
+    """Naive-UTC ISO cutoff: claims older than this may be recovered."""
+    return (
+        datetime.now(timezone.utc).replace(tzinfo=None)
+        - timedelta(seconds=_ORPHAN_STALE_AFTER_S)
+    ).isoformat()
+
+
+_SUMMARY_SOURCE_IDS_KEY = "_mnemosyne_summary_source_ids_v1"
+
+
+def _structured_summary_ids(metadata_json: Optional[str]) -> Tuple[str, ...]:
+    """Read the explicit source list from a summary's metadata."""
+    if not isinstance(metadata_json, str) or _SUMMARY_SOURCE_IDS_KEY not in metadata_json:
+        return ()
+    try:
+        metadata = json.loads(metadata_json)
+    except (ValueError, RecursionError):
+        return ()
+    ids = metadata.get(_SUMMARY_SOURCE_IDS_KEY) if isinstance(metadata, dict) else None
+    if not isinstance(ids, list) or not all(isinstance(item, str) and item for item in ids):
+        return ()
+    return tuple(ids)
+
+
+def _summary_source_ids(summary_of: Optional[str], metadata_json: Optional[str]) -> Tuple[str, ...]:
+    """Read exact source IDs, falling back to historical CSV for recall."""
+    return _structured_summary_ids(metadata_json) or tuple(
+        token.strip() for token in (summary_of or "").split(",") if token.strip()
+    )
+
+
+def _structured_summary_has_source(
+    metadata_json: Optional[str], source: str, sole: int,
+) -> Optional[bool]:
+    """Match a source for SQL, returning NULL when structured links are absent."""
+    ids = _structured_summary_ids(metadata_json)
+    if not ids:
+        return None
+    return all(item == source for item in ids) if sole else source in ids
+
+
+def _claim_completed_sql(alias: str) -> str:
+    """SQL predicate: a summary completed THIS claim of working row ``alias``.
+
+    A summary that merely references the row id is not enough: a row can be
+    summarized, refreshed by remember() (which clears both markers) and claimed
+    again, leaving an older summary that names the same id. Completion evidence
+    is a summary written at or after the current claim stamp. The contract is
+    deliberately conservative and second-granular:
+
+    - ``created_at`` is compared at second resolution, so a summary written in
+      the same second as the claim counts as complete (the safe direction --
+      never a second summary).
+    - A summary with ``created_at`` NULL also counts as complete.
+
+    Consequence: a row summarized and refreshed within the same second and then
+    re-claimed, whose new claim is later interrupted, is not auto-recovered --
+    the earlier same-second summary still names it, and a second summary is
+    never written. Making completion evidence identify the claim (a claim id on
+    the summary row) is the only fix and is out of scope here.
+    """
+    return (
+        "EXISTS (SELECT 1 FROM episodic_memory em "
+        f"WHERE COALESCE(CASE WHEN instr(em.metadata_json, '{_SUMMARY_SOURCE_IDS_KEY}') > 0 "
+        f"THEN mnemosyne_summary_has_source(em.metadata_json, {alias}.id, 0) END, "
+        f"instr(',' || COALESCE(em.summary_of, '') || ',', ',' || {alias}.id || ',') > 0) "
+        "AND (em.created_at IS NULL "
+        f"OR datetime(em.created_at) >= datetime({alias}.consolidation_claimed_at)))"
+    )
+
+
+# Exclude superseded rows and known expirations before batching. Legacy
+# non-text or unparseable expiry values keep the existing consolidation path.
+# Require a calendar date so bare Julian numbers and time-only strings do not
+# count as expirations. Bind the selection time first and the orphan cutoff second.
+_SLEEP_SOURCE_ACTIVE_SQL = (
+    "superseded_by IS NULL "
+    "AND (typeof(valid_until) <> 'text' "
+    "OR date(substr(valid_until, 1, 10)) IS NOT substr(valid_until, 1, 10) "
+    "OR COALESCE(julianday(valid_until) > julianday(?), 1))"
+)
+_SLEEP_ELIGIBLE_SQL = (
+    f"{_SLEEP_SOURCE_ACTIVE_SQL} "
+    "AND (consolidated_at IS NULL OR ("
+    "consolidation_claimed_at IS NOT NULL AND consolidation_claimed_at < ? "
+    f"AND NOT {_claim_completed_sql('working_memory')}))"
+)
+
+
 def _select_recall_rows_by_ids(conn, sql, ids, params=(), *, key="id"):
     """Load an IN lookup without dropping filters or truncating its candidates.
 
@@ -79,6 +181,10 @@ def _select_recall_rows_by_ids(conn, sql, ids, params=(), *, key="id"):
 
 class MemoryTransactionStateError(RuntimeError):
     """An event-emitting write cannot be ordered after its caller's commit."""
+
+
+class MemoryIdConflictError(sqlite3.IntegrityError):
+    """A new working-memory row cannot reuse an occupied ID."""
 
 
 def _event_date_valid(value: str) -> bool:
@@ -181,6 +287,120 @@ try:
 except ImportError:
     EpisodicGraph = None
     GraphEdge = None
+
+import re as _re
+
+# ---------------------------------------------------------------------------
+# CJK bigram tokenizer
+# ---------------------------------------------------------------------------
+# The default unicode61 FTS5 tokenizer keeps contiguous CJK text as a token,
+# preventing substring word matches inside that run.  We register a
+# pure-Python UDF so that Chinese text is indexed as unigrams AND bigrams,
+# enabling both single-character and two-character (word-level) FTS5 MATCH.
+#
+# Rules:
+#   • CJK Unified Ideographs (U+4E00-U+9FFF) and Extension A (U+3400-U+4DBF)
+#     are emitted as unigram then, if the next character is also CJK, as a
+#     bigram pair.  This covers the vast majority of Simplified/Traditional
+#     Chinese without requiring any external dependency.
+#   • Non-CJK runs are kept as-is using word-boundary splitting so that Latin,
+#     digits, and other scripts are not altered (Cyrillic, accented Latin, etc.
+#     are preserved by the catch-all buf flush).
+#   • If the text contains no CJK characters the original text is returned
+#     unchanged, making the function a no-op for pure-ASCII/Latin content.
+# ---------------------------------------------------------------------------
+
+def _cjk_bigram(text: str) -> str:
+    """CJK-aware bigram tokenizer for FTS5.
+
+    Returns a space-separated token string for use as FTS5 index content.
+    Non-CJK runs are split on whitespace/punctuation boundaries; CJK
+    characters emit unigrams and consecutive-CJK bigrams.
+    """
+    if not isinstance(text, str):
+        return text
+    result: list[str] = []
+    buf = ''
+    for i, c in enumerate(text):
+        if '\u4e00' <= c <= '\u9fff' or '\u3400' <= c <= '\u4dbf':
+            if buf:
+                # Flush non-CJK buffer preserving all non-whitespace runs
+                for tok in _re.split(r'\s+', buf):
+                    if tok:
+                        result.append(tok)
+                buf = ''
+            result.append(c)                          # unigram
+            nxt = text[i + 1] if i + 1 < len(text) else ''
+            if '\u4e00' <= nxt <= '\u9fff' or '\u3400' <= nxt <= '\u4dbf':
+                result.append(c + nxt)                # bigram
+        else:
+            buf += c
+    if buf:
+        for tok in _re.split(r'\s+', buf):
+            if tok:
+                result.append(tok)
+    return ' '.join(result) if result else text
+
+
+def _register_cjk_bigram(conn: sqlite3.Connection) -> None:
+    """Register cjk_bigram UDF on *conn* (idempotent — SQLite replaces on re-register)."""
+    conn.create_function('cjk_bigram', 1, _cjk_bigram, deterministic=True)
+
+
+def _migrate_cjk_fts(conn: sqlite3.Connection) -> None:
+    """Atomically upgrade both FTS indexes and their writers, once per version.
+
+    External-content FTS must be rebuilt explicitly with tokenized source text;
+    FTS5's native rebuild would index raw content. A savepoint preserves an
+    enclosing transaction and rolls back DDL, postings and marker on failure.
+    All writers must be stopped before upgrading a database from an old runtime.
+    """
+    conn.execute("SAVEPOINT cjk_fts_upgrade")
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS cjk_fts_schema (version INTEGER PRIMARY KEY)")
+        version = conn.execute("SELECT MAX(version) FROM cjk_fts_schema").fetchone()[0]
+        if version is not None and version != 1:
+            raise RuntimeError(f"Unsupported CJK FTS schema version: {version}")
+        if version is None:
+            for name in ("em_ai", "em_ad", "em_au", "wm_ai", "wm_ad", "wm_au"):
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            for sql in (
+                """CREATE TRIGGER em_ai AFTER INSERT ON episodic_memory BEGIN
+                    INSERT INTO fts_episodes(rowid, content) VALUES (new.rowid, cjk_bigram(new.content));
+                END""",
+                """CREATE TRIGGER em_ad AFTER DELETE ON episodic_memory BEGIN
+                    INSERT INTO fts_episodes(fts_episodes, rowid, content)
+                    VALUES ('delete', old.rowid, cjk_bigram(old.content));
+                END""",
+                """CREATE TRIGGER em_au AFTER UPDATE OF content ON episodic_memory
+                WHEN old.content IS NOT new.content BEGIN
+                    INSERT INTO fts_episodes(fts_episodes, rowid, content)
+                    VALUES ('delete', old.rowid, cjk_bigram(old.content));
+                    INSERT INTO fts_episodes(rowid, content) VALUES (new.rowid, cjk_bigram(new.content));
+                END""",
+                """CREATE TRIGGER wm_ai AFTER INSERT ON working_memory BEGIN
+                    INSERT INTO fts_working(id, content) VALUES (new.id, cjk_bigram(new.content));
+                END""",
+                """CREATE TRIGGER wm_ad AFTER DELETE ON working_memory BEGIN
+                    DELETE FROM fts_working WHERE id = old.id;
+                END""",
+                """CREATE TRIGGER wm_au AFTER UPDATE OF content ON working_memory
+                WHEN old.content IS NOT new.content BEGIN
+                    DELETE FROM fts_working WHERE id = old.id;
+                    INSERT INTO fts_working(id, content) VALUES (new.id, cjk_bigram(new.content));
+                END""",
+            ):
+                conn.execute(sql)
+            conn.execute("INSERT INTO fts_episodes(fts_episodes) VALUES ('delete-all')")
+            conn.execute("INSERT INTO fts_episodes(rowid, content) SELECT rowid, cjk_bigram(content) FROM episodic_memory")
+            conn.execute("DELETE FROM fts_working")
+            conn.execute("INSERT INTO fts_working(id, content) SELECT id, cjk_bigram(content) FROM working_memory")
+            conn.execute("INSERT INTO cjk_fts_schema(version) VALUES (1)")
+        conn.execute("RELEASE SAVEPOINT cjk_fts_upgrade")
+    except BaseException:
+        conn.execute("ROLLBACK TO SAVEPOINT cjk_fts_upgrade")
+        conn.execute("RELEASE SAVEPOINT cjk_fts_upgrade")
+        raise
 try:
     from mnemosyne.core.veracity_consolidation import (
         VeracityConsolidator,
@@ -1180,6 +1400,21 @@ def _recall_scope_where(
     )
 
 
+def _recall_to_date_exclusive(to_date: str) -> str:
+    """Return a lexical bound covering every timestamp on the last day."""
+    day_text = str(to_date)
+    try:
+        day = date.fromisoformat(day_text)
+    except ValueError:
+        day = None
+    if day is None or day.isoformat() != day_text:
+        # Preserve the old inclusive cutoff for non-ISO inputs.
+        return f"{day_text}T23:59:59\0"
+    # Sort after every timestamp starting with this calendar date without
+    # admitting alternate date formats between it and the following date.
+    return f"{day_text}\uffff"
+
+
 def _polyphonic_scope_where(
     *,
     session_id: str,
@@ -1189,6 +1424,10 @@ def _polyphonic_scope_where(
     channel_id: Optional[str] = None,
     veracity: Optional[str] = None,
     memory_type: Optional[str] = None,
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    source: Optional[str] = None,
+    topic: Optional[str] = None,
 ) -> Tuple[str, List[Any]]:
     """Scope predicate the polyphonic voices apply before their own limits.
 
@@ -1196,8 +1435,9 @@ def _polyphonic_scope_where(
     keeps rows whose session_id is NULL (import writes NULL when an export
     carries one), so those rows are let through here too. The exact author,
     channel, veracity and memory_type filters match the post-filter's
-    equality checks. The date filters stay post-filter only: the post-filter
-    and SQL disagree on date-only timestamps.
+    equality checks. Date comparisons use the post-filter's string bounds,
+    including date-only timestamps and its empty-string treatment of NULL.
+    Source and topic are separate exact matches, just like the post-filter.
     """
     clause, params = _recall_scope_where(
         session_id=session_id, cross_session=cross_session,
@@ -1208,11 +1448,36 @@ def _polyphonic_scope_where(
     clauses = [clause]
     for column, value in (("author_id", author_id), ("author_type", author_type),
                           ("channel_id", channel_id), ("veracity", veracity),
-                          ("memory_type", memory_type)):
+                          ("memory_type", memory_type), ("source", source),
+                          ("source", topic)):
         if value:
             clauses.append(f"{column} = ?")
             params.append(value)
+    if from_date:
+        clauses.append("COALESCE(timestamp, '') >= ?")
+        params.append(from_date)
+    if to_date:
+        clauses.append("COALESCE(timestamp, '') < ?")
+        params.append(_recall_to_date_exclusive(to_date))
     return " AND ".join(clauses), params
+
+
+def _recall_write_date_and_source(
+    from_date: Optional[str], to_date: Optional[str], source: Optional[str],
+) -> Tuple[List[str], List[Any]]:
+    """Build the write-time and exact-source predicates for linear recall."""
+    clauses = []
+    params = []
+    if from_date:
+        clauses.append("timestamp >= ?")
+        params.append(f"{from_date}T00:00:00")
+    if to_date:
+        clauses.append("timestamp < ?")
+        params.append(_recall_to_date_exclusive(to_date))
+    if source:
+        clauses.append("source = ?")
+        params.append(source)
+    return clauses, params
 
 
 def _episodic_recall_where(
@@ -1242,15 +1507,11 @@ def _episodic_recall_where(
     )
     clauses.append(scope_clause)
     params.extend(scope_params)
-    if from_date:
-        clauses.append("timestamp >= ?")
-        params.append(f"{from_date}T00:00:00")
-    if to_date:
-        clauses.append("timestamp <= ?")
-        params.append(f"{to_date}T23:59:59")
-    if source:
-        clauses.append("source = ?")
-        params.append(source)
+    date_source_clauses, date_source_params = _recall_write_date_and_source(
+        from_date, to_date, source,
+    )
+    clauses.extend(date_source_clauses)
+    params.extend(date_source_params)
     if topic:
         clauses.append("source = ?")
         params.append(topic)
@@ -1272,8 +1533,10 @@ def _episodic_recall_where(
     return " AND ".join(clauses), params
 
 
-# Vector compression: float32 | int8 | bit
-VEC_TYPE = os.environ.get("MNEMOSYNE_VEC_TYPE", "int8").lower()
+# Vector compression: float32 | int8 | bit. Resolved through the config
+# layer (config.yaml > env > default) rather than the env var alone, and
+# peek() so the import-time read never seeds config.yaml (#1378).
+VEC_TYPE = str(peek("vec_type", "int8")).lower()
 if VEC_TYPE not in ("float32", "int8", "bit"):
     VEC_TYPE = "float32"
 
@@ -1313,6 +1576,7 @@ def _get_connection(db_path: Path = None) -> sqlite3.Connection:
         # "database is locked" after a hardcoded 5s.
         configure_busy_timeout(conn)
         conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA secure_delete=ON")
         if _SQLITE_VEC_AVAILABLE:
             try:
                 conn.enable_load_extension(True)
@@ -1327,6 +1591,7 @@ def _get_connection(db_path: Path = None) -> sqlite3.Connection:
                 )
         else:
             conn._mnemosyne_vec_loaded = False
+        _register_cjk_bigram(conn)
         _thread_local.conn = conn
         _thread_local.db_path = str(path)
         collect_connection_cycles()
@@ -1800,48 +2065,8 @@ def _init_beam_locked(db_path: Path) -> BeamInitResult:
         )
     """)
 
-    # --- FTS5 Triggers for episodic ---
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS em_ai AFTER INSERT ON episodic_memory BEGIN
-            INSERT INTO fts_episodes(rowid, content) VALUES (new.rowid, new.content);
-        END
-    """)
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS em_ad AFTER DELETE ON episodic_memory BEGIN
-            INSERT INTO fts_episodes(fts_episodes, rowid, content) VALUES ('delete', old.rowid, old.content);
-        END
-    """)
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS em_au AFTER UPDATE ON episodic_memory BEGIN
-            INSERT INTO fts_episodes(fts_episodes, rowid, content) VALUES ('delete', old.rowid, old.content);
-            INSERT INTO fts_episodes(rowid, content) VALUES (new.rowid, new.content);
-        END
-    """)
-
-    # --- FTS5 Triggers for working memory ---
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS wm_ai AFTER INSERT ON working_memory BEGIN
-            INSERT INTO fts_working(id, content) VALUES (new.id, new.content);
-        END
-    """)
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS wm_ad AFTER DELETE ON working_memory BEGIN
-            DELETE FROM fts_working WHERE id = old.id;
-        END
-    """)
-    # The wm_au trigger restricts to UPDATE OF content so sleep's
-    # consolidated_at marker writes don't churn the FTS index. Pre-E3
-    # this trigger fired on every UPDATE -- fine when UPDATEs were rare;
-    # post-E3 sleep marks SLEEP_BATCH_SIZE rows per cycle and would
-    # otherwise generate 2*N FTS round-trips per sleep with no content
-    # delta. SQLite column-list triggers handle the perf concern.
-    cursor.execute("DROP TRIGGER IF EXISTS wm_au")
-    cursor.execute("""
-        CREATE TRIGGER IF NOT EXISTS wm_au AFTER UPDATE OF content ON working_memory BEGIN
-            DELETE FROM fts_working WHERE id = old.id;
-            INSERT INTO fts_working(id, content) VALUES (new.id, new.content);
-        END
-    """)
+    # Upgrade trigger definitions and historical postings as one atomic unit.
+    _migrate_cjk_fts(conn)
 
     # --- MEMORIA: Structured Fact Tables (Phase 1) ---
     cursor.execute("""
@@ -2292,6 +2517,12 @@ class _BeamConnection(sqlite3.Connection):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Register CJK bigram UDF on every connection created via factory=
+        # (covers worker-thread connections that bypass _get_connection).
+        _register_cjk_bigram(self)
+        self.create_function(
+            "mnemosyne_summary_has_source", 3, _structured_summary_has_source, deterministic=True,
+        )
         self._defer_commit = False
         self._savepoint_counter = 0
         self._vec_working_count_cache: Optional[Tuple[int, int, int]] = None
@@ -2334,6 +2565,25 @@ class _BeamConnection(sqlite3.Connection):
         self._after_commit_hooks.clear()
         self._savepoint_hook_marks.clear()
         super().rollback()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        # sqlite3 finishes the transaction in C when leaving `with conn:`.
+        # That path does not dispatch to our commit()/rollback() overrides.
+        had_transaction = self.in_transaction
+        try:
+            result = super().__exit__(exc_type, exc_value, traceback)
+        except BaseException:
+            if had_transaction:
+                self._after_commit_hooks.clear()
+                self._savepoint_hook_marks.clear()
+            raise
+        if had_transaction and not self.in_transaction:
+            self._savepoint_hook_marks.clear()
+            if exc_type is None:
+                self._drain_after_commit_hooks()
+            else:
+                self._after_commit_hooks.clear()
+        return result
 
     def cursor(self, factory=None):
         """Return a hook-aware cursor (see _BeamCursor).
@@ -2530,6 +2780,36 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
 
 
 _plain_savepoint_counter = itertools.count(1)
+
+
+@contextlib.contextmanager
+def _recall_credit_transaction(conn: sqlite3.Connection):
+    """Apply recall credits atomically, leaving caller-owned writes pending."""
+    owns_transaction = not conn.in_transaction
+    savepoint = (conn._next_savepoint_name("recall_credit")
+                 if isinstance(conn, _BeamConnection)
+                 else f"mnemosyne_recall_credit_{next(_plain_savepoint_counter)}")
+    try:
+        # An explicit BEGIN prevents RELEASE from bypassing commit deferral.
+        if owns_transaction:
+            conn.execute("BEGIN")
+        conn.execute(f"SAVEPOINT {savepoint}")
+        yield
+        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        if owns_transaction:
+            conn.commit()
+    except BaseException:
+        try:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        except sqlite3.Error:
+            pass  # The connection or savepoint may already be gone.
+        try:
+            if owns_transaction or not conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            pass  # Preserve the original failure, including interrupts.
+        raise
 
 
 @contextlib.contextmanager
@@ -3079,7 +3359,20 @@ def _recency_decay(timestamp_str: str, halflife_hours: float = RECENCY_HALFLIFE_
     try:
         ts = _parse_iso_datetime_utc(timestamp_str)
         age_hours = (datetime.now(timezone.utc) - ts).total_seconds() / 3600.0
-        return math.exp(-age_hours / halflife_hours)
+        # A stored timestamp can never be in the future, so the age cannot be negative and the
+        # factor cannot exceed 1.0. It can nonetheless *compute* above 1.0: pre-round-4 producers
+        # stamped naive LOCAL wall time (see the producer-contract note above
+        # ``_parse_iso_datetime_utc``), and those rows are read as UTC, which shifts them by the
+        # host offset — on a host with a POSITIVE offset that places them `utcoffset` hours in the
+        # future (measured 1.055 at UTC+9). A negative offset does not produce a bonus; it makes
+        # the row read older and is penalised twice. decay feeds the score as a multiplier, so
+        # >1.0 silently *rewards* a row for being misdated.
+        #
+        # Clamp the AGE, not the result: `math.exp` overflows to OverflowError once the exponent
+        # passes ~709, and a far-future timestamp would then fall into the handler below and
+        # report the neutral 0.5 instead of 1.0. max(age, 0) saturates exactly at 1.0 and cannot
+        # overflow, for any halflife.
+        return math.exp(-max(age_hours, 0.0) / halflife_hours)
     except Exception:
         return 0.5
 
@@ -3243,6 +3536,10 @@ def _extract_and_store_entities(beam: "BeamMemory", memory_id: str, content: str
         pass
 
 
+class _TriplesTransactionLost(sqlite3.OperationalError):
+    """The KG insert aborted the transaction for the enclosing memory write."""
+
+
 def _extract_and_store_facts(
     beam: "BeamMemory", memory_id: str, content: str, source: str = "",
     write_policy=None,
@@ -3307,6 +3604,8 @@ def _extract_and_store_facts(
             # consolidation, independent of the memory's own source label.
             _store_kg_triples(beam, kg_triples, "llm_extraction")
 
+    except _TriplesTransactionLost:
+        raise
     except Exception as exc:
         # Fact/KG extraction is best-effort; never fail remember() because of it
         logger.debug("_extract_and_store_facts: non-fatal failure: %s", exc)
@@ -3323,25 +3622,41 @@ def _store_kg_triples(beam: "BeamMemory", triples, source: str = "") -> int:
     - supersede/confidence keep TripleStore defaults (single-current-truth
       per (subject, predicate), confidence 1.0), matching mnemosyne_triple_add.
 
-    Returns the number of triples written. Never raises: like fact
-    extraction, KG writing is best-effort and must not fail remember().
+    Returns the number of triples written. Triples are best-effort unless
+    SQLite has already rolled back the enclosing memory write.
     """
     written = 0
+    active_conn = None
     try:
         from mnemosyne.core.triples import TripleStore
 
-        kg = TripleStore(db_path=beam.db_path)
+        # The facade can already hold this bank's write lock. A second
+        # connection would wait on the same remember() call to finish.
+        conn = beam.conn
+        active_conn = conn if isinstance(conn, _BeamConnection) and conn.in_transaction else None
+        kg = TripleStore(db_path=beam.db_path, conn=active_conn)
         valid_from = datetime.now().isoformat()[:10]
         for subject, predicate, obj in triples:
-            kg.add(
-                subject,
-                predicate,
-                obj,
-                valid_from=valid_from,
-                source=source or "llm_extraction",
-            )
+            # On the shared connection, keep expiry and replacement together
+            # without committing the enclosing write. Standalone stores
+            # keep their existing per-triple transaction.
+            with _deferred_commits(kg.conn):
+                kg.add(
+                    subject,
+                    predicate,
+                    obj,
+                    valid_from=valid_from,
+                    source=source or "llm_extraction",
+                )
             written += 1
     except Exception as exc:
+        if active_conn is not None and not active_conn.in_transaction:
+            # SQLite can roll back the whole transaction despite the savepoint.
+            # Discard its queued commit callbacks and prevent a partial retry.
+            active_conn.rollback()
+            raise _TriplesTransactionLost(
+                "SQLite rolled back the enclosing write during KG extraction"
+            ) from exc
         logger.debug("_store_kg_triples: non-fatal failure (%s written): %s",
                      written, exc)
     return written
@@ -3742,13 +4057,25 @@ def _fact_match_tokens(text: str) -> Set[str]:
     return set(_recall_tokens(text))
 
 
-def _contains_spaceless_cjk(text: str) -> bool:
-    return any(
-        "\u4e00" <= ch <= "\u9fff"
+_HAN_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
+
+
+def _is_han_char(ch: str) -> bool:
+    """Return whether *ch* is a CJK Unified Ideograph or Extension A character."""
+    return "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf"
+
+
+def _is_cjk_char(ch: str) -> bool:
+    """Return whether *ch* is a CJK Unified/Ext-A, Kana, or Hangul character."""
+    return (
+        _is_han_char(ch)
         or "\u3040" <= ch <= "\u30ff"
         or "\uac00" <= ch <= "\ud7af"
-        for ch in text
     )
+
+
+def _contains_spaceless_cjk(text: str) -> bool:
+    return any(_is_cjk_char(ch) for ch in text)
 
 
 def _cjk_fts_terms(text: str) -> List[str]:
@@ -3758,12 +4085,7 @@ def _cjk_fts_terms(text: str) -> List[str]:
     individual token. Unquoted character terms match directly. Bigrams
     are quoted as phrases for multi-character matching.
     """
-    cjk_chars = [
-        ch for ch in text
-        if "\u4e00" <= ch <= "\u9fff"
-        or "\u3040" <= ch <= "\u30ff"
-        or "\uac00" <= ch <= "\ud7af"
-    ]
+    cjk_chars = [ch for ch in text if _is_cjk_char(ch)]
     if not cjk_chars:
         return []
     terms: List[str] = []
@@ -3797,6 +4119,7 @@ class _LexicalQuery:
     token_has_hangul: Tuple[bool, ...]
     lexical_unit_count: int
     query_cjk: FrozenSet[str]
+    short_han_terms: FrozenSet[str]
     short_stems: FrozenSet[str]
     has_hangul: bool
     has_cyrillic: bool
@@ -3859,12 +4182,7 @@ def _substring_overlap(query: "_LexicalQuery", token: str, content: "_LexicalCon
 
 def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -> _LexicalQuery:
     """Build the row-independent inputs of ``_lexical_relevance()``."""
-    query_cjk = {
-        ch for ch in query_lower
-        if "\u4e00" <= ch <= "\u9fff"
-        or "\u3040" <= ch <= "\u30ff"
-        or "\uac00" <= ch <= "\ud7af"
-    }
+    query_cjk = {ch for ch in query_lower if _is_cjk_char(ch)}
     query_tokens = list(query_tokens)
     if query_lower:
         query_tokens = [*query_tokens, *_hyphen_fragment_tokens(query_lower)]
@@ -3876,17 +4194,18 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         # word (query_lower="_force" -> "force") is not double-counted.
         query_tokens = [*query_tokens, *_leading_hyphen_fragments(query_lower)]
         query_tokens = list(dict.fromkeys(query_tokens))
-    if query_tokens:
-        # Keep only the CJK characters some meaningful token still carries.
-        # The character-overlap fallback at the bottom exists for spaceless
-        # text that `_recall_tokens()` cannot cut into units; a character it
-        # already discarded is not that. `AI가 target meaning` tokenizes to
-        # `ai/target/meaning` and leaves `가` behind as a bare particle, so
-        # the unfiltered set is `{가}` and *any* row containing that one
-        # syllable scored a full 1.0 -- `air55 가 unrelated` tied the target
-        # it shares no word with. Chinese and Japanese are unaffected: their
-        # characters live inside the tokens, so nothing is dropped.
+    short_han_terms: FrozenSet[str] = frozenset()
+    if query_tokens and query_cjk:
         token_chars = {ch for token in query_tokens for ch in token}
+        # Keep discarded Han terms as literal runs. Adding their characters
+        # to query_cjk would admit partial pairs, dilute other CJK scores,
+        # and mask the Cyrillic fallback. Stripped Hangul stays excluded.
+        discarded_cjk = query_cjk - token_chars
+        if discarded_cjk:
+            short_han_terms = frozenset(
+                run for run in _HAN_RUN_RE.findall(query_lower)
+                if len(run) <= 2 and not discarded_cjk.isdisjoint(run)
+            )
         query_cjk &= token_chars
     # Callers pass raw _recall_tokens() output. Count each compound's
     # meaningful components as separate lexical units so they can match a
@@ -3919,6 +4238,7 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         token_has_hangul=tuple(_has_hangul(token) for token in query_tokens),
         lexical_unit_count=lexical_unit_count,
         query_cjk=frozenset(query_cjk),
+        short_han_terms=short_han_terms,
         short_stems=short_stems,
         has_hangul=_has_hangul(query_lower),
         has_cyrillic=_has_cyrillic(query_lower),
@@ -4009,7 +4329,7 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
         )
         if stem_hits:
             content_tokens = content_tokens | stem_hits
-    if not content_tokens and not query_cjk:
+    if not (content_tokens or query_cjk or query.short_han_terms):
         return 0.0
     lexical_unit_count = query.lexical_unit_count
     exact = 0.0
@@ -4100,16 +4420,12 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
         )
     else:
         full_match = 1.0 if query_lower and query_lower in content_lower else 0.0
-    score = (exact + partial + full_match) / max(lexical_unit_count, 1)
+    token_hits = exact + partial + full_match
+    score = token_hits / max(lexical_unit_count, 1)
 
     if score == 0.0:
         if query_cjk:
-            content_cjk = {
-                ch for ch in content_lower
-                if "\u4e00" <= ch <= "\u9fff"
-                or "\u3040" <= ch <= "\u30ff"
-                or "\uac00" <= ch <= "\ud7af"
-            }
+            content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
             score = len(query_cjk & content_cjk) / len(query_cjk)
         elif query.has_cyrillic:
             # Cyrillic inflected forms (тёмная/тёмную, резервная/резервное)
@@ -4118,6 +4434,13 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
             # pipeline already uses _cyrillic_like_search for candidate
             # generation; this keeps the relevance gate consistent.
             score = _cyrillic_score(query_lower, content_lower)
+
+    if query.short_han_terms and score < 1.0:
+        exact_han_matches = sum(term in content_lower for term in query.short_han_terms)
+        # Combine complete Han terms with token evidence while preserving
+        # any stronger score from an existing path.
+        mixed_units = lexical_unit_count + len(query.short_han_terms)
+        score = max(score, (token_hits + exact_han_matches) / mixed_units)
 
     return min(score, 1.0)
 
@@ -4164,6 +4487,31 @@ def _strict_fact_matches(query: str, fact_text: str) -> bool:
         return False
 
     return False
+
+
+def _raw_fact_matches_short_subject_lookup(
+    query_terms: Set[str], subject: str, predicate: str,
+) -> bool:
+    """Recognize a short subject plus its verb in the raw-fact LIKE fallback."""
+    subject_term = subject.strip().lower()
+    if len(query_terms) != 2 or not (3 <= len(subject_term) <= 4 and subject_term in query_terms):
+        return False
+
+    verb = next(iter(query_terms - {subject_term}))
+    if not (verb.isascii() and verb.isalpha()):
+        return False
+    predicate_head = _RECALL_TOKEN_RE.search(predicate.lower().replace("_", " "))
+    if predicate_head is None:
+        return False
+
+    # Match the leading predicate word, including forms such as works_at.
+    if re.search(r"[^aeiou]y$", verb):
+        inflected = f"{verb[:-1]}ies"
+    elif verb.endswith(("ch", "sh", "ss", "x", "z", "o")):
+        inflected = f"{verb}es"
+    else:
+        inflected = f"{verb}s"
+    return predicate_head[0] in (verb, inflected)
 
 
 def _find_memories_by_fact(beam: "BeamMemory", query: str) -> List[str]:
@@ -4443,17 +4791,23 @@ def _backfill_vec_working_from_memory_embeddings(conn: sqlite3.Connection) -> in
     """Idempotently mirror fallback working embeddings into vec_working."""
     if not _wm_vec_available(conn) or np is None:
         return 0
+    # Materialize vec_working's rowid list instead of joining the vec0 table:
+    # a join cannot probe a virtual table by rowid, so `LEFT JOIN vec_working
+    # ... WHERE vw.rowid IS NULL` scans the whole table for every outer row
+    # group (~7 s on a 7k-row bank that needs no backfill at all). A correlated
+    # `NOT EXISTS` is planned the same way (~6.4 s). The `NOT IN` subquery below
+    # builds the rowid list once and probes it per row (~0.01 s). vec0 rowids
+    # are never NULL, so NOT IN's NULL-comparison pitfall cannot apply here.
     rows = conn.execute("""
         SELECT wm.id, wm.rowid, me.embedding_json
         FROM working_memory wm
         JOIN memory_embeddings me ON me.memory_id = wm.id
-        LEFT JOIN vec_working vw ON vw.rowid = wm.rowid
-        WHERE vw.rowid IS NULL
+        WHERE wm.rowid NOT IN (SELECT rowid FROM vec_working)
     """).fetchall()
     inserted = 0
-    for row in rows:
-        embedding = json.loads(row["embedding_json"])
-        _vec_table_insert(conn, "vec_working", int(row["rowid"]), embedding)
+    for _wm_id, wm_rowid, embedding_json in rows:
+        embedding = json.loads(embedding_json)
+        _vec_table_insert(conn, "vec_working", int(wm_rowid), embedding)
         inserted += 1
     return inserted
 
@@ -4523,12 +4877,15 @@ def vec_working_coverage(conn: sqlite3.Connection) -> Dict[str, Any]:
         coverage["vec_working_rows_error"] = f"{type(exc).__name__}: {exc}"
 
     try:
+        # Same materialized-subquery shape as the backfill above: joining the
+        # vec0 table by rowid is planned as a full virtual-table scan (~7 s on a
+        # 7k-row bank), while the NOT IN list is built once (~0.01 s). vec0
+        # rowids are never NULL, so the NOT IN NULL pitfall cannot apply.
         coverage["missing_vec_working_rows"] = int(conn.execute("""
             SELECT COUNT(*)
             FROM working_memory wm
             JOIN memory_embeddings me ON me.memory_id = wm.id
-            LEFT JOIN vec_working vw ON vw.rowid = wm.rowid
-            WHERE vw.rowid IS NULL
+            WHERE wm.rowid NOT IN (SELECT rowid FROM vec_working)
         """).fetchone()[0])
     except Exception as exc:
         coverage["missing_vec_working_rows_error"] = f"{type(exc).__name__}: {exc}"
@@ -4605,7 +4962,7 @@ def repair_vec_working(conn: sqlite3.Connection, *, dry_run: bool = False) -> Di
     return result
 
 
-def _invalidate_query_cache_for_conn(conn, operation: str) -> None:
+def _invalidate_query_cache_for_conn(conn, operation: str, *, raise_on_error: bool = False) -> None:
     """Best-effort enhanced-recall query-cache invalidation for a raw
     connection (no BeamMemory instance available). Resolves the main DB
     path from the connection and clears the sibling query_cache.db."""
@@ -4625,6 +4982,8 @@ def _invalidate_query_cache_for_conn(conn, operation: str) -> None:
         finally:
             cache.close()
     except Exception as exc:
+        if raise_on_error:
+            raise
         logger.warning(
             "%s: query-cache invalidation failed (%s): %s",
             operation, type(exc).__name__, exc,
@@ -4632,7 +4991,9 @@ def _invalidate_query_cache_for_conn(conn, operation: str) -> None:
 
 
 def reindex_vectors(conn: sqlite3.Connection, *, batch_size: int = 64,
-                    dry_run: bool = False, progress=None) -> Dict[str, Any]:
+                    dry_run: bool = False, progress=None,
+                    target_vec_type: Optional[str] = None,
+                    _before_conversion=None) -> Dict[str, Any]:
     """Rebuild every vector representation from source text with the ACTIVE
     embedding model, recreating the sqlite-vec tables at the active dimension.
 
@@ -4659,6 +5020,7 @@ def reindex_vectors(conn: sqlite3.Connection, *, batch_size: int = 64,
     (#1075). The transaction's journal/WAL grows with the rewrite, so leave
     disk headroom on a large store.
 
+    ``target_vec_type`` explicitly selects int8 or float32 for every native table.
     ``dry_run`` returns the plan (model, dim, per-store counts) without writing.
     ``batch_size`` must support the integer index protocol (not a bool) and be
     positive, including for dry-run.
@@ -4676,12 +5038,63 @@ def reindex_vectors(conn: sqlite3.Connection, *, batch_size: int = 64,
     if batch_size <= 0:
         raise ValueError("batch_size must be a positive integer")
 
-    target_dim = int(_embeddings.EMBEDDING_DIM)
-    vec_type = _effective_vec_type(conn)
-    vec_ok = _vec_available(conn)
 
-    def _count(sql: str) -> int:
-        return int(conn.execute(sql).fetchone()[0])
+    if target_vec_type is not None and target_vec_type not in ("int8", "float32"):
+        raise ValueError("target_vec_type must be int8 or float32")
+    if target_vec_type is not None and not dry_run and conn.in_transaction:
+        raise ValueError("Vector conversion requires a connection with no pending transaction.")
+
+    # Standalone callers may pass a bare sqlite3.connect() connection whose
+    # default row_factory yields plain tuples; the row reads below index by
+    # column name, so the rebuild runs on a sqlite3.Row connection and the
+    # caller's own factory is restored for progress callbacks and on every
+    # exit path afterwards. Callbacks may query this same connection.
+    _caller_row_factory = getattr(conn, "row_factory", None)
+    _caller_progress = progress
+    if _caller_progress is not None:
+        def progress(*args):
+            conn.row_factory = _caller_row_factory
+            try:
+                return _caller_progress(*args)
+            finally:
+                conn.row_factory = sqlite3.Row
+
+    conn.row_factory = sqlite3.Row
+    try:
+        return _reindex_vectors_impl(conn, batch_size=batch_size, dry_run=dry_run, progress=progress,
+                                     target_vec_type=target_vec_type,
+                                     before_conversion=_before_conversion)
+    finally:
+        try:
+            conn.row_factory = _caller_row_factory
+        except (AttributeError, sqlite3.ProgrammingError):
+            pass
+
+
+_REINDEX_VEC_TABLES = ("vec_episodes", "vec_working", "vec_facts")
+
+
+def _reindex_vectors_impl(conn, *, batch_size, dry_run, progress,
+                          target_vec_type, before_conversion):
+    target_dim = int(_embeddings.EMBEDDING_DIM)
+    vec_type = target_vec_type or _effective_vec_type(conn)
+    vec_ok = _vec_available(conn)
+    if target_vec_type is not None:
+        try:
+            conn.execute("SELECT vec_version()").fetchone()
+        except sqlite3.Error as exc:
+            raise RuntimeError("Vector conversion requires a usable sqlite-vec extension.") from exc
+        vec_ok = True
+
+    def _count(tier: str) -> int:
+        if dry_run and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (tier,)
+        ).fetchone() is None:
+            # The CLI preview plans from disk without creating missing tiers.
+            return 0
+        return int(conn.execute(
+            f"SELECT COUNT(*) FROM {tier} WHERE content IS NOT NULL AND length(content) > 0"
+        ).fetchone()[0])
 
     def _commit_reindex_writes() -> None:
         """Really commit, even when BEAM normally defers commits."""
@@ -4745,10 +5158,8 @@ def reindex_vectors(conn: sqlite3.Connection, *, batch_size: int = 64,
                     )
         return vectors
 
-    wm_total = _count("SELECT COUNT(*) FROM working_memory "
-                      "WHERE content IS NOT NULL AND length(content) > 0")
-    ep_total = _count("SELECT COUNT(*) FROM episodic_memory "
-                      "WHERE content IS NOT NULL AND length(content) > 0")
+    wm_total = _count("working_memory")
+    ep_total = _count("episodic_memory")
 
     plan: Dict[str, Any] = {
         "model": _embeddings._DEFAULT_MODEL,
@@ -4758,6 +5169,17 @@ def reindex_vectors(conn: sqlite3.Connection, *, batch_size: int = 64,
         "working_memory": wm_total,
         "episodic_memory": ep_total,
     }
+    if target_vec_type is not None:
+        plan["vector_tables"] = {}
+        for table in _REINDEX_VEC_TABLES:
+            row = conn.execute("SELECT sql FROM sqlite_schema WHERE name = ?", (table,)).fetchone()
+            plan["vector_tables"][table] = {
+                "current_type": _vec_type_from_ddl(row) if row else None,
+                "current_dim": _dim_from_ddl(row[0]) if row else None,
+                "current_rows": conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] if row else 0,
+                "target_type": target_vec_type,
+                "target_dim": target_dim,
+            }
     if dry_run:
         plan["dry_run"] = True
         return plan
@@ -4791,6 +5213,13 @@ def reindex_vectors(conn: sqlite3.Connection, *, batch_size: int = 64,
             "and retry. Nothing was changed."
         ) from exc
     try:
+        if target_vec_type is not None:
+            if _vec_table_exists(conn, "vec_facts") and conn.execute(
+                "SELECT 1 FROM vec_facts LIMIT 1"
+            ).fetchone():
+                raise RuntimeError("Cannot convert a populated vec_facts table without a source rebuild.")
+            if before_conversion is not None:
+                before_conversion()
         # 1) Recreate the sqlite-vec tables at the active dimension. vec_facts
         #    has no writer yet but is recreated so its declared dim can't
         #    mismatch a query. The marker is cleared first and re-set on
@@ -4810,7 +5239,7 @@ def reindex_vectors(conn: sqlite3.Connection, *, batch_size: int = 64,
                     "Could not clear the normalized-format marker before rebuild; "
                     "aborting before vec tables are changed."
                 ) from exc
-            for table in ("vec_episodes", "vec_working", "vec_facts"):
+            for table in _REINDEX_VEC_TABLES:
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
                 conn.execute(
                     f"CREATE VIRTUAL TABLE {table} USING vec0(embedding {vec_type}[{target_dim}])"
@@ -5307,6 +5736,26 @@ def _strip_ko_josa(token: str) -> str:
             return token
 
 
+def _han_fts_terms(query: str) -> tuple[List[str], Set[str], str]:
+    """Extract quoted unigram/bigram FTS terms for Han runs and return the non-Han remainder."""
+    if not any(_is_han_char(ch) for ch in query):
+        return [], set(), query
+    terms: List[str] = []
+    seen: Set[str] = set()
+    non_han_chars: List[str] = []
+    for i, ch in enumerate(query):
+        if _is_han_char(ch):
+            non_han_chars.append(" ")
+            for tok in (ch, ch + query[i + 1] if i + 1 < len(query) and _is_han_char(query[i + 1]) else ""):
+                if tok and tok not in seen:
+                    seen.add(tok)
+                    escaped = tok.replace('"', '""')
+                    terms.append(f'"{escaped}"')
+        else:
+            non_han_chars.append(ch)
+    return terms, seen, "".join(non_han_chars)
+
+
 def _fts_precise_terms(query: str, *, widen: bool = True) -> List[str]:
     """FTS terms built from the raw query tokens, before particle stripping.
 
@@ -5340,6 +5789,9 @@ def _fts_precise_terms(query: str, *, widen: bool = True) -> List[str]:
     without Hangul. The caller uses that equality to skip the extra stages
     entirely, so non-Korean recall pays nothing for this.
 
+    Han words also get a phrase in index token order, so a whole word can
+    reserve a slot before unigram and bigram expansion.
+
     Synonym expansion is deliberately absent: widening recall is the last
     stage's job.
     """
@@ -5348,7 +5800,8 @@ def _fts_precise_terms(query: str, *, widen: bool = True) -> List[str]:
     symbolic = set(_symbolic_code_tokens(query))
     query_has_hangul = _has_hangul(query)
     for token in _RECALL_TOKEN_RE.findall(query.lower()):
-        if not _is_meaningful_recall_token(token):
+        han_word = len(token) >= 2 and all(_is_han_char(ch) for ch in token)
+        if not han_word and not _is_meaningful_recall_token(token):
             continue
         if token in symbolic:
             # Same reason as in _fts_query_terms(): unicode61 shreds these
@@ -5358,6 +5811,8 @@ def _fts_precise_terms(query: str, *, widen: bool = True) -> List[str]:
         if not token or token in seen:
             continue
         seen.add(token)
+        if han_word:
+            terms.append(f'"{_cjk_bigram(token)}"')
         if widen and (_has_hangul(token) or query_has_hangul):
             terms.append(f'"{token}"*')
         else:
@@ -5384,16 +5839,15 @@ def _fts_query_terms(query: str) -> List[str]:
     candidates with noise; they are matched exact-only by the lexical
     layer via ``_symbolic_code_tokens()``.
     """
-    terms: List[str] = []
-    seen: Set[str] = set()
-    symbolic = set(_symbolic_code_tokens(query))
+    terms, seen, non_han_query = _han_fts_terms(query)
+    symbolic = set(_symbolic_code_tokens(non_han_query))
     # unicode61 glues a Korean particle onto whatever precedes it, including
     # a Latin word: `ModelForge가` is one index token, and so is `honcho는`.
     # An exact phrase term can never match either, so every term in a
     # Hangul-bearing query must take the prefix form -- even the ones that
     # `_recall_tokens()` has already stripped down to pure Latin.
     query_has_hangul = _has_hangul(query)
-    for term in _expanded_query_tokens(_recall_tokens(query)):
+    for term in _expanded_query_tokens(_recall_tokens(non_han_query)):
         if term.startswith("-"):
             # FTS5-only terms never reach MATCH verbatim. The fragment's
             # components are added below via _hyphen_fragment_tokens().
@@ -5419,7 +5873,7 @@ def _fts_query_terms(query: str) -> List[str]:
         if term not in seen:
             seen.add(term)
             terms.append(f'"{term}"')
-    for component in _hyphen_fragment_tokens(query):
+    for component in _hyphen_fragment_tokens(non_han_query):
         component = component.replace('"', '""').strip()
         if component and component not in seen:
             seen.add(component)
@@ -5429,12 +5883,7 @@ def _fts_query_terms(query: str) -> List[str]:
 
 def _has_cjk(text: str) -> bool:
     """Check if text contains any CJK characters."""
-    return any(
-        "\u4e00" <= ch <= "\u9fff"
-        or "\u3040" <= ch <= "\u30ff"
-        or "\uac00" <= ch <= "\ud7af"
-        for ch in text
-    )
+    return any(_is_cjk_char(ch) for ch in text)
 
 
 def _cjk_like_search(conn: sqlite3.Connection, query: str, k: int = 20, working: bool = False) -> List[Dict]:
@@ -5449,12 +5898,7 @@ def _cjk_like_search(conn: sqlite3.Connection, query: str, k: int = 20, working:
     underserved CJK users. Once FTS5 gets tokenchars or ICU support,
     this function can be removed.
     """
-    cjk_chars = sorted(set(
-        ch for ch in query
-        if "\u4e00" <= ch <= "\u9fff"
-        or "\u3040" <= ch <= "\u30ff"
-        or "\uac00" <= ch <= "\ud7af"
-    ))
+    cjk_chars = sorted(set(ch for ch in query if _is_cjk_char(ch)))
     if not cjk_chars:
         return []
 
@@ -5545,23 +5989,29 @@ def _ngrams(s: str, n: int = 3) -> set:
     return {s[i:i + n] for i in range(len(s) - n + 1)}
 
 
+def _normalize_cyrillic_text(text: str) -> str:
+    """Fold case and optional Russian ё spelling for fallback matching only."""
+    return text.lower().replace("ё", "е")
+
+
 def _cyrillic_score(query: str, content: str, n: int = 3) -> float:
     """Trigram Jaccard score in [0, 1] for Russian/Cyrillic recall.
 
     For each query word, find the best-matching content word by Jaccard
     similarity of their character n-gram sets. Return the mean across
     query words. Words shorter than 3 characters are ignored to avoid
-    noisy matches on stop words and punctuation.
+    noisy matches on stop words and punctuation. Case and ё/е spelling
+    are folded before extracting n-grams; stored content is unchanged.
 
     N-gram sets are computed once per unique word and cached in a dict
     to avoid redundant recomputation when the same content word is
     compared against multiple query words.
     """
     q_words = [
-        w for w in re.findall(r"[а-яёa-z0-9]+", query.lower()) if len(w) >= 3
+        w for w in re.findall(r"[а-яёa-z0-9]+", _normalize_cyrillic_text(query)) if len(w) >= 3
     ]
     c_words = [
-        w for w in re.findall(r"[а-яёa-z0-9]+", content.lower()) if len(w) >= 3
+        w for w in re.findall(r"[а-яёa-z0-9]+", _normalize_cyrillic_text(content)) if len(w) >= 3
     ]
     if not q_words or not c_words:
         return 0.0
@@ -5599,8 +6049,10 @@ def _cyrillic_like_search(
     receive comparable scores regardless of which surface form appears
     in the stored text.
 
-    The candidate-generation LIMIT is ``k * 5`` to keep the Python-side
-    scoring bounded; this matches the CJK fallback's behaviour.
+    Python scoring is bounded to ``k * 5`` candidates. Original-prefix
+    matches get half the pool first, and folded-only matches get the
+    remaining slots. Extra original-prefix matches fill any space left.
+    Both groups use a stable identifier order.
     """
     if not _has_cyrillic(query):
         return []
@@ -5611,10 +6063,17 @@ def _cyrillic_like_search(
 
     # SQLite's default LOWER() and LIKE are ASCII-only, so they cannot
     # case-fold Cyrillic letters (Т ≠ т, Ё ≠ ё). Register a Python
-    # UDF on the connection that performs a real Unicode lower(). It
-    # is safe to register the same name multiple times — SQLite will
-    # overwrite the previous function with the same name and arity.
-    conn.create_function("_py_lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
+    # UDF for Unicode case-folding and ё/е normalization, matching the
+    # scorer. Without the spelling fold here, candidates are lost before
+    # re-ranking. Re-registering the same name and arity is safe.
+    conn.create_function(
+        "_py_cyrillic_normalize", 1,
+        lambda s: _normalize_cyrillic_text(s) if isinstance(s, str) else s,
+    )
+    conn.create_function(
+        "_py_cyrillic_lower", 1,
+        lambda s: s.lower() if isinstance(s, str) else s,
+    )
 
     # Use a 4-character prefix for LIKE matching. Query words and
     # stored content are inflected forms of the same lemma (тёмная
@@ -5622,23 +6081,42 @@ def _cyrillic_like_search(
     # over-selector that still prunes the candidate set down to a
     # trigram-scoring-sized slice.
     q_words = [
-        w for w in re.findall(r"[а-яёa-z0-9]+", query.lower()) if len(w) >= 4
+        w for w in re.findall(r"[а-яёa-z0-9]+", _normalize_cyrillic_text(query)) if len(w) >= 4
     ]
     if not q_words:
         return []
 
-    conditions = " OR ".join(
-        ["_py_lower(content) LIKE ? ESCAPE '\\'"] * len(q_words)
+    original_words = [
+        w for w in re.findall(r"[а-яёa-z0-9]+", query.lower()) if len(w) >= 4
+    ]
+    budget = k * 5
+    if budget <= 0:
+        return []
+    original_conditions = " OR ".join(
+        ["_py_cyrillic_lower(content) LIKE ? ESCAPE '\\'"] * len(original_words)
     )
-    params = [f"%{w[:4].lower()}%" for w in q_words]
+    folded_conditions = " OR ".join(
+        ["_py_cyrillic_normalize(content) LIKE ? ESCAPE '\\'"] * len(q_words)
+    )
+    original_params = [f"%{w[:4]}%" for w in original_words]
+    folded_params = [f"%{w[:4]}%" for w in q_words]
     try:
-        all_rows = conn.execute(
-            f"SELECT {id_col}, content FROM {table} WHERE {conditions} LIMIT ?",
-            params + [k * 5],
+        original_rows = conn.execute(
+            f"SELECT {id_col}, content FROM {table} WHERE {original_conditions}"
+            f" ORDER BY {id_col} LIMIT ?",
+            original_params + [budget],
+        ).fetchall()
+        original_count = min(len(original_rows), budget // 2)
+        variant_rows = conn.execute(
+            f"SELECT {id_col}, content FROM {table} WHERE ({folded_conditions})"
+            f" AND NOT ({original_conditions}) ORDER BY {id_col} LIMIT ?",
+            folded_params + original_params + [budget - original_count],
         ).fetchall()
     except Exception:
         return []
 
+    remaining = budget - len(variant_rows)
+    all_rows = original_rows[:original_count] + variant_rows + original_rows[original_count:remaining]
     if not all_rows:
         return []
 
@@ -5655,6 +6133,16 @@ def _cyrillic_like_search(
     return [{result_key: rid, "rank": -score} for rid, score in scored[:k]]
 
 
+def _fts_row_filter(table: str, id_col: str, where_sql: Optional[str]) -> str:
+    if not where_sql:
+        return ""
+    memory_table = "working_memory" if table == "fts_working" else "episodic_memory"
+    return (
+        f" AND EXISTS (SELECT 1 FROM {memory_table}"
+        f" WHERE {memory_table}.{id_col} = {table}.{id_col} AND ({where_sql}))"
+    )
+
+
 def _fts_staged_rows(
     conn: sqlite3.Connection,
     table: str,
@@ -5662,6 +6150,9 @@ def _fts_staged_rows(
     query: str,
     k: int,
     expansion_terms: List[str],
+    *,
+    where_sql: Optional[str] = None,
+    where_params: Tuple[Any, ...] = (),
 ) -> List[Dict]:
     """Fill the bounded candidate budget with exact hits before expansions.
 
@@ -5702,13 +6193,15 @@ def _fts_staged_rows(
     literal hits without enlarging the pool. Thirds and halves need no
     per-corpus constant.
     """
-    match_sql = (
-        f"SELECT {id_col}, rank FROM {table} WHERE {table} MATCH ?"
-        f" ORDER BY rank, {id_col} LIMIT ?"
-    )
+    match_sql = f"SELECT {id_col}, rank FROM {table} WHERE {table} MATCH ?"
+    # Apply row eligibility before capping each stage, on the same BM25 corpus.
+    match_sql += _fts_row_filter(table, id_col, where_sql)
+    match_sql += f" ORDER BY rank, {id_col} LIMIT"
     precise_terms = _fts_precise_terms(query)
     if not precise_terms or precise_terms == expansion_terms:
-        rows = conn.execute(match_sql, (" OR ".join(expansion_terms), k)).fetchall()
+        rows = conn.execute(
+            f"{match_sql} {int(k)}", (" OR ".join(expansion_terms), *where_params)
+        ).fetchall()
         return [{id_col: r[id_col], "rank": r["rank"]} for r in rows]
     exact_terms = _fts_precise_terms(query, widen=False)
 
@@ -5721,7 +6214,7 @@ def _fts_staged_rows(
     ):
         if len(ordered_ids) >= budget:
             continue
-        for r in conn.execute(match_sql, (" OR ".join(terms), budget)).fetchall():
+        for r in conn.execute(f"{match_sql} {int(budget)}", (" OR ".join(terms), *where_params)):
             rid = r[id_col]
             if rid in seen_ids:
                 continue
@@ -5759,8 +6252,54 @@ def _fts_staged_rows(
     return rows
 
 
-def _fts_search(conn: sqlite3.Connection, query: str, k: int = 20) -> List[Dict]:
-    """Search FTS5 episodes and return rowids with ranks.
+class _FTSRowsWithExcludedMatches(list[Dict]):
+    """Eligible supplemental rows when the primary MATCH found only excluded rows."""
+
+
+def _fts_primary_rows(
+    conn: sqlite3.Connection, table: str, id_col: str, query: str, k: int, terms: List[str],
+    *, filter_before_limit: bool, where_sql: Optional[str], where_params: Tuple[Any, ...],
+    scope_sql: Optional[str], scope_params: Tuple[Any, ...],
+) -> Tuple[List[Dict], bool]:
+    """Return ranked rows and whether only out-of-filter matches were visible."""
+    if not filter_before_limit:
+        return _fts_staged_rows(conn, table, id_col, query, k, terms), False
+
+    # Keep ranking and the presence probe in one read snapshot. An existing
+    # caller transaction already provides that snapshot and stays untouched.
+    own_snapshot = not conn.in_transaction
+    if own_snapshot:
+        conn.execute("BEGIN")
+    try:
+        rows = _fts_staged_rows(
+            conn, table, id_col, query, k, terms, where_sql=where_sql, where_params=where_params,
+        )
+        if rows:
+            return rows, False
+        # The widened precise terms cover the exact stage too. MATCH here
+        # ignores the date/source filters, but honors caller visibility.
+        presence = f"SELECT 1 FROM {table} WHERE {table} MATCH ?"
+        presence += _fts_row_filter(table, id_col, scope_sql) + " LIMIT 1"
+        precise = _fts_precise_terms(query)
+        for probe_terms in (terms, precise if precise != terms else ()):
+            if probe_terms and conn.execute(
+                presence, (" OR ".join(probe_terms), *scope_params),
+            ).fetchone() is not None:
+                return rows, True
+        return rows, False
+    finally:
+        if own_snapshot:
+            conn.rollback()
+
+
+def _fts_search(
+    conn: sqlite3.Connection, query: str, k: int = 20,
+    *, where_sql: Optional[str] = None, where_params: Tuple[Any, ...] = (),
+    vector_rowids: Collection[int] = (),
+    filter_before_limit: bool = False,
+    scope_sql: Optional[str] = None, scope_params: Tuple[Any, ...] = (),
+) -> List[Dict]:
+    """Search FTS5 episodes and fill spare slots for eligible Kana substrings.
 
     Natural assistant queries contain stopwords that make phrase-style FTS
     miss exact memories. Use stopword-filtered OR terms by default; precision
@@ -5780,29 +6319,257 @@ def _fts_search(conn: sqlite3.Connection, query: str, k: int = 20) -> List[Dict]
         if _has_cyrillic(query):
             return _cyrillic_like_search(conn, query, k=k, working=False)
         return []
-    rows = _fts_staged_rows(conn, "fts_episodes", "rowid", query, k, terms)
-    if not rows and _has_cjk(query):
-        return _cjk_like_search(conn, query, k=k, working=False)
-    if not rows and _has_cyrillic(query):
-        return _cyrillic_like_search(conn, query, k=k, working=False)
+    rows, only_excluded = _fts_primary_rows(
+        conn, "fts_episodes", "rowid", query, k, terms,
+        filter_before_limit=filter_before_limit, where_sql=where_sql, where_params=where_params,
+        scope_sql=scope_sql, scope_params=scope_params,
+    )
+    if not rows and not only_excluded:
+        if _has_cjk(query):
+            return _cjk_like_search(conn, query, k=k, working=False)
+        if _has_cyrillic(query):
+            return _cyrillic_like_search(conn, query, k=k, working=False)
+    rows = _supplement_kana_episodic(
+        conn, query, rows, k, where_sql, where_params, vector_rowids, only_excluded=only_excluded,
+    )
+    return _FTSRowsWithExcludedMatches(rows) if only_excluded else rows
+
+
+_CJK_SUPPLEMENT_CAP = 16
+_CJK_SUPPLEMENT_RAW_LIMIT = 257
+_CJK_SUPPLEMENT_HEAD_ROWS = 384
+_CJK_SUPPLEMENT_TAIL_ROWS = 128
+_CJK_SUPPLEMENT_MAX_PAIRS = 32
+_CJK_SUPPLEMENT_MAX_RUNS = 4
+
+
+def _cjk_supplement_fts_exclusions(
+    conn, query, rows, k, terms, *, only_excluded=False, scope_sql=None, scope_params=(),
+):
+    """Return exclusions and Han overflow evidence, or decline a saturated regular pool."""
+    ranked_ids = {row["id"] for row in rows}
+    # An empty eligible pool can still hide a saturated raw MATCH.
+    precise_terms = _fts_precise_terms(query) if len(rows) < k and not only_excluded else None
+    if precise_terms is not None and (not precise_terms or precise_terms == terms):
+        return ranked_ids, set(), ()
+
+    match_sql = "SELECT id FROM fts_working WHERE fts_working MATCH ?"
+    match_sql += _fts_row_filter("fts_working", "id", scope_sql) + " LIMIT ?"
+    raw = conn.execute(match_sql, (" OR ".join(terms), *scope_params, _CJK_SUPPLEMENT_RAW_LIMIT)).fetchall()
+    raw_saturated = len(raw) == _CJK_SUPPLEMENT_RAW_LIMIT
+    raw_ids = {row["id"] for row in raw}
+    overflow = raw_ids - ranked_ids
+    han_runs = _HAN_RUN_RE.findall(query)
+    if not any(len(run) > 1 for run in han_runs):
+        if raw_saturated:
+            return None
+        return ranked_ids | raw_ids, set(), ()
+    if not raw_saturated and not overflow:
+        return ranked_ids | raw_ids, set(), ()
+
+    # Whole Han phrases and other MATCH terms count toward saturation.
+    # Expansion-only matches must not close the supplement on their own.
+    han_terms, _, _ = _han_fts_terms(query)
+    han_expansion = set(han_terms)
+    regular_terms = [term for term in terms if term not in han_expansion]
+    regular_terms.extend(f'"{_cjk_bigram(run)}"' for run in dict.fromkeys(han_runs))
+    regular = conn.execute(
+        match_sql, (" OR ".join(regular_terms), *scope_params, _CJK_SUPPLEMENT_RAW_LIMIT),
+    ).fetchall()
+    if len(regular) == _CJK_SUPPLEMENT_RAW_LIMIT:
+        return None
+    regular_ids = {row["id"] for row in regular}
+    if raw_saturated:
+        # The truncated raw list cannot classify overflow. Every expanded
+        # Han term also has a unigram in MATCH, so test those characters
+        # directly in the supplement's bounded working-memory windows.
+        han_chars = tuple(dict.fromkeys(char for run in han_runs for char in run))
+        return ranked_ids | regular_ids, set(), han_chars
+    return ranked_ids | regular_ids, overflow - regular_ids, ()
+
+
+def _cjk_supplement_candidates(conn, groups, where_sql=None, where_params=(), *, working=True):
+    """Fetch substring matches from bounded rowid windows after visibility filters."""
+    sql_groups = sorted(groups, key=len)
+    predicate = " AND ".join(
+        "(" + " OR ".join("instr(content, ?)" for _ in group) + ")"
+        for group in sql_groups
+    )
+    patterns = tuple(pair for group in sql_groups for pair in group)
+    visibility = f" AND ({where_sql})" if where_sql else ""
+    params = (*patterns, *where_params) if where_sql else patterns
+    getlimit = getattr(conn, "getlimit", None)
+    limit = getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) if callable(getlimit) else 999
+    filter_pairs_in_python = len(params) > limit
+    if filter_pairs_in_python:
+        # Keep visibility in SQL and evaluate only the pair predicate locally.
+        # The rowid windows still bound this fallback to at most 512 rows.
+        predicate = "1"
+        params = params[len(patterns):]
+    if working:
+        selection = (
+            "WITH bounds AS (SELECT coalesce((SELECT rowid FROM working_memory"
+            f" ORDER BY rowid LIMIT 1 OFFSET {_CJK_SUPPLEMENT_HEAD_ROWS - 1}),"
+            "9223372036854775807) AS head,"
+            " (SELECT rowid FROM working_memory ORDER BY rowid DESC LIMIT 1"
+            f" OFFSET {_CJK_SUPPLEMENT_TAIL_ROWS - 1}) AS tail)"
+            " SELECT rowid,id,content FROM working_memory"
+            " WHERE (rowid <= (SELECT head FROM bounds) OR rowid >= (SELECT tail FROM bounds))"
+            " AND "
+        )
+    else:
+        # Limit the rowids before applying visibility. Starting the outer
+        # lookup from windows keeps date indexes from driving a wide scan.
+        selection = (
+            "WITH head AS (SELECT rowid AS rid FROM episodic_memory"
+            f" ORDER BY rowid LIMIT {_CJK_SUPPLEMENT_HEAD_ROWS}),"
+            " tail AS (SELECT rowid AS rid FROM episodic_memory"
+            f" ORDER BY rowid DESC LIMIT {_CJK_SUPPLEMENT_TAIL_ROWS}),"
+            " windows AS (SELECT rid FROM head UNION SELECT rid FROM tail)"
+            " SELECT episodic_memory.rowid,id,content FROM windows"
+            " CROSS JOIN episodic_memory ON episodic_memory.rowid = windows.rid WHERE "
+        )
+    rows = conn.execute(f"{selection}{predicate}{visibility}", params).fetchall()
+    if filter_pairs_in_python:
+        return [
+            row for row in rows
+            if row["content"] is not None
+            and all(any(pair in row["content"] for pair in group) for group in sql_groups)
+        ]
     return rows
 
 
-def _fts_search_working(conn: sqlite3.Connection, query: str, k: int = 20) -> List[Dict]:
+_KANA_PHRASE_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc]+")
+
+
+def _supplement_kana_episodic(conn, query, rows, k, where_sql, where_params, vector_rowids, *, only_excluded=False):
+    """Keep exact Kana substrings reachable when partial FTS results exist."""
+    phrase = query.strip()
+    if ((not rows and not only_excluded) or k <= 0 or not 2 <= len(phrase) <= _CJK_SUPPLEMENT_MAX_PAIRS + 1
+            or not _KANA_PHRASE_RE.fullmatch(phrase)):
+        return rows
+
+    seen = {row["rowid"] for row in rows}
+    try:
+        slots = k - len(rows)
+        if where_sql and slots < _CJK_SUPPLEMENT_CAP:
+            # Keep raw ranks intact for BM25 normalization. Visibility only
+            # decides how many of the bounded supplement's slots are free.
+            visible_ranked = _select_recall_rows_by_ids(
+                conn, "SELECT rowid FROM episodic_memory NOT INDEXED "
+                f"WHERE rowid IN ({{placeholders}}) AND ({where_sql})",
+                seen, where_params, key="rowid",
+            )
+            slots = k - len(visible_ranked)
+        cap = min(slots, _CJK_SUPPLEMENT_CAP)
+        if cap <= 0:
+            return rows
+        candidates = _cjk_supplement_candidates(
+            conn, [(phrase,)], where_sql, where_params, working=False,
+        )
+    except sqlite3.OperationalError:
+        return rows
+    seen.update(vector_rowids)
+    # Newest eligible substrings fill the spare slots. Their score comes from
+    # lexical relevance in recall, so they never enter BM25 normalization.
+    supplement = [row["rowid"] for row in candidates if row["rowid"] not in seen]
+    return rows + [
+        {"rowid": rid, "rank": None, "cjk_supplement": True}
+        for rid in sorted(supplement, reverse=True)[:cap]
+    ]
+
+
+def _supplement_cjk_working(
+    conn, query, rows, k, terms, *, where_sql=None, where_params=(), only_excluded=False,
+    scope_sql=None, scope_params=(),
+):
+    """Recover strong CJK rows outside a nonempty FTS pool, with bounded work."""
+    cap = min(k, _CJK_SUPPLEMENT_CAP)
+    if cap <= 0 or (not rows and not only_excluded) or not _has_cjk(query):
+        return rows
+    groups = [
+        tuple(dict.fromkeys(run[i:i + 2] for i in range(len(run) - 1)))
+        for run in re.findall(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]+", query)
+        if len(run) >= 2
+    ]
+    anchors = tuple(dict.fromkeys(anchor for group in groups for anchor in group))
+    if (not anchors or len(anchors) > _CJK_SUPPLEMENT_MAX_PAIRS
+            or len(groups) > _CJK_SUPPLEMENT_MAX_RUNS):
+        return rows
+
+    # A shared pair can identify the topic without supporting a second
+    # requested fact. Require an independent pair where that run has one.
+    groups = [
+        tuple(pair for pair in group if sum(pair in other for other in groups) == 1) or group
+        for group in groups
+    ]
+    try:
+        exclusions = _cjk_supplement_fts_exclusions(
+            conn, query, rows, k, terms, only_excluded=only_excluded,
+            scope_sql=scope_sql, scope_params=scope_params,
+        )
+        if exclusions is None:
+            return rows
+        seen, han_overflow, han_chars = exclusions
+        candidates = _cjk_supplement_candidates(conn, groups, where_sql, where_params)
+    except sqlite3.OperationalError:
+        return rows
+
+    tokens = _recall_tokens(query)
+    prepared = _prepare_lexical_query(tokens, query.lower())
+    floor = _minimum_recall_relevance(tokens)
+    evidence = 1 if len(anchors) <= 2 else 2
+    scored = []
+    for row in candidates:
+        content = row["content"]
+        mid = row["id"]
+        if mid in seen:
+            continue
+        seen.add(mid)
+        if sum(anchor in content for anchor in anchors) < evidence:
+            continue
+        score = _lexical_relevance_for_query(prepared, content)
+        if score > 0 and score >= floor:
+            # Keep the original supplement's candidates ahead of recovered
+            # Han overflow when both qualify for the same bounded budget.
+            expansion_hit = mid in han_overflow or any(char in content for char in han_chars)
+            scored.append((expansion_hit, -score, row["rowid"], mid))
+    scored.sort()
+    return rows + [
+        {"id": mid, "rank": None, "cjk_supplement": True}
+        for _, _, _, mid in scored[:cap]
+    ]
+
+
+def _fts_search_working(
+    conn: sqlite3.Connection, query: str, k: int = 20,
+    *, where_sql: Optional[str] = None, where_params: Tuple[Any, ...] = (),
+    filter_before_limit: bool = False, like_overfetch: int = 0,
+    scope_sql: Optional[str] = None, scope_params: Tuple[Any, ...] = (),
+) -> List[Dict]:
     """Search FTS5 working memory and return ids with ranks."""
     terms = _fts_query_terms(query)
     if not terms:
         if _has_cjk(query):
-            return _cjk_like_search(conn, query, k=k, working=True)
+            return _cjk_like_search(conn, query, k=k + like_overfetch, working=True)
         if _has_cyrillic(query):
-            return _cyrillic_like_search(conn, query, k=k, working=True)
+            return _cyrillic_like_search(conn, query, k=k + like_overfetch, working=True)
         return []
-    rows = _fts_staged_rows(conn, "fts_working", "id", query, k, terms)
-    if not rows and _has_cjk(query):
-        return _cjk_like_search(conn, query, k=k, working=True)
-    if not rows and _has_cyrillic(query):
-        return _cyrillic_like_search(conn, query, k=k, working=True)
-    return rows
+    rows, only_excluded = _fts_primary_rows(
+        conn, "fts_working", "id", query, k, terms,
+        filter_before_limit=filter_before_limit, where_sql=where_sql, where_params=where_params,
+        scope_sql=scope_sql, scope_params=scope_params,
+    )
+    if not rows and not only_excluded:
+        if _has_cjk(query):
+            return _cjk_like_search(conn, query, k=k + like_overfetch, working=True)
+        if _has_cyrillic(query):
+            return _cyrillic_like_search(conn, query, k=k + like_overfetch, working=True)
+    rows = _supplement_cjk_working(
+        conn, query, rows, k, terms, where_sql=where_sql, where_params=where_params, only_excluded=only_excluded,
+        scope_sql=scope_sql, scope_params=scope_params,
+    )
+    return _FTSRowsWithExcludedMatches(rows) if only_excluded else rows
 
 
 def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
@@ -6079,6 +6846,38 @@ def _cross_session_max_llm_validations() -> int:
     except ValueError:
         return _CROSS_SESSION_MAX_LLM_VALIDATIONS
 
+_CROSS_SESSION_VERDICT_TTL_DAYS_DEFAULT = 30
+
+
+def _csverdict_content_sig(older_content: str, newer_content: str) -> str:
+    """Stable signature of a pair's content snapshots.
+
+    A cached verdict is only trustworthy for the exact contents it was
+    recorded against: any content change of either memory (e.g.
+    ``update_working`` keeps the id) makes the verdict stale. The pair is
+    JSON-encoded as a two-element array so the encoding is length-
+    delimited: no delimiter byte sequence can collide across the two
+    contents (a "\n---\n" embedded in one memory cannot make a
+    different pair hash to the same signature).
+    """
+    return hashlib.sha256(
+        json.dumps([older_content, newer_content], separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _cross_session_verdict_ttl_days() -> int:
+    """TTL (days) for cached cross-session LLM reject verdicts.
+
+    Override with ``MNEMOSYNE_CROSS_SESSION_VERDICT_TTL_DAYS`` (default 30).
+    A cached reject is re-adjudicated once its TTL elapses, so context
+    drift is eventually revisited.
+    """
+    raw = os.environ.get("MNEMOSYNE_CROSS_SESSION_VERDICT_TTL_DAYS", "").strip()
+    try:
+        return max(1, int(raw)) if raw else _CROSS_SESSION_VERDICT_TTL_DAYS_DEFAULT
+    except ValueError:
+        return _CROSS_SESSION_VERDICT_TTL_DAYS_DEFAULT
+
 
 class BeamMemory:
     """
@@ -6294,14 +7093,17 @@ class BeamMemory:
     # Working Memory
     # ------------------------------------------------------------------
     def _find_duplicate(self, content: str) -> Optional[str]:
-        """Check if exact same content already exists in working_memory for this session.
+        """Check for active exact content in working_memory for this session.
         Returns the existing memory_id if found, else None."""
         cursor = self.conn.cursor()
+        now = datetime.now(timezone.utc).isoformat()
         cursor.execute("""
             SELECT id FROM working_memory
             WHERE session_id = ? AND content = ?
+              AND superseded_by IS NULL
+              AND (valid_until IS NULL OR julianday(valid_until) > julianday(?))
             LIMIT 1
-        """, (self.session_id, content))
+        """, (self.session_id, content, now))
         row = cursor.fetchone()
         return row["id"] if row else None
 
@@ -6338,6 +7140,8 @@ class BeamMemory:
                  trust_tier: str = None,
                  memory_type: str = None,
                  dedupe: bool = True,
+                 author_id: str = None,
+                 author_type: str = None,
                  _write_kind: object = "public",
                  _write_policy=None,
                  _write_policy_content: Optional[str] = None) -> Optional[str]:
@@ -6355,12 +7159,18 @@ class BeamMemory:
             metadata: Optional dict of additional fields
             valid_until: ISO timestamp when this memory expires
             scope: "session" or "global"
-            memory_id: Optional pre-generated ID from legacy layer
+            memory_id: Optional ID for a new row. An occupied ID raises
+                MemoryIdConflictError when a new row is required.
             extract_entities: If True, extract and store entity mentions as triples
             extract: If True, extract structured facts from content using LLM
                 and store as triples. Default False.
             veracity: Confidence level -- 'stated', 'inferred', 'tool', 'imported', 'unknown'.
                 Non-canonical labels are clamped to 'unknown' with a WARNING
+            author_id: Per-write author identity. When provided, overrides
+                self.author_id for THIS write only (issue #914). The instance
+                read identity (self.author_id, used by recall author-scoping)
+                is never mutated. None falls back to self.author_id.
+            author_type: Per-write author type, same override semantics.
                 (mirrors the C12.b clamp at the hermes_memory_provider boundary).
             memory_type: Optional explicit MemoryType value (e.g. 'artifact').
                 Overrides the content classifier entirely -- the classifier is
@@ -6389,6 +7199,7 @@ class BeamMemory:
         # This is the common policy boundary for every public content gateway.
         # It runs before sanitization, deduplication, blob writes, or SQL.
         from mnemosyne.core.filters import (
+            admit_memory_metadata,
             admit_memory_write,
             current_write_policy,
             is_write_policy_exempt,
@@ -6404,7 +7215,9 @@ class BeamMemory:
             write_kind=_write_kind,
             policy=write_policy,
         )
-        if not should_write:
+        if not should_write or not admit_memory_metadata(
+            metadata, write_kind=_write_kind, policy=write_policy
+        ):
             return None
 
         # Clamp veracity at the BeamMemory.remember entry too -- the
@@ -6437,6 +7250,12 @@ class BeamMemory:
         # content does not say. An unrecognized label degrades to
         # classification rather than to NULL.
         memory_type = _clamp_memory_type(memory_type)
+        # --- Per-write author identity (issue #914) ---
+        # Resolve once: per-write args override the instance identity for
+        # THIS write only. self.author_id (read identity, consulted by
+        # recall author-scoping) is never mutated.
+        _write_author_id = author_id if author_id is not None else self.author_id
+        _write_author_type = author_type if author_type is not None else self.author_type
         if memory_type is None and classify_memory is not None:
             try:
                 result = classify_memory(content)
@@ -6489,7 +7308,7 @@ class BeamMemory:
                     WHERE id = ? AND session_id = ?
                 """, (importance, datetime.now(timezone.utc).replace(tzinfo=None).isoformat(), source,
                       valid_until, scope,
-                      self.author_id, self.author_type, self.channel_id,
+                      _write_author_id, _write_author_type, self.channel_id,
                       memory_type,
                       veracity, veracity,
                       trust_tier,
@@ -6503,9 +7322,12 @@ class BeamMemory:
                     (id, content, source, timestamp, session_id, importance, metadata_json, valid_until, scope,
                      author_id, author_type, channel_id, veracity, memory_type, trust_tier)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO NOTHING
                 """, (memory_id, content, source, timestamp, self.session_id, importance,
                       json.dumps(metadata or {}), valid_until, scope,
-                      self.author_id, self.author_type, self.channel_id, veracity, memory_type, trust_tier))
+                      _write_author_id, _write_author_type, self.channel_id, veracity, memory_type, trust_tier))
+                if cursor.rowcount == 0:
+                    raise MemoryIdConflictError("Working-memory ID is already in use")
 
         if existing_id:
             # Cache failures must not turn a committed dedup update into a retry.
@@ -6524,7 +7346,7 @@ class BeamMemory:
                     with _enrichment_transaction(self.conn):
                         if extract_entities:
                             _extract_and_store_entities(self, existing_id, content)
-                        # Phase 2: MEMORIA regex-based extraction (always-on, zero-LLM-cost).
+                        # Phase 2: MEMORIA regex-based extraction (default-on, zero-LLM-cost).
                         # Populates memoria_facts, memoria_timelines, memoria_kg for the
                         # structured retrieval router. Runs silently on every remember()
                         # so the MEMORIA tables stay current regardless of extract=True.
@@ -6636,7 +7458,7 @@ class BeamMemory:
                 if extract_entities:
                     _extract_and_store_entities(self, memory_id, content)
 
-                # Phase 2: MEMORIA regex-based extraction (always-on, zero-LLM-cost).
+                # Phase 2: MEMORIA regex-based extraction (default-on, zero-LLM-cost).
                 # Populates memoria_facts, memoria_timelines, memoria_kg for the
                 # structured retrieval router. Runs on every remember() call.
                 try:
@@ -6760,7 +7582,9 @@ class BeamMemory:
         BEAM benchmark's 250k-message ingest, ~minutes. Documented in
         CHANGELOG.
         """
-        from mnemosyne.core.filters import admit_memory_write, current_write_policy
+        from mnemosyne.core.filters import (
+            admit_memory_metadata, admit_memory_write, current_write_policy,
+        )
         policy = current_write_policy()
         result_ids: List[Optional[str]] = [None] * len(items)
         admitted_items = []
@@ -6769,7 +7593,7 @@ class BeamMemory:
             should_write, _decision = admit_memory_write(
                 item["content"], policy=policy
             )
-            if should_write:
+            if should_write and admit_memory_metadata(item.get("metadata"), policy=policy):
                 admitted_items.append(item)
                 admitted_positions.append(position)
         items = admitted_items
@@ -6954,6 +7778,8 @@ class BeamMemory:
                     importance=0.5,
                     metadata=None,
                 )
+            except _TriplesTransactionLost:
+                raise
             except Exception as exc:
                 # Defensive: a single row's enrichment failure must not
                 # poison the rest of the batch. Log + continue.
@@ -7059,7 +7885,8 @@ class BeamMemory:
                 keywords = [w for w in words if len(w) > 2 and w not in stop_words]
                 keywords = [kw for kw in keywords if kw.isalpha()]  # FTS5-safe only
                 if len(keywords) >= 3:
-                    fts_query = " OR ".join(keywords)
+                    # Match each whole keyword in the same token order as the index.
+                    fts_query = " OR ".join(f'"{_cjk_bigram(keyword)}"' for keyword in keywords)
                     cursor = self.conn.execute(
                         "SELECT DISTINCT id FROM fts_working WHERE fts_working MATCH ? ORDER BY rank LIMIT 5",
                         (fts_query,)
@@ -7107,8 +7934,11 @@ class BeamMemory:
                     ).fetchall()
                     for match in related:
                         rid = match["memory_id"]
+                        # Unary + leaves only idx_edges_source for the planner. The type can
+                        # dominate the table and the target can be a hub, but the source is
+                        # the memory being linked, which has far fewer edges than a busy target.
                         existing = self.episodic_graph.conn.execute(
-                            "SELECT 1 FROM graph_edges WHERE source = ? AND target = ? AND edge_type = 'references'",
+                            "SELECT 1 FROM graph_edges WHERE source = ? AND +target = ? AND +edge_type = 'references'",
                             (memory_id, rid)
                         ).fetchone()
                         if existing:
@@ -7267,12 +8097,16 @@ class BeamMemory:
                 # which case its derived rows stay with that tier. Otherwise
                 # the derived voices and the legacy mirror go with the row,
                 # matching the explicit-forget contract (#1131, #1035, #1126).
-                for (mid,) in [(row[1],) for row in trimmed]:
+                facts_deleted = False
+                for _, mid in trimmed:
                     if self.conn.execute(
                         "SELECT 1 FROM episodic_memory WHERE id = ? LIMIT 1", (mid,)
                     ).fetchone() is None:
-                        BeamMemory._delete_derived_memory_rows(self.conn, mid)
+                        if BeamMemory._delete_derived_memory_rows(self.conn, mid):
+                            facts_deleted = True
                         BeamMemory._delete_orphaned_legacy_mirror(self.conn, mid)
+                if facts_deleted:
+                    BeamMemory._optimize_fts_table(self.conn, "fts_facts")
             # Inside the try: a failed commit (e.g. a deferred foreign key)
             # rolls all three deletes back instead of leaving them staged.
             if savepoint is None:
@@ -7397,13 +8231,13 @@ class BeamMemory:
                 )
         return rows
 
-    def _invalidate_query_cache(self) -> None:
+    def _invalidate_query_cache(self, *, raise_on_error: bool = False) -> None:
         """Clear the existing enhanced-recall cache without creating an empty one."""
         cache = getattr(self, "_query_cache", None)
         if cache is not None:
             cache.invalidate()
             return
-        _invalidate_query_cache_for_conn(self.conn, "beam")
+        _invalidate_query_cache_for_conn(self.conn, "beam", raise_on_error=raise_on_error)
 
     def _invalidate_query_cache_after_remember_commit(self) -> None:
         """Best-effort cache invalidation after ``remember()`` has committed."""
@@ -7432,6 +8266,90 @@ class BeamMemory:
                 operation, type(exc).__name__, exc,
             )
 
+    def _checkpoint_query_cache_after_forget(self) -> None:
+        """Best-effort TRUNCATE checkpoint for any sibling query_cache.db."""
+        try:
+            cache = getattr(self, "_query_cache", None)
+            if cache is not None:
+                checkpoint = getattr(cache, "checkpoint_wal", None)
+                if checkpoint is not None:
+                    checkpoint()
+                return
+            if QueryCache is None:
+                return
+            db_rows = self.conn.execute("PRAGMA database_list").fetchall()
+            main_path = next((r[2] for r in db_rows if r[1] == "main"), None)
+            if not main_path:
+                return
+            cache_db = Path(main_path).parent / "query_cache.db"
+            if not cache_db.exists():
+                return
+            sibling_cache = QueryCache(db_path=cache_db)
+            try:
+                sibling_cache.checkpoint_wal()
+            finally:
+                sibling_cache.close()
+        except Exception as exc:
+            logger.debug(
+                "forget: query-cache WAL checkpoint skipped (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+
+    def _checkpoint_after_forget(self, operation: str) -> None:
+        """Best-effort TRUNCATE checkpoint so deleted text leaves the WAL."""
+        if self.conn.in_transaction:
+            return
+        prev_timeout = None
+        try:
+            row = self.conn.execute("PRAGMA busy_timeout").fetchone()
+            prev_timeout = int(row[0]) if row is not None else None
+            if prev_timeout is not None and prev_timeout > 25:
+                self.conn.execute("PRAGMA busy_timeout=25")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except Exception as exc:
+            logger.debug(
+                "%s: post-forget WAL checkpoint skipped (%s): %s",
+                operation,
+                type(exc).__name__,
+                exc,
+            )
+        finally:
+            if prev_timeout is not None and prev_timeout > 25:
+                try:
+                    self.conn.execute(f"PRAGMA busy_timeout={prev_timeout}")
+                except sqlite3.Error:
+                    pass
+
+    def _post_forget_commit_hook(self) -> None:
+        self._finalize_forget_after_commit("forget")
+
+    def _finalize_forget_after_commit(self, operation: str) -> None:
+        """Purge cached query rows and checkpoint WAL once the delete commits."""
+        if not self.conn.in_transaction:
+            try:
+                self._invalidate_query_cache(raise_on_error=True)
+            except Exception as exc:
+                logger.warning(
+                    "%s: memory deletion committed but query-cache erasure failed (%s). "
+                    "Stop all clients using this cache and follow the query-cache recovery "
+                    "procedure in the security guide.",
+                    operation,
+                    type(exc).__name__,
+                )
+            else:
+                self._checkpoint_query_cache_after_forget()
+            self._checkpoint_after_forget(operation)
+            return
+        # Schedule cleanup before the fallible early cache clear. The caller
+        # can still commit the deletion after handling a cache error. Rollback
+        # discards the hook with the deletion.
+        if isinstance(self.conn, _BeamConnection):
+            hook = self._post_forget_commit_hook
+            if hook not in self.conn._after_commit_hooks:
+                self.conn._after_commit_hooks.append(hook)
+        self._invalidate_query_cache()
+
     def invalidate(
         self, memory_id: str, replacement_id: str = None, *,
         bank: Optional[str] = None,
@@ -7440,7 +8358,9 @@ class BeamMemory:
         """
         Mark a memory as invalid/superseded.
         If replacement_id is provided, sets superseded_by.
-        Otherwise sets valid_until to now (immediate expiry).
+        Otherwise sets valid_until to now (immediate expiry). Active episodic
+        summaries whose sole source is the invalidated working row expire in
+        the same transaction.
 
         `bank` binds the supersession to a single table (`working_memory` or
         `episodic_memory`) when id values are shared across banks: without it,
@@ -7452,115 +8372,95 @@ class BeamMemory:
         """
         if bank is not None and bank not in ("working_memory", "episodic_memory"):
             raise ValueError(f"invalid bank: {bank!r}")
+        if replacement_id and replacement_id == memory_id:
+            return False
+
         cursor = self.conn.cursor()
-        if replacement_id:
-            if replacement_id == memory_id:
-                return False
+        owns_transaction = not self.conn.in_transaction
+        targets = (bank,) if bank is not None else ("working_memory", "episodic_memory")
+        # Legacy CSV containing a comma may encode a single literal ID or
+        # several references. Only retire a row if its sole source is certain.
+        structured_match = (
+            f"(CASE WHEN instr(metadata_json, '{_SUMMARY_SOURCE_IDS_KEY}') > 0 "
+            "THEN mnemosyne_summary_has_source(metadata_json, :source, 1) END)"
+        )
+        sole_source = (
+            f"COALESCE({structured_match}, "
+            "summary_of = :source AND instr(summary_of, ',') = 0 AND summary_of <> '')"
+        )
+        # A replacement should also be rejected if an ambiguous legacy row
+        # could have been derived solely from the source being invalidated.
+        possible_legacy_source = (
+            f"({structured_match} IS NULL AND instr(summary_of, ',') > 0 "
+            "AND replace(',' || summary_of, ',' || :source, '') = '')"
+        )
+        with _guarded_transaction(self.conn):
+            # Lock before checking a replacement so its validity cannot change
+            # between the lookup and the write. A caller-owned transaction
+            # keeps control of the commit via the guarded savepoint.
+            if replacement_id and owns_transaction:
+                cursor.execute("BEGIN IMMEDIATE")
 
-            # The replacement lookup and target update are one write
-            # transaction. For a direct call, BEGIN IMMEDIATE obtains
-            # SQLite's write lock before validation, so another connection
-            # cannot delete a replacement between validation and the link
-            # update. A batch may already own a transaction after earlier
-            # DML; do not begin, commit, or roll back that caller-owned
-            # transaction here.
-            owns_transaction = not self.conn.in_transaction
-
-            def validate_and_invalidate() -> bool:
-                now = datetime.now(timezone.utc).isoformat()
-                # Both the replacement and the target must still be ACTIVE
-                # (not superseded, not expired): a concurrent resolver may have
-                # superseded either between our scan and this write, and we must
-                # not overwrite an existing successor.
-                # ``julianday`` parses offset-bearing values chronologically:
-                # a lexical ``>`` would judge ``18:30+07:00`` (11:30Z, already
-                # expired) later than a naive ``12:00`` now because its digits
-                # sort after it. Same predicate shape as the julianday-based
-                # surfaces above.
-                active = (
-                    "AND superseded_by IS NULL "
-                    "AND (valid_until IS NULL OR julianday(valid_until) > julianday(?))"
-                )
-                replacement_found = False
+            now = datetime.now(timezone.utc).isoformat()
+            # Compare timestamps chronologically, including offsets.
+            active = (
+                "AND superseded_by IS NULL "
+                "AND (valid_until IS NULL OR julianday(valid_until) > julianday(?))"
+            )
+            target_where = "id = ? AND (session_id = ? OR scope = 'global')"
+            target_params = (now, replacement_id, memory_id, self.session_id)
+            if replacement_id:
                 for table in ("working_memory", "episodic_memory"):
                     cursor.execute(
-                        f"""
-                        SELECT 1 FROM {table}
-                        WHERE id = ? AND (session_id = ? OR scope = 'global') {active}
-                        LIMIT 1
-                        """,
+                        f"""SELECT 1 FROM {table}
+                            WHERE id = ? AND (session_id = ? OR scope = 'global') {active}
+                            LIMIT 1""",
                         (replacement_id, self.session_id, now),
                     )
                     if cursor.fetchone() is not None:
-                        replacement_found = True
                         break
-                if not replacement_found:
-                    return False
-
-                if bank is not None:
-                    cursor.execute(
-                        f"UPDATE {bank} "
-                        f"SET valid_until = ?, superseded_by = ? "
-                        f"WHERE id = ? AND (session_id = ? OR scope = 'global') {active}",
-                        (now, replacement_id, memory_id, self.session_id, now),
-                    )
-                    return cursor.rowcount > 0
-                cursor.execute(
-                    f"UPDATE working_memory "
-                    f"SET valid_until = ?, superseded_by = ? "
-                    f"WHERE id = ? AND (session_id = ? OR scope = 'global') {active}",
-                    (now, replacement_id, memory_id, self.session_id, now),
-                )
-                if cursor.rowcount == 0:
-                    cursor.execute(
-                        f"UPDATE episodic_memory "
-                        f"SET valid_until = ?, superseded_by = ? "
-                        f"WHERE id = ? AND (session_id = ? OR scope = 'global') {active}",
-                        (now, replacement_id, memory_id, self.session_id, now),
-                    )
-                return cursor.rowcount > 0
-
-            if owns_transaction:
-                with _guarded_transaction(self.conn):
-                    cursor.execute("BEGIN IMMEDIATE")
-                    invalidated = validate_and_invalidate()
-            else:
-                invalidated = validate_and_invalidate()
-            if invalidated and not defer_cache_invalidation:
-                if owns_transaction:
-                    self._invalidate_query_cache_after_commit("invalidate")
                 else:
-                    self._invalidate_query_cache()
-            return invalidated
+                    return False
+                target_where = f"{target_where} {active}"
+                target_params += (now,)
+                if table == "episodic_memory" and "working_memory" in targets:
+                    dependent = cursor.execute(
+                        f"""SELECT 1 FROM episodic_memory
+                            WHERE id = :replacement AND ({sole_source} OR {possible_legacy_source})""",
+                        {"replacement": replacement_id, "source": memory_id},
+                    ).fetchone()
+                    if dependent and cursor.execute(
+                        f"SELECT 1 FROM working_memory WHERE {target_where}", target_params[2:],
+                    ).fetchone():
+                        return False
 
-        # The no-replacement path mutates a single row directly.  Snapshot
-        # ownership before its first UPDATE: a caller-owned transaction must
-        # retain both its commit boundary and cache-failure rollback behavior.
-        owns_transaction = not self.conn.in_transaction
-        now = datetime.now(timezone.utc).isoformat()
-        # With a bank binding, touch only that table; otherwise try
-        # working_memory first, then episodic_memory.
-        targets = (bank,) if bank is not None else ("working_memory", "episodic_memory")
-        invalidated = False
-        for table in targets:
-            cursor.execute(
-                f"""UPDATE {table}
-                    SET valid_until = ?, superseded_by = ?
-                    WHERE id = ? AND (session_id = ? OR scope = 'global')
-                """,
-                (now, replacement_id, memory_id, self.session_id),
-            )
-            if cursor.rowcount > 0:
-                invalidated = True
-                break
-        if owns_transaction:
-            self.conn.commit()
-        if invalidated and not defer_cache_invalidation:
+            for table in targets:
+                cursor.execute(
+                    f"UPDATE {table} SET valid_until = ?, superseded_by = ? WHERE {target_where}",
+                    target_params,
+                )
+                if cursor.rowcount > 0:
+                    if table == "working_memory":
+                        cursor.execute(
+                            f"""UPDATE episodic_memory SET valid_until = :now
+                                WHERE {sole_source} AND superseded_by IS NULL
+                                  AND (valid_until IS NULL OR julianday(valid_until) > julianday(:now))""",
+                            {"source": memory_id, "now": now},
+                        )
+                    break
+            else:
+                return False
+
+        if not defer_cache_invalidation:
             if owns_transaction:
                 self._invalidate_query_cache_after_commit("invalidate")
             else:
                 self._invalidate_query_cache()
-        return invalidated
+                # A reader can refill the cache before the outer commit.
+                self.conn._after_commit_hooks.append(
+                    lambda: self._invalidate_query_cache_after_commit("invalidate")
+                )
+        return True
 
     def _embedding_map(self, memory_ids: List[str]) -> Dict[str, np.ndarray]:
         """Load float32 embeddings for memory ids.
@@ -7570,20 +8470,22 @@ class BeamMemory:
         from `vec_episodes` (rowid-keyed, used when sqlite-vec is present) so
         conflict detection works uniformly over both working and episodic rows.
         Returns {memory_id: np.ndarray} for ids with a usable embedding.
+        All three ID/rowid lookups respect the live SQLite parameter limit,
+        with the existing conservative fallback when limit APIs are absent.
         """
-        cursor = self.conn.cursor()
         emb_map: Dict[str, np.ndarray] = {}
         if not memory_ids:
             return emb_map
 
-        ph = ",".join("?" * len(memory_ids))
         try:
-            cursor.execute(
-                f"SELECT memory_id, embedding_json FROM memory_embeddings "
-                f"WHERE memory_id IN ({ph})",
+            rows = _select_recall_rows_by_ids(
+                self.conn,
+                "SELECT memory_id, embedding_json FROM memory_embeddings "
+                "WHERE memory_id IN ({placeholders})",
                 memory_ids,
+                key="memory_id",
             )
-            for row in cursor.fetchall():
+            for row in rows:
                 try:
                     emb_map[row["memory_id"]] = np.array(
                         json.loads(row["embedding_json"]), dtype=np.float32
@@ -7599,20 +8501,21 @@ class BeamMemory:
             # quantized (float32/int8/bit) — decode per the stored vector type.
             vec_type = _effective_vec_type(self.conn, "vec_episodes")
             try:
-                mph = ", ".join("?" * len(missing))
-                cursor.execute(
-                    f"SELECT id, rowid FROM episodic_memory WHERE id IN ({mph})",
+                rows = _select_recall_rows_by_ids(
+                    self.conn,
+                    "SELECT id, rowid FROM episodic_memory WHERE id IN ({placeholders})",
                     missing,
                 )
-                rowid_by_id = {r["id"]: r["rowid"] for r in cursor.fetchall()}
+                rowid_by_id = {r["id"]: r["rowid"] for r in rows}
                 if rowid_by_id:
-                    rph = ", ".join("?" * len(rowid_by_id))
-                    cursor.execute(
-                        f"SELECT rowid, embedding FROM vec_episodes WHERE rowid IN ({rph})",
+                    rows = _select_recall_rows_by_ids(
+                        self.conn,
+                        "SELECT rowid, embedding FROM vec_episodes WHERE rowid IN ({placeholders})",
                         list(rowid_by_id.values()),
+                        key="rowid",
                     )
                     id_by_rid = {rid: mid for mid, rid in rowid_by_id.items()}
-                    for r in cursor.fetchall():
+                    for r in rows:
                         try:
                             vec = _decode_sqlite_vec_binary(r["embedding"], vec_type)
                             emb_map[id_by_rid[r["rowid"]]] = vec
@@ -7812,15 +8715,26 @@ class BeamMemory:
         """Count working memories eligible for consolidation before cutoff.
         Used by _maybe_auto_sleep() to skip full sleep passes when nothing
         is eligible — avoids unnecessary database work on always-on agents
-        with longer TTLs after a prior auto-sleep already consolidated everything."""
+        with longer TTLs after a prior auto-sleep already consolidated everything.
+
+        Mirrors sleep()'s selection exactly: the same _SLEEP_ELIGIBLE_SQL
+        predicate (so a stale claim that sleep() would recover still counts,
+        and the gate never hides an orphan backlog) and the same session scope
+        (``COALESCE(session_id, 'default') = self.session_id``), so a sibling
+        session's orphan does not trigger this session's auto-sleep (#687).
+        This method is private and is only ever called from the auto-sleep
+        snapshot on a session-bound BeamMemory, so the session scope is
+        consistent with its only consumers.
+        """
         cursor = self.conn.cursor()
         cursor.execute(
             f"SELECT COUNT(*) FROM working_memory "
             f"WHERE {_SQL_CHRONO_TS} < ? "
             f"AND {_SQL_PLACEABLE_TS} "
-            f"AND consolidated_at IS NULL "
-            f"AND (pinned IS NULL OR pinned = 0)",
-            (cutoff,),
+            f"AND {_SLEEP_ELIGIBLE_SQL} "
+            f"AND (pinned IS NULL OR pinned = 0) "
+            f"AND COALESCE(session_id, 'default') = ?",
+            (cutoff, datetime.now(timezone.utc).isoformat(), _orphan_cutoff(), self.session_id),
         )
         return cursor.fetchone()[0]
 
@@ -7953,7 +8867,8 @@ class BeamMemory:
         cursor.execute("""
             SELECT id, content, source, timestamp, session_id,
                    importance, metadata_json, veracity, created_at,
-                   author_id, author_type, scope
+                   author_id, author_type, scope,
+                   channel_id, trust_tier
             FROM working_memory
             WHERE id = ? AND (session_id = ? OR scope = 'global')
         """, (memory_id, self.session_id))
@@ -7972,6 +8887,8 @@ class BeamMemory:
                 "author_id": row[9],
                 "author_type": row[10],
                 "scope": row[11],
+                "channel_id": row[12],
+                "trust_tier": row[13],
                 "memory_store": "working",
             }
 
@@ -7980,7 +8897,8 @@ class BeamMemory:
             SELECT id, content, source, timestamp, session_id,
                    importance, metadata_json, veracity, created_at,
                    author_id, author_type, scope,
-                   event_date, event_date_precision
+                   event_date, event_date_precision,
+                   channel_id, trust_tier
             FROM episodic_memory
             WHERE id = ? AND (session_id = ? OR scope = 'global')
         """, (memory_id, self.session_id))
@@ -8001,6 +8919,8 @@ class BeamMemory:
                 "scope": row[11],
                 "event_date": row[12],
                 "event_date_precision": row[13],
+                "channel_id": row[14],
+                "trust_tier": row[15],
                 "memory_store": "episodic",
             }
 
@@ -8058,13 +8978,14 @@ class BeamMemory:
             cursor.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
 
     @staticmethod
-    def _delete_derived_memory_rows(cursor, memory_id: str) -> None:
+    def _delete_derived_memory_rows(cursor, memory_id: str) -> bool:
         """Delete rows derived from a memory id that has no surviving parent.
 
         ``memoria_*`` rows carry ``source_memory_id`` and ``facts`` carries
         ``source_msg_id`` (the extraction paths store the memory id there).
         Neither was reached by the old cascade, so forgotten content stayed
         retrievable through the memoria and fact voices (#1131, #1035).
+        Return whether the caller should compact the facts search index.
         """
         existing = {
             row[0]
@@ -8085,7 +9006,83 @@ class BeamMemory:
                     f"DELETE FROM {table} WHERE source_memory_id = ?", (memory_id,)
                 )
         if "facts" in existing:
-            cursor.execute("DELETE FROM facts WHERE source_msg_id = ?", (memory_id,))
+            facts_cursor = cursor.execute(
+                "DELETE FROM facts WHERE source_msg_id = ?", (memory_id,)
+            )
+            return facts_cursor.rowcount > 0
+        return False
+
+    @staticmethod
+    def _forget_consolidated_fact_source(cursor, memory_id: str) -> None:
+        """Remove a known source and erase a fully attributed fact when its last source is gone.
+
+        Keep facts with unattributed mentions even if their source list becomes empty.
+        """
+        tables = {
+            row[0]
+            for row in cursor.execute(
+                "SELECT name FROM sqlite_master WHERE name IN "
+                "('consolidated_facts', 'conflicts', 'conflict_probe_pending') AND type = 'table'"
+            ).fetchall()
+        }
+        if "consolidated_facts" not in tables:
+            return
+        from mnemosyne.core.veracity_consolidation import _attributed_mention_counts
+
+        has_counts = any(
+            row[1] == "source_mentions_json" for row in cursor.execute("PRAGMA table_info(consolidated_facts)")
+        )
+        counts_column = "source_mentions_json" if has_counts else "NULL"
+        for fact_id, raw_sources, mention_count, stored_counts in cursor.execute(
+            f"SELECT id, sources_json, mention_count, {counts_column} "
+            "FROM consolidated_facts WHERE sources_json IS NOT NULL"
+        ).fetchall():
+            try:
+                sources = json.loads(raw_sources)
+            except (ValueError, TypeError, RecursionError):
+                continue  # Historical provenance cannot safely establish ownership.
+            if not isinstance(sources, list) or memory_id not in sources:
+                continue
+            # Never erase a fact when its mention history is only partly attributable.
+            counts = _attributed_mention_counts(sources, mention_count, stored_counts)
+            remaining = [source for source in sources if source != memory_id]
+            if remaining or counts is None:
+                removed_mentions = counts.pop(memory_id) if counts is not None else 0
+                counts_update = ", source_mentions_json = ?" if has_counts else ""
+                counts_params = (json.dumps(counts or {}),) if has_counts else ()
+                cursor.execute(
+                    "UPDATE consolidated_facts SET sources_json = ?, "
+                    f"mention_count = mention_count - ?{counts_update} WHERE id = ?",
+                    (json.dumps(remaining), removed_mentions, *counts_params, fact_id),
+                )
+            else:
+                for table in ("conflicts", "conflict_probe_pending"):
+                    if table in tables:
+                        cursor.execute(
+                            f"DELETE FROM {table} WHERE fact_a_id = ? OR fact_b_id = ?",
+                            (fact_id, fact_id),
+                        )
+                cursor.execute("DELETE FROM consolidated_facts WHERE id = ?", (fact_id,))
+
+    @staticmethod
+    def _ensure_secure_delete(conn: sqlite3.Connection) -> None:
+        """Enable SQLite page zeroing before destructive forget deletes."""
+        try:
+            conn.execute("PRAGMA secure_delete=ON")
+        except sqlite3.Error:
+            pass
+
+    @staticmethod
+    def _optimize_fts_table(cursor, table_name: str) -> None:
+        """Merge FTS5 delete tombstones so deleted tokens leave shadow tables."""
+        if (
+            cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).fetchone()
+            is not None
+        ):
+            cursor.execute(f"INSERT INTO {table_name}({table_name}) VALUES('optimize')")
 
     @staticmethod
     def _delete_unambiguous_memory_children(cursor, memory_id: str) -> None:
@@ -8104,7 +9101,9 @@ class BeamMemory:
         ).fetchone()
         if gists_table is not None:
             cursor.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
-        BeamMemory._delete_derived_memory_rows(cursor, memory_id)
+        if BeamMemory._delete_derived_memory_rows(cursor, memory_id):
+            BeamMemory._optimize_fts_table(cursor, "fts_facts")
+        BeamMemory._forget_consolidated_fact_source(cursor, memory_id)
 
     def forget_working(self, memory_id: str) -> bool:
         """Delete an authorized working row without crossing tier ownership.
@@ -8123,6 +9122,7 @@ class BeamMemory:
                 # Freeze the parent set before ownership checks. Otherwise a
                 # concurrent same-ID insert can arrive before the cascade.
                 cursor.execute("BEGIN IMMEDIATE")
+            self._ensure_secure_delete(self.conn)
             authorized_row = cursor.execute(
                 "SELECT rowid FROM working_memory WHERE id = ? AND (session_id = ? OR scope = 'global')",
                 (memory_id, self.session_id),
@@ -8138,16 +9138,15 @@ class BeamMemory:
                 (memory_id, self.session_id),
             )
             wm_rows = cursor.rowcount
+            if wm_rows > 0:
+                self._optimize_fts_table(cursor, "fts_working")
             if wm_rows > 0 and competing_parent is None:
                 self._delete_unambiguous_memory_children(cursor, memory_id)
             if wm_rows > 0:
                 self._delete_orphaned_legacy_mirror(cursor, memory_id)
         forgotten = wm_rows > 0
         if forgotten:
-            if owns_transaction:
-                self._invalidate_query_cache_after_commit("forget_working")
-            else:
-                self._invalidate_query_cache()
+            self._finalize_forget_after_commit("forget_working")
         return forgotten
 
     def forget_episodic(self, memory_id: str) -> bool:
@@ -8165,6 +9164,7 @@ class BeamMemory:
             if owns_transaction:
                 # Keep the ownership probe and cascade under one write lock.
                 cursor.execute("BEGIN IMMEDIATE")
+            self._ensure_secure_delete(self.conn)
             authorized_row = cursor.execute(
                 "SELECT rowid FROM episodic_memory "
                 "WHERE id = ? AND (session_id = ? OR scope = 'global')",
@@ -8185,23 +9185,98 @@ class BeamMemory:
                 (memory_id, self.session_id),
             )
             episodic_rows = cursor.rowcount
+            if episodic_rows > 0:
+                self._optimize_fts_table(cursor, "fts_episodes")
             if episodic_rows > 0 and competing_parent is None:
                 self._delete_unambiguous_memory_children(cursor, memory_id)
             if episodic_rows > 0:
                 self._delete_orphaned_legacy_mirror(cursor, memory_id)
         forgotten = episodic_rows > 0
         if forgotten:
-            if owns_transaction:
-                self._invalidate_query_cache_after_commit("forget_episodic")
-            else:
-                # The deleted row is visible to reads in this transaction.
-                # Invalidate now; rollback can safely leave a cache miss.
-                self._invalidate_query_cache()
+            self._finalize_forget_after_commit("forget_episodic")
         return forgotten
 
     # ------------------------------------------------------------------
     # Episodic Memory
     # ------------------------------------------------------------------
+    def _require_sleep_claim(self, ids, stamp: str) -> None:
+        """Verify the claim and recheck a single source before publication.
+
+        Takes the write lock first so the checks and the caller's following
+        write are one atomic step.
+        """
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+        wanted = list(dict.fromkeys(ids))
+        owned = 0
+        for chunk in _recall_id_batches(self.conn, wanted, 1):
+            placeholders = ",".join("?" * len(chunk))
+            owned += self.conn.execute(
+                f"SELECT COUNT(*) FROM working_memory WHERE id IN ({placeholders}) "
+                "AND consolidation_claimed_at = ?",
+                (*chunk, stamp),
+            ).fetchone()[0]
+        if owned != len(wanted):
+            raise _SleepClaimLost(
+                f"{len(wanted) - owned} of {len(wanted)} rows no longer carry claim {stamp}"
+            )
+
+        if len(wanted) == 1:
+            # The source can be invalidated after it is claimed but before
+            # the summarizer returns. Avoid publishing its derived content.
+            active = self.conn.execute(
+                f"SELECT 1 FROM working_memory WHERE id = ? AND {_SLEEP_SOURCE_ACTIVE_SQL}",
+                (wanted[0], datetime.now(timezone.utc).isoformat()),
+            ).fetchone()
+            if active is None:
+                raise _SleepClaimLost("the sole source is no longer active")
+
+    def _claim_sleep_rows(self, rows, stamp: str) -> set:
+        """Take ownership of ``rows`` for one sleep pass; return the ids won.
+
+        Fresh rows are claimed only while ``consolidated_at`` is still NULL.
+        A recovered orphan is taken over by compare-and-swap on the exact claim
+        it was read with, so the swap fails if its holder finished, refreshed it
+        or another pass recovered it first. ``consolidated_at`` is never NULL
+        during the swap, which keeps the row exempt from trim for the whole
+        recovery. Every statement honours the connection's live bind limit.
+        """
+        cursor = self.conn.cursor()
+        fresh = [r["id"] for r in rows if r["_prev_consolidated"] is None]
+        orphans = [
+            (stamp, stamp, r["id"], r["_prev_consolidated"], r["_prev_claim"])
+            for r in rows if r["_prev_consolidated"] is not None
+        ]
+        changed = 0
+        for chunk in _recall_id_batches(self.conn, fresh, 2):
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                "UPDATE working_memory SET consolidated_at = ?, consolidation_claimed_at = ? "
+                f"WHERE id IN ({placeholders}) AND consolidated_at IS NULL",
+                (stamp, stamp, *chunk),
+            )
+            changed += cursor.rowcount
+        if orphans:
+            cursor.executemany(
+                "UPDATE working_memory SET consolidated_at = ?, consolidation_claimed_at = ? "
+                "WHERE id = ? AND consolidated_at = ? AND consolidation_claimed_at = ? "
+                f"AND NOT {_claim_completed_sql('working_memory')}",
+                orphans,
+            )
+            changed += cursor.rowcount
+        if changed == len(rows):
+            return {r["id"] for r in rows}
+        owned = set()
+        for chunk in _recall_id_batches(self.conn, [r["id"] for r in rows], 1):
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"SELECT id FROM working_memory WHERE id IN ({placeholders}) "
+                "AND consolidation_claimed_at = ?",
+                (*chunk, stamp),
+            )
+            owned.update(r["id"] for r in cursor.fetchall())
+        return owned
+
     def consolidate_to_episodic(self, summary: str, source_wm_ids: List[str],
                                 source: str = "consolidation", importance: float = 0.6,
                                 metadata: Dict = None, valid_until: str = None,
@@ -8213,9 +9288,15 @@ class BeamMemory:
                                 event_date_precision: 'Optional[str]' = None,
                                 emit_event: bool = True,
                                 _write_kind: object = "public",
-                                _write_policy=None) -> Optional[str]:
+                                _write_policy=None,
+                                _claim_stamp: Optional[str] = None) -> Optional[str]:
         """
         Store a consolidated summary into episodic_memory with optional embedding.
+
+        ``_claim_stamp`` is private to sleep(): when set, every id in
+        ``source_wm_ids`` must still carry that exact sleep claim when the
+        INSERT runs, checked under the same write lock. A holder whose claim was
+        recovered by another pass raises ``_SleepClaimLost`` and writes nothing.
 
         Post-insert field overrides (applied atomically before the committing
         vector write; never manufacture fields the caller did not supply):
@@ -8270,6 +9351,19 @@ class BeamMemory:
         )
         if not should_write:
             return None
+
+        source_wm_ids = list(dict.fromkeys(source_wm_ids))
+        summary_metadata = dict(metadata or {})
+        summary_metadata.pop(_SUMMARY_SOURCE_IDS_KEY, None)
+        summary_of = ",".join(source_wm_ids)
+        if "," in summary_of:
+            # The metadata field round-trips through export and sync. Record
+            # the exact list whenever CSV alone would be ambiguous.
+            summary_metadata[_SUMMARY_SOURCE_IDS_KEY] = source_wm_ids
+            if any("," in source_id for source_id in source_wm_ids):
+                # Older readers can still parse the ordinary CSV form.
+                # Omit it when it would split a literal ID.
+                summary_of = ""
 
         # Caller-owned transaction gate (round-4): the MEMORY_CONSOLIDATED
         # event must never precede the commit that persists the row. Under
@@ -8390,13 +9484,15 @@ class BeamMemory:
         # this method opened the transaction itself.
         _owned_txn = not self.conn.in_transaction
         with _guarded_transaction(self.conn):
+            if _claim_stamp is not None:
+                self._require_sleep_claim(source_wm_ids, _claim_stamp)
             cursor.execute("""
                 INSERT INTO episodic_memory
                 (id, content, source, timestamp, session_id, importance, metadata_json, summary_of, valid_until, scope,
                  author_id, author_type, channel_id, memory_type, veracity, tier)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (memory_id, _sanitize_utf8(summary), source, timestamp, self.session_id, importance,
-                  json.dumps(metadata or {}), ",".join(source_wm_ids), valid_until, scope,
+                  json.dumps(summary_metadata), summary_of, valid_until, scope,
                   self.author_id, self.author_type, self.channel_id, ep_type, row_veracity, row_tier))
             rowid = cursor.lastrowid
 
@@ -8806,16 +9902,22 @@ class BeamMemory:
     def extract_and_store_facts(self, content: str, message_idx: int = 0,
                                 source_memory_id: Optional[str] = None) -> dict:
         """Extract structured facts from a message and store in facts/timelines/kg tables.
-        Uses regex patterns matching the BEAM benchmark oracles.
-        Language-aware: detects language and uses language-specific patterns.
+        Uses language-specific regex patterns matching the BEAM benchmark oracles.
+        MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION disables this entire MEMORIA writer,
+        including the optional MNEMOSYNE_REGEX_KG rules.
+        MNEMOSYNE_DISABLE_REGEX_EXTRACTION disables only instructions and preferences.
         Returns dict of counts per fact_type."""
         import re as _re
         counts = {"metric": 0, "date": 0, "version": 0, "entity": 0,
                   "sequence": 0, "timeline": 0, "negation": 0, "decision": 0}
-        session = self.session_id
-
-        # Language detection
         lang = self.detect_language(content)
+        if _env_truthy("MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION"):
+            # Preserve the commit boundary before remember() can call the LLM.
+            # The normal commit still honors any enclosing deferral scope.
+            self.conn.commit()
+            return {**counts, "_lang": lang}
+
+        session = self.session_id
         pat = self.MULTILINGUAL_PATTERNS.get(lang, self.MULTILINGUAL_PATTERNS['en'])
 
         # Metrics: numbers with units — use finditer for position info
@@ -8985,50 +10087,51 @@ class BeamMemory:
                               source_memory_id=source_memory_id)
             counts["sequence"] += 1
 
-        # Instructions (IF support): language-aware
-        _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
-        _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
-        _instr_re = pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS)
-        for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
-            instr = m.group(0).strip()
-            topic = m.group(1).strip()[:60]
-            # Skip known false positives
-            _instr_lower = instr.lower()
-            if any(fp in _instr_lower for fp in _INSTRUCTION_FALSE_POSITIVES):
-                continue
-            # Skip bare "should"/"sollte"/"dovrebbe"/"dovresti" questions not directed at anyone
-            if _re.match(r'^(?:should|sollte|dovrebbe|dovresti)\s+(?:i|we|it|they|he|she|the|ich|wir|es|man|der|die|das|io|noi|lui|lei|loro)\b', instr, _re.IGNORECASE):
-                continue
-            self.conn.execute(
-                "INSERT INTO memoria_instructions (session_id, message_idx, instruction, topic, context_snippet, source_memory_id) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (session, message_idx, instr[:200], topic, self._context_snippet(content, m.start()), source_memory_id))
-            counts["instruction"] = counts.get("instruction", 0) + 1
+        if not _env_truthy("MNEMOSYNE_DISABLE_REGEX_EXTRACTION"):
+            # Instructions (IF support): language-aware
+            _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
+            _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
+            _instr_re = pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS)
+            for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
+                instr = m.group(0).strip()
+                topic = m.group(1).strip()[:60]
+                # Skip known false positives
+                _instr_lower = instr.lower()
+                if any(fp in _instr_lower for fp in _INSTRUCTION_FALSE_POSITIVES):
+                    continue
+                # Skip bare "should"/"sollte"/"dovrebbe"/"dovresti" questions not directed at anyone
+                if _re.match(r'^(?:should|sollte|dovrebbe|dovresti)\s+(?:i|we|it|they|he|she|the|ich|wir|es|man|der|die|das|io|noi|lui|lei|loro)\b', instr, _re.IGNORECASE):
+                    continue
+                self.conn.execute(
+                    "INSERT INTO memoria_instructions (session_id, message_idx, instruction, topic, context_snippet, source_memory_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (session, message_idx, instr[:200], topic, self._context_snippet(content, m.start()), source_memory_id))
+                counts["instruction"] = counts.get("instruction", 0) + 1
 
-        # Preferences (PF support): evolving user tastes — language-aware
-        for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
-            pref = m.group(0).strip()
-            topic = m.group(1).strip()[:60]
-            # Extract a clean topic key from the preference for dedup
-            _topic_key = ' '.join(
-                w for w in _re.findall(r'[a-zA-Z]{4,}', topic)
-                if w.lower() not in _FACT_MATCH_STOPWORDS
-            )[:30] or topic[:20]
-            # Check for evolution: did this topic already have a preference?
-            existing = self.conn.execute(
-                "SELECT preference, topic FROM memoria_preferences "
-                "WHERE session_id = ? AND (topic LIKE ? OR preference LIKE ?) "
-                "ORDER BY message_idx DESC LIMIT 1",
-                (session, f'%{_topic_key}%', f'%{_topic_key}%')
-            ).fetchone()
-            evolution = None
-            if existing:
-                evolution = f"was: {existing[0][:120]}"
-            self.conn.execute(
-                "INSERT INTO memoria_preferences (session_id, message_idx, preference, topic, evolution, context_snippet, source_memory_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (session, message_idx, pref[:200], topic, evolution, self._context_snippet(content, m.start()), source_memory_id))
-            counts["preference"] = counts.get("preference", 0) + 1
+            # Preferences (PF support): evolving user tastes — language-aware
+            for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
+                pref = m.group(0).strip()
+                topic = m.group(1).strip()[:60]
+                # Extract a clean topic key from the preference for dedup
+                _topic_key = ' '.join(
+                    w for w in _re.findall(r'[a-zA-Z]{4,}', topic)
+                    if w.lower() not in _FACT_MATCH_STOPWORDS
+                )[:30] or topic[:20]
+                # Check for evolution: did this topic already have a preference?
+                existing = self.conn.execute(
+                    "SELECT preference, topic FROM memoria_preferences "
+                    "WHERE session_id = ? AND (topic LIKE ? OR preference LIKE ?) "
+                    "ORDER BY message_idx DESC LIMIT 1",
+                    (session, f'%{_topic_key}%', f'%{_topic_key}%')
+                ).fetchone()
+                evolution = None
+                if existing:
+                    evolution = f"was: {existing[0][:120]}"
+                self.conn.execute(
+                    "INSERT INTO memoria_preferences (session_id, message_idx, preference, topic, evolution, context_snippet, source_memory_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (session, message_idx, pref[:200], topic, evolution, self._context_snippet(content, m.start()), source_memory_id))
+                counts["preference"] = counts.get("preference", 0) + 1
 
         self.conn.commit()
         counts["_lang"] = lang  # Tag extraction with detected language
@@ -9650,14 +10753,13 @@ class BeamMemory:
             if row.get("tier") == "working" and row.get("id") is not None
         }
         if working_candidate_ids:
-            placeholders = ",".join("?" * len(working_candidate_ids))
             consolidated_ids = {
                 str(row["id"])
-                for row in self.conn.execute(
-                    f"SELECT id FROM working_memory WHERE id IN ({placeholders}) "
-                    "AND consolidated_at IS NOT NULL",
-                    tuple(working_candidate_ids),
-                ).fetchall()
+                for row in _select_recall_rows_by_ids(
+                    self.conn, "SELECT id, consolidated_at FROM working_memory WHERE id IN ({placeholders})",
+                    list(working_candidate_ids),
+                )
+                if row["consolidated_at"] is not None
             }
             candidate_rows = [
                 row
@@ -9670,10 +10772,8 @@ class BeamMemory:
             ids = list({str(row["id"]) for row in all_rows if row.get("tier") == tier and row.get("id") is not None})
             if not ids:
                 continue
-            placeholders = ",".join("?" * len(ids))
-            rows = self.conn.execute(
-                f"SELECT id, session_id FROM {table} WHERE id IN ({placeholders})", ids
-            ).fetchall()
+            rows = _select_recall_rows_by_ids(
+                self.conn, f"SELECT id, session_id FROM {table} WHERE id IN ({{placeholders}})", ids)
             sessions.update(
                 {
                     (tier, str(row["id"])): str(row["session_id"])
@@ -9757,10 +10857,9 @@ class BeamMemory:
             When the env flag is set to "1", recall delegates to
             PolyphonicRecallEngine (mnemosyne/core/polyphonic_recall.py).
             The engine runs 4 voices in parallel -- vector / graph /
-            fact / temporal -- fuses them via RRF (k=60), diversity-
-            reranks the combined results, and assembles within a
-            context budget. Each result dict carries `voice_scores`
-            for per-signal provenance.
+            fact / temporal -- fuses them via RRF (k=60) and diversity-
+            reranks the combined results. Each result dict carries
+            `voice_scores` for per-signal provenance.
 
             Flag unset or "0" (default): the existing linear scorer
             below runs unchanged. Zero behavior change for production.
@@ -9948,28 +11047,16 @@ class BeamMemory:
         _wm_fallback_kept = 0
         _em_fts_kept = 0
         _em_vec_kept = 0
+        _em_kana_kept = 0
         _em_fallback_kept = 0
         _wm_fallback_used = False
         _em_fallback_used = False
-        _wm_had_candidates = False
-        _em_had_candidates = False
 
         # ---- Working memory (FTS5 fast path) ----
         # A proof resolves to ONE owned row ID, never every equal-content
         # row. Overfetch by excluded ROWS bounds all possible FTS dropouts.
         _excluded_wm_ids = resolve_exclusions(self.conn, exclude_captures)
         _echo_overfetch = len(_excluded_wm_ids)
-        try:
-            wm_fts = _fts_search_working(
-                self.conn, query, k=max(top_k * 3, 50) + _echo_overfetch
-            )
-        except Exception:
-            wm_fts = []
-        _wm_fts_raw_count = len(wm_fts)
-
-        wm_ids = {r["id"] for r in wm_fts}
-        wm_ranks = {r["id"]: r["rank"] for r in wm_fts}
-
         # Build temporal/filter clause for working memory before vector search
         # so _wm_vec_search can push the same recall filters into SQL instead
         # of scanning broad memory_embeddings rows and filtering later.
@@ -9979,30 +11066,33 @@ class BeamMemory:
         ]
         wm_params = [datetime.now(timezone.utc).isoformat()]
         
-        # Session scope: channel filter only when explicitly specified.
-        # Author-only searches have no session/channel restriction.
-        if channel_id:
-            wm_where_clauses.append(_session_scope_filter("channel_id", cross_session=cross_session))
-            wm_params.extend(_session_scope_params(self.session_id, channel_id, cross_session=cross_session))
-        elif author_id or author_type:
-            wm_where_clauses.append("(1=1)")
-        else:
-            wm_where_clauses.append(_session_scope_filter(cross_session=cross_session))
-            wm_params.extend(_session_scope_params(self.session_id, cross_session=cross_session))
+        scope_clause, scope_params = _recall_scope_where(
+            session_id=self.session_id, cross_session=cross_session,
+            author_id=author_id, author_type=author_type, channel_id=channel_id,
+        )
+        wm_where_clauses.append(scope_clause)
+        wm_params.extend(scope_params)
+
+        # The filtered FTS probes still honor visibility and the requested
+        # channel or author when checking for matches outside date/source.
+        fts_scope = [scope_clause]
+        fts_scope_params = list(scope_params)
+        for column, value in (("channel_id", channel_id), ("author_id", author_id), ("author_type", author_type)):
+            if value:
+                fts_scope.append(f"{column} = ?")
+                fts_scope_params.append(value)
+        fts_scope_sql = " AND ".join(fts_scope) if fts_scope != ["(1=1)"] else None
+        fts_scope_params = tuple(fts_scope_params)
 
         _echo_clause, _echo_params = exclusion_sql(_excluded_wm_ids)
         if _echo_clause:
             wm_where_clauses.append(_echo_clause.removeprefix(" AND "))
             wm_params.extend(_echo_params)
-        if from_date:
-            wm_where_clauses.append("timestamp >= ?")
-            wm_params.append(f"{from_date}T00:00:00")
-        if to_date:
-            wm_where_clauses.append("timestamp <= ?")
-            wm_params.append(f"{to_date}T23:59:59")
-        if source:
-            wm_where_clauses.append("source = ?")
-            wm_params.append(source)
+        date_source_clauses, date_source_params = _recall_write_date_and_source(
+            from_date, to_date, source,
+        )
+        wm_where_clauses.extend(date_source_clauses)
+        wm_params.extend(date_source_params)
         if topic:
             # Topic stored in source field for now (pending dedicated topic column)
             wm_where_clauses.append("source = ?")
@@ -10024,6 +11114,29 @@ class BeamMemory:
             wm_params.append(channel_id)
         
         wm_where = " AND ".join(wm_where_clauses)
+        # Explicit date/source filters can exclude the entire global FTS
+        # window. Fill the bounded pool from eligible rows for these calls.
+        filter_fts_before_limit = bool(from_date or to_date or source)
+        wm_fts_budget = max(top_k * 3, 50)
+        if not filter_fts_before_limit:
+            wm_fts_budget += _echo_overfetch
+
+        try:
+            wm_fts = _fts_search_working(
+                self.conn, query, k=wm_fts_budget,
+                where_sql=wm_where, where_params=tuple(wm_params),
+                filter_before_limit=filter_fts_before_limit,
+                like_overfetch=_echo_overfetch if filter_fts_before_limit else 0,
+                scope_sql=fts_scope_sql if filter_fts_before_limit else None,
+                scope_params=fts_scope_params if filter_fts_before_limit else (),
+            )
+        except Exception:
+            wm_fts = []
+        _wm_fts_raw_count = len(wm_fts)
+
+        wm_ids = {r["id"] for r in wm_fts}
+        wm_ranks = {r["id"]: r["rank"] for r in wm_fts if not r.get("cjk_supplement")}
+        cjk_supplement_ids = wm_ids - wm_ranks.keys()
 
         # Vector pool isolation (#696): raw dialog capture (source='conversation',
         # source='honcho_message') stays fully FTS-reachable but is excluded from
@@ -10063,15 +11176,10 @@ class BeamMemory:
                         wm_ids.add(vr["id"])  # Merge vector results with FTS5 results
             except Exception:
                 logger.info("Regex extraction failed, skipping", exc_info=True)
-        # Track whether the FTS+vec layer produced any candidates
-        # at all (signal source for the truly_empty gate later).
-        if wm_ids:
-            _wm_had_candidates = True
-        # If both FTS and vec produced nothing, the WM fallback at
-        # the else-branch below fires. Recording the fallback signal
-        # uses a boolean (per-call), not a per-row count -- that
-        # avoids double-counting against the kept-row accumulators.
-        _wm_fallback_used = not wm_ids
+        wm_matches_excluded = isinstance(wm_fts, _FTSRowsWithExcludedMatches)
+        # A visible MATCH still suppresses the recent-row fallback even
+        # when eligibility filters remove every ranked candidate.
+        _wm_fallback_used = not wm_ids and not wm_matches_excluded
         if _wm_fallback_used:
             if _track_recall:
                 _recall_diag.record_fallback_used(wm=True)
@@ -10085,7 +11193,7 @@ class BeamMemory:
                   AND {wm_where}
             """, wm_ids, wm_params
             )
-        else:
+        elif _wm_fallback_used:
             # Fallback: fetch recent items and score in Python (old path)
             cursor = self.conn.cursor()
             cursor.execute(f"""
@@ -10099,6 +11207,9 @@ class BeamMemory:
             # [C4] _wm_fallback_kept incremented per-row inside the
             # scoring loop above. record_fallback_used was already
             # called when wm_ids was empty.
+
+        else:
+            rows = []
 
         _wm_after_filter_count = len(rows)
 
@@ -10171,17 +11282,15 @@ class BeamMemory:
                 if temporal_weight > 0.0:
                     t_boost = _temporal_boost(row["timestamp"], parsed_query_time, th_halflife)
                     score *= (1.0 + temporal_weight * t_boost)
-                # [C4] Per-row tier attribution. Credit FTS for any
-                # row in wm_ranks (overlap with vec credited to FTS
-                # so the union sum stays consistent). Vec-only rows
-                # (in wm_vec_sims but not wm_ranks) credit wm_vec.
+                # [C4] The primary lexical tier counts both ranked FTS
+                # and CJK supplements. Lexical/vector overlaps count once.
                 # Rows reached via the fallback branch (wm_ids empty)
                 # credit wm_fallback. Each row credits exactly one
                 # tier so `wm_fts + wm_vec + wm_fallback` = total
                 # kept WM rows for this call.
                 if _wm_fallback_used:
                     _wm_fallback_kept += 1
-                elif wm_ranks and row["id"] in wm_ranks:
+                elif row["id"] in wm_ranks or row["id"] in cjk_supplement_ids:
                     _wm_fts_kept += 1
                 elif row["id"] in wm_vec_sims:
                     _wm_vec_kept += 1
@@ -10325,25 +11434,28 @@ class BeamMemory:
                         "fact_match": True
                     })
             
-            # Also check episodic memory for fact matches
-            if channel_id:
-                fact_em_scope = _session_scope_filter("channel_id", cross_session=cross_session)
-                fact_em_params = [*_session_scope_params(self.session_id, channel_id, cross_session=cross_session)]
-            elif author_id or author_type:
-                fact_em_scope = "(1=1)"
-                fact_em_params = []
-            else:
-                fact_em_scope = _session_scope_filter(cross_session=cross_session)
-                fact_em_params = [*_session_scope_params(self.session_id, cross_session=cross_session)]
-            fact_em_params.extend([datetime.now(timezone.utc).isoformat()])
+            # Apply recall filters to the episodic row, not its fact annotation.
+            fact_em_scope, fact_em_params = _recall_scope_where(
+                session_id=self.session_id,
+                cross_session=cross_session,
+                author_id=author_id,
+                author_type=author_type,
+                channel_id=channel_id,
+            )
+            fact_em_where = " AND ".join((
+                fact_em_scope,
+                "(valid_until IS NULL OR julianday(valid_until) > julianday(?))",
+                "superseded_by IS NULL",
+                *date_source_clauses,
+            ))
+            fact_em_params.append(datetime.now(timezone.utc).isoformat())
+            fact_em_params.extend(date_source_params)
             em_fact_rows = _select_recall_rows_by_ids(
                 self.conn, f"""
                 SELECT id, content, source, timestamp, importance, recall_count, last_recalled, valid_until, superseded_by, scope, author_id, author_type, channel_id, veracity, memory_type
                 FROM episodic_memory
                 WHERE id IN ({{placeholders}})
-                  AND {fact_em_scope}
-                  AND (valid_until IS NULL OR julianday(valid_until) > julianday(?))
-                  AND superseded_by IS NULL
+                  AND {fact_em_where}
             """, fact_memory_ids, fact_em_params
             )
             
@@ -10591,19 +11703,24 @@ class BeamMemory:
                                    if r in _keep}
 
         fts_results = {}
-        fts_rows = _fts_search(self.conn, query, k=max(top_k * 3, 20))
-        _em_fts_raw_count = len(fts_rows)
-        if fts_rows:
-            min_rank = min(r["rank"] for r in fts_rows)
-            max_rank = max(r["rank"] for r in fts_rows)
+        fts_rows = _fts_search(
+            self.conn, query, k=max(top_k * 3, 20),
+            where_sql=em_where, where_params=em_params, vector_rowids=vec_results,
+            filter_before_limit=filter_fts_before_limit,
+            scope_sql=fts_scope_sql, scope_params=fts_scope_params,
+        )
+        ranked_fts = [row for row in fts_rows if not row.get("cjk_supplement")]
+        kana_supplement_ids = {row["rowid"] for row in fts_rows if row.get("cjk_supplement")}
+        if ranked_fts:
+            min_rank = min(r["rank"] for r in ranked_fts)
+            max_rank = max(r["rank"] for r in ranked_fts)
             rng = max_rank - min_rank if max_rank != min_rank else 1.0
-            for fr in fts_rows:
+            for fr in ranked_fts:
                 normalized = 1.0 - ((fr["rank"] - min_rank) / rng)
                 fts_results[fr["rowid"]] = normalized
 
-        episodic_rowids = set(vec_results.keys()) | set(fts_results.keys())
-        if episodic_rowids:
-            _em_had_candidates = True
+        episodic_rowids = set(vec_results) | set(fts_results) | kana_supplement_ids
+        em_matches_excluded = isinstance(fts_rows, _FTSRowsWithExcludedMatches)
         # [C4] em_fts/em_vec kept counts are accumulated per-row
         # inside the scoring loop below so the counters reflect
         # post-filter results, not pre-filter candidate sets.
@@ -10693,13 +11810,15 @@ class BeamMemory:
             if temporal_weight > 0.0:
                 t_boost = _temporal_boost(row["timestamp"], parsed_query_time, th_halflife)
                 score *= (1.0 + temporal_weight * t_boost)
-            # [C4] Per-row tier attribution. FTS gets the overlap;
-            # vec gets vec-only rows. One increment per kept row.
+            # [C4] Attribute each kept row once, in FTS, vector, then
+            # Kana supplement order.
             rid = row["rowid"]
             if rid in fts_results:
                 _em_fts_kept += 1
             elif rid in vec_results:
                 _em_vec_kept += 1
+            elif rid in kana_supplement_ids:
+                _em_kana_kept += 1
             _track_literal_content("episodic", row["id"], row["content"])
             results.append({
                 "id": row["id"],
@@ -10724,16 +11843,23 @@ class BeamMemory:
             })
 
         if _explain_trace is not None and episodic_rowids:
+            kana_visible = sum(row["rowid"] in kana_supplement_ids for row in _em_candidate_rows)
             _explain_trace.add_stage(
                 "em_primary",
-                raw_count=_em_fts_raw_count + len(vec_results),
-                after_filter_count=len(_em_candidate_rows),
+                raw_count=len(ranked_fts) + len(vec_results),
+                after_filter_count=len(_em_candidate_rows) - kana_visible,
                 kept_count=_em_fts_kept + _em_vec_kept,
-                fallback_used=False,
             )
+            if kana_supplement_ids:
+                _explain_trace.add_stage(
+                    "em_kana_supplement",
+                    raw_count=len(kana_supplement_ids),
+                    after_filter_count=kana_visible,
+                    kept_count=_em_kana_kept,
+                )
 
         # Fallback: if no episodic matches from vec/FTS, scan recent episodic entries
-        if not episodic_rowids:
+        if not episodic_rowids and not em_matches_excluded:
             _em_fallback_used = True
             # [C4] Record EM fallback firing so operators see how
             # often recall comes from the weak-signal substring path
@@ -10871,18 +11997,22 @@ class BeamMemory:
                         "tool": TOOL_WEIGHT, "imported": IMPORTED_WEIGHT,
                         "unknown": UNKNOWN_WEIGHT}
         em_ids_for_tier = [r["id"] for r in results if r.get("tier") == "episodic"]
-        # E3.a.3: pull summary_of in the same round trip so the dedup
+        # E3.a.3: pull source links in the same round trip so the dedup
         # helper can use a precomputed map instead of issuing a second
         # SELECT for the same ep ids.
-        ep_summary_of_map: Dict[str, str] = {}
+        ep_summary_of_map: Dict[str, Tuple[str, ...]] = {}
         if em_ids_for_tier:
             tier_rows = _select_recall_rows_by_ids(
-                self.conn, "SELECT id, tier, veracity, summary_of FROM episodic_memory WHERE id IN ({placeholders})",
+                self.conn,
+                "SELECT id, tier, veracity, summary_of, metadata_json FROM episodic_memory WHERE id IN ({placeholders})",
                 em_ids_for_tier
             )
             tier_lookup = {r["id"]: (r["tier"] or 1) for r in tier_rows}
             veracity_lookup = {r["id"]: (r["veracity"] or "unknown") for r in tier_rows}
-            ep_summary_of_map = {r["id"]: (r["summary_of"] or "") for r in tier_rows}
+            ep_summary_of_map = {
+                row["id"]: _summary_source_ids(row["summary_of"], row["metadata_json"])
+                for row in tier_rows
+            }
             # A/B toggle: `MNEMOSYNE_VERACITY_MULTIPLIER=0` short-circuits
             # the multiplier so ranking depends on hybrid score alone.
             # Useful for Phase 0/1 ablation in the BEAM-recovery
@@ -10934,7 +12064,7 @@ class BeamMemory:
         # duplicates before top-K truncation and recall_count attribution.
         # Post-E3 additive sleep leaves originals alongside summaries, so
         # a query matching both compounds recall_count twice per fact.
-        # Pass the precomputed summary_of map from the tier-lookup
+        # Pass the precomputed source map from the tier-lookup
         # SELECT above so the helper doesn't issue a redundant query.
         results = self._dedup_cross_tier_summary_links(
             results, ep_summary_of_map=ep_summary_of_map
@@ -11057,17 +12187,7 @@ class BeamMemory:
             rec_scope_params = _session_scope_params(self.session_id, cross_session=cross_session)
         if _track_recall and (wm_ids or em_ids):
             conn = self.conn
-            owns_transaction = not conn.in_transaction
-            savepoint = (conn._next_savepoint_name("recall_credit")
-                         if isinstance(conn, _BeamConnection)
-                         else f"mnemosyne_recall_credit_{next(_plain_savepoint_counter)}")
-            try:
-                # Keep all batches atomic without undoing caller-owned writes.
-                # BEGIN prevents RELEASE from committing ahead of the existing
-                # commit below, including when that commit is deferred.
-                if owns_transaction:
-                    conn.execute("BEGIN")
-                conn.execute(f"SAVEPOINT {savepoint}")
+            with _recall_credit_transaction(conn):
                 for table, ids in (("working_memory", wm_ids), ("episodic_memory", em_ids)):
                     for chunk in _recall_id_batches(conn, ids, 1 + len(rec_scope_params)):
                         placeholders = ",".join("?" * len(chunk))
@@ -11076,20 +12196,6 @@ class BeamMemory:
                             SET recall_count = recall_count + 1, last_recalled = ?
                             WHERE id IN ({placeholders}) AND {rec_scope}
                         """, (now_iso, *chunk, *rec_scope_params))
-                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-            except BaseException:
-                try:
-                    conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-                    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-                except sqlite3.Error:
-                    pass  # A trigger may already have rolled back the transaction.
-                try:
-                    if owns_transaction or not conn.in_transaction:
-                        conn.rollback()
-                except sqlite3.Error:
-                    pass  # A closed connection's state query can also fail.
-                raise
-        self.conn.commit()
 
         if _track_recall:
             # [C4] Final tier-attribution records. Each counter holds the
@@ -11114,7 +12220,7 @@ class BeamMemory:
             # side.
             _total_kept = (
                 _wm_fts_kept + _wm_vec_kept + _wm_fallback_kept
-                + _em_fts_kept + _em_vec_kept + _em_fallback_kept
+                + _em_fts_kept + _em_vec_kept + _em_kana_kept + _em_fallback_kept
             )
             _truly_empty = (len(final_results) == 0) and (_total_kept == 0)
             _recall_diag.record_call(truly_empty=_truly_empty)
@@ -11122,10 +12228,14 @@ class BeamMemory:
         # [Fact Recall Integration] Optionally merge LLM-extracted facts
         # into the standard recall output. Gated behind
         # MNEMOSYNE_FACT_RECALL_ENABLED=1 for backward compatibility.
-        # Facts carry no session/scope bound and are ranked by confidence.
+        # Filtered calls use the source memories' write metadata and visibility.
         if os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED", "0") == "1":
             try:
-                fact_rows = self.fact_recall(query, top_k=max(top_k, 10))
+                fact_rows = self.fact_recall(
+                    query, top_k=max(top_k, 10), from_date=from_date, to_date=to_date,
+                    source=source, channel_id=channel_id, author_id=author_id, author_type=author_type,
+                    _cross_session=cross_session,
+                )
                 for fr in fact_rows:
                     if _is_bare_literal_flag_collision(query_lower, fr["content"]):
                         continue
@@ -11184,7 +12294,25 @@ class BeamMemory:
     # so entries cached under an older digest are not reused. Part of the
     # hashed payload; the opaque key keeps the "v2:" prefix because QueryCache's
     # opaque-path recognition (_OPAQUE_V2_KEY_RE) keys off that prefix.
-    _ENHANCED_RECALL_CACHE_VERSION = 15
+    # 16: clamp future-dated recency ages before exponentiation.
+    # 17: strongest eligible graph traversal and scoped active-seed selection.
+    # 18: local embedding input caps and effective cap policy in cache keys.
+    # 19: Cyrillic ё/е folding in fallback candidates and scores.
+    # 20: Bounded CJK supplement for linear working-memory recall.
+    # 21: UTC-Z timestamps remain temporally eligible on Python 3.10.
+    # 22: polyphonic voices return the requested top_k.
+    # 23: Han FTS indexing and mixed-query admission.
+    # 24: Recover unranked Han expansion hits in the working-memory supplement.
+    # 25: Count regular matches toward CJK supplement saturation.
+    # 26: Recover eligible Kana substrings alongside episodic FTS hits.
+    # 27: Count visible episodic FTS hits toward Kana supplement capacity.
+    # 28: Include the entire final day of a date-filtered recall.
+    # 29: Apply write-date and source filters to episodic fact matches.
+    # 30: Apply write-date and source filters to the opt-in fact merge.
+    # 31: Filter linear FTS candidates by eligibility before the pool limit.
+    # 32: Preserve FTS fallback routing when every ranked match is excluded.
+    # Recheck the actual predecessor before each semantic integration.
+    _ENHANCED_RECALL_CACHE_VERSION = 32
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
@@ -11294,6 +12422,7 @@ class BeamMemory:
             "recall_kwargs": canonicalize(effective_recall_kwargs),
             "resolved": {
                 "weights": resolved_weights,
+                "embedding_input_caps": tuple(max(0, cap) for cap in _embeddings._embedding_caps()),
                 "temporal_halflife": temporal_halflife,
                 "recency_halflife": RECENCY_HALFLIFE_HOURS,
                 "veracity_weights": {
@@ -11331,7 +12460,12 @@ class BeamMemory:
                 "beam_optimizations": _BEAM_MODE,
                 "polyphonic_recall": os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1",
                 "query_intent": os.environ.get("MNEMOSYNE_QUERY_INTENT", "0") == "1",
-                "fact_recall": os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED", "0") == "1",
+                # Invalidate the old permissive fallback only for cached
+                # recall with the optional fact arm enabled.
+                "fact_recall": (
+                    "strict_raw_fallback" if os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED", "0") == "1"
+                    else False
+                ),
                 "lenient_fact_match": _env_truthy("MNEMOSYNE_LENIENT_FACT_MATCH"),
                 "graph_bonus": not _env_disabled("MNEMOSYNE_GRAPH_BONUS"),
                 "fact_bonus": not _env_disabled("MNEMOSYNE_FACT_BONUS"),
@@ -11354,6 +12488,32 @@ class BeamMemory:
         # recognition keys off that exact prefix.
         return "v2:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
 
+    def _cached_recall_rows_active(self, results: List[Dict]) -> bool:
+        """Validate cached working and episodic hits against the memory bank.
+
+        Other connections can retain an in-memory hit or finish persisting a
+        pre-commit result after the writer clears the shared cache database.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        for tier in ("working", "episodic"):
+            ids = {row["id"] for row in results if row.get("tier") == tier}
+            if not ids:
+                continue
+            try:
+                active = _select_recall_rows_by_ids(
+                    self.conn,
+                    f"""SELECT id FROM {tier}_memory WHERE id IN ({{placeholders}})
+                        AND superseded_by IS NULL
+                        AND (valid_until IS NULL OR julianday(valid_until) > julianday(?))""",
+                    ids, (now,),
+                )
+            except sqlite3.Error:
+                return False
+            if len(active) != len(ids):
+                return False
+        return True
+
+    @_embeddings._embedding_cap_snapshot()
     def recall_enhanced(self, query: str, top_k: int = 40, *,
                         use_cache: bool = True,
                         use_weibull: bool = True,
@@ -11382,6 +12542,18 @@ class BeamMemory:
         if _os.environ.get("MNEMOSYNE_ENHANCED_RECALL", "0") != "1":
             return self.recall(query, top_k=top_k, **kwargs)
 
+        # A caller-owned snapshot may not match the shared cache generation.
+        use_cache = use_cache and not self.conn.in_transaction
+        # Cached fact results do not carry the source rows needed to recheck
+        # eligibility after a source expires, including expiry without a write.
+        if (
+            _os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED") == "1"
+            and _os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL") != "1"
+            and any(kwargs.get(name) for name in (
+                "from_date", "to_date", "source", "channel_id", "author_id", "author_type",
+            ))
+        ):
+            use_cache = False
 
         original_query = query
         expanded_query = query
@@ -11458,15 +12630,19 @@ class BeamMemory:
             recall_kwargs=kwargs,
             weights=weight_snapshot.as_tuple(),
         )
+        cache_obj = None
         cached = None
+        cache_generation = None
         if (cache_key is not None and use_cache and not explain
                 and QueryCache is not None):
             if not hasattr(self, '_query_cache'):
                 cache_db = self.db_path.parent / "query_cache.db"
                 self._query_cache = QueryCache(db_path=cache_db)
-            cached = self._query_cache.get_opaque(cache_key)
+            cache_obj = self._query_cache
+            cache_generation = cache_obj.snapshot_generation()
+            cached = cache_obj.get_opaque(cache_key)
 
-        if cached is not None:
+        if cached is not None and self._cached_recall_rows_active(cached):
             # ``top_k`` is part of the v2 digest, so truncating here would
             # make a hit differ from the cached pipeline result (notably when
             # associative retrieval appends related memories after top-k).
@@ -11567,10 +12743,10 @@ class BeamMemory:
         # 9. Cap after all augmentation, before persistence and public return.
         results = _cap_recall_results(results)
 
-        # 10. Cache results (skip entirely when the key could not be built)
-        if (cache_key is not None and use_cache and not explain
-                and hasattr(self, '_query_cache') and self._query_cache is not None):
-            self._query_cache.put_opaque(cache_key, results)
+        # 10. Cache results only when no concurrent forget/invalidation has
+        # advanced the cache generation since base recall began.
+        if cache_obj is not None:
+            cache_obj.put_opaque(cache_key, results, expected_generation=cache_generation)
 
         return results
 
@@ -11578,7 +12754,7 @@ class BeamMemory:
         self,
         results: List[Dict],
         *,
-        ep_summary_of_map: Optional[Dict[str, str]] = None,
+        ep_summary_of_map: Optional[Dict[str, Tuple[str, ...]]] = None,
     ) -> List[Dict]:
         """E3.a.3: drop the lower-scored side of any (episodic_summary,
         working_memory_sources) cluster where both surface in the same recall.
@@ -11591,7 +12767,7 @@ class BeamMemory:
         logical fact -- the row's history boost double-counts on every call.
 
         Dedup rule (per-cluster, not per-edge):
-          - For each episodic row with non-empty `summary_of`, collect the
+          - For each episodic row with source links, collect the
             wm_ids it covers that are also present in `results`.
           - If the ep's score is >= the score of EVERY covered wm in
             results, drop those wms and keep the ep (summary wins the
@@ -11620,14 +12796,14 @@ class BeamMemory:
 
         Args:
             results: scored row dicts; each carries `id`, `tier`, `score`.
-            ep_summary_of_map: optional precomputed `{ep_id: summary_of_str}`
+            ep_summary_of_map: optional precomputed `{ep_id: source_ids}`
                 from a caller that already SELECT-ed `episodic_memory`
                 rows. When provided, skips the helper's own SELECT -- keeps
                 a single source of truth and avoids one round-trip per
                 recall on paths that have already fetched the data.
 
         Caller pattern: linear path passes the tier-lookup SELECT's
-        precomputed `summary_of` rows; polyphonic path lets the helper
+        precomputed source links; the polyphonic path lets the helper
         do its own SELECT since it has no prior per-ep query.
 
         Caveats:
@@ -11656,18 +12832,17 @@ class BeamMemory:
         summary_map: Dict[str, set] = {}
         if ep_summary_of_map is not None:
             for ep_id in ep_ids:
-                raw = ep_summary_of_map.get(ep_id) or ""
-                wm_ids = {s.strip() for s in raw.split(",") if s.strip()}
+                wm_ids = set(ep_summary_of_map.get(ep_id, ()))
                 if wm_ids:
                     summary_map[ep_id] = wm_ids
         else:
             rows = _select_recall_rows_by_ids(
-                self.conn, "SELECT id, summary_of FROM episodic_memory WHERE id IN ({placeholders})",
+                self.conn,
+                "SELECT id, summary_of, metadata_json FROM episodic_memory WHERE id IN ({placeholders})",
                 ep_ids,
             )
             for row in rows:
-                raw = row["summary_of"] or ""
-                wm_ids = {s.strip() for s in raw.split(",") if s.strip()}
+                wm_ids = set(_summary_source_ids(row["summary_of"], row["metadata_json"]))
                 if wm_ids:
                     summary_map[row["id"]] = wm_ids
 
@@ -11807,8 +12982,8 @@ class BeamMemory:
 
         Delegates to PolyphonicRecallEngine when MNEMOSYNE_POLYPHONIC_RECALL=1.
         Engine runs vector + graph + fact + temporal voices, fuses via RRF,
-        diversity-reranks, assembles within a context budget. Maps
-        PolyphonicResult objects back to recall()'s dict shape.
+        and diversity-reranks. Maps PolyphonicResult objects back to
+        recall()'s dict shape.
 
         Each result carries `voice_scores` for per-signal provenance.
         Engine's RRF combined_score lands in the `score` field; the
@@ -11859,6 +13034,7 @@ class BeamMemory:
             session_id=self.session_id, cross_session=cross_session,
             author_id=author_id, author_type=author_type, channel_id=channel_id,
             veracity=veracity, memory_type=memory_type,
+            from_date=from_date, to_date=to_date, source=source, topic=topic,
         )
         try:
             polyphonic_results = engine.recall(
@@ -11909,6 +13085,7 @@ class BeamMemory:
         final = []
         cursor = self.conn.cursor()
 
+        to_date_exclusive = _recall_to_date_exclusive(to_date) if to_date else None
         for r in polyphonic_results:
             memory_id = r.memory_id
             if memory_id.startswith("cf_"):
@@ -11918,7 +13095,7 @@ class BeamMemory:
             row_dict = self._fetch_polyphonic_row(
                 cursor, memory_id, tier=r.metadata.get("_self_echo_tier"),
                 passes=lambda d: self._polyphonic_row_passes_filters(
-                    d, from_date=from_date, to_date=to_date,
+                    d, from_date=from_date, to_date_exclusive=to_date_exclusive,
                     source=source, topic=topic, author_id=author_id,
                     author_type=author_type, channel_id=channel_id,
                     veracity=veracity, memory_type=memory_type, now_iso=now_iso,
@@ -11983,24 +13160,22 @@ class BeamMemory:
         # the linear path updates them and downstream features (decay
         # scheduling, importance reinforcement) depend on the signal.
         # /review caught the missing update as a silent telemetry loss.
-        if _track_recall and recalled_episodic_ids:
-            placeholders = ",".join("?" * len(recalled_episodic_ids))
-            params = [now_iso, *recalled_episodic_ids, *rec_scope_params]
-            self.conn.execute(
-                f"UPDATE episodic_memory SET recall_count = recall_count + 1, "
-                f"last_recalled = ? WHERE id IN ({placeholders}) AND {rec_scope}",
-                tuple(params),
-            )
-        if _track_recall and recalled_working_ids:
-            placeholders = ",".join("?" * len(recalled_working_ids))
-            params = [now_iso, *recalled_working_ids, *rec_scope_params]
-            self.conn.execute(
-                f"UPDATE working_memory SET recall_count = recall_count + 1, "
-                f"last_recalled = ? WHERE id IN ({placeholders}) AND {rec_scope}",
-                tuple(params),
-            )
+        # Batched: a large top_k can pass SQLite's 999-variable
+        # limit, and the timestamp and scope parameters share that budget.
         if _track_recall and (recalled_episodic_ids or recalled_working_ids):
-            self.conn.commit()
+            # A failure between chunks, interrupts included, rolls back every
+            # chunk: inside a caller's transaction only to a savepoint, so the
+            # failed recall credits nothing even if the caller commits later.
+            with _recall_credit_transaction(self.conn):
+                for table, ids in (("episodic_memory", recalled_episodic_ids),
+                                   ("working_memory", recalled_working_ids)):
+                    for chunk in _recall_id_batches(self.conn, ids, 1 + len(rec_scope_params)):
+                        placeholders = ",".join("?" * len(chunk))
+                        self.conn.execute(
+                            f"UPDATE {table} SET recall_count = recall_count + 1, "
+                            f"last_recalled = ? WHERE id IN ({placeholders}) AND {rec_scope}",
+                            (now_iso, *chunk, *rec_scope_params),
+                        )
 
         # --- MEMORIA structured fact supplement (polyphonic path) ---
         try:
@@ -12039,16 +13214,22 @@ class BeamMemory:
         `self.conn` is the only mutable dependency and it's pinned at
         BeamMemory init.
         """
-        if getattr(self, "_polyphonic_engine", None) is None:
+        engine = getattr(self, "_polyphonic_engine", None)
+        if engine is None:
             from mnemosyne.core.polyphonic_recall import PolyphonicRecallEngine
-            self._polyphonic_engine = PolyphonicRecallEngine(
+            caller_transaction = self.conn.in_transaction
+            engine = PolyphonicRecallEngine(
                 db_path=self.db_path, conn=self.conn,
             )
-        return self._polyphonic_engine
+            # The caller can still roll back any schema setup during the first
+            # recall. Cache only an engine whose setup did not join that scope.
+            if not caller_transaction:
+                self._polyphonic_engine = engine
+        return engine
 
     def _polyphonic_row_passes_filters(self, row_dict: Dict, *,
                                        from_date: Optional[str],
-                                       to_date: Optional[str],
+                                       to_date_exclusive: Optional[str],
                                        source: Optional[str],
                                        topic: Optional[str],
                                        author_id: Optional[str],
@@ -12086,7 +13267,7 @@ class BeamMemory:
         # Caller-supplied filters.
         if from_date and (row_dict.get("timestamp") or "") < from_date:
             return False
-        if to_date and (row_dict.get("timestamp") or "") > f"{to_date}T23:59:59":
+        if to_date_exclusive and (row_dict.get("timestamp") or "") >= to_date_exclusive:
             return False
         if source and row_dict.get("source") != source:
             return False
@@ -12164,7 +13345,13 @@ class BeamMemory:
             d["degradation_tier"] = row["tier"] if "tier" in row.keys() else 1
         return d
 
-    def fact_recall(self, query: str, top_k: int = 30) -> List[Dict]:
+    def fact_recall(
+        self, query: str, top_k: int = 30, *,
+        from_date: Optional[str] = None, to_date: Optional[str] = None,
+        source: Optional[str] = None, channel_id: Optional[str] = None,
+        author_id: Optional[str] = None, author_type: Optional[str] = None,
+        _cross_session: Optional[bool] = None,
+    ) -> List[Dict]:
         """Search both the facts table and consolidated_facts for structured knowledge.
 
         Returns facts as list of dicts with: content, score, fact_id, subject, predicate.
@@ -12173,34 +13360,113 @@ class BeamMemory:
         Also queries consolidated_facts (sleep-consolidated LLM fact triples) when
         the veracity consolidator is available — covers the polyphonic fact voice
         source without requiring MNEMOSYNE_POLYPHONIC_RECALL=1.
+
+        Write-date, source, channel and author filters require an active,
+        visible backing memory that satisfies them. Consolidated facts need
+        all recorded mentions to be attributed to matching sources. Stored
+        IDs refer to current memory rows and do not distinguish replacements
+        that reuse the same ID.
         """
+        if not any((from_date, to_date, source, channel_id, author_id, author_type)):
+            return self._search_facts(query, top_k, "", [])
+
+        cross_session = _cross_session_enabled() if _cross_session is None else _cross_session
+        source_where, source_params = _episodic_recall_where(
+            session_id=self.session_id, now_iso=datetime.now(timezone.utc).isoformat(),
+            cross_session=cross_session, from_date=from_date, to_date=to_date, source=source,
+            channel_id=channel_id, author_id=author_id, author_type=author_type,
+        )
+        # The candidate, hydration and provenance reads must share a snapshot.
+        # End only the transaction we started and leave caller writes pending.
+        conn = self.conn
+        owns_snapshot = not conn.in_transaction
+        if owns_snapshot:
+            conn.execute("BEGIN")
+        try:
+            return self._search_facts(query, top_k, source_where, source_params)
+        finally:
+            if owns_snapshot:
+                conn.rollback()
+
+    def _search_facts(
+        self, query: str, top_k: int, source_where: str, source_params: List[Any],
+    ) -> List[Dict]:
         cursor = self.conn.cursor()
         results = []
         query_lower = query.lower()
+        fts_from = "fts_facts"
+        raw_source_filter = ""
+        if source_where:
+            # For IDs present in both tiers, require both rows to match.
+            source_matches = f"""
+                {{source_id}} IS NOT NULL AND trim({{source_id}}) <> ''
+                AND (
+                    SELECT MIN(COALESCE(({source_where}), 0))
+                    FROM (
+                        SELECT timestamp, source, session_id, scope, valid_until, superseded_by,
+                               channel_id, author_id, author_type
+                        FROM working_memory WHERE id = {{source_id}}
+                        UNION ALL
+                        SELECT timestamp, source, session_id, scope, valid_until, superseded_by,
+                               channel_id, author_id, author_type
+                        FROM episodic_memory WHERE id = {{source_id}}
+                    )
+                ) = 1
+            """
+            # Raw legacy rows can use a decimal message index in this column.
+            # Generated IDs have 16 hex characters, including all-digit IDs.
+            raw_source_filter = (
+                " AND (length(facts.source_msg_id) = 16 OR trim(facts.source_msg_id) GLOB '*[^0-9]*') AND "
+                + source_matches.format(source_id="facts.source_msg_id")
+            )
+            fts_from += " JOIN facts ON facts.rowid = fts_facts.rowid"
 
         # --- Source 1: raw facts table (FTS5 + LIKE fallback) ---
         try:
             fts_rows = cursor.execute(
-                "SELECT rowid, rank FROM fts_facts WHERE fts_facts MATCH ? ORDER BY rank, rowid LIMIT ?",
-                (query, top_k * 3)
+                f"SELECT fts_facts.rowid, rank FROM {fts_from} "
+                f"WHERE fts_facts MATCH ?{raw_source_filter} ORDER BY rank, fts_facts.rowid LIMIT ?",
+                (query, *source_params, top_k * 3),
             ).fetchall()
         except Exception:
             fts_rows = []
 
         if not fts_rows:
+            query_terms = _fact_match_tokens(query)
+            checked_ids = set()
             for word in query_lower.split()[:6]:
                 if len(word) < 3:
                     continue
+                pattern = f"%{word}%"
                 try:
                     like_rows = cursor.execute(
-                        "SELECT rowid FROM facts WHERE subject LIKE ? OR predicate LIKE ? OR object LIKE ? LIMIT ?",
-                        (f"%{word}%", f"%{word}%", f"%{word}%", top_k)
+                        "SELECT rowid, subject, predicate, object FROM facts "
+                        f"WHERE (subject LIKE ? OR predicate LIKE ? OR object LIKE ?){raw_source_filter} "
+                        "ORDER BY rowid LIMIT ?",
+                        (pattern, pattern, pattern, *source_params, top_k),
                     ).fetchall()
                 except Exception:
                     continue
                 for row in like_rows:
-                    if row["rowid"] not in {r["rowid"] for r in fts_rows}:
-                        fts_rows.append({"rowid": row["rowid"], "rank": 0})
+                    rowid = row["rowid"]
+                    if rowid in checked_ids:
+                        continue
+                    checked_ids.add(rowid)
+                    subject = row["subject"] or ""
+                    predicate = row["predicate"] or ""
+                    obj = row["object"] or ""
+                    # LIKE supplies candidates, but an incidental substring or
+                    # predicate alone does not establish relevance to the query.
+                    if not (
+                        _strict_fact_matches(query, f"{subject} {predicate} {obj}")
+                        or _raw_fact_matches_short_subject_lookup(query_terms, subject, predicate)
+                    ):
+                        continue
+                    if len(query_terms) > 1 and query_terms.isdisjoint(
+                        _fact_match_tokens(f"{subject} {obj}")
+                    ):
+                        continue
+                    fts_rows.append({"rowid": rowid})
 
         if fts_rows:
             # Keep the FTS relevance ORDER and each fact's rank position so the
@@ -12252,8 +13518,22 @@ class BeamMemory:
         try:
             # Import lazily so the consolidator module is only loaded on-demand
             from mnemosyne.core.veracity_consolidation import VeracityConsolidator
-            consolidator = VeracityConsolidator(conn=self.conn, db_path=self.db_path)
+            consolidator = VeracityConsolidator(
+                conn=self.conn, db_path=self.db_path, _initialize_schema=not source_where,
+            )
             seen_subjects: set = set()
+            source_eligibility: Dict[str, bool] = {}
+            if source_where:
+                # The same bound ID is used for every lookup in the predicate.
+                source_check_sql = "SELECT " + source_matches.format(source_id="?1")
+
+            def source_is_eligible(memory_id: str) -> bool:
+                if memory_id not in source_eligibility:
+                    source_eligibility[memory_id] = bool(
+                        cursor.execute(source_check_sql, (memory_id, *source_params)).fetchone()[0]
+                    )
+                return source_eligibility[memory_id]
+
             for word in query_lower.split()[:6]:
                 if len(word) < 3:
                     continue
@@ -12265,6 +13545,11 @@ class BeamMemory:
                     subject=subj, min_confidence=0.3
                 )
                 for cf in cfacts:
+                    if source_where and (
+                        not cf.all_mentions_attributed
+                        or not all(source_is_eligible(mid) for mid in cf.sources)
+                    ):
+                        continue
                     fact_text = f"{cf.subject} {cf.predicate} {cf.object}"
                     # Dedup against existing facts results
                     if any(r.get("content") == fact_text for r in results):
@@ -12828,14 +14113,23 @@ class BeamMemory:
         stale_after_seconds: int = 3600,
         limit: int = 1000,
     ) -> Dict:
-        """Clear stale sleep claims that have no episodic summary.
+        """Clear stale sleep claims that no episodic summary completed.
+
+        This is the manual maintenance entry point. sleep() performs the same
+        recovery automatically, but without ever clearing ``consolidated_at``
+        (which would end the row's trim exemption); prefer it. Clearing the
+        marker here makes the row trim-eligible again until the next sleep, so
+        run this only when sleep() cannot be (for example to inspect with
+        ``dry_run=True``).
 
         sleep() claims working rows by setting ``consolidated_at`` before it
         writes the episodic summary. A process crash in that narrow window can
         leave rows permanently skipped by later sleep() runs. This maintenance
         helper finds old claims whose id does not appear in any
-        ``episodic_memory.summary_of`` CSV token and clears the marker so a
-        later sleep pass can summarize them.
+        episodic source link written at or after the claim
+        and clears the marker so a later sleep pass can summarize them. A
+        summary of an EARLIER claim of the same row does not count as
+        completion.
         """
         # Clamp to a finite, overflow-safe window (round-7 R7-I): inf/nan
         # or 10**12 would otherwise escape as OverflowError/ValueError from
@@ -12857,23 +14151,19 @@ class BeamMemory:
             }
 
         cursor = self.conn.cursor()
-        orphan_query = """
-            SELECT wm.id
+        orphan_query = f"""
+            SELECT wm.id, wm.consolidation_claimed_at AS claim
             FROM working_memory wm
             WHERE wm.consolidated_at IS NOT NULL
               AND wm.consolidation_claimed_at IS NOT NULL
               AND wm.consolidation_claimed_at < ?
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM episodic_memory em
-                  WHERE instr(',' || COALESCE(em.summary_of, '') || ',',
-                              ',' || wm.id || ',') > 0
-              )
+              AND NOT {_claim_completed_sql('wm')}
             ORDER BY wm.consolidated_at ASC
             LIMIT ?
         """
         cursor.execute(orphan_query, (cutoff, limit))
-        candidate_ids = [row["id"] for row in cursor.fetchall()]
+        _orphan_rows = cursor.fetchall()
+        candidate_ids = [row["id"] for row in _orphan_rows]
         if not candidate_ids:
             return {
                 "status": "dry_run" if dry_run else "no_op",
@@ -12894,24 +14184,22 @@ class BeamMemory:
                 "candidate_ids": candidate_ids,
             }
 
-        placeholders = ",".join("?" * len(candidate_ids))
-        cursor.execute(
+        # Compare-and-swap on the exact claim each row was read with, so a
+        # holder that finished (or a pass that already recovered the row) is
+        # never overwritten. One statement per row keeps the bind count at
+        # three regardless of how many candidates there are, so SQLite's
+        # variable limit cannot make a large backlog silently unrecoverable.
+        cursor.executemany(
             f"""
             UPDATE working_memory
             SET consolidated_at = NULL,
                 consolidation_claimed_at = NULL
-            WHERE id IN ({placeholders})
+            WHERE id = ?
               AND consolidated_at IS NOT NULL
-              AND consolidation_claimed_at IS NOT NULL
-              AND consolidation_claimed_at < ?
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM episodic_memory em
-                  WHERE instr(',' || COALESCE(em.summary_of, '') || ',',
-                              ',' || working_memory.id || ',') > 0
-              )
+              AND consolidation_claimed_at = ?
+              AND NOT {_claim_completed_sql('working_memory')}
             """,
-            (*candidate_ids, cutoff),
+            [(row["id"], row["claim"]) for row in _orphan_rows],
         )
         reclaimed = cursor.rowcount
         self.conn.commit()
@@ -12978,6 +14266,28 @@ class BeamMemory:
             result["fleet_conflict_census"] = {"error": type(exc).__name__}
         return result
 
+    def _run_sleep_maintenance(self, dry_run: bool) -> Dict:
+        """Retry queued conflicts and degrade episodic rows independently of working rows."""
+        veracity_conflict_pass = None
+        if not dry_run and self.veracity_consolidator is not None:
+            try:
+                resolutions = self.veracity_consolidator.run_consolidation_pass(
+                    pair_budget=_CONFLICT_PAIR_BUDGET,
+                    time_budget_s=_CONFLICT_TIME_BUDGET_S,
+                )
+                veracity_conflict_pass = {"resolutions": resolutions}
+            except Exception as exc:
+                logger.warning(
+                    "veracity conflict pass failed (%s); sleep result unaffected",
+                    type(exc).__name__,
+                )
+                veracity_conflict_pass = {"error": type(exc).__name__}
+
+        return {
+            "veracity_conflict_pass": veracity_conflict_pass,
+            "degradation": self.degrade_episodic(dry_run=dry_run),
+        }
+
     def sleep(self, dry_run: bool = False, force: bool = False,
               _fleet_census: bool = True) -> Dict:
         """
@@ -13006,6 +14316,15 @@ class BeamMemory:
         bound. ``_fleet_census=False`` is a private opt-out for
         sleep_all_sessions, which runs this method once per session and
         therefore takes the census once for the whole pass instead of N times.
+
+        Conflict-ledger drain (additive): a non-dry-run sleep also runs the
+        veracity consolidator's documented conflict pass once
+        (``run_consolidation_pass``), bounded by the same
+        MNEMOSYNE_CONFLICT_PAIR_BUDGET / MNEMOSYNE_CONFLICT_TIME_BUDGET_S
+        limits as LLM conflict validation and recorded under
+        ``veracity_conflict_pass`` in the result. Best-effort: a pass
+        failure is logged and never fails the sleep; dry runs skip it
+        (the pass writes).
         """
         from mnemosyne.core.aaak import encode as aaak_encode
         from mnemosyne.core import local_llm
@@ -13013,9 +14332,9 @@ class BeamMemory:
 
         sleep_write_policy = None
         cursor = self.conn.cursor()
+        selection_time = datetime.now(timezone.utc)
         _cutoff_raw = (
-            datetime.now(timezone.utc)
-            - timedelta(hours=WORKING_MEMORY_TTL_HOURS // 2)
+            selection_time - timedelta(hours=WORKING_MEMORY_TTL_HOURS // 2)
         ).isoformat()
         if force:
             # Skip age cutoff: consolidate all non-consolidated working memories
@@ -13044,7 +14363,9 @@ class BeamMemory:
         # earliest, the same degradation contract as the Python side in
         # _row_sort_key.
         cursor.execute(f"""
-            SELECT id, content, source, timestamp, importance, metadata_json, scope, valid_until, veracity, event_date, event_date_precision, superseded_by
+            SELECT id, content, source, timestamp, importance, metadata_json, scope, valid_until, veracity, event_date, event_date_precision, superseded_by,
+                   consolidated_at AS _prev_consolidated,
+                   consolidation_claimed_at AS _prev_claim
             FROM working_memory
             WHERE COALESCE(session_id, 'default') = ?
               AND {_SQL_CHRONO_TS} < ?
@@ -13055,12 +14376,11 @@ class BeamMemory:
               -- behind them never consolidate. The Python filter below
               -- stays as a second validation gate.
               AND {_SQL_PLACEABLE_TS}
-              AND consolidated_at IS NULL
+              AND {_SLEEP_ELIGIBLE_SQL}
               AND (pinned IS NULL OR pinned = 0)
-              AND superseded_by IS NULL
             ORDER BY {_SQL_CHRONO_TS} ASC
             LIMIT {SLEEP_BATCH_SIZE}
-        """, (self.session_id, cutoff))
+        """, (self.session_id, cutoff, selection_time.isoformat(), _orphan_cutoff()))
         rows = cursor.fetchall()
         # Skip rows whose timestamp cannot actually be placed on the
         # timeline (round-6 F3a): consolidating an all-bad group stamped
@@ -13114,8 +14434,7 @@ class BeamMemory:
                         "are exempt from consolidation (import quarantine); "
                         "re-date or unpin via update_working"
                     )
-            # The bound is recomputed on the no-op path too: a pass with
-            # nothing to consolidate still ran a sleep.
+            result.update(self._run_sleep_maintenance(dry_run))
             return self._attach_fleet_conflict_census(result, _fleet_census)
 
         # Atomic claim: mark rows consolidated_at BEFORE writing the
@@ -13133,29 +14452,17 @@ class BeamMemory:
         #     consolidated_at if needed.
         # The dry_run branch skips the claim entirely so it stays
         # side-effect-free.
+        recovered_orphans = 0
+        claim_stamp = None
         if not dry_run:
             now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
-            ids_to_claim = [row["id"] for row in rows]
-            placeholders = ",".join("?" * len(ids_to_claim))
-            cursor.execute(
-                f"UPDATE working_memory SET consolidated_at = ?, consolidation_claimed_at = ? "
-                f"WHERE id IN ({placeholders}) AND consolidated_at IS NULL",
-                (now_iso, now_iso, *ids_to_claim),
-            )
-            claimed_ids = set()
-            if cursor.rowcount == len(ids_to_claim):
-                # Fast path: we got all of them.
-                claimed_ids = set(ids_to_claim)
-            else:
-                # Slow path: at least one row was claimed concurrently
-                # by another sleep. Re-read which ones we actually own
-                # so we only summarize those.
-                cursor.execute(
-                    f"SELECT id FROM working_memory "
-                    f"WHERE id IN ({placeholders}) AND consolidated_at = ?",
-                    (*ids_to_claim, now_iso),
-                )
-                claimed_ids = {r["id"] for r in cursor.fetchall()}
+            claim_stamp = now_iso
+            # Fresh rows are claimed while consolidated_at is NULL; a stale
+            # orphan is taken over by compare-and-swap on the claim it was read
+            # with, so it never leaves the trim exemption and a holder that is
+            # merely slow loses the swap instead of racing us. Both honour the
+            # connection's live bind limit.
+            claimed_ids = self._claim_sleep_rows(rows, claim_stamp)
 
             if not claimed_ids:
                 # Lost the race entirely. Close the connection, then still
@@ -13169,6 +14476,10 @@ class BeamMemory:
                 }, _fleet_census)
 
             # Filter rows to only those we successfully claimed.
+            recovered_orphans = sum(
+                1 for r in rows
+                if r["id"] in claimed_ids and r["_prev_consolidated"] is not None
+            )
             rows = [r for r in rows if r["id"] in claimed_ids]
             self.conn.commit()
             # The claim flips consolidated_at on live working rows, which
@@ -13177,12 +14488,17 @@ class BeamMemory:
             # result set is never served while summaries are being written.
             self._invalidate_query_cache_after_commit("sleep.claim")
 
-        grouped: Dict[str, List[Dict]] = {}
+        by_source: Dict[str, List[Dict]] = {}
+        grouped: Dict[Tuple[str, str], List[Dict]] = {}
         for row in rows:
-            grouped.setdefault(row["source"], []).append(dict(row))
+            item = dict(row)
+            row_scope = "global" if row["scope"] == "global" else "session"
+            by_source.setdefault(row["source"], []).append(item)
+            grouped.setdefault((row["source"], row_scope), []).append(item)
 
         consolidated_ids = []
         summaries_created = 0
+        claims_lost = 0
         llm_used_count = 0
         conflicts_resolved = 0
         conflicts_detected_only = 0
@@ -13194,34 +14510,17 @@ class BeamMemory:
         conflict_calls = 0
         pairs_skipped_budget = 0
         superseded_older_ids = set()
-        for source, items in grouped.items():
-            lines = [item["content"] for item in items]
-            ids = [item["id"] for item in items]
-
-            # Aggregate scope: if ANY item is global, the summary is global
-            aggregated_scope = "session"
-            aggregated_valid_until = None
-            for item in items:
-                if item.get("scope") == "global":
-                    aggregated_scope = "global"
-                if item.get("valid_until"):
-                    if aggregated_valid_until is None or _valid_until_active(
-                        aggregated_valid_until, item["valid_until"]
-                    ):
-                        aggregated_valid_until = item["valid_until"]
-
-            # E4.a.1: aggregate per-row veracity into the summary's
-            # veracity label. Mode of sources with conservative tie-break.
-            # Pre-fix the episodic INSERT omitted veracity and the row
-            # took 'unknown' (0.8 multiplier) regardless of how confident
-            # the sources were.
-            aggregated_veracity = aggregate_veracity(
-                [item.get("veracity") for item in items]
-            )
-
+        cross_scope_retired_ids = set()
+        # Validate same-source conflicts before building scope-specific summaries.
+        for items in by_source.values():
             # --- Phase 1: heuristic conflict detection (no LLM) ---
             if len(items) >= 2:
-                conflicts = self._detect_conflicts(items)
+                global_ids = {item["id"] for item in items if item["scope"] == "global"}
+                # A session-only replacement cannot supersede a globally visible row.
+                conflicts = [
+                    (older_id, newer_id) for older_id, newer_id in self._detect_conflicts(items)
+                    if older_id not in global_ids or newer_id in global_ids
+                ]
                 # Account for every candidate up front; only a successful
                 # durable invalidation moves a pair into the resolved bucket.
                 conflicts_detected_only += len(conflicts)
@@ -13240,8 +14539,9 @@ class BeamMemory:
                             pairs_skipped_budget += 1
                             continue
                         conflict_calls += 1
+                        cross_scope = newer_id in global_ids and older_id not in global_ids
                         try:
-                            is_conflict, confidence, correct_fact = validate_conflict_pair(
+                            is_conflict, confidence, correct_fact, _status = validate_conflict_pair(
                                 content_map.get(older_id, ""),
                                 content_map.get(newer_id, ""),
                                 session_id=self.session_id,
@@ -13268,7 +14568,8 @@ class BeamMemory:
                                             older_id,
                                             "llm_conflict",
                                             "invalidated",
-                                            correct_fact or "",
+                                            # A cross-scope verdict can quote the private input.
+                                            content_map[newer_id] if cross_scope else (correct_fact or ""),
                                             json.dumps({
                                                 "confidence": confidence,
                                                 "replacement_id": newer_id,
@@ -13277,6 +14578,12 @@ class BeamMemory:
                                     )
                                     if validation_cursor.rowcount != 1:
                                         raise sqlite3.IntegrityError("Conflict provenance was not inserted")
+                                    if cross_scope:
+                                        self.conn.execute(
+                                            "UPDATE working_memory SET consolidation_claimed_at = NULL "
+                                            "WHERE id = ? AND consolidation_claimed_at = ?",
+                                            (older_id, claim_stamp),
+                                        )
                         except Exception as exc:
                             # Exception messages may contain prompts, URLs or credentials.
                             logger.warning(
@@ -13289,6 +14596,8 @@ class BeamMemory:
                             # refilled the cache before this transaction became visible.
                             self._invalidate_query_cache_after_commit("sleep.conflict")
                             superseded_older_ids.add(older_id)
+                            if cross_scope:
+                                cross_scope_retired_ids.add(older_id)
                             conflicts_resolved += 1
                             conflicts_detected_only -= 1
                 elif LLM_CONFLICT_DETECTION_ENABLED:
@@ -13317,6 +14626,32 @@ class BeamMemory:
                             "MNEMOSYNE_LLM_CONFLICT_DETECTION",
                         )
 
+        for (source, aggregated_scope), items in grouped.items():
+            items = [item for item in items if item["id"] not in cross_scope_retired_ids]
+            if not items:
+                continue
+            lines = [item["content"] for item in items]
+            ids = [item["id"] for item in items]
+
+            aggregated_valid_until = None
+            for item in items:
+                valid_until = item.get("valid_until")
+                # Non-text legacy values are normalized to no expiry on write.
+                if isinstance(valid_until, str) and valid_until:
+                    if aggregated_valid_until is None or _valid_until_active(
+                        aggregated_valid_until, valid_until
+                    ):
+                        aggregated_valid_until = valid_until
+
+            # E4.a.1: aggregate per-row veracity into the summary's
+            # veracity label. Mode of sources with conservative tie-break.
+            # Pre-fix the episodic INSERT omitted veracity and the row
+            # took 'unknown' (0.8 multiplier) regardless of how confident
+            # the sources were.
+            aggregated_veracity = aggregate_veracity(
+                [item.get("veracity") for item in items]
+            )
+
             # --- Try LLM summarization (chunked to fit context) ---
             summary = None
             llm_succeeded = False
@@ -13330,24 +14665,27 @@ class BeamMemory:
                     lines = compression_plugin.compress_lines(lines)
 
                 chunks = local_llm.chunk_memories_by_budget(lines, source=source)
-                if chunks:
+                if chunks and sum(len(chunk) for chunk in chunks) == len(lines):
                     invalid_reasoning = False
                     if len(chunks) == 1:
                         # All memories fit in one prompt.
                         summary = local_llm._summarize_memories(chunks[0], source=source)
                         invalid_reasoning = local_llm._is_invalid_reasoning_output(summary)
                     else:
-                        # Multi-chunk: any malformed trace invalidates the
-                        # complete LLM result instead of silently dropping it.
+                        # Every chunk must succeed; otherwise fall back over
+                        # the complete lines list instead of publishing a subset.
                         chunk_summaries = []
+                        incomplete_summary = False
                         for chunk in chunks:
                             chunk_summary = local_llm._summarize_memories(chunk, source=source)
                             if local_llm._is_invalid_reasoning_output(chunk_summary):
                                 invalid_reasoning = True
                                 break
-                            if chunk_summary:
-                                chunk_summaries.append(chunk_summary)
-                        if not invalid_reasoning and chunk_summaries:
+                            if not chunk_summary:
+                                incomplete_summary = True
+                                break
+                            chunk_summaries.append(chunk_summary)
+                        if not invalid_reasoning and not incomplete_summary and chunk_summaries:
                             # Second-pass: summarize the chunk summaries.
                             if len(chunk_summaries) == 1:
                                 summary = chunk_summaries[0]
@@ -13357,9 +14695,8 @@ class BeamMemory:
                                     source=f"{source} (consolidated)",
                                 )
                                 invalid_reasoning = local_llm._is_invalid_reasoning_output(summary)
-                                # Preserve the existing non-reasoning fallback.
-                                if not invalid_reasoning and not summary:
-                                    summary = " | ".join(chunk_summaries)
+                                # A failed merge leaves summary unset: the
+                                # complete-input AAAK fallback below owns recovery.
                     if invalid_reasoning:
                         logger.warning(
                             "sleep: malformed reasoning trace for source=%r (items=%d) "
@@ -13497,25 +14834,36 @@ class BeamMemory:
                     _agg_event_date_precision = "unknown"
                 if sleep_write_policy is None:
                     sleep_write_policy = current_write_policy()
-                self.consolidate_to_episodic(
-                    summary=summary,
-                    source_wm_ids=ids,
-                    source="sleep_consolidation",
-                    event_timestamp=_event_ts,
-                    event_date=_agg_event_date,
-                    event_date_precision=_agg_event_date_precision,
-                    importance=0.6,
-                    scope=aggregated_scope,
-                    valid_until=aggregated_valid_until,
-                    veracity=aggregated_veracity,
-                    _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
-                    _write_policy=sleep_write_policy,
-                    metadata={
-                        "original_count": len(items),
-                        "source": source,
-                        "llm_used": llm_succeeded
-                    }
-                )
+                try:
+                    self.consolidate_to_episodic(
+                        summary=summary,
+                        source_wm_ids=ids,
+                        source="sleep_consolidation",
+                        event_timestamp=_event_ts,
+                        event_date=_agg_event_date,
+                        event_date_precision=_agg_event_date_precision,
+                        importance=0.6,
+                        scope=aggregated_scope,
+                        valid_until=aggregated_valid_until,
+                        veracity=aggregated_veracity,
+                        _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
+                        _write_policy=sleep_write_policy,
+                        _claim_stamp=claim_stamp,
+                        metadata={
+                            "original_count": len(items),
+                            "source": source,
+                            "llm_used": llm_succeeded
+                        }
+                    )
+                except _SleepClaimLost:
+                    # An invalidation or another pass can make the claimed
+                    # input stale while the summarizer is running.
+                    logger.warning(
+                        "sleep: claim %s on %d row(s) no longer allows publication; "
+                        "discarding this summary", claim_stamp, len(ids),
+                    )
+                    claims_lost += 1
+                    continue
                 if proposals:
                     from mnemosyne.core import model_refresh
                     proposal_ts = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
@@ -13554,12 +14902,14 @@ class BeamMemory:
                         if model_refresh.maybe_auto_apply_model_refresh_proposal(self, proposal_id, owner_id=model_refresh_owner_id):
                             model_refresh_applied += 1
                     self.conn.commit()
-                group_placeholders = ",".join("?" * len(ids))
-                cursor.execute(
-                    f"UPDATE working_memory SET consolidation_claimed_at = NULL "
-                    f"WHERE id IN ({group_placeholders})",
-                    tuple(ids),
-                )
+                for _chunk in _recall_id_batches(self.conn, ids, 1):
+                    group_placeholders = ",".join("?" * len(_chunk))
+                    cursor.execute(
+                        f"UPDATE working_memory SET consolidation_claimed_at = NULL "
+                        f"WHERE id IN ({group_placeholders}) "
+                        f"AND consolidation_claimed_at = ?",
+                        (*_chunk, claim_stamp),
+                    )
                 # Commit the claim-clear NOW. Leaving this UPDATE uncommitted
                 # opened an implicit write transaction that stayed open across
                 # the NEXT group's LLM calls (validate_conflict_pair /
@@ -13591,8 +14941,7 @@ class BeamMemory:
                 " skipped this sleep", pairs_skipped_budget,
             )
 
-        # Run tiered degradation after consolidation
-        degrade_result = self.degrade_episodic(dry_run=dry_run)
+        maintenance = self._run_sleep_maintenance(dry_run)
         if not dry_run:
             # Summaries + degradation both changed recallable content.
             self._invalidate_query_cache_after_commit("sleep")
@@ -13612,7 +14961,9 @@ class BeamMemory:
             "llm_used": llm_used_count,
             "method": method,
             "consolidated_ids": consolidated_ids,
-            "degradation": degrade_result,
+            "recovered_orphans": recovered_orphans,
+            "claims_lost": claims_lost,
+            **maintenance,
             "model_refresh": {
                 "proposals": model_refresh_proposals,
                 "applied": model_refresh_applied,
@@ -13631,10 +14982,16 @@ class BeamMemory:
         When force=True, skips the age cutoff and consolidates all
         non-consolidated working memories across all sessions immediately.
         """
+        # Claims a crashed sleep() left behind (consolidated_at set, no summary
+        # completing that claim) are recovered inside sleep() itself, per
+        # session, by compare-and-swap on the claim they were read with. The
+        # row keeps its trim exemption throughout and is re-summarized in the
+        # same pass, so there is no window between "released" and "summarized".
+        reclaimed_orphans = 0
         cursor = self.conn.cursor()
+        selection_time = datetime.now(timezone.utc)
         _cutoff_raw = (
-            datetime.now(timezone.utc)
-            - timedelta(hours=WORKING_MEMORY_TTL_HOURS // 2)
+            selection_time - timedelta(hours=WORKING_MEMORY_TTL_HOURS // 2)
         ).isoformat()
         if force:
             _cutoff_raw = datetime.max.isoformat()
@@ -13646,19 +15003,23 @@ class BeamMemory:
             FROM working_memory
             WHERE {_SQL_CHRONO_TS} < ?
               AND {_SQL_PLACEABLE_TS}
-              AND consolidated_at IS NULL
+              AND {_SLEEP_ELIGIBLE_SQL}
               AND (pinned IS NULL OR pinned = 0)
             GROUP BY session_id
             ORDER BY MIN({_SQL_CHRONO_TS}) ASC
-        """, (cutoff,))
+        """, (cutoff, selection_time.isoformat(), _orphan_cutoff()))
         session_rows = cursor.fetchall()
         if not session_rows:
+            maintenance = self._run_sleep_maintenance(dry_run)
+            if not dry_run:
+                self._deduplicate_memoria_cross_session()
             return self._attach_fleet_conflict_census({
                 "status": "no_op",
                 "message": "No old working memories to consolidate",
                 "conflicts_resolved": 0,
                 "conflicts_detected_only": 0,
                 "sessions_scanned": 0,
+                "reclaimed_orphans": reclaimed_orphans,
                 "sessions_consolidated": 0,
                 "items_consolidated": 0,
                 "summaries_created": 0,
@@ -13666,6 +15027,7 @@ class BeamMemory:
                 "errors": 0,
                 "model_refresh": {"proposals": 0, "applied": 0},
                 "session_results": [],
+                **maintenance,
             })
 
         session_results = []
@@ -13706,6 +15068,7 @@ class BeamMemory:
                 result = dict(result)
                 result["session_id"] = session_id
                 result["eligible"] = row["eligible"] if hasattr(row, "keys") else row[1]
+                reclaimed_orphans += int(result.get("recovered_orphans", 0) or 0)
                 session_results.append(result)
 
                 if result.get("status") in ("consolidated", "dry_run"):
@@ -13735,6 +15098,7 @@ class BeamMemory:
         result = {
             "status": "dry_run" if dry_run else ("consolidated" if items_consolidated else "no_op"),
             "sessions_scanned": len(session_rows),
+            "reclaimed_orphans": reclaimed_orphans,
             "sessions_consolidated": sessions_consolidated,
             "items_consolidated": items_consolidated,
             "summaries_created": summaries_created,
@@ -13776,10 +15140,15 @@ class BeamMemory:
         Confirmation is LLM-backed via `validate_conflict_pair` only when
         `MNEMOSYNE_LLM_CONFLICT_DETECTION` is on *and* this is an explicit apply
         (`dry_run=False`). A dry run is deterministic by default (no LLM calls,
-        no mutation), but can opt into the same LLM vetting — still without
-        mutating — by passing `llm_eval=True`, so the reported parity with an
-        apply (which pairs the LLM would confirm vs. reject) can be tested
-        first. A dry run without `llm_eval` only reports detector candidates.
+        no memory supersession). Passing `llm_eval=True` invokes LLM vetting
+        and can write cost records, but still never supersedes memories. Both
+        modes return aggregate counters, not pair identities, similarity scores
+        or individual verdicts. `pairs_flagged` counts detector pairs;
+        `conflicts_resolved` counts the pairs this preview would supersede;
+        `llm_validations` counts validator invocations, including attempts with
+        no usable response. Zero confirmations do not by themselves establish
+        successful negative model verdicts. A later apply can observe different
+        database state or model responses.
         `min_gap_hours` relaxes the intra-conversation back-to-back heuristic
         for independent threads (default 0).
 
@@ -13795,6 +15164,33 @@ class BeamMemory:
         remaining candidate pairs pending for a later explicit run — this bounds
         network round-trips that a provider tool performs while its shared Beam
         access lock is held.
+
+        Rejected (LLM-declined) pairs are persisted with a TTL in a local
+        `cross_session_verdict_cache` table, so later runs skip already
+        adjudicated pairs without re-issuing the LLM call (each run re-scans
+        the whole queue, and without this the same rejected pairs burned an
+        LLM validation on every run). Only VALID negative verdicts are
+        cached: a validation failure (provider unavailable, invalid response
+        type, malformed JSON) is a distinct status and is never persisted, so
+        the next run retries the validation. Each verdict is bound to the
+        content snapshots of both memories (a `content_sig`): if either
+        memory is later edited (e.g. `update_working` keeps the id), the
+        verdict is deleted and the pair re-adjudicated. The TTL —
+        `MNEMOSYNE_CROSS_SESSION_VERDICT_TTL_DAYS`, default 30 days — bounds
+        how long a verdict is trusted, so context drift is eventually
+        re-adjudicated. Skipped pairs are counted in the result payload as
+        `skipped_cached`. Cache reads never create schema (a missing table
+        reads as an empty cache), cache writes only happen on an explicit
+        apply, and they are queued during the run and flushed once after
+        every LLM validation call has finished — so a cache write never
+        holds the writer lock across a validation call and a dry run (incl.
+        `llm_eval`) stays read-only. The flush runs on a dedicated fresh
+        connection and self-commits — it is derived, best-effort state that
+        deliberately does not share the caller's transaction, because a
+        resolver connection whose WAL snapshot predates a concurrent writer's
+        commit fails instantly (SQLITE_BUSY_SNAPSHOT) on its first write.
+        The cache is best-effort: any cache failure degrades to
+        the normal always-LLM behavior.
 
         This is phase one of the cross-session resolution work: candidate
         reporting (`dry_run=True`) and explicit apply (`dry_run=False`). An
@@ -13812,7 +15208,7 @@ class BeamMemory:
                            "(set MNEMOSYNE_CROSS_SESSION_CONFLICT_RESOLUTION=1)",
                 "rows_scanned": 0, "pairs_flagged": 0,
                 "conflicts_resolved": 0, "invalidated": 0,
-                "llm_validations": 0, "llm_cap_reached": False,
+                "llm_validations": 0, "skipped_cached": 0, "llm_cap_reached": False,
                 "candidates_truncated": False,
             }
 
@@ -13863,11 +15259,14 @@ class BeamMemory:
         if scan_error is not None:
             # A bank query failed: abort before any resolution so we never
             # mutate on a partial cross-bank scan, and surface the failure.
+            # Report skipped_cached=0 so the result shape matches the other
+            # paths (no cache was consulted or skipped on this abort).
             return {
                 "status": "failed",
                 "message": f"could not scan bank {scan_error[0]}: {scan_error[1]}",
                 "rows_scanned": len(rows),
                 "pairs_flagged": 0, "conflicts_resolved": 0, "invalidated": 0,
+                "skipped_cached": 0,
                 "llm_validations": 0, "llm_cap_reached": False,
                 "candidates_truncated": truncated,
             }
@@ -13897,6 +15296,25 @@ class BeamMemory:
         invalidated = 0
         llm_validations = 0
         llm_cap_reached = False
+        # Negative cache of LLM 'reject' verdicts so repeated runs don't
+        # re-burn the same already-adjudicated pairs forever (each sleep
+        # re-flags the queue; without this the same first ~20 pairs in
+        # sorted order spent an LLM call every run with the cap always
+        # reached). Best-effort: any cache failure degrades to the normal
+        # always-LLM path.
+        cached_rejects = {}
+        try:
+            cached_rejects = self._csverdict_cached_rejects()
+        except Exception:
+            cached_rejects = {}
+        skipped_cached = 0
+        # Rejects queued during the LLM loop; flushed once, after EVERY
+        # validate_conflict_pair call in this run has finished, so a cache
+        # write never holds the writer lock across a later validation call.
+        # Stale verdicts (content changed since the verdict) are queued for
+        # deletion in the same flush.
+        pending_verdicts = []
+        stale_verdicts = []
         # IDs superseded, or used as a replacement/target, during THIS run.
         # Rows are SELECTed once, so in-memory state is authoritative here.
         # The sets guard chained detector pairs such as (A,B),(B,C): without
@@ -13931,16 +15349,41 @@ class BeamMemory:
                 confirmed = True
                 # LLM confirmation runs on an explicit apply when the env flag
                 # is on; a dry run is deterministic by default but can opt into
-                # the same LLM vetting (no mutation) via llm_eval=True, so the
-                # reported parity with an apply can be tested first.
+                # LLM vetting via llm_eval=True. The preview reports aggregate
+                # counts without superseding memory; validation can log costs.
                 run_llm = LLM_CONFLICT_DETECTION_ENABLED and not dry_run
                 if dry_run and llm_eval:
                     run_llm = True
+                older_content = content_map.get(older_id, "")
+                newer_content = content_map.get(newer_id, "")
+                pair_sig = _csverdict_content_sig(older_content, newer_content)
+                cache_hit = cached_rejects.get((older_id, newer_id))
+                if cache_hit is not None:
+                    _conf, _expires_at, _cached_sig = cache_hit
+                    if _cached_sig != pair_sig:
+                        # Either memory's content changed since the verdict
+                        # was recorded (e.g. update_working keeps the id),
+                        # or the row predates the content_sig column and
+                        # carries no signature: the verdict is stale —
+                        # queue the row for deletion and fall through to
+                        # re-adjudicate the pair.
+                        cached_rejects.pop((older_id, newer_id))
+                        stale_verdicts.append((older_id, newer_id))
+                    else:
+                        # This (older,newer) pair was already LLM-adjudicated
+                        # as a non-contradiction for the SAME content and is
+                        # still within its TTL — skip the LLM call entirely.
+                        # Checked outside `if run_llm:` so a plain dry run
+                        # reports the same cache skips as an apply (dry-run
+                        # == apply parity).
+                        cached_rejects.pop((older_id, newer_id))
+                        skipped_cached += 1
+                        continue
                 if run_llm:
                     if llm_validations >= max_llm_validations:
                         llm_cap_reached = True
                         break
-                    is_conflict, _, _ = validate_conflict_pair(
+                    is_conflict, confidence, _, verdict_status = validate_conflict_pair(
                         content_map.get(older_id, ""),
                         content_map.get(newer_id, ""),
                         session_id=self.session_id,
@@ -13948,11 +15391,23 @@ class BeamMemory:
                     )
                     llm_validations += 1
                     confirmed = is_conflict
+                    if not is_conflict and not dry_run and verdict_status == "valid":
+                        # Queue the reject so later runs skip this pair.
+                        # A validation FAILURE (verdict_status == "failed":
+                        # unavailable response, invalid type, malformed
+                        # JSON) is NOT a negative verdict — it is left
+                        # uncached so the next run retries the validation.
+                        # Only on a real apply: a dry run (incl. llm_eval)
+                        # must stay read-only, so it reports cache hits but
+                        # never pre-warms the table. The TTL bounds staleness.
+                        pending_verdicts.append(
+                            (older_id, newer_id, confidence,
+                             older_content, newer_content))
                 if not confirmed:
                     continue
-                # Track chained pairs in BOTH dry-run and apply so a dry run
-                # reports exactly what an apply would do. A dry run only
-                # simulates the supersession (it never calls invalidate()).
+                # Track chained pairs in both modes using the same simulation
+                # rules. A preview never calls invalidate(); a later apply may
+                # observe different state or validation responses.
                 mutated = dry_run
                 if not dry_run and self.invalidate(older_id, replacement_id=newer_id):
                     invalidated += 1
@@ -13964,6 +15419,30 @@ class BeamMemory:
                     # dry run, that would be): an invalidate() that returned
                     # False is not a resolved conflict.
                     conflicts_resolved += 1
+
+        # Flush the queued verdicts after every LLM validation call in this
+        # run has completed, so the cache never holds the writer lock across
+        # a validate_conflict_pair call. A dry run (incl. llm_eval) stays
+        # read-only: it reports cache hits but never writes.
+        #
+        # When the connection carries a caller-owned transaction, the flush
+        # is queued through the connection's after-commit hook machinery: it
+        # runs only AFTER the caller has committed (the writer lock must be
+        # released before the flush's dedicated connection writes), and a
+        # rollback drops it — the best-effort cache must not outlive the
+        # rolled-back mutation, and a dropped flush simply degrades the next
+        # run to re-validation. With no open transaction there is no lock to
+        # wait out, so the flush runs immediately on its own connection.
+        if not dry_run and (pending_verdicts or stale_verdicts):
+            if self.conn.in_transaction:
+                self.conn._after_commit_hooks.append(
+                    lambda: self._csverdict_flush(pending_verdicts, stale_verdicts))
+            else:
+                try:
+                    self._csverdict_flush(pending_verdicts, stale_verdicts)
+                except Exception:
+                    logger.debug(
+                        "cross-session verdict cache flush skipped", exc_info=True)
 
         if dry_run:
             status = "dry_run"
@@ -13981,9 +15460,148 @@ class BeamMemory:
             "invalidated": invalidated,
             "rows_scanned": len(rows),
             "llm_validations": llm_validations,
+            "skipped_cached": skipped_cached,
             "llm_cap_reached": llm_cap_reached,
             "candidates_truncated": truncated,
         }
+
+    # ------------------------------------------------------------------
+    # Cross-session LLM reject negative-cache
+    # ------------------------------------------------------------------
+    _CSVERDICT_TABLE = "cross_session_verdict_cache"
+
+    def _csverdict_table_readable(self) -> bool:
+        """Return True only if the verdict-cache table exists WITH the
+        content_sig column. Pure read: never creates or alters schema, so a
+        dry run cannot mutate the database. An absent or legacy table reads
+        as an empty cache (the apply-time writer creates/migrates it).
+        """
+        try:
+            exists = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (self._CSVERDICT_TABLE,),
+            ).fetchone()
+            if not exists:
+                return False
+            cols = {r[1] for r in self.conn.execute(
+                f"PRAGMA table_info({self._CSVERDICT_TABLE})")}
+            return "content_sig" in cols
+        except Exception:
+            return False
+
+    def _csverdict_ensure_schema(self, conn: "sqlite3.Connection" = None) -> None:
+        """Apply-time writer: create the verdict-cache table if absent,
+        or migrate a legacy (pre-content_sig) table in place. Only the
+        flush path calls this — reads never create schema. ``conn``
+        defaults to ``self.conn``; the flush passes its dedicated
+        connection (see ``_csverdict_flush``).
+        """
+        conn = conn if conn is not None else self.conn
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (self._CSVERDICT_TABLE,),
+            ).fetchone()
+        except Exception:
+            exists = None
+        if not exists:
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {self._CSVERDICT_TABLE} ("
+                " older_id TEXT NOT NULL, newer_id TEXT NOT NULL, "
+                " content_sig TEXT, "
+                " verdict TEXT NOT NULL, confidence REAL, "
+                " decided_at TEXT NOT NULL, expires_at TEXT NOT NULL, "
+                " PRIMARY KEY (older_id, newer_id))"
+            )
+            return
+        cols = {r[1] for r in conn.execute(
+            f"PRAGMA table_info({self._CSVERDICT_TABLE})")}
+        if "content_sig" not in cols:
+            # Legacy shape from before content binding: add the column.
+            # Rows without a signature read as stale and are re-adjudicated.
+            conn.execute(
+                f"ALTER TABLE {self._CSVERDICT_TABLE} "
+                "ADD COLUMN content_sig TEXT")
+
+    def _csverdict_cached_rejects(self) -> Dict[tuple, tuple]:
+        """Return {(older_id, newer_id): (confidence, expires_at,
+        content_sig)} for non-expired cached reject verdicts. Empty dict if
+        the table is absent (or legacy) or on any error — callers treat
+        that as no-cache. Never creates schema: a missing table reads as an
+        empty cache, so a dry run stays read-only.
+        """
+        if not self._csverdict_table_readable():
+            return {}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cursor = self.conn.cursor()
+        cursor.execute(
+            f"SELECT older_id, newer_id, confidence, expires_at, content_sig "
+            f"FROM {self._CSVERDICT_TABLE} WHERE verdict = 'reject'"
+        )
+        out: Dict[tuple, tuple] = {}
+        for older_id, newer_id, conf, expires_at, sig in cursor.fetchall():
+            if expires_at and expires_at < now_iso:
+                continue
+            out[(older_id, newer_id)] = (conf, expires_at, sig)
+        return out
+
+    def _csverdict_flush(self, pending: list, stale: list) -> None:
+        """Persist queued rejects (and delete stale rows) in one batch.
+
+        Runs on a dedicated fresh connection, not ``self.conn``. The
+        resolver's connection opened a WAL read snapshot when it loaded
+        the memories at the start of the run, and in WAL mode any
+        connection whose snapshot predates a concurrent writer's commit
+        fails INSTANTLY (SQLITE_BUSY_SNAPSHOT — no busy-timeout wait)
+        when it makes its first write. That is exactly the concurrent
+        scenario this cache must survive: another session writing while
+        the apply validates. A fresh connection takes a fresh snapshot,
+        applies the standard busy timeout, and commits the batch itself.
+
+        The cache is derived, best-effort state, so it deliberately does
+        NOT share the caller's transaction: a rolled-back invalidate
+        still leaves a valid reject verdict, and a failed flush simply
+        degrades the next run to re-validation. It is invoked either
+        directly (no open transaction on the connection, so no writer lock
+        to wait out) or through an after-commit hook (a caller-owned
+        transaction is still open, so the caller's commit must land first);
+        in neither case does it commit the caller's transaction.
+        Stale deletions run first so a pair that is both stale and
+        re-rejected this run ends up with its NEW verdict.
+        """
+        import sqlite3 as _sqlite3
+
+        conn = _sqlite3.connect(str(self.db_path), timeout=5.0)
+        try:
+            self._csverdict_ensure_schema(conn)
+            now = datetime.now(timezone.utc)
+            expires = now + timedelta(days=_cross_session_verdict_ttl_days())
+            now_iso = now.isoformat()
+            expires_iso = expires.isoformat()
+
+            for older_id, newer_id in stale:
+                conn.execute(
+                    f"DELETE FROM {self._CSVERDICT_TABLE} "
+                    "WHERE older_id = ? AND newer_id = ?",
+                    (older_id, newer_id),
+                )
+            for older_id, newer_id, conf, older_c, newer_c in pending:
+                sig = _csverdict_content_sig(older_c, newer_c)
+                conn.execute(
+                    f"INSERT INTO {self._CSVERDICT_TABLE} "
+                    "(older_id, newer_id, content_sig, verdict, confidence, "
+                    " decided_at, expires_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(older_id, newer_id) DO UPDATE SET "
+                    "content_sig=excluded.content_sig, "
+                    "verdict=excluded.verdict, confidence=excluded.confidence, "
+                    "decided_at=excluded.decided_at, expires_at=excluded.expires_at",
+                    (older_id, newer_id, sig, "reject", conf,
+                     now_iso, expires_iso),
+                )
+            conn.commit()
+        finally:
+            conn.close()
 
     def get_consolidation_log(self, limit: int = 10) -> List[Dict]:
         cursor = self.conn.cursor()
@@ -14106,7 +15724,7 @@ class BeamMemory:
                    metadata_json, valid_until, superseded_by, scope,
                    recall_count, last_recalled, created_at, veracity,
                    consolidated_at, consolidation_claimed_at,
-                   event_date, event_date_precision, pinned
+                   event_date, event_date_precision, pinned, channel_id, trust_tier
             FROM working_memory
             ORDER BY session_id, timestamp
         """)
@@ -14117,7 +15735,7 @@ class BeamMemory:
             SELECT rowid, id, content, source, timestamp, session_id, importance,
                    metadata_json, summary_of, valid_until, superseded_by, scope,
                    recall_count, last_recalled, created_at,
-                   event_date, event_date_precision
+                   event_date, event_date_precision, channel_id, trust_tier
             FROM episodic_memory
             ORDER BY session_id, timestamp
         """)
@@ -14248,8 +15866,8 @@ class BeamMemory:
                 (id, content, source, timestamp, session_id, importance, metadata_json,
                  valid_until, superseded_by, scope, recall_count, last_recalled, created_at,
                  veracity, consolidated_at, consolidation_claimed_at,
-                 event_date, event_date_precision, pinned)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 event_date, event_date_precision, pinned, channel_id, trust_tier)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 mid, item.get("content"), item.get("source"), _ts_for_insert,
                 item.get("session_id", "default"), item.get("importance", 0.5),
@@ -14267,6 +15885,9 @@ class BeamMemory:
                 # pinned rows keep their consolidation/trim exemption.
                 *_sanitize_import_event_date(item.get("event_date"), item.get("event_date_precision")),
                 _pin_for_insert,
+                # Missing keys retain the old import defaults; explicit NULL
+                # provenance must survive without adopting the reader's channel.
+                item.get("channel_id"), item.get("trust_tier", "STATED"),
             ))
         self.conn.commit()
         try:
@@ -14358,8 +15979,8 @@ class BeamMemory:
                 INSERT INTO episodic_memory
                 (id, content, source, timestamp, session_id, importance, metadata_json,
                  summary_of, valid_until, superseded_by, scope, recall_count, last_recalled, created_at,
-                 event_date, event_date_precision)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 event_date, event_date_precision, channel_id, trust_tier)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 mid, item.get("content"), item.get("source"), _ts_for_insert,
                 item.get("session_id", "default"), item.get("importance", 0.5),
@@ -14368,6 +15989,7 @@ class BeamMemory:
                 item.get("scope", "session"), item.get("recall_count", 0),
                 item.get("last_recalled"), item.get("created_at"),
                 *_sanitize_import_event_date(item.get("event_date"), item.get("event_date_precision")),
+                item.get("channel_id"), item.get("trust_tier", "STATED"),
             ))
             new_rowid = cursor.lastrowid
             old_to_new_rowid[item.get("rowid")] = new_rowid

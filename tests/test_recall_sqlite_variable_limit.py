@@ -414,3 +414,41 @@ def test_hangul_staged_rank_hydration_preserves_full_pool(make_store, tier, bind
     limit(memory, bind_limit)
     assert search(memory.conn, '바나나', k=candidate_k) == expected_ranks
     assert signature(memory.recall('바나나', top_k=400, _track_recall=False, **FILTERS)) == signature(baseline)
+
+
+@pytest.mark.parametrize('tier', ['working', 'episodic'])
+def test_filtered_hangul_stages_recover_exact_and_inflected_matches(tmp_path, monkeypatch, tier):
+    monkeypatch.setenv('MNEMOSYNE_NO_EMBEDDINGS', '1')
+    monkeypatch.setenv('MNEMOSYNE_POLYPHONIC_RECALL', '0')
+    memory = bm.BeamMemory(session_id='owner', db_path=tmp_path / 'hangul.db')
+
+    excluded = [
+        (f'archive-{i:03}', '바나나 바나나 바나나' if i % 2 == 0 else '바나나는 바나나는 바나나는', 'archive')
+        for i in range(120)
+    ]
+    eligible = [
+        ('exact', '바나나 바나나 노란 과일', 'decision'),
+        ('inflected', '바나나는 바나나는 과일이다', 'decision'),
+        # Episodic BM25 is normalized within the candidate pool. Give its
+        # weakest rank to a prefix match so both targets can score above zero.
+        ('weak-prefix', '바나99 ' + '머리말 ' * 24, 'decision'),
+    ]
+    with memory.conn:
+        memory.conn.executemany(
+            f'INSERT INTO {tier}_memory(id,content,source,timestamp,importance,session_id) '
+            'VALUES (?,?,?,\'2026-01-01T00:00:00\',.5,\'owner\')',
+            excluded + eligible,
+        )
+
+    query = '바나나'
+    unfiltered = memory.recall(query, top_k=5, _track_recall=False)
+    assert unfiltered and all(row['id'].startswith('archive-') for row in unfiltered)
+
+    result = memory.recall(query, source='decision', top_k=2, explain=True, _track_recall=False)
+    assert {(row['id'], row['tier']) for row in result['results']} == {
+        ('exact', tier), ('inflected', tier),
+    }
+    assert all(row['fts_score'] > 0. for row in result['results'])
+    primary_stage = 'wm_primary' if tier == 'working' else 'em_primary'
+    stage = next(stage for stage in result['explain']['stages'] if stage['name'] == primary_stage)
+    assert stage['raw_count'] == len(eligible)

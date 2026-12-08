@@ -36,11 +36,11 @@ from mnemosyne.core.beam import (
 
 
 def _reference_lexical_relevance(query_tokens, content, query_lower=""):
-    """Per-row scorer as it stood before #1124, comments removed."""
+    """Per-row reference with the mixed-Han lexical fallback."""
     content_lower = content.lower()
     query_cjk = {
         ch for ch in query_lower
-        if "\u4e00" <= ch <= "\u9fff"
+        if "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf"
         or "\u3040" <= ch <= "\u30ff"
         or "\uac00" <= ch <= "\ud7af"
     }
@@ -49,9 +49,13 @@ def _reference_lexical_relevance(query_tokens, content, query_lower=""):
         query_tokens = [*query_tokens, *_symbolic_code_tokens(query_lower)]
         query_tokens = [*query_tokens, *_leading_hyphen_fragments(query_lower)]
         query_tokens = list(dict.fromkeys(query_tokens))
+    missing_han = set()
     if query_tokens:
-        token_chars = {ch for token in query_tokens for ch in token}
-        query_cjk &= token_chars
+        token_chars = set("".join(query_tokens))
+        for run in re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]+", query_lower):
+            if len(run) in (1, 2) and set(run) - token_chars:
+                missing_han.add(run)
+        query_cjk.intersection_update(token_chars)
     if not query_tokens and not query_cjk:
         return 0.0
     component_groups = [_hyphen_components(token) for token in query_tokens]
@@ -77,7 +81,7 @@ def _reference_lexical_relevance(query_tokens, content, query_lower=""):
         content_tokens.update(
             short_stems.intersection(_RECALL_TOKEN_RE.findall(content_lower))
         )
-    if not content_tokens and not query_cjk:
+    if not (content_tokens or query_cjk or missing_han):
         return 0.0
     exact = 0.0
     partial = 0.0
@@ -121,13 +125,17 @@ def _reference_lexical_relevance(query_tokens, content, query_lower=""):
         if query_cjk:
             content_cjk = {
                 ch for ch in content_lower
-                if "\u4e00" <= ch <= "\u9fff"
+                if "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf"
                 or "\u3040" <= ch <= "\u30ff"
                 or "\uac00" <= ch <= "\ud7af"
             }
             score = len(query_cjk & content_cjk) / len(query_cjk)
         elif _has_cyrillic(query_lower):
             score = _cyrillic_score(query_lower, content_lower)
+    if missing_han:
+        han_hits = len({term for term in missing_han if content_lower.find(term) >= 0})
+        mixed_score = (exact + partial + full_match + han_hits) / (lexical_unit_count + len(missing_han))
+        score = max(score, mixed_score)
     return min(score, 1.0)
 
 
@@ -164,11 +172,13 @@ def _corpus():
         "We deploy with --force after review.", "바나나우유를 좋아한다",
         "Der Orion-Gateway nutzt Port 4831 für interne Telemetrie.",
         "東京の設定", "резервная копия базы", "Rotated lifecycle.log at noon.",
+        "前缀㐀㐁后缀", "前缀㐀㐂后缀", "Резервное копирование Яндекс Диска включено по расписанию",
     ]
     queries = [_random_text(rnd, 1, 10) for _ in range(50)] + [
         "", "the and use", "--force", "rm -rf", "c++", "AI가 target meaning",
         "바나나", "보관", "orion-telemetrie", "ModelForge가", "lifecycle",
         "тёмная тема", "東京", "branding preference", "deploymentpipeline",
+        "㐀㐁 backup", "中 резервная копия",
     ]
     return queries, contents
 

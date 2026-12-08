@@ -17,8 +17,11 @@ than a slogan:
 """
 
 import hashlib
+import logging
 import re
 import sqlite3
+import time
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -412,6 +415,98 @@ def _schema_and_counts(path: Path):
 
 
 class TestReadOnly:
+    def test_census_read_connection_has_short_timeout_and_rejects_writes(
+        self, fleet_env, monkeypatch
+    ):
+        """Pin the per-file budget without relying on scheduler timing."""
+        bank = _make_bank(fleet_env / "bank.db", [_TWIN + (None,)])
+        before = _file_digest(bank)
+        connect = sqlite3.connect
+        observed = []
+
+        def inspect_connection(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            try:
+                observed.append(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                    conn.execute("DELETE FROM conflicts")
+            except BaseException:
+                conn.close()
+                raise
+            return conn
+
+        monkeypatch.setattr(fleet_census.sqlite3, "connect", inspect_connection)
+        report = fleet_census.census(banks=[bank])
+        assert observed == [50]
+        assert report["banks_scanned"] == 1
+        assert report["unreadable"] == []
+        assert report["bound_holds"] is True
+        assert _file_digest(bank) == before
+
+    def test_foreign_exclusive_locks_do_not_delay_the_fleet(self, fleet_env):
+        """Browser databases must not consume the session-end census budget."""
+        bank = _make_bank(fleet_env / "custom" / "bank.db", [_TWIN + (None,)])
+        browser = fleet_env / "browser-chrome-profile"
+        foreign = [browser / f"profile-{i}" / f"cache-{i}.db" for i in range(3)]
+        locks = []
+        for path in foreign:
+            path.parent.mkdir(parents=True)
+            conn = sqlite3.connect(path)
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute("CREATE TABLE foreign_data (value TEXT)")
+            conn.commit()
+            conn.execute("BEGIN EXCLUSIVE")
+            locks.append(conn)
+        before = {path: _file_digest(path) for path in [bank, *foreign]}
+        try:
+            assert set(foreign).issubset(fleet_census.discover_banks(fleet_env))
+            start = time.monotonic()
+            report = fleet_census.census()
+            elapsed = time.monotonic() - start
+        finally:
+            for conn in locks:
+                conn.rollback()
+                conn.close()
+
+        assert elapsed < 1.0, elapsed
+        assert report["banks_scanned"] == 1
+        assert len(report["unreadable"]) == 3
+        assert {entry["path"] for entry in report["unreadable"]} == {
+            str(path) for path in foreign
+        }
+        assert report["bound_holds"] is False
+        assert fleet_census.census()["bound_holds"] is True
+        assert {path: _file_digest(path) for path in [bank, *foreign]} == before
+
+    def test_locked_real_bank_fails_closed_then_recovers(self, fleet_env):
+        first = _make_bank(fleet_env / "home-a" / "bank.db", [_TWIN + (None,)])
+        second = _make_bank(
+            fleet_env / "unusual-location" / "other.db",
+            [(_TWIN[1], _TWIN[0], None)],
+        )
+        before = {path: _file_digest(path) for path in [first, second]}
+        lock = sqlite3.connect(second)
+        lock.execute("PRAGMA journal_mode=DELETE")
+        lock.execute("BEGIN EXCLUSIVE")
+        try:
+            start = time.monotonic()
+            partial = fleet_census.census()
+            elapsed = time.monotonic() - start
+        finally:
+            lock.rollback()
+            lock.close()
+
+        assert elapsed < 1.0, elapsed
+        assert partial["banks_scanned"] == 1
+        assert partial["unreadable"][0]["path"] == str(second)
+        assert partial["home_home_twin_count"] == 0
+        assert partial["bound_holds"] is False
+        complete = fleet_census.census()
+        assert complete["unreadable"] == []
+        assert complete["banks_scanned"] == 2
+        assert complete["home_home_twin_count"] == 1
+        assert complete["bound_holds"] is False
+        assert {path: _file_digest(path) for path in [first, second]} == before
 
     def test_census_writes_nothing_to_the_banks_it_reads(self, fleet_env):
         _build_fleet(fleet_env, {
@@ -520,16 +615,212 @@ class TestReadOnly:
         assert report["banks_scanned"] == 0
         assert report["unreadable"] == []
 
-    def test_cache_and_backup_dirs_are_pruned(self, fleet_env):
-        _build_fleet(fleet_env, {"home-a": [_TWIN + (None,)]})
-        for dirname in ("backups", "cache", ".cache"):
-            _make_bank(fleet_env / dirname / "old" / "mnemosyne.db", [_TWIN + (None,)])
+    @pytest.mark.parametrize("backup_dir", ["backup", "backups"])
+    def test_census_skips_profile_backup_trees(self, fleet_env, backup_dir):
+        profile = fleet_env / "profiles" / "active"
+        live = _make_bank(
+            profile / "mnemosyne" / "data" / "banks" / "default" / "mnemosyne.db",
+            [_TWIN + (None,)],
+        )
+        archived = _make_bank(
+            profile / backup_dir / "snapshot" / "mnemosyne.db",
+            [_TWIN + (None,)],
+        )
+        with closing(sqlite3.connect(archived)) as conn:
+            assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
 
         report = fleet_census.census()
 
-        # Had the copies been counted, this would be a 4-bank home↔home twin.
-        assert report["banks_scanned"] == 1
+        assert [Path(bank["path"]) for bank in report["banks"]] == [live]
         assert report["home_home_twin_count"] == 0
+        assert sorted(archived.parent.iterdir()) == [archived]
+
+    @pytest.mark.parametrize(
+        "root_relative",
+        [".", "profiles", "profiles/backup", "profiles/backup/mnemosyne/data/banks"],
+    )
+    def test_census_keeps_a_live_profile_and_bank_named_backup(
+            self, fleet_env, root_relative):
+        profile = fleet_env / "profiles" / "backup"
+        live = _make_bank(
+            profile / "mnemosyne" / "data" / "banks" / "backup" / "mnemosyne.db",
+            [_TWIN + (None,)],
+        )
+        for archive_root in (fleet_env, profile):
+            _make_bank(
+                archive_root / "backup" / "snapshot" / "mnemosyne.db",
+                [_TWIN + (None,)],
+            )
+
+        report = fleet_census.census(root=fleet_env / root_relative)
+
+        assert [Path(bank["path"]) for bank in report["banks"]] == [live]
+
+    def test_census_skips_backup_at_root_of_profile_named_banks(self, fleet_env):
+        profile = fleet_env / "profiles" / "banks"
+        live = _make_bank(
+            profile / "mnemosyne" / "data" / "banks" / "backup" / "mnemosyne.db",
+            [_TWIN + (None,)],
+        )
+        _make_bank(profile / "backup" / "snapshot" / "mnemosyne.db", [_TWIN + (None,)])
+
+        report = fleet_census.census(root=profile)
+
+        assert [Path(bank["path"]) for bank in report["banks"]] == [live]
+        assert report["home_home_twin_count"] == 0
+
+    @pytest.mark.parametrize("root_relative", [".", "profiles", "profiles/profiles"])
+    def test_census_discovers_profiles_in_a_nested_profiles_directory(
+            self, fleet_env, root_relative):
+        profiles = fleet_env / "profiles" / "profiles"
+        backup_profile = _make_bank(
+            profiles / "backup" / "mnemosyne" / "data" / "mnemosyne.db",
+            [("cf_other_a", "cf_other_b", None)],
+        )
+        active_profile = _make_bank(
+            profiles / "active" / "mnemosyne" / "data" / "mnemosyne.db",
+            [_TWIN + (None,)],
+        )
+        _make_bank(
+            profiles / "active" / "backup" / "snapshot" / "mnemosyne.db",
+            [_TWIN + (None,)],
+        )
+
+        report = fleet_census.census(root=fleet_env / root_relative)
+
+        assert {Path(bank["path"]) for bank in report["banks"]} == {
+            active_profile, backup_profile,
+        }
+        assert report["home_home_twin_count"] == 0
+
+    @pytest.mark.parametrize("root_relative", [".", "profiles", "profiles/profiles"])
+    def test_census_skips_backup_of_profile_named_profiles(self, fleet_env, root_relative):
+        profile = fleet_env / "profiles" / "profiles"
+        live = _make_bank(
+            profile / "mnemosyne" / "data" / "banks" / "backup" / "mnemosyne.db",
+            [_TWIN + (None,)],
+        )
+        _make_bank(profile / "backup" / "snapshot" / "mnemosyne.db", [_TWIN + (None,)])
+
+        report = fleet_census.census(root=fleet_env / root_relative)
+
+        assert [Path(bank["path"]) for bank in report["banks"]] == [live]
+        assert report["home_home_twin_count"] == 0
+
+    def test_census_reads_committed_wal_content_with_an_open_writer(self, fleet_env):
+        bank = _make_bank(fleet_env / "active" / "mnemosyne.db", [])
+        with closing(sqlite3.connect(bank)) as writer:
+            assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(
+                "INSERT INTO conflicts (fact_a_id, fact_b_id) VALUES (?, ?)", _TWIN,
+            )
+            writer.commit()
+            assert bank.with_suffix(".db-wal").stat().st_size > 0
+
+            report = fleet_census.census()
+
+            assert report["unreadable"] == []
+            assert report["banks_scanned"] == 1
+            assert report["banks"][0]["open_conflicts"] == 1
+
+    def test_partial_snapshot_dirs_are_pruned_without_hiding_completed_banks(
+            self, fleet_env, caplog):
+        """Prune partial snapshots while retaining completed and active banks."""
+        productive = _make_bank(
+            fleet_env / "profiles" / "active" / "mnemosyne" / "data" / "mnemosyne.db",
+            [_TWIN + (None,)],
+        )
+        productive_with_partial_dir = _make_bank(
+            fleet_env / "profiles" / "active" / "mnemosyne" / "data.partial" / "mnemosyne.db",
+            [("cf_productive_partial_a", "cf_productive_partial_b", None)],
+        )
+        completed_snapshot = _make_bank(
+            fleet_env / "state-snapshots" / "snapshot-20261028" / "mnemosyne.db",
+            [("cf_completed_a", "cf_completed_b", None)],
+        )
+        completed_snapshot_with_partial_in_name = _make_bank(
+            fleet_env / "state-snapshots" / "snapshot.partial.backup" / "mnemosyne.db",
+            [("cf_completed_partial_a", "cf_completed_partial_b", None)],
+        )
+        partial = (
+            fleet_env / "state-snapshots" /
+            ".20261028-123456-pre-update.123456.partial" / "state.db"
+        )
+        partial.parent.mkdir(parents=True)
+        partial.write_bytes(b"this is not a sqlite file" * 40)
+        profile_partial = (
+            fleet_env / "profiles" / "active" / "state-snapshots" /
+            ".20261028-123456-pre-update.123456.partial" / "state.db"
+        )
+        profile_partial.parent.mkdir(parents=True)
+        profile_partial.write_bytes(b"this is not a sqlite file" * 40)
+        for dirname in ("backups", "cache", ".cache"):
+            _make_bank(fleet_env / dirname / "old" / "mnemosyne.db", [_TWIN + (None,)])
+
+        with caplog.at_level(logging.WARNING, logger=fleet_census.__name__):
+            report = fleet_census.census()
+
+        assert {Path(bank["path"]) for bank in report["banks"]} == {
+            productive,
+            productive_with_partial_dir,
+            completed_snapshot,
+            completed_snapshot_with_partial_in_name,
+        }
+        assert report["unreadable"] == []
+        assert str(partial) not in caplog.text
+        assert str(profile_partial) not in caplog.text
+
+    def test_partial_snapshot_dirs_are_pruned_when_root_is_snapshot_dir(self, tmp_path):
+        """Prune partial snapshots when the walk starts at the snapshot root."""
+        snapshot_root = tmp_path / "state-snapshots"
+        partial = snapshot_root / "pre-update.partial" / "state.db"
+        partial.parent.mkdir(parents=True)
+        partial.write_bytes(b"this is not a sqlite file" * 40)
+
+        assert fleet_census.discover_banks(snapshot_root) == []
+
+    def test_snapshot_ancestor_does_not_hide_live_partial_dir(self, tmp_path):
+        """A snapshot directory above the fleet root does not affect pruning."""
+        root = tmp_path / "state-snapshots" / "fleet"
+        productive = _make_bank(
+            root / "live.partial" / "mnemosyne.db",
+            [("cf_live_partial_a", "cf_live_partial_b", None)],
+        )
+
+        assert fleet_census.discover_banks(root) == [productive]
+
+    def test_directory_symlink_is_not_walked_or_reported_unreadable(self, tmp_path):
+        """A linked directory is outside discovery, but its bank remains readable."""
+        root = tmp_path / "fleet"
+        root.mkdir()
+        bank = _make_bank(tmp_path / "external" / "bank.db", [])
+        (root / "linked-bank").symlink_to(bank.parent, target_is_directory=True)
+
+        assert fleet_census.discover_banks(root) == []
+        report = fleet_census.census(root=root)
+        assert report["banks_scanned"] == 0
+        assert report["unreadable"] == []
+        assert report["bound_holds"] is True
+        assert fleet_census.census(root=root, banks=[bank])["banks_scanned"] == 1
+
+    @pytest.mark.parametrize(
+        "root_name,alias_name,keep_partial",
+        [("state-snapshots", "snapshot-alias", False), ("fleet", "state-snapshots", True)],
+    )
+    def test_discover_banks_classifies_alias_by_target(
+            self, tmp_path, root_name, alias_name, keep_partial):
+        """Use the target's snapshot status while preserving alias-relative paths."""
+        root = tmp_path / "targets" / root_name
+        completed = _make_bank(root / "complete" / "state.db", [])
+        partial = _make_bank(root / "sample.partial" / "state.db", [])
+        alias = tmp_path / alias_name
+        alias.symlink_to(root, target_is_directory=True)
+        expected = [alias / completed.relative_to(root)]
+        if keep_partial:
+            expected.append(alias / partial.relative_to(root))
+
+        assert fleet_census.discover_banks(alias) == expected
 
 
 # --------------------------------------------------------------------------
