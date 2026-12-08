@@ -63,6 +63,24 @@ PLATFORMS = {
         "platform_system": "FreeBSD",
         "python_version": "3.12",
     },
+    "linux310": {
+        "sys_platform": "linux",
+        "platform_machine": "x86_64",
+        "platform_system": "Linux",
+        "python_version": "3.10",
+    },
+    "linux313": {
+        "sys_platform": "linux",
+        "platform_machine": "x86_64",
+        "platform_system": "Linux",
+        "python_version": "3.13",
+    },
+    "macos_intel313": {
+        "sys_platform": "darwin",
+        "platform_machine": "x86_64",
+        "platform_system": "Darwin",
+        "python_version": "3.13",
+    },
     "openbsd": {
         "sys_platform": "openbsd8",
         "platform_machine": "amd64",
@@ -87,6 +105,9 @@ EXPECTED = {
         "macos_arm": LLM,
         "windows": LLM,
         "linux_aarch64": LLM,
+        "linux310": LLM,
+        "linux313": LLM,
+        "macos_intel313": LLM,
         "freebsd": NONE,
         "openbsd": NONE,
     },
@@ -96,6 +117,9 @@ EXPECTED = {
         "macos_arm": EMBEDDINGS,
         "windows": EMBEDDINGS,
         "linux_aarch64": EMBEDDINGS,
+        "linux310": EMBEDDINGS,
+        "linux313": EMBEDDINGS,
+        "macos_intel313": EMBEDDINGS,
         "freebsd": NONE,
         "openbsd": NONE,
     },
@@ -106,6 +130,9 @@ EXPECTED = {
         "macos_arm": frozenset({"cryptography"}),
         "windows": frozenset({"cryptography"}),
         "linux_aarch64": frozenset({"cryptography"}),
+        "linux310": frozenset({"cryptography"}),
+        "linux313": frozenset({"cryptography"}),
+        "macos_intel313": frozenset({"cryptography"}),
         "freebsd": NONE,
         "openbsd": NONE,
     },
@@ -115,6 +142,9 @@ EXPECTED = {
         "macos_arm": ALL_PACKAGES,
         "windows": ALL_PACKAGES,
         "linux_aarch64": ALL_PACKAGES,
+        "linux310": ALL_PACKAGES,
+        "linux313": ALL_PACKAGES,
+        "macos_intel313": ALL_PACKAGES,
         "freebsd": NONE,
         "openbsd": NONE,
     },
@@ -150,6 +180,17 @@ def _environment(platform: str, extra: str) -> dict[str, str]:
     environment["python_full_version"] = PLATFORMS[platform]["python_version"] + ".0"
     environment["extra"] = extra
     return environment
+
+
+def _manifest_specifiers(requirements, platform: str, extra: str, name: str) -> list:
+    environment = _environment(platform, extra)
+    found = []
+    for declaration in map(Requirement, requirements):
+        if declaration.name != name:
+            continue
+        if declaration.marker is None or declaration.marker.evaluate(environment):
+            found.append(declaration.specifier)
+    return found
 
 
 def _selected(requirements, platform: str, extra: str) -> set[str]:
@@ -247,12 +288,15 @@ def test_cryptography_is_not_selected_on_openbsd(extras):
         assert "cryptography" in _selected(extras[extra], "linux", extra)
 
 
-def test_lockfile_records_the_same_selection_for_openbsd():
-    """A frozen install reads uv.lock, so the lock has to carry the exclusions.
+def test_lockfile_selects_what_the_manifests_select(extras):
+    """A frozen install reads uv.lock, so the lock has to carry the same graph.
 
     uv keeps a resolved entry with its environment markers instead of deleting
-    it. What matters is that no entry is active on OpenBSD.
+    it. Each platform is evaluated, and a locked version has to satisfy the
+    specifier the same manifest activates for it.
     """
+    from packaging.version import Version
+
     lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
     package = next(
         entry for entry in lock["package"] if entry["name"] == "mnemosyne-memory"
@@ -261,11 +305,25 @@ def test_lockfile_records_the_same_selection_for_openbsd():
     for extra in COVERED_EXTRAS:
         for platform in PLATFORMS:
             environment = _environment(platform, extra)
-            active = {
-                entry["name"]
+            active = [
+                entry
                 for entry in optional.get(extra, [])
                 if entry.get("marker") is None
                 or Marker(entry["marker"]).evaluate(environment)
-            }
-            assert active == set(EXPECTED[extra][platform]), (extra, platform, active)
+            ]
+            assert {entry["name"] for entry in active} == set(
+                EXPECTED[extra][platform]
+            ), (extra, platform)
+            if "onnxruntime" in EXPECTED[extra][platform]:
+                assert [entry["name"] for entry in active].count("onnxruntime") == 1
+            for entry in active:
+                if "version" not in entry:
+                    continue
+                specifiers = _manifest_specifiers(extras[extra], platform, extra, entry["name"])
+                assert len(specifiers) == 1, (extra, platform, entry["name"])
+                assert specifiers[0].contains(Version(entry["version"])), (
+                    extra,
+                    platform,
+                    entry,
+                )
 
