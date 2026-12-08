@@ -2350,3 +2350,27 @@ def test_warm_persistent_cache_does_not_serve_a_pre_clamp_score(monkeypatch, tmp
         f"({calls_after_first} after the first); the second request must be a cache hit, "
         "otherwise a cache that never reads would pass this test"
     )
+
+
+@pytest.mark.parametrize(("setting", "changed", "equivalent"), [
+    ("MNEMOSYNE_WM_CJK_BIGRAM", "1", " YeS "),
+    ("MNEMOSYNE_WM_VEC_WEIGHT", "0.7", "0.70"),
+    ("MNEMOSYNE_WM_SEM_GATE", "0.95", "0.950"),
+])
+def test_working_memory_recall_settings_partition_enhanced_cache(
+    enhanced, monkeypatch, setting, changed, equivalent,
+):
+    memory, calls = enhanced
+    monkeypatch.delenv(setting, raising=False)
+    initial = _call(memory, "耐火レンガの断熱")
+    assert _call(memory, "耐火レンガの断熱") == initial
+    assert len(calls) == 1
+
+    monkeypatch.setenv(setting, changed)
+    updated = _call(memory, "耐火レンガの断熱")
+    assert updated != initial
+    assert len(calls) == 2
+
+    monkeypatch.setenv(setting, equivalent)
+    assert _call(memory, "耐火レンガの断熱") == updated
+    assert len(calls) == 2
