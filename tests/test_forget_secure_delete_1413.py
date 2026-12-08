@@ -414,3 +414,99 @@ def test_hermes_provider_forget_purges_bytes_and_keeps_id_only_audit(
                 else []
             )
             _close_bank(db_path, *beams)
+
+
+def test_batch_forget_optimizes_each_fts_table_once_and_purges_disk(
+    tmp_path: Path, monkeypatch
+):
+    """#1461: Batch forget merges FTS optimize to once per affected table and preserves erasure."""
+    from mnemosyne.batch_tool import apply_beam_batch
+
+    db_path = tmp_path / "batch_forget_bank.db"
+    beam = None
+    try:
+        beam = BeamMemory(session_id="s-batch", db_path=db_path)
+        keeper_id = beam.remember("Keeper batch memory orchid lantern 909")
+        wm_ids = [
+            beam.remember(f"Batch secret working-{i} forget-probe-7f3a9c SecretCorp7f3a9c")
+            for i in range(3)
+        ]
+        ep_ids = [
+            beam.consolidate_to_episodic(
+                f"Batch secret episode-{i} forget-probe-7f3a9c SecretCorp7f3a9c",
+                source_wm_ids=[],
+                importance=0.7,
+            )
+            for i in range(2)
+        ]
+        beam.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        assert MARKER in db_path.read_bytes()
+
+        optimize_calls: list[str] = []
+        real_run_optimize = BeamMemory._run_fts_optimize
+
+        def _spy_run_optimize(cursor, table_name: str) -> None:
+            optimize_calls.append(table_name)
+            real_run_optimize(cursor, table_name)
+
+        monkeypatch.setattr(BeamMemory, "_run_fts_optimize", staticmethod(_spy_run_optimize))
+
+        ops = [
+            {"index": i, "action": "forget", "payload": {"memory_id": mid}}
+            for i, mid in enumerate([*wm_ids, *ep_ids])
+        ]
+        result = apply_beam_batch(beam, ops)
+        assert result["status"] == "ok"
+        assert result["operations_count"] == 5
+
+        # 3 working + 2 episodic deletes -> 1 optimize per affected FTS index.
+        assert optimize_calls == ["fts_working", "fts_episodes"]
+        assert beam.conn._pending_fts_optimize == {}
+
+        # Erasure contract preserved on disk and WAL.
+        _assert_absent_on_disk(db_path, MARKER, TOKEN, ENTITY)
+
+        # File format stays compatible with SQLite <= 3.41.2 (no FTS5 secure-delete upgrade).
+        cfg = beam.conn.execute(
+            "SELECT v FROM fts_working_config WHERE k = 'secure-delete'"
+        ).fetchone()
+        assert cfg is None or str(cfg[0]) != "1"
+
+        assert beam.get(keeper_id) is not None
+        assert any(r["id"] == keeper_id for r in beam.recall("orchid lantern"))
+    finally:
+        _close_bank(db_path, *([beam] if beam is not None else []))
+
+
+def test_failed_batch_forget_discards_pending_fts_optimize(
+    tmp_path: Path, monkeypatch
+):
+    """#1461: Rolling back a batch forget clears queued FTS optimizes without running them."""
+    from mnemosyne.batch_tool import apply_beam_batch
+
+    db_path = tmp_path / "batch_rollback_bank.db"
+    beam = None
+    try:
+        beam = BeamMemory(session_id="s-batch-rb", db_path=db_path)
+        mid = beam.remember("Surviving memory forget-probe-7f3a9c")
+
+        optimize_calls: list[str] = []
+        real_run_optimize = BeamMemory._run_fts_optimize
+
+        def _spy_run_optimize(cursor, table_name: str) -> None:
+            optimize_calls.append(table_name)
+            real_run_optimize(cursor, table_name)
+
+        monkeypatch.setattr(BeamMemory, "_run_fts_optimize", staticmethod(_spy_run_optimize))
+
+        ops = [
+            {"index": 0, "action": "forget", "payload": {"memory_id": mid}},
+            {"index": 1, "action": "forget", "payload": {"memory_id": "nonexistent-id"}},
+        ]
+        result = apply_beam_batch(beam, ops)
+        assert result["status"] == "error"
+        assert optimize_calls == []
+        assert beam.conn._pending_fts_optimize == {}
+        assert beam.get(mid) is not None
+    finally:
+        _close_bank(db_path, *([beam] if beam is not None else []))
