@@ -70,7 +70,7 @@ setup(
         "llm": [
             "ctransformers>=0.2.27; platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows'",
             "llama-cpp-python>=0.2.0; platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows'",
-            "huggingface-hub>=0.20; platform_system != 'OpenBSD'",
+            "huggingface-hub>=0.20; platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows'",
         ],
         "embeddings": [
             "fastembed>=0.3.0; (python_version < '3.14' or sys_platform != 'darwin' or platform_machine != 'x86_64') and (platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows')",
@@ -83,7 +83,9 @@ setup(
             "anyio>=4.0; python_version >= '3.10'",
         ],
         "openclaw": ["openclaw>=0.1.0; python_version >= '3.10'"],
-        "sync": ["cryptography>=41.0; platform_system != 'OpenBSD'"],
+        "sync": [
+            "cryptography>=41.0; platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows'",
+        ],
         "media": ['pypdfium2>=4.30', 'pillow>=10'],
         "test": [
             'pytest>=7.0',
@@ -96,14 +98,14 @@ setup(
         "all": [
             "ctransformers>=0.2.27; platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows'",
             "llama-cpp-python>=0.2.0; platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows'",
-            "huggingface-hub>=0.20; platform_system != 'OpenBSD'",
+            "huggingface-hub>=0.20; platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows'",
             "fastembed>=0.3.0; (python_version < '3.14' or sys_platform != 'darwin' or platform_machine != 'x86_64') and (platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows')",
             "onnxruntime>=1.21.0; (sys_platform != 'darwin' or platform_machine != 'x86_64') and (platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows')",
             "onnxruntime>=1.21.0,<1.24; python_version < '3.14' and sys_platform == 'darwin' and platform_machine == 'x86_64' and (platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows')",
             "sqlite-vec>=0.1.9,<0.1.10; platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows'",
-            "mcp>=2.0.0,!=2.1.0; python_version >= '3.10' and platform_system != 'OpenBSD'",
-            "anyio>=4.0; python_version >= '3.10' and platform_system != 'OpenBSD'",
-            "cryptography>=41.0; platform_system != 'OpenBSD'",
+            "mcp>=2.0.0,!=2.1.0; python_version >= '3.10' and (platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows')",
+            "anyio>=4.0; python_version >= '3.10' and (platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows')",
+            "cryptography>=41.0; platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows'",
         ],
         "dev": [
             'pytest>=7.0',

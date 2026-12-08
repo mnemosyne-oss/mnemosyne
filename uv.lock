@@ -1086,13 +1086,13 @@ dependencies = [
 
 [package.optional-dependencies]
 all = [
-    { name = "anyio", marker = "platform_system != 'OpenBSD'" },
-    { name = "cryptography", marker = "platform_system != 'OpenBSD'" },
+    { name = "anyio", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "cryptography", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "ctransformers", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "fastembed", marker = "(python_full_version < '3.14' and sys_platform == 'darwin') or (platform_machine != 'x86_64' and sys_platform == 'darwin') or sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "huggingface-hub", marker = "platform_system != 'OpenBSD'" },
+    { name = "huggingface-hub", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "llama-cpp-python", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "mcp", marker = "platform_system != 'OpenBSD'" },
+    { name = "mcp", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "onnxruntime", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.11' and sys_platform == 'darwin') or (python_full_version < '3.11' and sys_platform == 'linux') or (python_full_version < '3.11' and sys_platform == 'win32')" },
     { name = "onnxruntime", version = "1.25.1", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.11' and platform_machine != 'x86_64' and sys_platform == 'darwin') or (python_full_version >= '3.11' and sys_platform == 'linux') or (python_full_version >= '3.11' and sys_platform == 'win32')" },
     { name = "sqlite-vec", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -1113,7 +1113,7 @@ embeddings = [
 ]
 llm = [
     { name = "ctransformers", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "huggingface-hub", marker = "platform_system != 'OpenBSD'" },
+    { name = "huggingface-hub", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "llama-cpp-python", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 mcp = [
@@ -1129,7 +1129,7 @@ openclaw = [
     { name = "openclaw" },
 ]
 sync = [
-    { name = "cryptography", marker = "platform_system != 'OpenBSD'" },
+    { name = "cryptography", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 test = [
     { name = "build" },
@@ -1144,11 +1144,11 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "anyio", marker = "python_full_version >= '3.10' and extra == 'mcp'", specifier = ">=4.0" },
-    { name = "anyio", marker = "python_full_version >= '3.10' and platform_system != 'OpenBSD' and extra == 'all'", specifier = ">=4.0" },
+    { name = "anyio", marker = "(python_full_version >= '3.10' and sys_platform == 'darwin' and extra == 'all') or (python_full_version >= '3.10' and sys_platform == 'linux' and extra == 'all') or (python_full_version >= '3.10' and sys_platform == 'win32' and extra == 'all')", specifier = ">=4.0" },
     { name = "build", marker = "extra == 'dev'" },
     { name = "build", marker = "extra == 'test'" },
-    { name = "cryptography", marker = "platform_system != 'OpenBSD' and extra == 'all'", specifier = ">=41.0" },
-    { name = "cryptography", marker = "platform_system != 'OpenBSD' and extra == 'sync'", specifier = ">=41.0" },
+    { name = "cryptography", marker = "(sys_platform == 'darwin' and extra == 'all') or (sys_platform == 'linux' and extra == 'all') or (sys_platform == 'win32' and extra == 'all')", specifier = ">=41.0" },
+    { name = "cryptography", marker = "(sys_platform == 'darwin' and extra == 'sync') or (sys_platform == 'linux' and extra == 'sync') or (sys_platform == 'win32' and extra == 'sync')", specifier = ">=41.0" },
     { name = "ctransformers", marker = "(sys_platform == 'darwin' and extra == 'all') or (sys_platform == 'linux' and extra == 'all') or (sys_platform == 'win32' and extra == 'all')", specifier = ">=0.2.27" },
     { name = "ctransformers", marker = "(sys_platform == 'darwin' and extra == 'llm') or (sys_platform == 'linux' and extra == 'llm') or (sys_platform == 'win32' and extra == 'llm')", specifier = ">=0.2.27" },
     { name = "fastapi", marker = "extra == 'test'", specifier = ">=0.110" },
@@ -1156,12 +1156,12 @@ requires-dist = [
     { name = "fastembed", marker = "(python_full_version < '3.14' and sys_platform == 'darwin' and extra == 'embeddings') or (platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'embeddings') or (sys_platform == 'linux' and extra == 'embeddings') or (sys_platform == 'win32' and extra == 'embeddings')", specifier = ">=0.3.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'test'", specifier = ">=0.27" },
-    { name = "huggingface-hub", marker = "platform_system != 'OpenBSD' and extra == 'all'", specifier = ">=0.20" },
-    { name = "huggingface-hub", marker = "platform_system != 'OpenBSD' and extra == 'llm'", specifier = ">=0.20" },
+    { name = "huggingface-hub", marker = "(sys_platform == 'darwin' and extra == 'all') or (sys_platform == 'linux' and extra == 'all') or (sys_platform == 'win32' and extra == 'all')", specifier = ">=0.20" },
+    { name = "huggingface-hub", marker = "(sys_platform == 'darwin' and extra == 'llm') or (sys_platform == 'linux' and extra == 'llm') or (sys_platform == 'win32' and extra == 'llm')", specifier = ">=0.20" },
     { name = "llama-cpp-python", marker = "(sys_platform == 'darwin' and extra == 'all') or (sys_platform == 'linux' and extra == 'all') or (sys_platform == 'win32' and extra == 'all')", specifier = ">=0.2.0" },
     { name = "llama-cpp-python", marker = "(sys_platform == 'darwin' and extra == 'llm') or (sys_platform == 'linux' and extra == 'llm') or (sys_platform == 'win32' and extra == 'llm')", specifier = ">=0.2.0" },
     { name = "mcp", marker = "python_full_version >= '3.10' and extra == 'mcp'", specifier = ">=2.0.0,!=2.1.0" },
-    { name = "mcp", marker = "python_full_version >= '3.10' and platform_system != 'OpenBSD' and extra == 'all'", specifier = ">=2.0.0,!=2.1.0" },
+    { name = "mcp", marker = "(python_full_version >= '3.10' and sys_platform == 'darwin' and extra == 'all') or (python_full_version >= '3.10' and sys_platform == 'linux' and extra == 'all') or (python_full_version >= '3.10' and sys_platform == 'win32' and extra == 'all')", specifier = ">=2.0.0,!=2.1.0" },
     { name = "onnxruntime", marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'all'", specifier = ">=1.21.0,<1.24" },
     { name = "onnxruntime", marker = "python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'embeddings'", specifier = ">=1.21.0,<1.24" },
     { name = "onnxruntime", marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'all') or (sys_platform == 'linux' and extra == 'all') or (sys_platform == 'win32' and extra == 'all')", specifier = ">=1.21.0" },

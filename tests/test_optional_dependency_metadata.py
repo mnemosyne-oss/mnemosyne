@@ -51,6 +51,18 @@ PLATFORMS = {
         "platform_system": "Windows",
         "python_version": "3.12",
     },
+    "linux_aarch64": {
+        "sys_platform": "linux",
+        "platform_machine": "aarch64",
+        "platform_system": "Linux",
+        "python_version": "3.14",
+    },
+    "freebsd": {
+        "sys_platform": "freebsd14",
+        "platform_machine": "amd64",
+        "platform_system": "FreeBSD",
+        "python_version": "3.12",
+    },
     "openbsd": {
         "sys_platform": "openbsd8",
         "platform_machine": "amd64",
@@ -65,41 +77,46 @@ ALL_PACKAGES = LLM | EMBEDDINGS | {"mcp", "anyio", "cryptography"}
 
 # What each extra selects on each platform. Written out rather than derived, so
 # the intent is visible when a marker changes.
+MCP = frozenset({"mcp", "anyio"})
+NONE = frozenset()
+
 EXPECTED = {
     "llm": {
         "linux": LLM,
         "macos_intel": LLM,
         "macos_arm": LLM,
         "windows": LLM,
-        "openbsd": frozenset(),
+        "linux_aarch64": LLM,
+        "freebsd": NONE,
+        "openbsd": NONE,
     },
     "embeddings": {
         "linux": EMBEDDINGS,
         "macos_intel": frozenset({"sqlite-vec"}),
         "macos_arm": EMBEDDINGS,
         "windows": EMBEDDINGS,
-        "openbsd": frozenset(),
+        "linux_aarch64": EMBEDDINGS,
+        "freebsd": NONE,
+        "openbsd": NONE,
     },
-    "mcp": {
-        "linux": frozenset({"mcp", "anyio"}),
-        "macos_intel": frozenset({"mcp", "anyio"}),
-        "macos_arm": frozenset({"mcp", "anyio"}),
-        "windows": frozenset({"mcp", "anyio"}),
-        "openbsd": frozenset({"mcp", "anyio"}),
-    },
+    "mcp": dict.fromkeys(PLATFORMS, MCP),
     "sync": {
         "linux": frozenset({"cryptography"}),
         "macos_intel": frozenset({"cryptography"}),
         "macos_arm": frozenset({"cryptography"}),
         "windows": frozenset({"cryptography"}),
-        "openbsd": frozenset(),
+        "linux_aarch64": frozenset({"cryptography"}),
+        "freebsd": NONE,
+        "openbsd": NONE,
     },
     "all": {
         "linux": ALL_PACKAGES,
         "macos_intel": ALL_PACKAGES - {"fastembed", "onnxruntime"},
         "macos_arm": ALL_PACKAGES,
         "windows": ALL_PACKAGES,
-        "openbsd": frozenset(),
+        "linux_aarch64": ALL_PACKAGES,
+        "freebsd": NONE,
+        "openbsd": NONE,
     },
 }
 
@@ -152,7 +169,9 @@ def _selected(requirements, platform: str, extra: str) -> set[str]:
         ("macos_intel", "3.14", None),
         ("macos_arm", "3.14", ">=1.21.0"),
         ("linux", "3.11", ">=1.21.0"),
+        ("linux_aarch64", "3.14", ">=1.21.0"),
         ("windows", "3.14", ">=1.21.0"),
+        ("freebsd", "3.12", None),
         ("openbsd", "3.12", None),
     ],
 )
@@ -199,8 +218,9 @@ def test_both_manifests_declare_the_same_graph():
     """pyproject.toml is authoritative; setup.py must not drift behind it."""
     pyproject = _extras_from(ROOT / "pyproject.toml")
     setup_py = _extras_from(ROOT / "setup.py")
-    for extra in COVERED_EXTRAS:
-        assert sorted(setup_py.get(extra, [])) == sorted(pyproject[extra]), extra
+    assert sorted(setup_py) == sorted(pyproject)
+    for extra in pyproject:
+        assert sorted(setup_py[extra]) == sorted(pyproject[extra]), extra
 
 
 def test_openbsd_all_is_the_lexical_core(extras):
@@ -239,7 +259,7 @@ def test_lockfile_records_the_same_selection_for_openbsd():
     )
     optional = package["optional-dependencies"]
     for extra in COVERED_EXTRAS:
-        for platform in ("openbsd", "linux"):
+        for platform in PLATFORMS:
             environment = _environment(platform, extra)
             active = {
                 entry["name"]

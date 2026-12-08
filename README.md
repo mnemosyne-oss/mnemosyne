@@ -414,7 +414,7 @@ for gates, conservative reservation and cost-logging limits.
 
 API embeddings require NumPy in the interpreter running Mnemosyne. For an API-only installation, use `python -m pip install mnemosyne-memory numpy` (or add `numpy` alongside `mnemosyne-memory[mcp]`). FastEmbed and a local model are not required. Missing or broken NumPy is reported before any embedding request; after installing or repairing it, calls can retry without restarting.
 
-On OpenBSD, `llm`, `embeddings` and `all` select nothing: the packages they name publish no OpenBSD wheel, and `all` also drops `mcp` and `anyio` so it cannot pull `cryptography` in through `mcp`. `mcp` and `sync` remain available as explicit requests, and resolve once `cryptography` is installed from ports, because `mcp` requires it through `pyjwt[crypto]` and PyPI cannot build it on OpenBSD.
+Outside that allowlist, OpenBSD included, `llm`, `embeddings`, `sync` and `all` select nothing: those packages publish no wheel for the system, and `all` also drops `mcp` and `anyio` so it cannot pull `cryptography` in through `mcp`. `mcp` stays an explicit request and resolves once `cryptography` comes from a port, because `mcp` requires it through `pyjwt[crypto]`.
 
 **Hardware guidance:** Core alone runs on a Raspberry Pi 4 (4 GB) with ~300 MB free for LLM. `[embeddings]` needs at least 2 GB free RAM. `[all]` recommends 8 GB+.
 
