@@ -4078,6 +4078,69 @@ def _contains_spaceless_cjk(text: str) -> bool:
     return any(_is_cjk_char(ch) for ch in text)
 
 
+def _env_bounded_float(name: str, default: float) -> float:
+    """Parse a bounded float env var in [0.0, 1.0], returning *default* on unset/invalid."""
+    env = os.environ.get(name)
+    if env is None:
+        return default
+    try:
+        value = float(env)
+    except ValueError:
+        return default
+    if not math.isfinite(value):
+        return default
+    return min(max(value, 0.0), 1.0)
+
+
+def _wm_vec_weight() -> float:
+    """Working-memory vector blend weight (``MNEMOSYNE_WM_VEC_WEIGHT``, default 0.20)."""
+    return _env_bounded_float("MNEMOSYNE_WM_VEC_WEIGHT", 0.20)
+
+
+def _wm_sem_gate() -> float:
+    """Working-memory semantic gate threshold (``MNEMOSYNE_WM_SEM_GATE``, default 0.0 = off)."""
+    return _env_bounded_float("MNEMOSYNE_WM_SEM_GATE", 0.0)
+
+
+def _wm_cjk_bigram_enabled() -> bool:
+    """Whether CJK lexical fallback uses character-bigram Jaccard (``MNEMOSYNE_WM_CJK_BIGRAM``)."""
+    return _env_truthy("MNEMOSYNE_WM_CJK_BIGRAM")
+
+
+def _cjk_bigram_score(
+    q_chars: FrozenSet[str], q_bigrams: FrozenSet[str], content_lower: str
+) -> float:
+    """Score ``content_lower`` against precomputed query CJK character and bigram sets."""
+    if not q_chars:
+        return 0.0
+    c_chars = [ch for ch in content_lower if _is_cjk_char(ch)]
+    if not c_chars:
+        return 0.0
+    if not q_bigrams or len(c_chars) < 2:
+        c_set = set(c_chars)
+        return len(q_chars & c_set) / len(q_chars | c_set)
+    c_bg = {c_chars[i] + c_chars[i + 1] for i in range(len(c_chars) - 1)}
+    return len(q_bigrams & c_bg) / len(q_bigrams | c_bg)
+
+
+def _cjk_bigram_relevance(query_lower: str, content_lower: str) -> float:
+    """Character-bigram Jaccard similarity over CJK characters in [0.0, 1.0].
+
+    Replaces the unigram character-set overlap fallback when
+    ``MNEMOSYNE_WM_CJK_BIGRAM`` is enabled, preventing common kana/particles
+    from saturating lexical relevance on unrelated Japanese/CJK text.
+    """
+    q_chars = [ch for ch in query_lower if _is_cjk_char(ch)]
+    if not q_chars:
+        return 0.0
+    q_bg = (
+        frozenset(q_chars[i] + q_chars[i + 1] for i in range(len(q_chars) - 1))
+        if len(q_chars) >= 2
+        else frozenset()
+    )
+    return _cjk_bigram_score(frozenset(q_chars), q_bg, content_lower)
+
+
 def _cjk_fts_terms(text: str) -> List[str]:
     """Generate FTS-safe terms for CJK text.
 
@@ -4119,6 +4182,8 @@ class _LexicalQuery:
     token_has_hangul: Tuple[bool, ...]
     lexical_unit_count: int
     query_cjk: FrozenSet[str]
+    cjk_bigram_chars: Optional[FrozenSet[str]]
+    cjk_bigrams: FrozenSet[str]
     short_han_terms: FrozenSet[str]
     short_stems: FrozenSet[str]
     has_hangul: bool
@@ -4180,7 +4245,12 @@ def _substring_overlap(query: "_LexicalQuery", token: str, content: "_LexicalCon
     )
 
 
-def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -> _LexicalQuery:
+def _prepare_lexical_query(
+    query_tokens: Sequence[str],
+    query_lower: str = "",
+    *,
+    cjk_bigram: bool = False,
+) -> _LexicalQuery:
     """Build the row-independent inputs of ``_lexical_relevance()``."""
     query_cjk = {ch for ch in query_lower if _is_cjk_char(ch)}
     query_tokens = list(query_tokens)
@@ -4230,6 +4300,24 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         token for token in query_tokens
         if len(token) < 3 and not _has_hangul(token)
     )
+    has_hangul = _has_hangul(query_lower)
+    cjk_bigram_chars: Optional[FrozenSet[str]] = None
+    cjk_bigrams: FrozenSet[str] = frozenset()
+    if query_cjk and cjk_bigram:
+        cjk_bigram_query = query_lower
+        if has_hangul:
+            # Use the same token boundaries and particle stripping as lexical recall.
+            # Keep raw Han and Kana, including short terms absent from recall tokens.
+            cjk_bigram_query = _RECALL_TOKEN_RE.sub(
+                lambda match: _strip_ko_josa(match[0]) if _has_hangul(match[0]) else match[0],
+                query_lower,
+            )
+        q_chars = [ch for ch in cjk_bigram_query if _is_cjk_char(ch)]
+        cjk_bigram_chars = frozenset(q_chars)
+        if len(q_chars) >= 2:
+            cjk_bigrams = frozenset(
+                q_chars[i] + q_chars[i + 1] for i in range(len(q_chars) - 1)
+            )
     return _LexicalQuery(
         query_lower=query_lower,
         tokens=tuple(query_tokens),
@@ -4238,9 +4326,11 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         token_has_hangul=tuple(_has_hangul(token) for token in query_tokens),
         lexical_unit_count=lexical_unit_count,
         query_cjk=frozenset(query_cjk),
+        cjk_bigram_chars=cjk_bigram_chars,
+        cjk_bigrams=cjk_bigrams,
         short_han_terms=short_han_terms,
         short_stems=short_stems,
-        has_hangul=_has_hangul(query_lower),
+        has_hangul=has_hangul,
         has_cyrillic=_has_cyrillic(query_lower),
     )
 
@@ -4299,7 +4389,10 @@ def _lexical_relevance(query_tokens: List[str], content: str, query_lower: str =
     return the same float.
     """
     return _lexical_relevance_for_query(
-        _prepare_lexical_query(query_tokens, query_lower), content
+        _prepare_lexical_query(
+            query_tokens, query_lower, cjk_bigram=_wm_cjk_bigram_enabled()
+        ),
+        content,
     )
 
 
@@ -4425,8 +4518,13 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
 
     if score == 0.0:
         if query_cjk:
-            content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
-            score = len(query_cjk & content_cjk) / len(query_cjk)
+            if query.cjk_bigram_chars is not None:
+                score = _cjk_bigram_score(
+                    query.cjk_bigram_chars, query.cjk_bigrams, content_lower
+                )
+            else:
+                content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
+                score = len(query_cjk & content_cjk) / len(query_cjk)
         elif query.has_cyrillic:
             # Cyrillic inflected forms (тёмная/тёмную, резервная/резервное)
             # defeat exact token matching. _cyrillic_score uses trigram
@@ -6582,7 +6680,8 @@ def _fts_search_working(
 
 def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
                    *, where_sql: Optional[str] = None,
-                   where_params: Tuple[Any, ...] = ()) -> List[Dict]:
+                   where_params: Tuple[Any, ...] = (),
+                   verify_gate_cosine: bool = False) -> List[Dict]:
     """Vector search against working_memory.
 
     Prefer the dedicated sqlite-vec ``vec_working`` table when available.
@@ -6598,7 +6697,8 @@ def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
 
     sqlite_results = _wm_vec_search_sqlite(conn, query_embedding, k=k,
                                            where_sql=where_sql,
-                                           where_params=where_params)
+                                           where_params=where_params,
+                                           verify_gate_cosine=verify_gate_cosine)
     if sqlite_results:
         return sqlite_results
     return _wm_vec_search_fallback(conn, query_embedding, k=k,
@@ -6608,7 +6708,8 @@ def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
 
 def _wm_vec_search_sqlite(conn: sqlite3.Connection, query_embedding, k: int = 20,
                           *, where_sql: str,
-                          where_params: Tuple[Any, ...] = ()) -> List[Dict]:
+                          where_params: Tuple[Any, ...] = (),
+                          verify_gate_cosine: bool = False) -> List[Dict]:
     """Search working-memory vectors via the dedicated sqlite-vec table."""
     if not _wm_vec_available(conn):
         return []
@@ -6735,7 +6836,41 @@ def _wm_vec_search_sqlite(conn: sqlite3.Connection, query_embedding, k: int = 20
     # exact cosine whose order can differ from the window's (legacy non-unit
     # rows), and the compatibility scan truncates by cosine too.
     results.sort(key=lambda item: item["sim"], reverse=True)
-    return results[:k]
+    results = results[:k]
+    if vec_type in ("bit", "int8") and verify_gate_cosine and results:
+        # Bit distances and the saturated int8 sign-based boost are ranking
+        # signals. Use full vectors to enforce the cosine threshold.
+        try:
+            full_rows = _select_recall_rows_by_ids(
+                conn,
+                "SELECT memory_id AS id, embedding_json FROM memory_embeddings "
+                "WHERE memory_id IN ({placeholders})",
+                [result["id"] for result in results],
+            )
+        except sqlite3.Error:
+            full_rows = []
+        gate_sims = {
+            row["id"]: _wm_full_embedding_cosine(row["embedding_json"], emb_arr)
+            for row in full_rows
+        }
+        for result in results:
+            result["gate_sim"] = gate_sims.get(result["id"])
+    return results
+
+
+def _wm_full_embedding_cosine(embedding_json: str, query_unit) -> Optional[float]:
+    """Score a stored full embedding against a normalized query."""
+    try:
+        vec = np.array(json.loads(embedding_json), dtype=np.float32)
+        if vec.shape != query_unit.shape:
+            return None
+        vec_norm = np.linalg.norm(vec)
+        if not np.isfinite(vec_norm) or vec_norm == 0:
+            return None
+        sim = float(np.dot(query_unit, vec / vec_norm))
+        return sim if np.isfinite(sim) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _wm_vec_search_fallback(conn: sqlite3.Connection, query_embedding, k: int = 20,
@@ -7354,7 +7489,7 @@ class BeamMemory:
                     with _enrichment_transaction(self.conn):
                         if extract_entities:
                             _extract_and_store_entities(self, existing_id, content)
-                        # Phase 2: MEMORIA regex-based extraction (always-on, zero-LLM-cost).
+                        # Phase 2: MEMORIA regex-based extraction (default-on, zero-LLM-cost).
                         # Populates memoria_facts, memoria_timelines, memoria_kg for the
                         # structured retrieval router. Runs silently on every remember()
                         # so the MEMORIA tables stay current regardless of extract=True.
@@ -7466,7 +7601,7 @@ class BeamMemory:
                 if extract_entities:
                     _extract_and_store_entities(self, memory_id, content)
 
-                # Phase 2: MEMORIA regex-based extraction (always-on, zero-LLM-cost).
+                # Phase 2: MEMORIA regex-based extraction (default-on, zero-LLM-cost).
                 # Populates memoria_facts, memoria_timelines, memoria_kg for the
                 # structured retrieval router. Runs on every remember() call.
                 try:
@@ -9910,16 +10045,22 @@ class BeamMemory:
     def extract_and_store_facts(self, content: str, message_idx: int = 0,
                                 source_memory_id: Optional[str] = None) -> dict:
         """Extract structured facts from a message and store in facts/timelines/kg tables.
-        Uses regex patterns matching the BEAM benchmark oracles.
-        Language-aware: detects language and uses language-specific patterns.
+        Uses language-specific regex patterns matching the BEAM benchmark oracles.
+        MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION disables this entire MEMORIA writer,
+        including the optional MNEMOSYNE_REGEX_KG rules.
+        MNEMOSYNE_DISABLE_REGEX_EXTRACTION disables only instructions and preferences.
         Returns dict of counts per fact_type."""
         import re as _re
         counts = {"metric": 0, "date": 0, "version": 0, "entity": 0,
                   "sequence": 0, "timeline": 0, "negation": 0, "decision": 0}
-        session = self.session_id
-
-        # Language detection
         lang = self.detect_language(content)
+        if _env_truthy("MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION"):
+            # Preserve the commit boundary before remember() can call the LLM.
+            # The normal commit still honors any enclosing deferral scope.
+            self.conn.commit()
+            return {**counts, "_lang": lang}
+
+        session = self.session_id
         pat = self.MULTILINGUAL_PATTERNS.get(lang, self.MULTILINGUAL_PATTERNS['en'])
 
         # Metrics: numbers with units — use finditer for position info
@@ -10089,8 +10230,7 @@ class BeamMemory:
                               source_memory_id=source_memory_id)
             counts["sequence"] += 1
 
-        _disable_regex_extraction = os.environ.get("MNEMOSYNE_DISABLE_REGEX_EXTRACTION", "").strip().lower() in ("1", "true", "yes", "on")
-        if not _disable_regex_extraction:
+        if not _env_truthy("MNEMOSYNE_DISABLE_REGEX_EXTRACTION"):
             # Instructions (IF support): language-aware
             _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
             _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
@@ -11166,6 +11306,8 @@ class BeamMemory:
 
         # ---- Working memory (vector search) ----
         wm_vec_sims = {}
+        wm_gate_sims = {}
+        sem_gate = _wm_sem_gate()
         if embeddings_available:
             try:
                 emb_result = _get_query_embedding()
@@ -11173,9 +11315,12 @@ class BeamMemory:
                     wm_vec = _wm_vec_search(self.conn, emb_result,
                                               k=max(top_k, 20) if _BEAM_MODE else max(top_k * 3, 50),
                                               where_sql=wm_vec_where,
-                                              where_params=tuple(wm_params))
+                                              where_params=tuple(wm_params),
+                                              verify_gate_cosine=sem_gate > 0.0)
                     for vr in wm_vec:
                         wm_vec_sims[vr["id"]] = vr["sim"]
+                        if sem_gate > 0.0:
+                            wm_gate_sims[vr["id"]] = vr.get("gate_sim", vr["sim"])
                         wm_ids.add(vr["id"])  # Merge vector results with FTS5 results
             except Exception:
                 logger.info("Regex extraction failed, skipping", exc_info=True)
@@ -11226,20 +11371,26 @@ class BeamMemory:
             rng = 1.0
 
         min_relevance = _minimum_recall_relevance(query_words)
+        wm_vec_weight = _wm_vec_weight()
         single_token_relevance = 1.0 / max(len(query_words), 1)
         matched_query_tokens: Set[str] = set()
         multi_hit_word_set = set(query_words) if len(query_words) >= 4 else None
         # One content preparation per row serves both the multi-hit pre-pass
         # and the score of that row below. An unmatchable query scores every
         # row 0.0 without tokenizing any content.
+        wm_lexical_query = (
+            _prepare_lexical_query(query_words, query_lower, cjk_bigram=True)
+            if lexical_query.query_cjk and _wm_cjk_bigram_enabled()
+            else lexical_query
+        )
         wm_lexical: List[float] = []
         for candidate_row in rows:
-            if not lexical_query.matchable:
+            if not wm_lexical_query.matchable:
                 wm_lexical.append(0.0)
                 continue
             candidate_content = _prepare_lexical_content(candidate_row["content"])
             wm_lexical.append(
-                _prepared_lexical_relevance(lexical_query, candidate_content)
+                _prepared_lexical_relevance(wm_lexical_query, candidate_content)
             )
             if multi_hit_word_set is not None:
                 matched_query_tokens.update(
@@ -11262,8 +11413,11 @@ class BeamMemory:
                 relevance = row_lexical
                 row_min_relevance = single_token_relevance if broad_multi_hit_query else min_relevance
             vec_sim = wm_vec_sims.get(row["id"], 0.0)
+            gate_sim = wm_gate_sims.get(row["id"])
+            sem_pass = gate_sim is not None and gate_sim >= sem_gate
             if (
                 relevance >= row_min_relevance
+                or sem_pass
                 or (wm_ranks and len(query_words) <= 1 and relevance > 0)
             ):
                 decay = _recency_decay(row["timestamp"])
@@ -11273,9 +11427,8 @@ class BeamMemory:
                 rc_share = (1.0 - iw) * 0.4
                 base_score = relevance * kw_share + row["importance"] * iw + (relevance ** 2) * 0.08
                 # Blend vector similarity into working memory score (weighted toward keyword precision)
-                vec_sim = wm_vec_sims.get(row["id"], 0.0)
-                if vec_sim > 0:
-                    base_score = base_score * 0.80 + vec_sim * 0.20
+                if vec_sim > 0 and wm_vec_weight > 0.0:
+                    base_score = base_score * (1.0 - wm_vec_weight) + vec_sim * wm_vec_weight
                 score = base_score * (rc_share + (1.0 - rc_share) * decay)
                 score += _current_state_recency_bonus(query_words, row["content"])
                 # A literal leading-hyphen flag match ("--force") must not be
@@ -12456,6 +12609,9 @@ class BeamMemory:
                 "associative_graph": self.episodic_graph is not None,
                 "embeddings_available": _embeddings.available(),
                 "em_vec_admit": EM_VEC_ADMIT,
+                "wm_cjk_bigram": _wm_cjk_bigram_enabled(),
+                "wm_vec_weight": _wm_vec_weight(),
+                "wm_sem_gate": _wm_sem_gate(),
                 "recall_content_cap": RECALL_CONTENT_CAP,
                 "embedding_model": getattr(_embeddings, "_DEFAULT_MODEL", None),
                 "embedding_dimension": getattr(_embeddings, "EMBEDDING_DIM", None),
