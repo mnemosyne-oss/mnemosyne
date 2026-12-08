@@ -408,11 +408,13 @@ for gates, conservative reservation and cost-logging limits.
 | Profile | When to use | RAM | Key tradeoff |
 |---------|-------------|-----|-------------|
 | `mnemosyne-memory` (core) | Low-resource (Raspberry Pi, 1 GB VPS), or when using a remote embedding API | ~50 MB | No local embeddings. Point `MNEMOSYNE_EMBEDDING_API_URL` to an external endpoint, and set `MNEMOSYNE_EMBEDDING_DIM` for models not in the built-in table (else direct startup fails loudly). |
-| `mnemosyne-memory[embeddings]` | Mid-range systems with local embedding support | ~800 MB | Adds `fastembed` for local vector generation. Best for single-user desktop agents. Selected only where wheels are published (Linux, macOS, Windows); other systems keep the lexical core. |
+| `mnemosyne-memory[embeddings]` | Mid-range systems with local embedding support | ~800 MB | Adds `fastembed` for local vector generation. Best for single-user desktop agents. Selected on Linux, macOS and Windows; that is an operating-system allowlist, not a check for a wheel on every interpreter and architecture. Other systems keep the lexical core. |
 | `mnemosyne-memory[all]` | Full-featured -- local embeddings + local LLM consolidation | ~1.5 GB | Adds `sentence-transformers` + local LLM deps (`ctransformers`). Maximum capability. |
 | `mnemosyne-hermes` | Hermes Agent users -- always pair with one of the above | Same as base | Wraps core library with plugin manifest + entry points; degrades instead of exiting on core init errors. Run `hermes config set memory.provider mnemosyne` after install. |
 
 API embeddings require NumPy in the interpreter running Mnemosyne. For an API-only installation, use `python -m pip install mnemosyne-memory numpy` (or add `numpy` alongside `mnemosyne-memory[mcp]`). FastEmbed and a local model are not required. Missing or broken NumPy is reported before any embedding request; after installing or repairing it, calls can retry without restarting.
+
+On OpenBSD, `llm`, `embeddings` and `all` select nothing: the packages they name publish no OpenBSD wheel, and `all` also drops `mcp` and `anyio` so it cannot pull `cryptography` in through `mcp`. `mcp` and `sync` remain available as explicit requests, and resolve once `cryptography` is installed from ports, because `mcp` requires it through `pyjwt[crypto]` and PyPI cannot build it on OpenBSD.
 
 **Hardware guidance:** Core alone runs on a Raspberry Pi 4 (4 GB) with ~300 MB free for LLM. `[embeddings]` needs at least 2 GB free RAM. `[all]` recommends 8 GB+.
 
