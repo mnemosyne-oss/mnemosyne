@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import math
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import sys
 import tempfile
 from typing import Any
 
@@ -642,7 +644,11 @@ def _embedding_runtime_status() -> dict[str, Any]:
             "disabled": disabled,
             "backend": backend,
             "backend_available": backend_available,
-            "fastembed_installed": embeddings.TextEmbedding is not None,
+            # A host-provided module can work without package metadata or a spec.
+            "fastembed_installed": (
+                sys.modules.get("fastembed") is not None
+                or importlib.util.find_spec("fastembed") is not None
+            ),
             "fastembed_version": version,
             "configured_model_raw": model,
             "configured_model": _safe_model_identifier(model),
