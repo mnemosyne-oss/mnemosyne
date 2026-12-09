@@ -241,27 +241,29 @@ Release-artifact acceptance and the #1169 gate remain separate from preparation.
 
 ```bash
 pipx install mnemosyne-hermes
+```
+
+Hermes releases that discover the `hermes_agent.memory_providers` entry-point
+group can use the pipx-installed provider directly. For releases that discover
+providers from plugin directories, run the directory installer first.
+
+#### Older Hermes releases with directory-based discovery
+
+Run the installer for the target Hermes home. It creates
+`$HERMES_HOME/plugins/mnemosyne`, which those releases discover as a user
+memory provider. Pass the Python interpreter used by the target Hermes runtime:
+
+```bash
+mnemosyne-hermes install --python /path/to/hermes/venv/bin/python
+```
+
+Add `--no-profile-links` to install only at the selected Hermes home. For a
+replaceable runtime, see the [wrapper installation guide](../../docs/hermes-integration.md#step-1-install).
+
+#### Select the provider and verify
+
+```bash
 hermes config set memory.provider mnemosyne
-hermes memory status
-```
-
-To install only at the selected Hermes home without linking opted-in child
-profiles, use:
-
-```bash
-mnemosyne-hermes install --no-profile-links
-```
-
-The default continues to link opted-in child profiles for backward compatibility.
-
-That's it. The entry point in `mnemosyne-hermes` registers with Hermes' memory
-provider discovery system (`hermes_agent.memory_providers`). No symlinks. No
-directory copying. No plugin.yaml gymnastics. The provider surfaces
-automatically on the next Hermes start.
-
-Verify:
-
-```bash
 hermes memory status
 # Should show:
 #   Provider:  mnemosyne
@@ -442,8 +444,8 @@ When you install via pipx, the package registers two entry points:
   that call `register(ctx)` directly still get tool and CLI registration.
   Importing the entry-point module alone loads only standard-library modules.
 
-Hermes checks pipx-installed packages alongside directory-based plugins. No
-extra setup steps needed.
+For Hermes releases with directory-based provider discovery, use the
+[directory installer](#older-hermes-releases-with-directory-based-discovery).
 
 ### Development install
 
