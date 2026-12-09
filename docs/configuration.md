@@ -8,11 +8,37 @@ Mnemosyne is designed to work with zero configuration. All settings have sensibl
 |---|---|---|
 | `MNEMOSYNE_EMBEDDING_API_URL` | `https://openrouter.ai/api/v1` | Custom embedding API endpoint. When unset, the OpenRouter default is used directly; there is no `OPENROUTER_BASE_URL` fallback. Credentialed endpoints must use HTTPS: the client refuses to send `Authorization` over a non-HTTPS URL. |
 | `MNEMOSYNE_EMBEDDING_API_KEY` | `${OPENAI_API_KEY:-}` | Embedding API key. Falls back to `OPENAI_API_KEY`; there is no `OPENROUTER_API_KEY` fallback (set `MNEMOSYNE_EMBEDDING_API_KEY` explicitly if your chat key differs). |
-| `MNEMOSYNE_EMBEDDING_MAX_CHARS` | unset (disabled) | Optional per-input **character** (not token) cap on text sent to the API embedding endpoint; the head of the text is kept and every truncation is logged as a warning with the original length. Off by default — characters do not guarantee a token budget, and truncating text an endpoint would have accepted can silently drop retrieval content. Set it for local OpenAI-compatible servers with small per-request slots (llama.cpp `llama-server` with `-np > 1` gives each request `n_ctx / np` tokens and rejects longer inputs with HTTP 400, which aborts the whole `reindex` batch: `reindex_vectors` stops after rebuilding vector tables and `_embed_api` returns `None`). `0` or a negative value also disables the cap. The local fastembed path is not affected. |
-| `MNEMOSYNE_EMBEDDING_MAX_BYTES` | unset (disabled) | Optional per-input **UTF-8 byte** cap on text sent to the API embedding endpoint, applied after `MNEMOSYNE_EMBEDDING_MAX_CHARS`. Characters are not a token budget (some scripts tokenize to several tokens per character). For byte-level BPE tokenizers a text never has more tokens than UTF-8 bytes, so the cap is a conservative bound on the text itself; the endpoint may add tokens of its own (BOS/EOS, separators, an instruction prefix), so set the cap below the per-request token budget to leave room for them. The cut never splits a character, lone surrogates are dropped, and every truncation is logged. An input the cap would reduce to nothing (a cap smaller than its first character) raises an error naming this variable instead of sending an empty request. `0`, a negative value, a blank value or an unparsable value disables it; an unparsable value is logged as a warning. |
+| `MNEMOSYNE_EMBEDDING_MAX_CHARS` | unset (disabled) | Optional per-input **character** (not token) cap on text sent to the API embedding endpoint or local fastembed. The cap counts the complete prefixed input and keeps its head; every truncation is logged with lengths, never content. Off by default; `0` or a negative value also disables it. Characters do not guarantee a token or memory budget. On small OpenAI-compatible server slots, an oversized request can abort a `reindex` batch with HTTP 400; this cap is an opt-in input limit, not a retry. |
+| `MNEMOSYNE_EMBEDDING_MAX_BYTES` | unset (disabled) | Optional per-input **UTF-8 byte** cap on API and local fastembed inputs, applied after `MNEMOSYNE_EMBEDDING_MAX_CHARS`. It counts the complete prefixed input. The cut never splits a character, lone surrogates are dropped, and truncations are logged without input content. An input the cap would reduce to nothing raises an error rather than sending an empty request. `0`, a negative value, a blank value or an unparsable value disables it; an unparsable value is logged. UTF-8 bytes bound the input itself for byte-level BPE tokenizers but not tokens added by an endpoint or ONNX memory use. |
 | `MNEMOSYNE_JOURNAL_MODE` | `wal` | SQLite journal mode for store connections (the sync client reuses the beam connection, so it inherits the mode too). Valid: `delete`, `truncate`, `persist`, `memory`, `wal`, `off`; the value is trimmed and lower-cased, unset or blank falls back to `wal`, and non-blank invalid values warn and fall back to `wal`. Only `wal` persists in the database file; other modes are per-connection and revert to SQLite's default (`delete`) on reopen, so each connection re-applies the mode. `memory` and `off` remove disk-backed rollback protection and can corrupt the database after a crash. See README for the virtiofs motivation. |
 
+API embedding endpoints require NumPy in the Mnemosyne interpreter, independently of FastEmbed. Install it with `python -m pip install numpy`. If it cannot be imported, diagnostics report embeddings unavailable and direct embedding calls raise a dependency error before sending input. A later successful import restores API embeddings without a restart.
+
 > **Privacy:** embeddings go to a remote API whenever `MNEMOSYNE_EMBEDDING_API_URL` points at a custom (non-OpenRouter) endpoint, the model name is API-shaped (`openai/*`, `text-embedding*`), or `MNEMOSYNE_EMBEDDINGS_VIA_API` is truthy (the last two are what route on the OpenRouter default; no custom URL set means the OpenRouter default); that service receives the text of your memories and of your recall queries for vectorization. For privacy-sensitive or local-first deployments prefer local embeddings (the `[embeddings]` / `[all]` install profiles).
+
+On Apple Silicon, the `embeddings` and `all` extras require ONNX Runtime
+1.21.0 or newer. Published ONNX Runtime 1.21.0 wheels for CPython 3.10–3.13
+are tagged for macOS 13.0. The inspected CPython 3.11 wheel declares macOS
+**13.3** as the ARM64 runtime minimum in its native libraries, so a resolver
+can accept the wheel on systems older than its binaries support. macOS 12
+has no compatible published ONNX Runtime wheel at this floor. For CPython
+3.14, the available Apple Silicon ONNX Runtime wheels are tagged for macOS
+14.0 or later. Check the deployment target for the ONNX Runtime wheel
+selected for your Python version. [Published ONNX Runtime 1.21.0 wheels](https://pypi.org/project/onnxruntime/1.21.0/#files)
+
+For local FastEmbed inference, importing Mnemosyne sets the process-wide
+`ORT_DISABLE_TELEMETRY` default to `1`. A value set explicitly, including `0`
+to allow ONNX Runtime telemetry, takes precedence. If the host initializes
+ONNX Runtime before importing Mnemosyne, set the desired value before that
+initialization because changing it later does not affect the initialized runtime.
+
+Changing either input cap changes future query and document embeddings only.
+Existing stored document vectors are not regenerated. [Reindex the affected
+bank](cli-reference.md#health-and-repair) after changing caps when consistent
+query/document input policy is needed.
+Enhanced recall snapshots both effective caps for the whole request, including
+its cache key and embedding inputs. Changes during a request take effect on the
+next request, so a result cannot be cached under a different cap policy.
 
 ## Data Directory
 
@@ -180,6 +206,18 @@ SELECT scope, session_id, COUNT(*) FROM working_memory GROUP BY scope, session_i
 
 Use `scope="global"` for durable facts that must be recallable everywhere.
 
+### MEMORIA regex extraction
+
+These environment variables are off by default. Values of `1`, `true`, `yes`, and `on` enable each switch.
+
+| Variable | Effect |
+| --- | --- |
+| `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` | Skips automatic MEMORIA instruction and preference extraction. |
+| `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION` | Skips all automatic MEMORIA regex extraction, including metrics, dates, timelines, versions, sequences, instructions, preferences, and legacy regex KG. This switch overrides `MNEMOSYNE_REGEX_KG`. |
+| `MNEMOSYNE_REGEX_KG` | Enables the legacy MEMORIA regex rules for negations, decisions, and entity-action pairs. |
+
+Both opt-outs affect future extraction. Original working-memory writes still succeed, and existing derived rows remain available under the ordinary recall rules. These switches apply to the MEMORIA regex writer. Episodic Graph, LLM extraction, and Hermes identity capture use separate paths.
+
 ## Vector Compression & Embedding Model
 
 ```bash
@@ -308,14 +346,20 @@ See [Health and repair](cli-reference.md#health-and-repair) for the `reindex` co
 | `MNEMOSYNE_LLM_N_CTX` | `2048` | Context window size for the local model |
 | `MNEMOSYNE_LLM_MAX_TOKENS` | `2048` | Maximum output tokens per summary |
 | `MNEMOSYNE_LLM_N_THREADS` | `4` | CPU threads for local inference |
-| `MNEMOSYNE_LLM_REPO` | `openbmb/MiniCPM5-1B-GGUF` | HuggingFace repo for GGUF model |
-| `MNEMOSYNE_LLM_FILE` | `MiniCPM5-1B-Q4_K_M.gguf` | GGUF filename |
+| `MNEMOSYNE_LLM_REPO` | `openbmb/MiniCPM5-1B-GGUF` | HuggingFace repo the local GGUF is fetched from. Selects the source only, and works alone by pairing with the default filename. |
+| `MNEMOSYNE_LLM_FILE` | `MiniCPM5-1B-Q4_K_M.gguf` | GGUF filename to load. Selects the artifact only, and works alone by fetching from the default repo. |
 | `MNEMOSYNE_MODEL_CACHE_DIR` | `~/.hermes/mnemosyne/models` | Directory the GGUF model is cached in |
 | `MNEMOSYNE_SLEEP_PROMPT` | *(built-in)* | Optional sleep/consolidation prompt override. Supports `{source}`, `{memories}`, and `{memory_count}` placeholders for language-specific summaries. |
 
 `MNEMOSYNE_LLM_ENABLED=false` disables all LLM-backed consolidation, including Hermes host routing and configured remote endpoints; Mnemosyne then uses its AAAK/no-LLM fallback. The generated [configuration reference](api/configuration.mdx) records the current distinction between this environment gate and the separately declared `config.yaml` key.
 
 When the gate is enabled and neither a usable host backend nor a configured remote endpoint succeeds, Mnemosyne falls back to the local GGUF model. The default `MiniCPM5-1B-Q4_K_M.gguf` model is approximately 656 MB and is cached in `~/.hermes/mnemosyne/models`, or in `MNEMOSYNE_MODEL_CACHE_DIR` when that is set. `sleep()` is synchronous, so the first uncached local fallback can block while it downloads the model from Hugging Face. To avoid a download, set `MNEMOSYNE_LLM_ENABLED=false` for AAAK-only consolidation or pre-cache the GGUF model; a cached local fallback does not require network access.
+
+`MNEMOSYNE_LLM_FILE` and `MNEMOSYNE_LLM_REPO` are resolved as a pair on every call rather than when the module is imported, so a value set later in the process still applies. Each variable works alone: FILE names the artifact, REPO names where to fetch it. If the selected file is already in the cache it is used without any network access; a miss is fetched from REPO when that is set, and from the default repo otherwise. Setting REPO alone downloads the default filename. A blank value counts as unset. Per-call resolution never replaces a model that has already been loaded, and a failed download logs a warning naming the resolved repo, the resolved filename, and the variable to change.
+
+Cache entries are keyed by the pair, not by the filename alone, because two repositories can ship the same filename. The shipped repository keeps the historical flat location, `<cache dir>/<file>`, so existing caches keep working untouched; any other repository is stored under `<cache dir>/.repositories/<sha256 of the repo id>/<file>`. A file cached for one repository therefore cannot satisfy a selection pointing at a different one, and switching repository downloads that repository's artifact once.
+
+A filename containing a parent-directory component is rejected, with an error naming the variable, because it would escape the cache root and could reach another repository's cached artifact. An absolute filename is used exactly as given: it names one specific file, the cache root does not apply to it, and REPO is not consulted. Because an absolute path cannot be fetched by name, a missing one is rejected rather than downloaded.
 
 ### Remote LLM (OpenAI-compatible)
 
@@ -357,25 +401,27 @@ over a preset, so existing configurations are unchanged.
 | Model | Context window | Input / output (USD / 1M tokens) | Input modalities | Thinking |
 |---|---|---|---|---|
 | `MiniMax-M3.1-Flash` (default) | 1,000,000 | 0.15 / 0.60 | text, image, video | adaptive only |
+| `MiniMax-M4` | 1,000,000 | 0.80 / 3.10 | text, image, video | adaptive only |
 | `MiniMax-M3` | 1,000,000 | 0.30 / 1.20 at <=512k input; 0.60 / 2.40 above 512k | text, image, video | adaptive, disabled |
 
-Set `MNEMOSYNE_LLM_MODEL=MiniMax-M3` to select M3. Explicit saved, legacy,
+Set `MNEMOSYNE_LLM_MODEL=MiniMax-M4` to select M4. Explicit saved, legacy,
 and custom model IDs remain accepted, including `MiniMax-M2.7`; they are not
 silently replaced by the preset default. The regional Anthropic URLs are metadata;
 the remote client sends OpenAI-compatible Chat Completions requests.
 
+M4 supports an output budget of 262,144 tokens and costs USD 0.05 per million cache-read tokens.
 Flash supports up to 524,288 output tokens (the client's configured
 `MNEMOSYNE_LLM_MAX_TOKENS` budget still applies). Its cache-read price is
 USD 0.015 per million tokens. M3 standard cache-read pricing is USD 0.06 at
 <=512k input and USD 0.12 above 512k; M3 priority pricing is 1.5x standard.
 Cache-write pricing is unspecified.
 
-Flash defaults to adaptive thinking and `max` reasoning effort. To choose another
+M4 and Flash default to adaptive thinking and `max` reasoning effort. To choose another
 supported effort, set `MNEMOSYNE_LLM_EXTRA_BODY='{"reasoning_effort":"high"}'`;
 valid values are `low`, `medium`, `high`, `xhigh`, and `max`. Do not send disabled
 thinking, `reasoning_effort=none`, `service_tier`, or `reasoning_split=false` to
 Flash. Explicit extra bodies are passed through unchanged, so review existing
-thinking overrides when changing models. See the [MiniMax model reference](https://platform.minimax.io/docs/guides/models-intro.md).
+thinking overrides when changing models. [MiniMax model reference](https://platform.minimax.io/docs/guides/text-generation) · [MiniMax pricing](https://platform.minimax.io/docs/guides/pricing-paygo)
 
 The optional `scripts/heal_quality.py` CLI backend also defaults to Flash and
 passes `MNEMOSYNE_HEAL_JUDGE_MODEL` explicitly to `mmx text chat --model`.

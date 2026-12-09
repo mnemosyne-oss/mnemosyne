@@ -74,9 +74,12 @@ def test_initialize_registers_host_llm_when_register_returns_true(monkeypatch):
     monkeypatch.setattr("hermes_memory_provider._get_beam_class", lambda: lambda **kwargs: MagicMock())
     # Stub the registration call so the test does not depend on the real
     # adapter behavior — we only verify the hook is invoked and survives.
+    # A successful primary init registers when it takes its ownership lease.
     with patch("hermes_memory_provider.hermes_llm_adapter.register_hermes_host_llm", return_value=True) as mock_reg:
         provider.initialize(session_id="test-session")
-    mock_reg.assert_called_once()
+    mock_reg.assert_called()
+    assert provider._owns_host_llm_backend is True
+    provider.shutdown()
 
 
 def test_initialize_does_not_fail_when_register_raises(monkeypatch):
@@ -121,14 +124,13 @@ def test_initialize_skips_for_non_primary_context(monkeypatch):
 def test_shutdown_clears_host_backend(monkeypatch):
     """After shutdown(), the host LLM backend must be unregistered.
 
-    This test uses the default (primary) agent context, so shutdown()
-    should unregister the backend.
+    This test uses the default (primary) agent context. The provider is the
+    only owner of the backend lease, so shutdown() should unregister it.
     """
-    from hermes_memory_provider import hermes_llm_adapter
-
     provider = MnemosyneMemoryProvider()
-    # Manually register to simulate a live session.
-    hermes_llm_adapter.register_hermes_host_llm()
+    monkeypatch.setattr("hermes_memory_provider._get_beam_class", lambda: lambda **kwargs: MagicMock())
+    provider.initialize(session_id="test-session")
+    assert provider._owns_host_llm_backend is True
     assert get_host_llm_backend() is not None
 
     provider.shutdown()
@@ -281,9 +283,7 @@ def test_on_session_end_no_op_without_beam():
 
 
 def test_on_session_end_logs_when_sleep_raises_in_daemon_thread(caplog, monkeypatch):
-    """Codex finding 3: exceptions from beam.sleep() now happen in the daemon
-    thread; the wrapper must catch them and log at DEBUG instead of letting
-    the traceback escape uncaught."""
+    """A daemon failure is reported without exposing the exception message."""
     beam = MagicMock()
     beam.session_id = "hermes_test123"
     beam.db_path = "/tmp/test.db"
@@ -312,15 +312,14 @@ def test_on_session_end_logs_when_sleep_raises_in_daemon_thread(caplog, monkeypa
     if provider._session_end_thread is not None:
         provider._session_end_thread.join(timeout=2.0)
     msgs = [r.getMessage() for r in caplog.records]
-    assert any("session-end sleep failed" in m and "synthetic explosion" in m for m in msgs), msgs
+    assert any("session-end worker finished: outcome=failed" in m for m in msgs), msgs
+    assert "synthetic explosion" not in caplog.text
 
 
 def test_shutdown_drains_in_flight_session_end_thread(caplog, monkeypatch):
     """Codex finding 4: shutdown() must briefly wait for an in-flight
     session_end thread before clearing the host backend, otherwise the
     daemon thread's late host call sees backend=None and degrades to remote."""
-    from hermes_memory_provider import hermes_llm_adapter
-
     # Make the session_end thread block for ~0.4s — longer than the
     # session_end timeout (0.1s) but well within the shutdown drain.
     beam = MagicMock()
@@ -360,8 +359,8 @@ def test_shutdown_drains_in_flight_session_end_thread(caplog, monkeypatch):
     assert provider._session_end_thread is not None
     assert provider._session_end_thread.is_alive(), "daemon should still be running"
 
-    # Register the host backend so we can observe it being cleared
-    hermes_llm_adapter.register_hermes_host_llm()
+    # Take the backend lease so we can observe it being cleared
+    provider._acquire_host_llm_backend_ownership()
     assert get_host_llm_backend() is not None
 
     # Shutdown should drain the in-flight thread BEFORE clearing the backend
@@ -376,8 +375,6 @@ def test_shutdown_drains_in_flight_session_end_thread(caplog, monkeypatch):
 def test_shutdown_proceeds_when_drain_times_out(caplog, monkeypatch):
     """If the drain takes longer than SHUTDOWN_DRAIN_TIMEOUT_SECONDS, shutdown
     proceeds (we don't want shutdown to block indefinitely either)."""
-    from hermes_memory_provider import hermes_llm_adapter
-
     beam = MagicMock()
     beam.session_id = "hermes_test123"
     beam.db_path = "/tmp/test.db"
@@ -402,7 +399,7 @@ def test_shutdown_proceeds_when_drain_times_out(caplog, monkeypatch):
     monkeypatch.setattr(provider, "_reserve_reflection_budget", lambda name: None)
 
     provider.on_session_end(messages=[])
-    hermes_llm_adapter.register_hermes_host_llm()
+    provider._acquire_host_llm_backend_ownership()
 
     start = time.monotonic()
     with caplog.at_level("DEBUG", logger="hermes_memory_provider"):
@@ -1201,3 +1198,59 @@ class TestOnSessionEnd:
 
         # Must not raise
         provider.on_session_end(messages=[])
+
+
+def test_recall_schema_exposes_write_time_and_source_filters():
+    """#1447: from_date/to_date/source are accepted by beam.recall but were not
+    reachable from the tool; the Hermes schema must match the canonical one."""
+    from hermes_memory_provider import RECALL_SCHEMA
+    from mnemosyne.tool_schemas import RECALL_SCHEMA as canonical_recall_schema
+
+    props = RECALL_SCHEMA["parameters"]["properties"]
+    canonical_props = canonical_recall_schema["parameters"]["properties"]
+    for key in ("from_date", "to_date", "source"):
+        assert key in props
+        assert props[key]["type"] == "string"
+        assert props[key] == canonical_props[key]
+        assert "default" not in props[key]
+    assert RECALL_SCHEMA["parameters"]["required"] == ["query"]
+
+
+def test_handle_recall_forwards_filters_to_beam():
+    """#1447: date bounds are trimmed and the exact source tag is preserved."""
+    from hermes_memory_provider import MnemosyneMemoryProvider
+
+    provider = MnemosyneMemoryProvider()
+    beam = MagicMock()
+    beam.recall.return_value = []
+    provider._beam = beam
+
+    provider._handle_recall({
+        "query": "what did we decide",
+        "limit": 3,
+        "from_date": "2026-11-01",
+        "to_date": " 2026-11-30 ",
+        "source": " decision ",
+    })
+
+    kwargs = beam.recall.call_args.kwargs
+    assert kwargs.get("from_date") == "2026-11-01"
+    assert kwargs.get("to_date") == "2026-11-30"
+    assert kwargs.get("source") == " decision "
+
+
+def test_handle_recall_omits_filters_when_absent_or_blank():
+    """#1447: an omitted or blank filter must not narrow the search."""
+    from hermes_memory_provider import MnemosyneMemoryProvider
+
+    provider = MnemosyneMemoryProvider()
+    beam = MagicMock()
+    beam.recall.return_value = []
+    provider._beam = beam
+
+    for args in ({"query": "anything"},
+                 {"query": "anything", "from_date": "", "to_date": "  ", "source": None}):
+        provider._handle_recall(args)
+        kwargs = beam.recall.call_args.kwargs
+        for key in ("from_date", "to_date", "source"):
+            assert key not in kwargs, f"{key} forwarded for {args!r}: {kwargs!r}"

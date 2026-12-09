@@ -21,8 +21,9 @@ from .persona_tools import (
 REMEMBER_SCHEMA = {
     "name": "mnemosyne_remember",
     "description": (
-        "Store a durable memory in Mnemosyne. Use for ANY fact, preference, "
-        "identity, insight, or context that should persist across sessions. Higher importance "
+        "Store a durable memory in Mnemosyne. Use for bulk durable facts, preferences, "
+        "identity, insights, or context that should persist across sessions. Small standing "
+        "rules and context anchors may stay in the always-injected memory tier instead. Higher importance "
         "(0.0-1.0) surfaces the memory more often. Use scope='global' for user-level "
         "facts; scope='session' for conversation-specific context. Use valid_until "
         "(ISO date YYYY-MM-DD) for time-bound facts. Use extract_entities=True to "
@@ -94,6 +95,18 @@ RECALL_SCHEMA = {
                 "type": "boolean",
                 "description": "If true, return a structured per-query recall explain trace. Default false.",
                 "default": False,
+            },
+            "from_date": {
+                "type": "string",
+                "description": "Optional YYYY-MM-DD lower bound (inclusive) on when the memory was WRITTEN (its timestamp), not on the date its content talks about.",
+            },
+            "to_date": {
+                "type": "string",
+                "description": "Optional YYYY-MM-DD upper bound (inclusive) on when the memory was WRITTEN (its timestamp).",
+            },
+            "source": {
+                "type": "string",
+                "description": "Optional exact match on the source tag given at write time, i.e. WHY it was stored (e.g. decision, preference, insight, fact, task). Not the content type.",
             },
         },
         "required": ["query"],
@@ -315,7 +328,13 @@ REMEMBER_MEDIA_SCHEMA = {
             "title": {"type": "string", "description": "Short human title for the media. Optional."},
             "hint": {
                 "type": "string",
-                "description": "Guidance for the describer: what to look for, or names and jargon to expect in speech.",
+                "description": (
+                    "Guidance for the describer. For the OpenAI-compatible image adapter, "
+                    "a non-empty hint replaces the entire prompt; it is not appended. "
+                    "The caller must include instructions for the expected JSON response "
+                    "(summary and moments). An empty or omitted hint uses the configured "
+                    "or default prompt template."
+                ),
             },
             "max_moments": {
                 "type": "integer",
@@ -583,6 +602,8 @@ BATCH_SCHEMA = {
     "description": (
         "Apply multiple Mnemosyne memory mutations atomically in one tool call. "
         "Supported v1 actions: remember, update, forget, invalidate. "
+        "dry_run checks current target eligibility without mutations; not_found hides missing/invisible targets. "
+        "It is a snapshot, not ordered simulation or a promise of later apply success. "
         "All operations are validated before mutation; on failure the whole batch rolls back. "
         "Destructive actions require exact memory IDs. Recall/search/canonical/persona/shared-surface operations are not included in v1."
     ),

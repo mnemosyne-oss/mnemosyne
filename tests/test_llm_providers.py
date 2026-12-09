@@ -5,6 +5,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 from mnemosyne.core import llm_providers as lp
 
 
@@ -57,16 +59,29 @@ class TestRegionsAndEndpoints:
 
 class TestModels:
     def test_model_ids(self):
-        assert lp.list_models("minimax") == ["MiniMax-M3.1-Flash", "MiniMax-M3"]
+        assert lp.list_models("minimax") == [
+            "MiniMax-M3.1-Flash",
+            "MiniMax-M4",
+            "MiniMax-M3",
+        ]
 
-    def test_flash_configuration(self):
-        cfg = lp.get_model_config("minimax", "MiniMax-M3.1-Flash")
+    @pytest.mark.parametrize(
+        "model,output_limit,input_price,output_price,cache_read",
+        [
+            ("MiniMax-M3.1-Flash", 524_288, 0.15, 0.6, 0.015),
+            ("MiniMax-M4", 262_144, 0.8, 3.1, 0.05),
+        ],
+    )
+    def test_adaptive_model_configuration(
+        self, model, output_limit, input_price, output_price, cache_read
+    ):
+        cfg = lp.get_model_config("minimax", model)
         assert cfg["context_window"] == 1_000_000
-        assert cfg["max_output_tokens"] == 524_288
+        assert cfg["max_output_tokens"] == output_limit
         assert cfg["pricing_usd_per_million_tokens"] == {
-            "input": 0.15,
-            "output": 0.6,
-            "cache_read": 0.015,
+            "input": input_price,
+            "output": output_price,
+            "cache_read": cache_read,
             "cache_write": None,
         }
         assert cfg["input_modalities"] == ["text", "image", "video"]

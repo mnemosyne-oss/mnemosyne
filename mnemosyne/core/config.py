@@ -47,6 +47,7 @@ REQUIRES_RESTART: Set[str] = {
     "vec_type",
     "llm_repo",
     "llm_file",
+    "host_llm_enabled",
     "author_id",
     "author_type",
     "channel_id",
@@ -365,6 +366,26 @@ def _default_config_path() -> Path:
     return Path.home() / ".hermes" / "mnemosyne" / "config.yaml"
 
 
+def _flatten_yaml(data: Dict, prefix: str = "") -> Dict[str, Any]:
+    """Flatten nested YAML into dot-separated keys.
+
+    Example: {memory: {mnemosyne: {wm_max_items: 5000}}}
+    → {"memory.mnemosyne.wm_max_items": 5000}
+    Also extracts the leaf key: {"wm_max_items": 5000}
+    """
+    flat = {}
+    for key, val in data.items():
+        full_key = f"{prefix}.{key}" if prefix else key
+        if isinstance(val, dict):
+            flat.update(_flatten_yaml(val, full_key))
+        else:
+            flat[full_key] = val
+            # Also store the leaf key (last segment)
+            leaf = key
+            flat.setdefault(leaf, val)
+    return flat
+
+
 @dataclass(frozen=True)
 class BeamRuntimeConfig:
     """Typed runtime settings consumed by Beam on each configuration lookup."""
@@ -387,12 +408,27 @@ class MnemosyneConfig:
         self._yaml_mtime: float = 0.0
         self._yaml_lock = threading.Lock()
 
-        # Auto-seed config.yaml on first access if it doesn't exist
-        if not self._config_path.exists():
-            self._seed()
-        else:
+        # Reads never create config.yaml. Seeding on first access turned every
+        # read into a write: read-only commands grew a file in the data tree,
+        # and the seed snapshotted the process env into a file that then
+        # outranked later env changes for the rest of the process. Writers
+        # call ensure_seeded() (see cmd_config set/migrate).
+        if self._config_path.exists():
             self._warn_legacy_provider_defaults()
 
+        self._load_yaml()
+
+    def ensure_seeded(self) -> None:
+        """Materialize config.yaml with documented defaults, for writers only.
+
+        Idempotent: an existing file is left untouched. Values come from the
+        current env where set, otherwise the hardcoded defaults, so the file
+        records what is already running instead of overriding it.
+        """
+        if self._config_path.exists():
+            return
+        self._seed()
+        self._yaml_mtime = 0.0
         self._load_yaml()
 
     @classmethod
@@ -523,7 +559,7 @@ class MnemosyneConfig:
                     data = yaml.safe_load(f) or {}
                 # Flatten nested YAML into dot-separated keys, but most
                 # Mnemosyne config is flat key: value. Support both.
-                self._yaml_cache = self._flatten_yaml(data)
+                self._yaml_cache = _flatten_yaml(data)
                 self._yaml_mtime = mtime
                 logger.debug("Loaded config from %s (%d keys)",
                              self._config_path, len(self._yaml_cache))
@@ -531,25 +567,6 @@ class MnemosyneConfig:
                 logger.warning("Failed to load config.yaml: %s", e)
                 self._yaml_cache = {}
                 self._yaml_mtime = 0.0
-
-    def _flatten_yaml(self, data: Dict, prefix: str = "") -> Dict[str, Any]:
-        """Flatten nested YAML into dot-separated keys.
-
-        Example: {memory: {mnemosyne: {wm_max_items: 5000}}}
-        → {"memory.mnemosyne.wm_max_items": 5000}
-        Also extracts the leaf key: {"wm_max_items": 5000}
-        """
-        flat = {}
-        for key, val in data.items():
-            full_key = f"{prefix}.{key}" if prefix else key
-            if isinstance(val, dict):
-                flat.update(self._flatten_yaml(val, full_key))
-            else:
-                flat[full_key] = val
-                # Also store the leaf key (last segment)
-                leaf = key
-                flat.setdefault(leaf, val)
-        return flat
 
     def _maybe_reload(self) -> None:
         """Re-read config.yaml if it changed on disk since last load.
@@ -817,6 +834,53 @@ def get_config() -> MnemosyneConfig:
 def get(key: str, default: Any = None) -> Any:
     """Shortcut: get a config value from the shared instance."""
     return get_config().get(key, default)
+
+
+def peek(key: str, default: Any = None) -> Any:
+    """Read one config value without creating or seeding config.yaml.
+
+    Uses the same YAML key resolution and ``config.yaml > env > default``
+    precedence as :func:`get`. Suitable for import-time lookups because it
+    reads the file directly without initializing the shared config instance.
+    """
+    path = _default_config_path()
+    try:
+        # Path.exists() still propagates EACCES for an unreadable parent;
+        # read-only callers must not fail on a config they cannot reach.
+        has_file = path.exists()
+    except OSError:
+        has_file = False
+    if has_file:
+        import yaml
+
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            values = _flatten_yaml(data) if isinstance(data, dict) else {}
+        except Exception:
+            values = {}
+        if key in values:
+            return values[key]
+    env_var = ENV_VAR_MAP.get(key)
+    if env_var:
+        val = os.environ.get(env_var)
+        if val is not None:
+            return val
+    return default
+
+
+def peek_bool(key: str, default: bool = False) -> bool:
+    """Boolean variant of :func:`peek`; never seeds config.yaml."""
+    val = peek(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def resolve_llm_enabled() -> bool:
+    """Read the global LLM switch without loading or configuring a backend."""
+    return os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
 
 
 def get_int(key: str, default: int = 0) -> int:

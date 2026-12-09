@@ -67,6 +67,20 @@ PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
                 "reasoning_effort": ["low", "medium", "high", "xhigh", "max"],
                 "default_reasoning_effort": "max",
             },
+            "MiniMax-M4": {
+                "context_window": 1_000_000,
+                "max_output_tokens": 262_144,
+                "pricing_usd_per_million_tokens": {
+                    "input": 0.8,
+                    "output": 3.1,
+                    "cache_read": 0.05,
+                    "cache_write": None,
+                },
+                "input_modalities": ["text", "image", "video"],
+                "thinking": ["adaptive"],
+                "reasoning_effort": ["low", "medium", "high", "xhigh", "max"],
+                "default_reasoning_effort": "max",
+            },
             "MiniMax-M3": {
                 "context_window": 1_000_000,
                 # Standard tier at <=512k input tokens; priority costs 1.5x.

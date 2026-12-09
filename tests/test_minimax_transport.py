@@ -61,11 +61,19 @@ def requests_sent(request, monkeypatch):
     return sent
 
 
-@pytest.mark.parametrize("region,host", [
-    ("global_en", "api.minimax.io"), ("cn_zh", "api.minimaxi.com"),
-])
-@pytest.mark.parametrize("model", ["", "MiniMax-M3", "MiniMax-M2.7", "saved-custom-model"])
-def test_preset_summary_reaches_http_boundary(load_client, requests_sent, region, host, model):
+@pytest.mark.parametrize(
+    "region,host",
+    [
+        ("global_en", "api.minimax.io"),
+        ("cn_zh", "api.minimaxi.com"),
+    ],
+)
+@pytest.mark.parametrize(
+    "model", ["", "MiniMax-M4", "MiniMax-M3", "MiniMax-M2.7", "saved-custom-model"]
+)
+def test_preset_summary_reaches_http_boundary(
+    load_client, requests_sent, region, host, model
+):
     client = load_client(LLM_PROVIDER="minimax", LLM_REGION=region, LLM_MODEL=model)
     assert client.summarize_memories(["User prefers concise summaries."]) == "A useful summary."
     [(url, body)] = requests_sent
@@ -89,7 +97,7 @@ def test_flash_explicit_effort_survives_serialization(load_client, requests_sent
 
 
 @pytest.mark.parametrize("provider,model", [
-    ("minimax", "MiniMax-M3"), ("minimax", "MiniMax-M2.7"),
+    ("minimax", "MiniMax-M4"), ("minimax", "MiniMax-M3"), ("minimax", "MiniMax-M2.7"),
     ("minimax", "saved-custom-model"), ("other-provider", "other-model"),
 ])
 def test_explicit_endpoint_model_and_body_remain_authoritative(
@@ -107,7 +115,7 @@ def test_explicit_endpoint_model_and_body_remain_authoritative(
     assert all(body[key] == value for key, value in extra.items())
 
 
-@pytest.mark.parametrize("model", ["MiniMax-M3.1-Flash", "MiniMax-M3"])
+@pytest.mark.parametrize("model", ["MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3"])
 def test_multimodal_content_is_not_rewritten(load_client, requests_sent, model):
     client = load_client(LLM_PROVIDER="minimax", LLM_MODEL=model)
     content = [
@@ -147,7 +155,7 @@ def test_saved_fallback_uses_its_own_endpoint_and_body(load_client, monkeypatch)
     assert "custom_option" not in sent[0][1]
 
 
-@pytest.mark.parametrize("model", [None, "MiniMax-M3", "MiniMax-M2.7", "custom-model"])
+@pytest.mark.parametrize("model", [None, "MiniMax-M4", "MiniMax-M3", "MiniMax-M2.7", "custom-model"])
 def test_heal_cli_receives_configured_model(monkeypatch, model):
     if model is None:
         monkeypatch.delenv("MNEMOSYNE_HEAL_JUDGE_MODEL", raising=False)

@@ -218,12 +218,14 @@ class EpisodicGraph:
         else:
             self.db_path = db_path or Path.home() / ".hermes" / "mnemosyne" / "data" / "mnemosyne.db"
             self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self.conn.execute("PRAGMA secure_delete=ON")
         self.conn.row_factory = sqlite3.Row
         self._owns_connection = conn is None
         self._init_tables()
     
     def _init_tables(self):
         """Initialize episodic graph schema."""
+        owns_transaction = not self.conn.in_transaction
         cursor = self.conn.cursor()
         
         # Gists table
@@ -275,7 +277,8 @@ class EpisodicGraph:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_edges_target ON graph_edges(target)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_edges_type ON graph_edges(edge_type)")
         
-        self.conn.commit()
+        if owns_transaction:
+            self.conn.commit()
     
     # --- Gist Extraction (Rule-based, zero LLM) ---
     
@@ -325,15 +328,21 @@ class EpisodicGraph:
         """Extract participant names and pronouns."""
         # Common name patterns
         name_pattern = r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b"
-        names = re.findall(name_pattern, content)
+        names = [(m.start(), m.group(1)) for m in re.finditer(name_pattern, content)]
         
         # Pronouns
         pronoun_pattern = r"\b(I|you|we|they|he|she|it|me|us|them|him|her)\b"
-        pronouns = re.findall(pronoun_pattern, content, re.IGNORECASE)
+        pronouns = [
+            (m.start(), m.group(1))
+            for m in re.finditer(pronoun_pattern, content, re.IGNORECASE)
+        ]
         
-        # Combine and deduplicate
-        participants = list(set(names + pronouns))
-        return participants[:5]  # Cap at 5
+        # Keep the first spelling in text order. Case variants share a lookup
+        # identity and must not consume extra slots before the five-person cap.
+        participants = {}
+        for _, participant in sorted(names + pronouns):
+            participants.setdefault(participant.casefold(), participant)
+        return list(participants.values())[:5]
     
     def _extract_temporal_scope(self, content: str) -> Optional[str]:
         """Extract temporal references."""
@@ -577,13 +586,20 @@ class EpisodicGraph:
         seen = {memory_id}
 
         for hop in range(1, depth + 1):
-            next_level = set()
+            # A list, not a set (`seen` already dedupes): the next hop is expanded in
+            # discovery order, so results don't depend on string hashing.
+            next_level = []
             for mem in current_level:
                 cursor = self.conn.cursor()
                 if edge_type:
+                    # Unary + keeps the planner off idx_edges_type: ctx dominates, so that
+                    # index reads nearly the whole table. + also drops the column's TEXT
+                    # affinity, hence the CAST. rowid keeps insertion order, which decides
+                    # who claims a shared neighbour.
                     cursor.execute("""
                         SELECT source, target, edge_type, weight FROM graph_edges
-                        WHERE (source = ? OR target = ?) AND edge_type = ? AND weight >= ?
+                        WHERE (source = ? OR target = ?) AND +edge_type = CAST(? AS TEXT) AND weight >= ?
+                        ORDER BY rowid
                     """, (mem, mem, edge_type, min_weight))
                 else:
                     cursor.execute("""
@@ -596,7 +612,7 @@ class EpisodicGraph:
                 for row in rows:
                     neighbor = row["target"] if row["source"] == mem else row["source"]
                     if neighbor not in seen:
-                        next_level.add(neighbor)
+                        next_level.append(neighbor)
                         seen.add(neighbor)
                         results.append({
                             "memory_id": neighbor,
@@ -632,11 +648,11 @@ class EpisodicGraph:
         return facts
     
     def find_gists_by_participant(self, participant: str) -> List[Gist]:
-        """Find all gists involving a participant."""
+        """Find gists by participant, ignoring ASCII case even with case-sensitive LIKE."""
         cursor = self.conn.cursor()
         cursor.execute("""
             SELECT * FROM gists 
-            WHERE participants_json LIKE ?
+            WHERE lower(participants_json) LIKE lower(?)
             ORDER BY timestamp DESC
         """, (f'%"{participant}"%',))
         

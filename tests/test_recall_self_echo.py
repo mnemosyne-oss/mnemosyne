@@ -58,6 +58,41 @@ def test_owned_row_excluded_explicit_recall_unchanged(beam):
     assert recall(beam, snapshot(proof)) == []
 
 
+@pytest.mark.parametrize("beam", [False], indirect=True)
+@pytest.mark.parametrize("filtered,expected_pool", [(False, 70), (True, 50)])
+def test_capture_overfetch_only_expands_the_unfiltered_fts_pool(beam, monkeypatch, filtered, expected_pool):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    proofs = [owned(beam, f"capture-{i}", f"orchard orchard orchard captured {i}") for i in range(20)]
+    for i in range(70):
+        row(beam, f"ordinary-{i}", f"The orchard inventory has unique item {i}.")
+
+    filters = {"source": "conversation"} if filtered else {}
+    payload = beam.recall(
+        "orchard", top_k=5, exclude_captures=snapshot(*proofs), explain=True, _track_recall=False, **filters,
+    )
+    primary = next(stage for stage in payload["explain"]["stages"] if stage["name"] == "wm_primary")
+    assert primary["raw_count"] == expected_pool
+    assert len(payload["results"]) == 5
+    assert all(row["id"].startswith("ordinary-") for row in payload["results"])
+
+
+@pytest.mark.parametrize("beam", [False], indirect=True)
+def test_filtered_kana_like_pool_keeps_capture_overfetch(beam, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    proof = owned(beam, content="カメラアプリ")
+    for i in range(49):
+        row(beam, f"archive-{i}", f"カメラアプリ {i}", source="archive")
+    row(beam, "wanted", "カメラライト")
+
+    payload = beam.recall(
+        "カメラ", top_k=5, source="conversation",
+        exclude_captures=snapshot(proof), explain=True, _track_recall=False,
+    )
+    primary = next(stage for stage in payload["explain"]["stages"] if stage["name"] == "wm_primary")
+    assert primary["raw_count"] == 51
+    assert [result["id"] for result in payload["results"]] == ["wanted"]
+
+
 @pytest.mark.parametrize("mid,session,source", [
     ("null-row", None, "conversation"),
     ("import-row", "actual-beam-session", "import"),
@@ -132,6 +167,7 @@ def test_same_id_episodic_twin_keeps_own_content_tier_and_score(beam, monkeypatc
     from mnemosyne.core import embeddings
     monkeypatch.setattr(embeddings, "available", lambda: True)
     monkeypatch.setattr(embeddings, "embed", lambda _: np.array([[1.0, 0.0, 0.0]], dtype=np.float32))
+    monkeypatch.setattr(embeddings, "embed_query", lambda _: np.array([1.0, 0.0, 0.0], dtype=np.float32))
     engine = beam._get_polyphonic_engine()
     # Establish the actual episodic vector signal, without a temporal WM boost.
     only_episode = engine._vector_voice(np.array([1.0, 0.0, 0.0]), source=None,
@@ -161,6 +197,7 @@ def test_ineligible_episodic_twin_never_rescues_working_content(beam, monkeypatc
     from mnemosyne.core import embeddings
     monkeypatch.setattr(embeddings, "available", lambda: True)
     monkeypatch.setattr(embeddings, "embed", lambda _: np.array([[1.0, 0.0, 0.0]], dtype=np.float32))
+    monkeypatch.setattr(embeddings, "embed_query", lambda _: np.array([1.0, 0.0, 0.0], dtype=np.float32))
     assert recall(beam, snapshot(proof)) == []
 
 

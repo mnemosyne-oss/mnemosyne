@@ -34,7 +34,8 @@ import math
 import re
 import time
 import threading
-from typing import List, Dict, Optional
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 import sqlite3
 from mnemosyne.core.journal import journal_mode
@@ -77,11 +78,14 @@ class QueryCache:
         # Opaque v2 request keys bypass every fuzzy tier.  They are used by
         # enhanced recall, whose full request digest is not a natural-language
         # query and must therefore be matched byte-for-byte.
-        self._opaque: Dict[str, List[Dict]] = {}
+        self._opaque: Dict[str, Tuple[Optional[int], List[Dict]]] = {}
         
         # Thread safety
         self._lock = threading.Lock()
         self._insert_times: Dict[str, float] = {}  # normalized -> insert time for TTL
+        # Snapshot of the persisted generation owned by each in-memory entry.
+        # Cleanup must not delete a replacement written by another instance.
+        self._persisted_rows: Dict[str, tuple] = {}
         
         # Stats
         self.hits = 0
@@ -104,6 +108,8 @@ class QueryCache:
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(f"PRAGMA journal_mode={journal_mode()}")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA secure_delete=ON")
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS query_cache (
                 normalized TEXT PRIMARY KEY,
@@ -117,24 +123,60 @@ class QueryCache:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_hits ON query_cache(hit_count DESC)")
         self._conn.commit()
         
-        # Load existing cache entries from SQLite into memory
+        # Load existing cache entries from SQLite into memory.  Each entry
+        # keeps its persisted insert time, so TTL and LRU order hold across
+        # restarts. Legacy rows use whole-second UTC CURRENT_TIMESTAMP;
+        # new writes retain the Python insertion clock's fractional seconds.
         try:
             cursor = self._conn.cursor()
-            cursor.execute("SELECT normalized, results_json FROM query_cache")
+            cursor.execute(
+                "SELECT normalized, embedding_json, results_json, created_at, user_version "
+                "FROM query_cache CROSS JOIN pragma_user_version ORDER BY created_at, query_cache.rowid"
+            )
+            undated = []
             for row in cursor.fetchall():
+                key = row["normalized"]
+                snapshot = (row["created_at"], row["embedding_json"], row["results_json"])
+                try:
+                    created = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+                    if created.tzinfo is None:
+                        created = created.replace(tzinfo=timezone.utc)
+                    created_epoch = created.timestamp()
+                except (ValueError, TypeError, OverflowError, OSError):
+                    # No readable insert time: its age cannot be checked.
+                    self._persisted_rows[key] = snapshot
+                    undated.append(key)
+                    continue
                 try:
                     results = json.loads(row["results_json"])
-                    key = row["normalized"]
                     if _is_opaque_v2_key(key):
-                        self._opaque[key] = results
+                        self._opaque[key] = (row["user_version"], results)
                     else:
                         self._tier1[key] = results
                         self._tier4[key] = results
+                    self._insert_times[key] = created_epoch
+                    self._persisted_rows[key] = snapshot
                 except Exception:
                     pass
+            with self._lock:
+                self._delete_persisted(undated)
+                self._evict_if_needed()
         except Exception:
             pass
     
+    def snapshot_generation(self) -> Tuple[int, Optional[int]]:
+        """Capture (in-memory version, persisted DB generation) before recall."""
+        with self._lock:
+            db_gen: Optional[int] = None
+            if self._conn:
+                try:
+                    row = self._conn.execute("PRAGMA user_version").fetchone()
+                    if row is not None:
+                        db_gen = int(row[0])
+                except sqlite3.Error:
+                    db_gen = None
+            return (self._cache_version, db_gen)
+
     def invalidate(self):
         """Invalidate all cached queries. Call after any remember() operation."""
         with self._lock:
@@ -144,9 +186,41 @@ class QueryCache:
             self._tier4.clear()
             self._opaque.clear()
             self._insert_times.clear()
+            self._persisted_rows.clear()
             if self._conn:
-                self._conn.execute("DELETE FROM query_cache")
-                self._conn.commit()
+                try:
+                    if not self._conn.in_transaction:
+                        self._conn.execute("BEGIN IMMEDIATE")
+                    row = self._conn.execute("PRAGMA user_version").fetchone()
+                    next_gen = ((int(row[0]) if row is not None else 0) + 1) & 0x7FFFFFFF
+                    self._conn.execute(f"PRAGMA user_version = {next_gen}")
+                    self._conn.execute("DELETE FROM query_cache")
+                    self._conn.commit()
+                except BaseException:
+                    self._rollback_persisted_write()
+                    raise
+
+    def checkpoint_wal(self) -> None:
+        """Best-effort TRUNCATE checkpoint so deleted cache entries leave WAL."""
+        with self._lock:
+            if not self._conn or self._conn.in_transaction:
+                return
+            prev_timeout = None
+            try:
+                self._conn.execute("PRAGMA secure_delete=ON")
+                row = self._conn.execute("PRAGMA busy_timeout").fetchone()
+                prev_timeout = int(row[0]) if row is not None else None
+                if prev_timeout is not None and prev_timeout > 25:
+                    self._conn.execute("PRAGMA busy_timeout=25")
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            except sqlite3.Error:
+                pass
+            finally:
+                if prev_timeout is not None and prev_timeout > 25:
+                    try:
+                        self._conn.execute(f"PRAGMA busy_timeout={prev_timeout}")
+                    except sqlite3.Error:
+                        pass
     
     def _normalize(self, query: str) -> str:
         """Normalize query for cache key (consistent hashing)."""
@@ -200,6 +274,7 @@ class QueryCache:
                     self._tier2_3.pop(normalized, None)
                     self._tier4.pop(normalized, None)
                     self._insert_times.pop(normalized, None)
+                    self._delete_persisted([normalized])
                     self.misses += 1
                     return None
             
@@ -265,17 +340,32 @@ class QueryCache:
         if not _is_opaque_v2_key(key):
             return self.get(key)
         with self._lock:
+            entry = self._opaque.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            generation, results = entry
+            if self._conn:
+                try:
+                    current = self._conn.execute("PRAGMA user_version").fetchone()
+                except sqlite3.Error:
+                    self.misses += 1
+                    return None
+                if current is None or generation != current[0]:
+                    self._opaque.pop(key, None)
+                    self._insert_times.pop(key, None)
+                    self._persisted_rows.pop(key, None)
+                    self.misses += 1
+                    return None
             now = time.time()
             if key in self._insert_times and now - self._insert_times[key] > self.ttl_seconds:
                 self._opaque.pop(key, None)
                 self._insert_times.pop(key, None)
+                self._delete_persisted([key])
                 self.misses += 1
                 return None
-            if key in self._opaque:
-                self.hits += 1
-                return self._opaque[key]
-            self.misses += 1
-            return None
+            self.hits += 1
+            return results
     
     def put(self, query: str, results: List[Dict], embedding: List[float] = None):
         """Store a semantic entry, or an enhanced request digest as opaque."""
@@ -299,38 +389,85 @@ class QueryCache:
             # SQLite backing
             if self._conn:
                 try:
+                    created_at = datetime.fromtimestamp(
+                        self._insert_times[normalized], timezone.utc
+                    ).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+                    embedding_json = json.dumps(embedding) if embedding else None
+                    results_json = json.dumps(results)
                     self._conn.execute(
-                        "INSERT OR REPLACE INTO query_cache (normalized, embedding_json, results_json) VALUES (?, ?, ?)",
-                        (normalized, json.dumps(embedding) if embedding else None, json.dumps(results))
+                        "INSERT OR REPLACE INTO query_cache "
+                        "(normalized, embedding_json, results_json, created_at) VALUES (?, ?, ?, ?)",
+                        (normalized, embedding_json, results_json, created_at)
                     )
                     self._conn.commit()
-                except Exception:
-                    pass
+                    self._persisted_rows[normalized] = (created_at, embedding_json, results_json)
+                except BaseException as exc:
+                    self._rollback_persisted_write()
+                    if not isinstance(exc, Exception):
+                        raise
             
             # Evict if over max_size
             self._evict_if_needed()
 
-    def put_opaque(self, key: str, results: List[Dict]):
+    def put_opaque(
+        self,
+        key: str,
+        results: List[Dict],
+        *,
+        expected_generation: Optional[Tuple[int, Optional[int]]] = None,
+    ):
         """Store an opaque v2 key without adding it to any fuzzy tier."""
         if not _is_opaque_v2_key(key):
             self.put(key, results)
             return
         with self._lock:
-            self._opaque[key] = results
-            self._insert_times[key] = time.time()
+            if expected_generation is not None:
+                expected_mem, expected_db = expected_generation
+                if self._cache_version != expected_mem:
+                    return
+            else:
+                expected_db = None
+
+            now_ts = time.time()
+            current_db = None
             if self._conn:
                 try:
+                    if not self._conn.in_transaction:
+                        self._conn.execute("BEGIN IMMEDIATE")
+                    row = self._conn.execute("PRAGMA user_version").fetchone()
+                    current_db = int(row[0]) if row is not None else None
+                    if current_db is None or (
+                        expected_generation is not None and current_db != expected_db
+                    ):
+                        self._conn.rollback()
+                        return
+                    created_at = datetime.fromtimestamp(
+                        now_ts, timezone.utc
+                    ).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+                    results_json = json.dumps(results)
                     self._conn.execute(
-                        "INSERT OR REPLACE INTO query_cache (normalized, embedding_json, results_json) VALUES (?, ?, ?)",
-                        (key, None, json.dumps(results)),
+                        "INSERT OR REPLACE INTO query_cache "
+                        "(normalized, embedding_json, results_json, created_at) VALUES (?, ?, ?, ?)",
+                        (key, None, results_json, created_at),
                     )
                     self._conn.commit()
-                except Exception:
-                    pass
+                    self._persisted_rows[key] = (created_at, None, results_json)
+                except BaseException as exc:
+                    self._rollback_persisted_write()
+                    if not isinstance(exc, Exception):
+                        raise
+                    if expected_generation is not None or current_db is None:
+                        return
+            self._opaque[key] = (current_db, results)
+            self._insert_times[key] = now_ts
             self._evict_if_needed()
     
     def _evict_if_needed(self):
-        """LRU eviction if cache exceeds max_size. Also cleans TTL-expired entries."""
+        """LRU eviction if cache exceeds max_size. Also cleans TTL-expired entries.
+
+        Best-effort SQLite cleanup removes the persisted snapshots owned by
+        these entries, retaining any replacements written by another instance.
+        """
         # First, clean up any TTL-expired entries
         now = time.time()
         expired = [
@@ -345,6 +482,7 @@ class QueryCache:
             self._insert_times.pop(key, None)
         
         # Then evict oldest if still over max_size
+        to_remove = []
         total = len(self._tier1) + len(self._opaque)
         if total > self.max_size:
             sorted_keys = sorted(
@@ -358,6 +496,36 @@ class QueryCache:
                 self._tier4.pop(key, None)
                 self._opaque.pop(key, None)
                 self._insert_times.pop(key, None)
+        self._delete_persisted(expired + to_remove)
+
+    def _delete_persisted(self, keys: List[str]):
+        """Remove only the persisted generations dropped from this instance."""
+        rows = []
+        for key in keys:
+            snapshot = self._persisted_rows.pop(key, None)
+            if snapshot is not None:
+                rows.append((key, *snapshot))
+        if not self._conn or not rows:
+            return
+        try:
+            self._conn.executemany(
+                "DELETE FROM query_cache WHERE normalized = ? "
+                "AND created_at IS ? AND embedding_json IS ? AND results_json IS ?",
+                rows,
+            )
+            self._conn.commit()
+        except BaseException as exc:
+            self._rollback_persisted_write()
+            if not isinstance(exc, Exception):
+                raise
+
+    def _rollback_persisted_write(self) -> None:
+        """Release an interrupted cache transaction without masking its error."""
+        try:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+        except Exception:
+            pass
     
     def close(self):
         """Close the SQLite connection and release resources."""

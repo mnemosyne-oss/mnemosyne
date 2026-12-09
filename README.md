@@ -162,8 +162,10 @@ mnemosyne mcp --transport streamable-http --port 8080  # Streamable HTTP (native
 # Direct memory ops
 mnemosyne store "User likes dark mode"
 mnemosyne recall "preferences"
+mnemosyne recall "preferences" --preview  # Explicit 150-character display preview
 mnemosyne stats
 mnemosyne sleep                         # Run consolidation
+mnemosyne diagnose --python /path/to/python  # Check a specific runtime interpreter
 
 # Export / import
 mnemosyne export backup.json
@@ -172,6 +174,19 @@ mnemosyne import backup.json
 # Sync (bidirectional memory sync between instances)
 mnemosyne sync --db-path /path/to/mnemosyne.db --remote https://my-vps:8765
 ```
+
+`mnemosyne diagnose` reports working-memory rows without a stored compatibility
+embedding separately from `vec_working` index coverage. `--repair-vec-working`
+copies existing embeddings into the index; it does not create embeddings for
+vectorless rows.
+
+Human-readable `recall` output reads the current full content of selected
+working-memory, episodic-memory and MEMORIA hits. Ranking and scores stay the
+same; public `recall()` results, JSON output and cached payloads retain their
+configured content cap. `--preview` displays 150 characters and the full length
+when available. If a source is unavailable, its prefix has changed, or its hit
+type cannot be expanded, the CLI labels the remaining recall preview and reports
+the full length as unknown. These are current reads, not historical snapshots.
 
 ---
 
@@ -224,6 +239,17 @@ work_mem.remember("Sprint review on Friday")
 
 ### Advanced: BEAM Direct Access
 
+Direct reads with `beam.get(memory_id)`, `Mnemosyne.get()`, and MCP
+`mnemosyne_get` include the stored `channel_id` and `trust_tier` for working
+and episodic memories. These fields may be `None` in rows without recorded values.
+JSON export/import preserves both fields, including explicit `None` values.
+Older exports without these keys retain the import defaults (`channel_id=None`,
+`trust_tier="STATED"`).
+
+When consolidation uses an OpenAI-compatible LLM endpoint (`MNEMOSYNE_LLM_BASE_URL`),
+Markdown bullet facts in its summaries are preserved. Prompt/token cleanup and
+reasoning safeguards still apply; local GGUF bullet-echo cleanup is unchanged.
+
 ```python
 from mnemosyne.core.beam import BeamMemory
 
@@ -269,6 +295,7 @@ results = beam.recall("editor preferences", top_k=5)
 - **TripleStore** -- Temporal knowledge graph with version chains
 
 **Hybrid scoring:** 50% vector similarity + 30% FTS5 rank + 20% importance, all inside SQLite.
+With a write-date or source filter, linear recall applies the filter before filling the primary FTS candidate pool.
 
 **Binary vectors:** Information-theoretic binarization (MIB) compresses 384-dim float32 embeddings into 48 bytes -- 32x reduction. Hamming distance entirely within SQLite. No ANN indices, no external vector DB.
 
@@ -338,11 +365,17 @@ When client-side encryption is enabled, the remote sync server sees **only metad
 Full reference: [docs/configuration.md](docs/configuration.md)
 
 The optional `MNEMOSYNE_LLM_PROVIDER=minimax` preset defaults to
-`MiniMax-M3.1-Flash`, with `MiniMax-M3` also available. Explicit model and endpoint
+`MiniMax-M3.1-Flash`, with `MiniMax-M4` and `MiniMax-M3` also available. Explicit model and endpoint
 settings remain authoritative; see [provider presets](docs/configuration.md#provider-presets)
 for regional endpoints and thinking options.
 
 ### Language Support
+
+The Russian lexical fallback folds case and `ё`/`е` spelling when selecting
+candidates and scoring inflections (for example, `свеклы` can match `Свёкла`).
+Stored text is preserved. The fallback still averages scores over query words
+and uses the normal lexical admission gate; this does not guarantee admission
+for multi-word paraphrases or cross-language queries.
 
 Default embeddings are English-optimized (`bge-small-en-v1.5`). For **non-English or multilingual** recall, swap the model:
 
@@ -363,7 +396,9 @@ See [docs/configuration.md#custom-embedding-models](docs/configuration.md#custom
 
 ## Hermes Plugin
 
-When used with Hermes Agent, Mnemosyne exposes provider tools for the memory lifecycle, lifecycle hooks for automatic context injection, and MCP support.
+When used with Hermes Agent, Mnemosyne exposes provider tools for the memory lifecycle, lifecycle hooks for automatic context injection, and MCP support. Automatic prefetch retains an answer-bearing conversation fact when an earlier question contains only a subset of its content, even if a separate follow-up question ends the fact row; exact and near duplicates are still removed. Explicit recall uses its existing duplicate rules.
+
+The packaged `hermes mnemosyne` CLI uses the provider's database under `HERMES_HOME/mnemosyne/data`, even when `MNEMOSYNE_DATA_DIR` points elsewhere. Profile-isolated commands select the active profile bank below that root; `doctor` reports its selected database. Standalone Core commands still honor `MNEMOSYNE_DATA_DIR`, and the packaged CLI uses the Core resolver when `HERMES_HOME` is unset. Existing stores are not moved or merged.
 
 `mnemosyne_resolve_conflicts` remains gated off by default. Its `dry_run`
 argument defaults to `false` (apply): use `dry_run=true` for deterministic
@@ -387,20 +422,15 @@ for gates, conservative reservation and cost-logging limits.
 | `mnemosyne-memory[all]` | Full-featured -- local embeddings + local LLM consolidation | ~1.5 GB | Adds `sentence-transformers` + local LLM deps (`ctransformers`). Maximum capability. |
 | `mnemosyne-hermes` | Hermes Agent users -- always pair with one of the above | Same as base | Wraps core library with plugin manifest + entry points; degrades instead of exiting on core init errors. Run `hermes config set memory.provider mnemosyne` after install. |
 
+API embeddings require NumPy in the interpreter running Mnemosyne. For an API-only installation, use `python -m pip install mnemosyne-memory numpy` (or add `numpy` alongside `mnemosyne-memory[mcp]`). FastEmbed and a local model are not required. Missing or broken NumPy is reported before any embedding request; after installing or repairing it, calls can retry without restarting.
+
 **Hardware guidance:** Core alone runs on a Raspberry Pi 4 (4 GB) with ~300 MB free for LLM. `[embeddings]` needs at least 2 GB free RAM. `[all]` recommends 8 GB+.
+
+For optional per-input character and UTF-8 byte limits on both local and API embeddings, see [embedding input caps](docs/configuration.md#custom-embedding-endpoint). These caps default to off and do not guarantee a local inference memory ceiling.
 
 > **Privacy note on remote embedding endpoints.** Embeddings go to a remote API whenever `MNEMOSYNE_EMBEDDING_API_URL` points at a custom (non-OpenRouter) endpoint, the model name is API-shaped (`openai/*`, `text-embedding*`), or `MNEMOSYNE_EMBEDDINGS_VIA_API` is truthy; on the OpenRouter default (or an OpenRouter URL) the last two are what route, and with no URL set the OpenRouter default is used. That service receives the text of your memories and of your recall queries (working-memory content, summaries, annotations, and search queries) for vectorization. For privacy-sensitive or local-first deployments prefer a local-embedding profile (`[embeddings]` or `[all]`); use a remote endpoint only when you accept that the embedding provider sees your content.
 
-**Install (Hermes users):**
-```bash
-source ~/.hermes/hermes-agent/venv/bin/activate
-python -m ensurepip --upgrade
-python -m pip install --upgrade pip
-python -m pip install mnemosyne-hermes
-mkdir -p ~/.hermes/plugins/mnemosyne
-ln -sfn "$(~/.hermes/hermes-agent/venv/bin/python -c 'import pathlib, mnemosyne_hermes; print(pathlib.Path(mnemosyne_hermes.__file__).resolve().parent)')"/* ~/.hermes/plugins/mnemosyne/
-hermes config set memory.provider mnemosyne
-```
+**Install (Hermes users):** Select the active Hermes home and runtime interpreter using the [Hermes integration guide](docs/hermes-integration.md). Follow the package-installation, installer and provider-status commands for your chosen route in that guide; persistent wrappers install the packages into a separate side environment. POSIX symlink mode links the package directory; native Windows, persistent wrappers and legacy recovery use their selected interpreter or route-specific executable. Do not link individual package files. Set `memory.provider` to `mnemosyne`, then check `hermes memory status` for the same home. Existing per-file plugin directories require the [ownership-checked recovery](docs/hermes-integration.md#recover-a-legacy-per-file-plugin-directory) before installation.
 
 After installing, verify the provider in the active Hermes profile and start a new session or restart the gateway:
 
@@ -410,7 +440,7 @@ hermes memory status
 
 Do **not** use `hermes tools disable memory`: that disables the memory toolset, including provider tools. In current Hermes versions, built-in memory and an external provider are separate mechanisms; `hermes memory off` disables the external provider only. Keep existing built-in memory as a rollback/reference point during a transition and confirm the active provider with `hermes memory status`.
 
-See [docs/hermes-integration.md](docs/hermes-integration.md) for the full setup guide.
+See [docs/hermes-integration.md](docs/hermes-integration.md) for the full setup guide. For multiple Hermes profiles, agent teams, or group chats (Telegram, SimpleX, etc.), see [Multiple Profiles, Agent Teams, and Group Chats](docs/hermes-integration.md#multiple-profiles-agent-teams-and-group-chats).
 
 ### Tool discovery
 
@@ -521,3 +551,7 @@ Copyright (c) 2026 Abdias J
 <p align="center">
   <em>"The faintest ink is more powerful than the strongest memory." -- Hermes Trismegistus</em>
 </p>
+
+## Docker self-hosting
+
+For shared MCP memory on a NAS or VPS, see the [Docker deployment guide](deploy/docker/README.md), including direct LAN HTTP, existing reverse proxies and optional Caddy HTTPS. See its verification record for tested platforms and clients.

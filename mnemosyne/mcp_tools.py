@@ -12,6 +12,7 @@ All imports are guarded — this module loads safely even if mcp is not installe
 """
 
 from typing import TYPE_CHECKING, Dict, Any, List, TypeAlias
+import copy
 import json
 import logging
 import math  # noqa: F401
@@ -32,6 +33,7 @@ except ImportError:
 
 from mnemosyne.core.beam import (
     BeamMemory,
+    MemoryIdConflictError,
     _cross_session_enabled,
     _guarded_transaction,
     _session_scope_filter,
@@ -41,9 +43,12 @@ from mnemosyne.core.beam import (
 from mnemosyne.tool_schemas import ALL_TOOL_SCHEMAS
 from mnemosyne.batch_tool import (
     BatchValidationError,
+    BatchPreviewTarget,
     apply_beam_batch,
     batch_validation_error_payload,
     dry_run_batch,
+    snapshot_preview_batch,
+    preview_unavailable,
     validate_batch_operations,
 )
 
@@ -77,7 +82,7 @@ def __getattr__(name: str) -> Any:
 
 TOOLS: List[Dict[str, Any]] = []
 for _s in ALL_TOOL_SCHEMAS:
-    _t = dict(_s)
+    _t = copy.deepcopy(_s)
     # ``mcp`` SDK 2.x renamed the wire field on ``Tool`` from the camelCase
     # ``inputSchema`` (1.x) to the snake_case ``input_schema``. The
     # canonical Python-side key matches the model field. Pydantic still
@@ -87,6 +92,17 @@ for _s in ALL_TOOL_SCHEMAS:
         _t["input_schema"] = _t.pop("inputSchema")
     elif "parameters" in _t:
         _t["input_schema"] = _t.pop("parameters")
+    if _t.get("name") == "mnemosyne_remember":
+        # Remove static scope default for the MCP surface so clients do not
+        # materialize 'session', allowing server-side _resolve_default_scope()
+        # to apply (#653).
+        _props = _t.get("input_schema", {}).get("properties", {})
+        if "scope" in _props:
+            _props["scope"].pop("default", None)
+            _props["scope"]["description"] = (
+                "'session' or 'global'. Default is resolved server-side from "
+                "MNEMOSYNE_DEFAULT_SCOPE, falling back to 'global'."
+            )
     TOOLS.append(_t)
 
 # ---------------------------------------------------------------------------
@@ -233,13 +249,14 @@ def _resolve_bank(arguments: Dict[str, Any]) -> str:
 def _resolve_default_scope() -> str:
     """Resolve default scope for remember() calls.
     
-    Precedence: MNEMOSYNE_DEFAULT_SCOPE env var, falling back to 'session'.
+    Precedence: MNEMOSYNE_DEFAULT_SCOPE env var, falling back to 'global'.
     Only 'session' and 'global' are accepted; unrecognized values fall through
     to the hardcoded default."""
     raw = os.environ.get("MNEMOSYNE_DEFAULT_SCOPE", "").strip().lower()
     if raw in ("session", "global"):
         return raw
-    return "session"
+    # ponytail: default to 'global' so MCP writes are visible to CLI/Hermes/SDK readers (#653)
+    return "global"
 
 
 def _serialize(obj):
@@ -344,7 +361,35 @@ def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
         return batch_validation_error_payload(exc)
 
     if bool(arguments.get("dry_run", False)):
-        return dry_run_batch(normalized)
+        from mnemosyne.core.banks import get_bank_db_path_read_only
+        from mnemosyne.runtime_context import get_request_token_name
+
+        try:
+            bank = _resolve_bank(arguments)
+            token = get_request_token_name()
+            if token and arguments.get("author_id") and arguments["author_id"] != token:
+                return preview_unavailable()
+            path = get_bank_db_path_read_only(bank)
+            if not path.is_file():
+                return preview_unavailable()
+            # Conservatively reject WAL stores already missing sidecars. This
+            # preflight is not a lifetime lock: a concurrent last-connection
+            # close can remove them, and SQLite may recreate reader coordination
+            # at the read-only open. Database/user-data writes remain prohibited.
+            with path.open("rb") as file:
+                header = file.read(20)
+            if header[18:20] == b"\x02\x02":
+                if not all(Path(str(path) + suffix).is_file() for suffix in ("-wal", "-shm")):
+                    return preview_unavailable()
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                return snapshot_preview_batch(normalized, target=BatchPreviewTarget(
+                    conn, f"mcp_{bank}", adapter="wrapper",
+                ))
+            finally:
+                conn.close()
+        except (OSError, ValueError, sqlite3.Error):
+            return preview_unavailable()
 
     bank = _resolve_bank(arguments)
     mem = _create_instance(
@@ -391,6 +436,13 @@ def _handle_recall(arguments: Dict[str, Any]) -> Dict[str, Any]:
     fts_weight = arguments.get("fts_weight")
     importance_weight = arguments.get("importance_weight")
     explain = bool(arguments.get("explain", False))
+    # Optional filters Mnemosyne.recall() already accepts; a blank string is
+    # "omitted" (same convention as query_time above), never a filter on "".
+    filter_kwargs = {}
+    for filter_key in ("from_date", "to_date", "source"):
+        value = arguments.get(filter_key)
+        if isinstance(value, str) and value.strip():
+            filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
 
     mem = _create_instance(author_id=arguments.get("author_id"), author_type=arguments.get("author_type"), channel_id=arguments.get("channel_id"), bank=bank)
     recall_payload = mem.recall(
@@ -403,6 +455,7 @@ def _handle_recall(arguments: Dict[str, Any]) -> Dict[str, Any]:
         fts_weight=fts_weight,
         importance_weight=importance_weight,
         explain=explain,
+        **filter_kwargs,
     )
     if explain:
         results = recall_payload.get("results", [])
@@ -442,6 +495,7 @@ def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
     if kind not in {"meta", "preference", "correction", "identity"}:
         return {"error": "kind must be one of: meta, preference, correction, identity"}
     importance = max(0.0, min(float(arguments.get("importance", 0.8)), 1.0))
+    veracity = arguments.get("veracity", "unknown")
     metadata = arguments.get("metadata") or {}
     if not isinstance(metadata, dict):
         return {"error": "metadata must be an object"}
@@ -460,15 +514,19 @@ def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
     stable_id = "sf_" + content_hash
     meta = dict(metadata)
     meta.update({"shared_memory": True, "surface_kind": kind, "write_path": "mcp_tool"})
-    memory_id = surface_beam.remember(
-        content=surface_content,
-        source="surface_manual",
-        importance=importance,
-        metadata=meta,
-        scope="global",
-        memory_id=stable_id,
-        _write_policy_content=content,
-    )
+    try:
+        memory_id = surface_beam.remember(
+            content=surface_content,
+            source="surface_manual",
+            importance=importance,
+            metadata=meta,
+            scope="global",
+            memory_id=stable_id,
+            veracity=veracity,
+            _write_policy_content=content,
+        )
+    except MemoryIdConflictError:
+        return {"error": "memory_id_conflict", "memory_id": stable_id}
 
     if memory_id is None:
         return {"status": "filtered_shared", "kind": kind}
@@ -1126,6 +1184,7 @@ def _handle_diagnose(arguments: Dict[str, Any]) -> Dict[str, Any]:
         repair_vec_working=bool(arguments.get("repair_vec_working", False)),
         dry_run=bool(arguments.get("dry_run", False)),
         bank=bank,
+        scope="mcp_server",
     )
     db_path = None
     try:
@@ -1241,7 +1300,14 @@ def _handle_hygiene_audit(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
 def _handle_hygiene_clean(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """Handle mnemosyne_hygiene_clean tool call."""
-    from mnemosyne.core.hygiene import NoiseCandidate, clean_noise, validate_hygiene_candidate
+    from mnemosyne.core.hygiene import NoiseCandidate, clean_noise, validate_delete_override, validate_hygiene_candidate
+
+    force = arguments.get("force", False)
+    if type(force) is not bool:
+        return {"error": "force must be a boolean"}
+    confirm = arguments.get("confirm", False)
+    if type(confirm) is not bool:
+        return {"error": "confirm must be a boolean"}
 
     candidates_json = arguments.get("candidates_json", "[]")
     try:
@@ -1274,12 +1340,14 @@ def _handle_hygiene_clean(arguments: Dict[str, Any]) -> Dict[str, Any]:
             )
         )
 
+    action = arguments.get("action", "keep")
+    override_error = validate_delete_override(candidates, action, force)
+    if override_error:
+        return {"error": override_error}
+
     bank = _resolve_bank(arguments)
     mem = _create_instance(bank=bank)
     db_path = mem.beam.db_path if hasattr(mem.beam, "db_path") else mem.db_path
-
-    action = arguments.get("action", "keep")
-    confirm = arguments.get("confirm", False)
     dry_run = not confirm
 
     result = clean_noise(
@@ -1288,9 +1356,10 @@ def _handle_hygiene_clean(arguments: Dict[str, Any]) -> Dict[str, Any]:
         action=action,
         confirm=confirm,
         dry_run=dry_run,
+        force=force,
     )
     return {
-        "status": "dry_run" if dry_run else "applied",
+        "status": "failed" if result.errors else ("dry_run" if dry_run else "applied"),
         "result": result.to_dict(),
         "bank": bank,
     }

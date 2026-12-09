@@ -1,60 +1,74 @@
-"""Regression coverage for optional dependency constraints."""
-
-from __future__ import annotations
+"""Check the effective embedding requirements for both packaging paths."""
 
 import ast
-import re
 from pathlib import Path
+
+import pytest
+from packaging.requirements import Requirement
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ONNXRUNTIME_REQUIREMENT = "onnxruntime>=1.21.0,<1.29"
-EXPECTED_EXTRAS = {"embeddings", "all"}
 
 
-def _pyproject_optional_dependencies() -> dict[str, list[str]]:
-    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    optional_dependencies = pyproject.split("[project.optional-dependencies]", 1)[1].split(
-        "\n[", 1
-    )[0]
-    assignments = re.findall(
-        r"^(embeddings|all)\s*=\s*(\[[^\n]+\])$", optional_dependencies, re.MULTILINE
-    )
-    dependencies = {
-        extra: ast.literal_eval(requirements) for extra, requirements in assignments
-    }
-    assert set(dependencies) == EXPECTED_EXTRAS
-    assert optional_dependencies.count(ONNXRUNTIME_REQUIREMENT) == len(EXPECTED_EXTRAS)
-    return dependencies
-
-
-def _setup_py_optional_dependencies() -> dict[str, list[str]]:
-    tree = ast.parse((ROOT / "setup.py").read_text(encoding="utf-8"))
+@pytest.fixture(params=["pyproject.toml", "setup.py"])
+def extras(request):
+    source = (ROOT / request.param).read_text(encoding="utf-8")
+    if request.param == "pyproject.toml":
+        return tomllib.loads(source)["project"]["optional-dependencies"]
     setup_call = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and ((isinstance(node.func, ast.Name) and node.func.id == "setup")
-             or (isinstance(node.func, ast.Attribute) and node.func.attr == "setup"))
+        node.value
+        for node in ast.parse(source).body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "setup"
     )
-    extras_keyword = next(
-        keyword for keyword in setup_call.keywords if keyword.arg == "extras_require"
+    return ast.literal_eval(
+        next(kw.value for kw in setup_call.keywords if kw.arg == "extras_require")
     )
-    return ast.literal_eval(extras_keyword.value)
 
 
-def test_embedding_extras_bound_onnxruntime_below_1_29():
-    """Avoid onnxruntime 1.29, whose import invokes unavailable ``blkid``."""
-    for optional_dependencies in (
-        _pyproject_optional_dependencies(),
-        _setup_py_optional_dependencies(),
-    ):
-        for extra in EXPECTED_EXTRAS:
-            assert optional_dependencies[extra].count(ONNXRUNTIME_REQUIREMENT) == 1
-
-        extras_with_requirement = {
-            extra
-            for extra, requirements in optional_dependencies.items()
-            if ONNXRUNTIME_REQUIREMENT in requirements
-        }
-        assert extras_with_requirement == EXPECTED_EXTRAS
+@pytest.mark.parametrize("extra", ["embeddings", "all"])
+@pytest.mark.parametrize(
+    ("platform", "machine", "python_version", "expected_ort"),
+    [
+        ("darwin", "x86_64", "3.10", ">=1.21.0,<1.24"),
+        ("darwin", "x86_64", "3.13", ">=1.21.0,<1.24"),
+        ("darwin", "x86_64", "3.14", None),
+        ("darwin", "arm64", "3.14", ">=1.21.0"),
+        ("linux", "x86_64", "3.11", ">=1.21.0"),
+        ("linux", "aarch64", "3.14", ">=1.21.0"),
+        ("win32", "AMD64", "3.14", ">=1.21.0"),
+    ],
+)
+def test_effective_embedding_requirements(
+    extras, extra, platform, machine, python_version, expected_ort
+):
+    """Keep the floor and the Intel wheel exception in both extras."""
+    environment = {
+        "sys_platform": platform,
+        "platform_machine": machine,
+        "python_version": python_version,
+        "python_full_version": f"{python_version}.0",
+        "extra": extra,
+    }
+    requirements = [Requirement(declaration) for declaration in extras[extra]]
+    active = [
+        req for req in requirements
+        if req.marker is None or req.marker.evaluate(environment)
+    ]
+    ort = [req for req in active if req.name == "onnxruntime"]
+    fastembed = [req for req in active if req.name == "fastembed"]
+    assert any(req.name == "sqlite-vec" for req in active)
+    if expected_ort is None:
+        assert not ort
+        assert not fastembed
+    else:
+        assert len(fastembed) == 1
+        assert len(ort) == 1
+        assert ort[0].specifier == Requirement(f"onnxruntime{expected_ort}").specifier
