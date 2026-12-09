@@ -269,17 +269,22 @@ HERMES_PYTHON=/path/to/hermes/venv/bin/python
 
 If Hermes' Python lacks pip, use
 `uv pip install --python "$HERMES_PYTHON" --upgrade 'mnemosyne-memory[embeddings]>=4.0.0' mnemosyne-hermes`.
-Once installation succeeds, run the directory installer with that same Python.
-It creates `$HERMES_HOME/plugins/mnemosyne`, which these Hermes releases discover
-as a user memory provider.
+Once package installation succeeds, inspect `plugins/hermes-mnemosyne` in the
+selected Hermes home. The directory installer removes this legacy entry,
+including all contents if it is a directory. Back up any existing legacy
+directory outside `plugins/` before running either installer command below.
+
+Run the directory installer with the same Python. It creates
+`$HERMES_HOME/plugins/mnemosyne`, which these Hermes releases discover as a user
+memory provider.
 
 ```bash
 "$HERMES_PYTHON" -m mnemosyne_hermes.install install --python "$HERMES_PYTHON"
 ```
 
-To switch an existing Mnemosyne symlink, first confirm that the selected
-Hermes home's `plugins/mnemosyne` is the symlink you intend to replace. Use
-`--force` together with `--no-profile-links`:
+To switch an existing Mnemosyne symlink, confirm that the selected Hermes
+home's `plugins/mnemosyne` is the symlink you intend to replace and record its
+resolved destination. Use `--force` together with `--no-profile-links`:
 
 ```bash
 "$HERMES_PYTHON" -m mnemosyne_hermes.install --hermes-home /path/to/selected/hermes/home \
@@ -291,6 +296,16 @@ in opted-in child profiles. The command above preserves those directories and
 unrelated links. It disables automatic profile linking and removes recognized
 Mnemosyne profile symlinks, so check which profiles rely on those links before
 switching.
+
+If profile cleanup fails, the selected home may already point to the new
+provider while some profiles still link to the previous one. Fix the reported
+filesystem error and inspect each affected profile's `plugins/mnemosyne`
+against the recorded destination before retrying. A successful retry can leave
+an old link in place. To finish a home-only install, remove only symlinks you
+have verified were installed by Mnemosyne and still point to the previous
+provider. Keep custom plugin directories and unrelated symlinks. Set
+`HERMES_HOME` to the selected home and verify it with `hermes memory status`.
+Use `hermes --profile <name> memory status` for each affected profile.
 
 For a replaceable runtime, see the
 [wrapper installation guide](../../docs/hermes-integration.md#step-1-install).
