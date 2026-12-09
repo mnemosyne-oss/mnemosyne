@@ -96,6 +96,18 @@ def test_flash_explicit_effort_survives_serialization(load_client, requests_sent
     assert all(body[key] == value for key, value in extra.items())
 
 
+@pytest.mark.parametrize("configured_model", [None, "", "MiniMax-M3"])
+def test_legacy_disabled_thinking_keeps_compatible_model(load_client, requests_sent, configured_model):
+    config = {"LLM_PROVIDER": "minimax", "LLM_EXTRA_BODY": '{"thinking":{"type":"disabled"}}'}
+    if configured_model is not None:
+        config["LLM_MODEL"] = configured_model
+    client = load_client(**config)
+    client._call_remote_llm("Keep thinking disabled.")
+    [(_, body)] = requests_sent
+    assert body["model"] == "MiniMax-M3"
+    assert body["thinking"] == {"type": "disabled"}
+
+
 @pytest.mark.parametrize("provider,model", [
     ("minimax", "MiniMax-M4"), ("minimax", "MiniMax-M3"), ("minimax", "MiniMax-M2.7"),
     ("minimax", "saved-custom-model"), ("other-provider", "other-model"),
@@ -171,6 +183,5 @@ def test_heal_cli_receives_configured_model(monkeypatch, model):
 
     monkeypatch.setattr(subprocess, "run", run)
     assert script["_call_mmx"]("Judge this.") == "ok"
-    assert calls[0][1:] == [
-        "text", "chat", "--model", model or "MiniMax-M3.1-Flash", "--message", "Judge this.",
-    ]
+    model_args = ["--model", model] if model else []
+    assert calls[0][1:] == ["text", "chat", *model_args, "--message", "Judge this."]

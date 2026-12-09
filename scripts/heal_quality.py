@@ -32,7 +32,7 @@ MAX_RETRIES = int(os.environ.get("MNEMOSYNE_HEAL_MAX_RETRIES", "3"))
 MIN_SUMMARY_LEN = int(os.environ.get("MNEMOSYNE_HEAL_MIN_LEN", "300"))
 MEMORY_UNIT_BUDGET = int(os.environ.get("MNEMOSYNE_HEAL_BUDGET", "4000"))
 FORCE_M2_AFTER_RETRIES = int(os.environ.get("MNEMOSYNE_HEAL_ESCALATE_AFTER", "2"))
-JUDGE_MODEL = os.environ.get("MNEMOSYNE_HEAL_JUDGE_MODEL", "MiniMax-M3.1-Flash")
+JUDGE_MODEL = os.environ.get("MNEMOSYNE_HEAL_JUDGE_MODEL", "").strip() or None
 
 # --- LLM backends ------------------------------------------------------------
 
@@ -45,8 +45,9 @@ def _call_mmx(prompt: str) -> str | None:
         return None
 
     try:
+        model_args = ["--model", JUDGE_MODEL] if JUDGE_MODEL else []
         result = subprocess.run(
-            [str(mmx_path), "text", "chat", "--model", JUDGE_MODEL, "--message", prompt],
+            [str(mmx_path), "text", "chat", *model_args, "--message", prompt],
             capture_output=True,
             text=True,
             timeout=60,

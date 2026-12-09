@@ -423,8 +423,8 @@ thinking, `reasoning_effort=none`, `service_tier`, or `reasoning_split=false` to
 Flash. Explicit extra bodies are passed through unchanged, so review existing
 thinking overrides when changing models. [MiniMax model reference](https://platform.minimax.io/docs/guides/text-generation) · [MiniMax pricing](https://platform.minimax.io/docs/guides/pricing-paygo)
 
-The optional `scripts/heal_quality.py` CLI backend also defaults to Flash and
-passes `MNEMOSYNE_HEAL_JUDGE_MODEL` explicitly to `mmx text chat --model`.
+If a MiniMax preset has no explicit model and its saved extra body disables thinking, it keeps M3.
+The optional healing CLI uses the model saved in mmx unless `MNEMOSYNE_HEAL_JUDGE_MODEL` supplies an override.
 
 ### Host LLM Adapter (Hermes / agent integration)
 
