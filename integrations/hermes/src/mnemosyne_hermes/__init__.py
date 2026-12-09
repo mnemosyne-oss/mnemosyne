@@ -4494,7 +4494,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if dense_canonical:
                 results = _truncate_keeping_unmeasured(
                     _semantic_dedup_prefetch(
-                        _merge_canonical_by_dense(list(results), dense_canonical)
+                        _merge_canonical_by_dense(list(results), dense_canonical),
+                        preserve_canonical_extensions=True,
                     ),
                     top_k,
                 )

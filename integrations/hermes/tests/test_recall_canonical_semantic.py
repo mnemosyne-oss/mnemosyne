@@ -349,6 +349,40 @@ def test_unmeasured_tail_row_keeps_its_slot_when_the_list_is_cut(emb, monkeypatc
     assert [r["content"] for r in results] == [close["body"], lexical["content"]]
 
 
+def test_unmeasured_row_that_extends_a_canonical_row_survives_deduplication(emb, monkeypatch):
+    """Finding 8: deduplication runs before the cut, so it must not drop the longer unmeasured row.
+
+    The conversation row holds the qualification ("only after security review") that the short
+    canonical row lacks. Containment would call it a duplicate of the canonical row. A canonical row
+    covering an ordinary row does not make a longer ordinary row redundant.
+    """
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    query = "release clearance"
+    measured = {"content": "a weakly related note", "source": "fact", "score": 0.4, "dense_score": 0.2}
+    extension = {
+        "content": "Atlas deployment approved only after security review; release clearance pending",
+        "source": "conversation", "score": 0.3, "dense_score": 0.0,
+    }
+    canon = {"name": "atlas", "category": "model:user", "body": "Atlas deployment approved"}
+    _scripted_pair(emb, query, canon["body"], 0.5)
+    results = _recall(_provider([measured, extension], [canon]), query, limit=2)
+    assert [r["content"] for r in results] == [canon["body"], extension["content"]]
+    wide = _recall(_provider([measured, extension], [canon]), query, limit=5)
+    assert [r["content"] for r in wide] == [canon["body"], measured["content"], extension["content"]]
+
+
+def test_near_duplicate_of_a_canonical_row_is_still_dropped(emb, monkeypatch):
+    """The finding 8 fix must keep removing a true duplicate of an admitted canonical row."""
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    query = "release clearance"
+    measured = {"content": "a weakly related note", "source": "fact", "score": 0.4, "dense_score": 0.2}
+    duplicate = {"content": "Atlas deployment approved", "source": "conversation", "score": 0.3, "dense_score": 0.0}
+    canon = {"name": "atlas", "category": "model:user", "body": "Atlas deployment approved"}
+    _scripted_pair(emb, query, canon["body"], 0.5)
+    results = _recall(_provider([measured, duplicate], [canon]), query, limit=5)
+    assert [r["content"] for r in results] == [canon["body"], measured["content"]]
+
+
 @pytest.mark.parametrize(
     ("limit", "expected"),
     [(4, ["u1", "m1", "u2", "m2"]), (3, ["u1", "m1", "u2"]), (2, ["u1", "u2"]), (1, ["u1"]), (0, [])],
