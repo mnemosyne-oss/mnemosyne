@@ -169,24 +169,113 @@ def cmd_store(args):
     print(f"Stored: {memory_id}")
 
 
+# Cap applied only under `--preview`, for scanning many hits at once.
+_RECALL_PREVIEW_CHARS = 150
+
+
+def _recall_display_results(memory, query, results):
+    """Expand selected hits for human output without changing recall or its cache.
+
+    Stored rows are read from their selected tier using recall's current
+    cross-session visibility. MEMORIA aggregates are regenerated through their
+    existing reader.
+    An unavailable source or mismatching prefix stays an explicitly labelled
+    recall preview. This is a current read, not a historical content snapshot.
+    """
+    import sqlite3
+    from mnemosyne.core.beam import (
+        RECALL_CONTENT_CAP,
+        _cross_session_enabled,
+        _session_scope_filter,
+        _session_scope_params,
+    )
+
+    # Pair the predicate and binds from one hot-reloadable visibility snapshot.
+    cross_session = _cross_session_enabled()
+    displayed = []
+    aggregate = None
+    for result in results:
+        item = dict(result)
+        content = item.get("content", "")
+        if isinstance(content, str) and len(content) >= RECALL_CONTENT_CAP:
+            full = None
+            tier = item.get("tier")
+            table = {"working": "working_memory", "episodic": "episodic_memory"}.get(tier)
+            try:
+                beam = memory.beam
+                if table:
+                    row = beam.conn.execute(
+                        f"SELECT content FROM {table} WHERE id=? "
+                        f"AND {_session_scope_filter(cross_session=cross_session)}",
+                        (item.get("id"), *_session_scope_params(
+                            beam.session_id, cross_session=cross_session))).fetchone()
+                    full = row[0] if row else None
+                elif tier == "memoria":
+                    if aggregate is None:
+                        aggregate = beam.memoria_retrieve(query, top_k=3)
+                    if item.get("id") == "memoria_" + aggregate.get("source", ""):
+                        full = f"[MEMORIA {aggregate['source']}]\n{aggregate.get('context', '')}"
+            except sqlite3.Error:
+                full = None
+            if isinstance(full, str) and full.startswith(content):
+                item["content"] = full
+            else:
+                item["_cli_incomplete_content"] = True
+        displayed.append(item)
+    return displayed
+
+
+def _print_recall_results(query, results, *, preview=False):
+    """Render recall results for a human reader.
+
+    Content is printed whole by default. A silent 150-char preview ended records
+    in a bare ``...``, which read as the record itself (#685). The cap now lives
+    behind an explicit ``--preview`` for scanning many hits at once, and when it
+    does apply it states how much was withheld instead of ending in an
+    unexplained ellipsis.
+    """
+    print(f"\nResults for: {query}\n")
+    for r in results:
+        content = r.get("content", "")
+        score = r.get("score", 0)
+        print(f"  ID: {r.get('id', '?')}")
+        if preview and len(content) > _RECALL_PREVIEW_CHARS:
+            print(f"  Content: {content[:_RECALL_PREVIEW_CHARS]}")
+            if r.get("_cli_incomplete_content"):
+                print(f"  Content truncated: showing {_RECALL_PREVIEW_CHARS} chars; full length unavailable")
+            else:
+                print(f"  Content truncated: showing {_RECALL_PREVIEW_CHARS} of {len(content)} chars")
+        else:
+            print(f"  Content: {content}")
+            if r.get("_cli_incomplete_content"):
+                print("  Full content unavailable; showing recall preview")
+        print(f"  Score: {score:.3f}")
+        if r.get("entity_match"):
+            print("  [entity match]")
+        print()
+
+
 def cmd_recall(args):
     """Search memories."""
     if not args:
-        _usage("Usage: mnemosyne recall <query> [top_k] [--explain] [--json]")
+        _usage("Usage: mnemosyne recall <query> [top_k] [--explain] [--json] [--preview]")
 
     explain = False
     json_output = False
+    preview = False
     positionals = []
     for arg in args:
         if arg == "--explain":
             explain = True
         elif arg == "--json":
             json_output = True
+        elif arg == "--preview":
+            preview = True
         else:
             positionals.append(arg)
 
     if not positionals:
-        _usage("Usage: mnemosyne recall <query> [top_k] [--explain] [--json]")
+        _usage("Usage: mnemosyne recall <query> [top_k] [--explain] [--json] [--preview]")
     query = positionals[0]
     top_k = _parse_int(positionals[1], "top_k") if len(positionals) > 1 else 5
 
@@ -216,16 +305,7 @@ def cmd_recall(args):
             print(json.dumps({"query": query, "top_k": top_k, "results": results}, ensure_ascii=False, default=str))
         return
 
-    print(f"\nResults for: {query}\n")
-    for r in results:
-        content = r.get("content", "")
-        score = r.get("score", 0)
-        print(f"  ID: {r.get('id', '?')}")
-        print(f"  Content: {content[:150]}{'...' if len(content) > 150 else ''}")
-        print(f"  Score: {score:.3f}")
-        if r.get("entity_match"):
-            print("  [entity match]")
-        print()
+    _print_recall_results(query, _recall_display_results(mem, query, results), preview=preview)
 
 
 def cmd_media(args):
@@ -371,15 +451,39 @@ def cmd_sleep(args):
 
 
 def cmd_diagnose(args):
-    """Run PII-safe diagnostics. Use --fix to auto-install missing dependencies."""
+    """Run PII-safe diagnostics. Use --python to select the runtime interpreter."""
     fix_mode = "--fix" in args
     dry_run = "--dry-run" in args
     repair_vec_working = "--repair-vec-working" in args
+    python_executable = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--python" or args[i].startswith("--python="):
+            if args[i].startswith("--python="):
+                value = args[i].partition("=")[2]
+                if not value:
+                    _fail("--python requires a value")
+                python_executable = value
+                i += 1
+                continue
+            python_executable, i = _require_value(args, i, "--python", lambda value, _name: value)
+            if not python_executable:
+                _fail("--python requires a value")
+        else:
+            i += 1
 
     try:
         from mnemosyne.diagnose import run_diagnostics, auto_fix
-        result = run_diagnostics(repair_vec_working=repair_vec_working, dry_run=dry_run)
+        diagnose_args = {"repair_vec_working": repair_vec_working, "dry_run": dry_run}
+        if python_executable is not None:
+            diagnose_args["python_executable"] = python_executable
+        result = run_diagnostics(**diagnose_args)
         print("\nMnemosyne Diagnostics\n")
+        print(
+            "  Runtime checks: "
+            f"{result.get('runtime_scope', 'cli_interpreter')} "
+            f"({result.get('runtime_executable', 'unknown')})"
+        )
         print(f"  Checks passed: {result.get('checks_passed', 0)}/{result.get('checks_total', 0)}")
         if result.get("key_findings"):
             print("\n  Key findings:")
@@ -403,7 +507,10 @@ def cmd_diagnose(args):
 
         if fix_mode or (dry_run and not repair_vec_working):
             print("\n--- Auto-fix ---")
-            fix_result = auto_fix(result.get("entries", []), dry_run=dry_run)
+            fix_args = {"dry_run": dry_run}
+            if python_executable is not None:
+                fix_args["python_executable"] = python_executable
+            fix_result = auto_fix(result.get("entries", []), **fix_args)
             if fix_result["fixed"]:
                 for item in fix_result["fixed"]:
                     if dry_run:
@@ -535,6 +642,7 @@ def cmd_doctor(args):
             db_path,
             scan_limit=scan_limit,
             candidate_limit=sample_limit if include_candidates else 0,
+            runtime_scope="cli_interpreter",
         )
         payload = doctor_report_payload(report, include_candidates=include_candidates)
         json_text = render_doctor_json(payload)
@@ -1229,12 +1337,16 @@ def cmd_backup(args):
 
 def cmd_restore(args):
     """Restore the database MNEMOSYNE_BANK selects from a backup file."""
-    if not args:
-        _usage("Usage: mnemosyne restore <backup_file.db.gz>")
+    offline = bool(args and args[0] == "--offline")
+    if not args or (offline and len(args) != 2):
+        _usage("Usage: mnemosyne restore [--offline] <backup_file.db.gz>")
     from mnemosyne.dr.recovery import restore_backup
     db_path = _resolve_recovery_bank_db_path(require_database=False)
     try:
-        result = restore_backup(Path(args[0]), db_path)
+        if offline:
+            result = restore_backup(Path(args[1]), db_path, offline=True)
+        else:
+            result = restore_backup(Path(args[0]), db_path)
         status = "valid" if result["integrity_check"] else "corrupt"
         if not result["integrity_check"]:
             _fail("restore_failed", exit_code=1)
@@ -1248,13 +1360,18 @@ def cmd_restore(args):
 def cmd_verify(args):
     """Verify database integrity."""
     from mnemosyne.dr.recovery import verify_integrity
-    db_path = Path(args[0]) if args else None
+    db_args = [a for a in args if a != "--quick"]
+    db_path = Path(db_args[0]) if db_args else None
     quick = "--quick" in args
     try:
         if quick:
             import sqlite3
+            from mnemosyne.dr.recovery import _sqlite_ro_uri
             db = db_path or Path(DATA_DIR) / "mnemosyne.db"
-            conn = sqlite3.connect(str(db))
+            if not db.is_file():
+                print(f"Error: verify_failed — database not found: {db}")
+                sys.exit(1)
+            conn = sqlite3.connect(_sqlite_ro_uri(db), uri=True)
             cursor = conn.cursor()
             cursor.execute("PRAGMA quick_check")
             result = cursor.fetchone()
@@ -1265,7 +1382,11 @@ def cmd_verify(args):
         if ok:
             print("Database integrity check passed")
         else:
-            print("Database is corrupt. Run 'mnemosyne restore' from a backup.")
+            print(
+                "Database is corrupt. Run 'mnemosyne restore' from a backup. "
+                "If restore refuses WAL sidecar files, see docs/cli-reference.md, "
+                "'Restoring a WAL store'."
+            )
             raise SystemExit(1)
     except Exception:
         _fail("verify_failed", exit_code=1)
@@ -1331,7 +1452,7 @@ def cmd_bank(args):
         _fail(str(e))
 
 
-def _resolve_reindex_target(db_override, bank_override):
+def _resolve_reindex_target(db_override, bank_override, *, dry_run=False):
     """Resolve the database path reindex should open, honoring --db/--bank.
 
     An explicit ``--db`` or ``--bank`` target must already exist. It is
@@ -1341,7 +1462,7 @@ def _resolve_reindex_target(db_override, bank_override):
     """
     if db_override is not None:
         db_path = Path(db_override).expanduser()
-    elif bank_override is not None:
+    elif bank_override is not None or dry_run:
         from mnemosyne.core.banks import get_bank_db_path_read_only
 
         try:
@@ -1363,23 +1484,92 @@ def _resolve_reindex_target(db_override, bank_override):
     return db_path
 
 
+def _preview_reindex(db_path: Path, batch_size: int, target_vec_type: str | None = None):
+    """Plan from an offline SQLite database without creating or changing sidecars."""
+    import sqlite3
+    from contextlib import closing
+
+    from mnemosyne.core.beam import reindex_vectors
+    from mnemosyne.dr.recovery import _load_sqlite_vec
+
+    path = db_path.resolve()
+    # immutable avoids WAL/SHM writes even for a database in WAL mode, but it
+    # can omit pending WAL frames and cannot recover a rollback journal.
+    for suffix in ("-wal", "-journal"):
+        try:
+            size = path.with_name(path.name + suffix).stat().st_size
+        except FileNotFoundError:
+            continue
+        if size:
+            _fail(
+                "Reindex preview requires an offline, checkpointed database. "
+                "Close active clients and let SQLite finish recovery or checkpointing before retrying.",
+                exit_code=1,
+            )
+
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+        _load_sqlite_vec(conn)
+        if target_vec_type is not None:
+            return reindex_vectors(
+                conn, batch_size=batch_size, dry_run=True, target_vec_type=target_vec_type
+            )
+        return reindex_vectors(conn, batch_size=batch_size, dry_run=True)
+
+
+def _convert_reindex_vectors(db_path, target_vec_type, batch_size, progress):
+    import sqlite3
+    from contextlib import closing
+    from tempfile import TemporaryDirectory
+
+    from mnemosyne.core.beam import reindex_vectors
+    from mnemosyne.dr.recovery import _load_sqlite_vec, create_backup, restore_backup
+
+    def backup_and_verify():
+        backup = Path(create_backup(db_path=db_path, format="sqlite3")["backup_path"])
+        with TemporaryDirectory(prefix="mnemosyne-verify-conversion-") as directory:
+            restore_backup(backup, db_path=Path(directory) / "verify.db")
+        print(f"Backup verified at {backup}")
+
+    with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=rw", uri=True)) as conn:
+        _load_sqlite_vec(conn)
+        return reindex_vectors(
+            conn, target_vec_type=target_vec_type, batch_size=batch_size,
+            progress=progress, _before_conversion=backup_and_verify,
+        )
+
+
+def _print_reindex_vector_tables(plan):
+    for table, details in plan.get("vector_tables", {}).items():
+        current = (
+            f"{details['current_type']}[{details['current_dim']}]"
+            if details["current_type"] is not None else "missing"
+        )
+        print(
+            f"  {table}: {current} -> "
+            f"{details['target_type']}[{details['target_dim']}] "
+            f"({details['current_rows']} current vectors)"
+        )
+
+
 def cmd_reindex(args):
     """Rebuild vector indexes from source text with the active embedding model.
 
     Usage: mnemosyne reindex [--db PATH | --bank NAME] [--model NAME]
-                              [--batch-size N] [--dry-run] [--yes] [--no-backup]
+                              [--batch-size N] [--vec-type int8|float32] [--dry-run] [--yes] [--no-backup]
 
     Use after changing the embedding model/dimension. Synchronous and blocking —
     re-embeds working + episodic memory, so it can take minutes on a large DB.
-    Run it with any provider/gateway stopped.
+    Run it with any provider/gateway stopped. Explicit format conversion
+    requires a verified backup and cannot be combined with --no-backup.
     """
     usage = (
         "Usage: mnemosyne reindex [--db PATH | --bank NAME] [--model NAME] "
-        "[--batch-size N] [--dry-run] [--yes] [--no-backup]"
+        "[--batch-size N] [--vec-type int8|float32] [--dry-run] [--yes] [--no-backup]"
     )
     db_override = None
     bank_override = None
     model_override = None
+    target_vec_type = None
     batch_size = 64
     dry_run = False
     assume_yes = False
@@ -1397,6 +1587,10 @@ def cmd_reindex(args):
             batch_size, i = _require_value(args, i, "--batch-size", _parse_int)
             if batch_size <= 0:
                 _fail("batch-size must be a positive integer")
+        elif arg == "--vec-type":
+            target_vec_type, i = _require_value(args, i, "--vec-type", lambda value, _name: value)
+            if target_vec_type not in ("int8", "float32"):
+                _fail("--vec-type must be int8 or float32")
         elif arg == "--dry-run":
             dry_run = True
             i += 1
@@ -1412,29 +1606,63 @@ def cmd_reindex(args):
     if db_override is not None and bank_override is not None:
         _fail("--db and --bank cannot be used together")
 
-    db_path = _resolve_reindex_target(db_override, bank_override)
+    if target_vec_type is not None and no_backup:
+        _fail("Vector conversion requires a verified backup.")
+    db_path = _resolve_reindex_target(
+        db_override, bank_override, dry_run=dry_run or target_vec_type is not None
+    )
 
     # --model has to win before the embedding module is imported: it freezes the
     # model + dimension from the env at import time.
     if model_override is not None:
         os.environ["MNEMOSYNE_EMBEDDING_MODEL"] = model_override
 
-    from mnemosyne.core import embeddings as _emb
-    # Open the target through BeamMemory, not Mnemosyne: importing
-    # mnemosyne.core.memory runs init_db() on the ambient default database,
-    # which a targeted reindex must leave untouched.
-    from mnemosyne.core.beam import BeamMemory, reindex_vectors
-
-    beam = BeamMemory(db_path=str(db_path))
-
+    if dry_run or target_vec_type is not None:
+        try:
+            plan = (
+                _preview_reindex(db_path, batch_size) if target_vec_type is None
+                else _preview_reindex(db_path, batch_size, target_vec_type)
+            )
+        except (OSError, RuntimeError) as exc:
+            _fail(str(exc), exit_code=1)
     if dry_run:
-        plan = reindex_vectors(beam.conn, batch_size=batch_size, dry_run=True)
         print(f"Reindex plan (dry run -- nothing written), db: {db_path}")
         for key in ("model", "dim", "vec_type", "sqlite_vec",
                     "working_memory", "episodic_memory"):
             if key in plan:
                 print(f"  {key}: {plan[key]}")
+        _print_reindex_vector_tables(plan)
         return
+
+    if target_vec_type is not None:
+        if not assume_yes:
+            print(f"Stop all clients before converting {db_path} to {target_vec_type}.")
+            print(f"  model: {plan['model']}")
+            print(f"  dim: {plan['dim']}")
+            _print_reindex_vector_tables(plan)
+            try:
+                response = input("Proceed? [y/N] ").strip().lower()
+            except EOFError:
+                response = ""
+            if response not in ("y", "yes"):
+                print("Aborted.")
+                return
+
+        def progress(store, done, total):
+            print(f"  {store}: {done}/{total}", flush=True)
+
+        try:
+            result = _convert_reindex_vectors(db_path, target_vec_type, batch_size, progress)
+        except Exception as exc:
+            _fail(str(exc), exit_code=1)
+        print(f"Reindexed and converted to {result['vec_type']} (dim {result['dim']}).")
+        return
+
+    from mnemosyne.core import embeddings as _emb
+    # Importing core.memory would initialize the ambient default database.
+    from mnemosyne.core.beam import BeamMemory, reindex_vectors
+
+    beam = BeamMemory(db_path=str(db_path))
 
     print(
         f"Reindex will re-embed working + episodic memory with "
@@ -2072,24 +2300,28 @@ def run_cli():
         print("Commands:")
         print("  version                                Show installed version")
         print("  store <content> [source] [importance]  Store a memory")
-        print("  recall <query> [top_k]                 Search memories")
+        print("  recall <query> [top_k] [--explain] [--json] [--preview]  Search memories")
+        print("    --preview: show up to 150 characters; --json keeps backend content caps")
         print("  media <path|url> [--modality M] [--json]  Remember an image, audio, video or document")
         print("  update <id> <content> [importance]     Update a memory")
         print("  delete <id>                            Delete a memory")
         print("  stats                                  Show statistics")
         print("  sleep                                  Run consolidation")
-        print("  diagnose [--fix] [--dry-run] [--repair-vec-working]  Run diagnostics / optional repairs")
+        print(
+            "  diagnose [--python PATH] [--fix] [--dry-run] [--repair-vec-working]  "
+            "Run diagnostics / optional repairs"
+        )
         print("  doctor [--db PATH|--bank NAME] [--format json|markdown|both]  Read-only report")
         print("  repair --report REPORT.json --select working_memory:ID [--apply]  Narrow doctor-gated repair")
         print("  export [--include-sync-events] [file.json]    Export memories")
         print("  import <file.json>                     Import memories")
         print("  import-hindsight <file|url> [bank]     Import Hindsight memories")
         print("  bank list|create|delete [name]         Manage memory banks")
-        print("  reindex [--db PATH|--bank NAME] [--model NAME] [--batch-size N] [--dry-run] [--yes] [--no-backup]")
+        print("  reindex [--db PATH|--bank NAME] [--model NAME] [--batch-size N] [--vec-type int8|float32] [--dry-run] [--yes] [--no-backup]")
         print("                                      Rebuild vector indexes with the active model")
         print("                                      --batch-size: positive inputs per request (default 64)")
         print("  backup [output_dir]                    Back up the bank selected by MNEMOSYNE_BANK")
-        print("  restore <backup.db.gz>                 Restore the bank selected by MNEMOSYNE_BANK")
+        print("  restore [--offline] <backup.db.gz>     Restore the bank selected by MNEMOSYNE_BANK")
         print("  verify [db_path] [--quick]             Verify database integrity")
         print("  backups [backup_dir]                   List available backups")
         print("  mcp [--transport stdio|sse|streamable-http|http] [--port 8080] [--path /mcp] [--json-response]")

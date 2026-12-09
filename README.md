@@ -162,8 +162,10 @@ mnemosyne mcp --transport streamable-http --port 8080  # Streamable HTTP (native
 # Direct memory ops
 mnemosyne store "User likes dark mode"
 mnemosyne recall "preferences"
+mnemosyne recall "preferences" --preview  # Explicit 150-character display preview
 mnemosyne stats
 mnemosyne sleep                         # Run consolidation
+mnemosyne diagnose --python /path/to/python  # Check a specific runtime interpreter
 
 # Export / import
 mnemosyne export backup.json
@@ -172,6 +174,19 @@ mnemosyne import backup.json
 # Sync (bidirectional memory sync between instances)
 mnemosyne sync --db-path /path/to/mnemosyne.db --remote https://my-vps:8765
 ```
+
+`mnemosyne diagnose` reports working-memory rows without a stored compatibility
+embedding separately from `vec_working` index coverage. `--repair-vec-working`
+copies existing embeddings into the index; it does not create embeddings for
+vectorless rows.
+
+Human-readable `recall` output reads the current full content of selected
+working-memory, episodic-memory and MEMORIA hits. Ranking and scores stay the
+same; public `recall()` results, JSON output and cached payloads retain their
+configured content cap. `--preview` displays 150 characters and the full length
+when available. If a source is unavailable, its prefix has changed, or its hit
+type cannot be expanded, the CLI labels the remaining recall preview and reports
+the full length as unknown. These are current reads, not historical snapshots.
 
 ---
 
@@ -224,6 +239,13 @@ work_mem.remember("Sprint review on Friday")
 
 ### Advanced: BEAM Direct Access
 
+Direct reads with `beam.get(memory_id)`, `Mnemosyne.get()`, and MCP
+`mnemosyne_get` include the stored `channel_id` and `trust_tier` for working
+and episodic memories. These fields may be `None` in rows without recorded values.
+JSON export/import preserves both fields, including explicit `None` values.
+Older exports without these keys retain the import defaults (`channel_id=None`,
+`trust_tier="STATED"`).
+
 When consolidation uses an OpenAI-compatible LLM endpoint (`MNEMOSYNE_LLM_BASE_URL`),
 Markdown bullet facts in its summaries are preserved. Prompt/token cleanup and
 reasoning safeguards still apply; local GGUF bullet-echo cleanup is unchanged.
@@ -273,6 +295,7 @@ results = beam.recall("editor preferences", top_k=5)
 - **TripleStore** -- Temporal knowledge graph with version chains
 
 **Hybrid scoring:** 50% vector similarity + 30% FTS5 rank + 20% importance, all inside SQLite.
+With a write-date or source filter, linear recall applies the filter before filling the primary FTS candidate pool.
 
 **Binary vectors:** Information-theoretic binarization (MIB) compresses 384-dim float32 embeddings into 48 bytes -- 32x reduction. Hamming distance entirely within SQLite. No ANN indices, no external vector DB.
 
@@ -368,7 +391,7 @@ See [docs/configuration.md#custom-embedding-models](docs/configuration.md#custom
 
 ## Hermes Plugin
 
-When used with Hermes Agent, Mnemosyne exposes provider tools for the memory lifecycle, lifecycle hooks for automatic context injection, and MCP support.
+When used with Hermes Agent, Mnemosyne exposes provider tools for the memory lifecycle, lifecycle hooks for automatic context injection, and MCP support. Automatic prefetch retains an answer-bearing conversation fact when an earlier question contains only a subset of its content, even if a separate follow-up question ends the fact row; exact and near duplicates are still removed. Explicit recall uses its existing duplicate rules.
 
 The packaged `hermes mnemosyne` CLI uses the provider's database under `HERMES_HOME/mnemosyne/data`, even when `MNEMOSYNE_DATA_DIR` points elsewhere. Profile-isolated commands select the active profile bank below that root; `doctor` reports its selected database. Standalone Core commands still honor `MNEMOSYNE_DATA_DIR`, and the packaged CLI uses the Core resolver when `HERMES_HOME` is unset. Existing stores are not moved or merged.
 
@@ -523,3 +546,7 @@ Copyright (c) 2026 Abdias J
 <p align="center">
   <em>"The faintest ink is more powerful than the strongest memory." -- Hermes Trismegistus</em>
 </p>
+
+## Docker self-hosting
+
+For shared MCP memory on a NAS or VPS, see the [Docker deployment guide](deploy/docker/README.md), including direct LAN HTTP, existing reverse proxies and optional Caddy HTTPS. See its verification record for tested platforms and clients.

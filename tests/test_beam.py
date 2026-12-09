@@ -882,6 +882,57 @@ class TestFactAnnotationMatching:
         assert result == set()
 
 
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        ({"from_date": "2026-09-11"}, {"eligible", "later", "other-source"}),
+        ({"to_date": "2026-09-11"}, {"eligible", "earlier", "other-source"}),
+        ({"source": " decision "}, {"eligible", "earlier", "later"}),
+        (
+            {"from_date": "2026-09-11", "to_date": "2026-09-11", "source": " decision "},
+            {"eligible"},
+        ),
+    ],
+    ids=["from-date", "to-date", "exact-source", "combined"],
+)
+def test_episodic_fact_matches_obey_write_date_and_source(
+    temp_db, monkeypatch, filters, expected,
+):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    cases = (
+        ("eligible", "The guide stored the paper ledger in the north cabinet.",
+         "2026-09-11T23:59:59.500000+00:00", " decision "),
+        ("earlier", "The assistant placed the blue envelope on the reception desk.",
+         "2026-09-10T12:00:00+00:00", " decision "),
+        ("later", "The supervisor checked the backup copy before breakfast.",
+         "2026-09-12T00:00:00+00:00", " decision "),
+        ("other-source", "The secretary sealed the inventory folder in the office.",
+         "2026-09-11T12:00:00+00:00", "decision"),
+    )
+    ids = {}
+    for label, content, timestamp, source in cases:
+        mid = memory.consolidate_to_episodic(
+            content, [], source=source, scope="global", event_timestamp=timestamp,
+        )
+        assert mid
+        assert memory.annotations.add(
+            memory_id=mid, kind="fact", value="The orchid collection was catalogued.",
+        )
+        ids[label] = mid
+
+    # Only the annotations contain the query token. Verify that every
+    # fixture reaches the episodic fact branch before applying filters.
+    unfiltered = memory.recall("orchid", top_k=10, _track_recall=False)
+    assert {row["id"] for row in unfiltered} == set(ids.values())
+    assert all(row["tier"] == "episodic" and row.get("fact_match") for row in unfiltered)
+
+    filtered = memory.recall("orchid", top_k=10, _track_recall=False, **filters)
+    assert {row["id"] for row in filtered} == {ids[label] for label in expected}
+    assert all(row["tier"] == "episodic" and row.get("fact_match") for row in filtered)
+
+
 class TestBeamSchema:
     def test_init_creates_tables(self, temp_db):
         init_beam(temp_db)
@@ -2289,6 +2340,7 @@ class TestExportImport:
 class TestProviderContextSafety:
     def test_subagent_context_does_not_initialize_or_write(self, temp_db, monkeypatch):
         import importlib.util
+        import json
         import sys
         from pathlib import Path
 
@@ -2329,7 +2381,10 @@ class TestProviderContextSafety:
                 "scope": "session",
             },
         )
-        assert "not initialized" in result
+        payload = json.loads(result)
+        assert payload["status"] == "memory_unavailable"
+        assert payload["reason_code"] == "skipped_context"
+        assert "context=subagent" in payload["reason"]
 
         conn = sqlite3.connect(temp_db)
         cursor = conn.cursor()
@@ -2338,6 +2393,141 @@ class TestProviderContextSafety:
         count = conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0] if exists else 0
         conn.close()
         assert count == 0
+
+
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize("filter_key", ["from_date", "to_date", "source"])
+def test_filtered_fts_recovers_matching_row_from_full_pool(tmp_path, monkeypatch, tier, filter_key):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "pool.db")
+    if tier == "working":
+        save = memory.remember
+    else:
+        def save(content, **kwargs):
+            return memory.consolidate_to_episodic(content, [], **kwargs)
+
+    wanted = save(
+        "A gardener moved the orchid to a new wooden shelf in the conservatory.",
+        source="decision",
+        scope="global",
+    )
+    distractors = [
+        save(
+            f"Orchid orchid orchid, archived inventory label number {index}.",
+            source="archive",
+            scope="global",
+        )
+        for index in range(75)
+    ]
+    assert wanted and all(distractors) and len(set(distractors)) == 75
+    distractor_date = "2026-09-12" if filter_key == "to_date" else "2026-09-09"
+    memory.conn.executemany(
+        f"UPDATE {tier}_memory SET timestamp = ? WHERE id = ?",
+        [(f"{distractor_date}T12:00:00+00:00", key) for key in distractors]
+        + [("2026-09-10T12:00:00+00:00", wanted)],
+    )
+    memory.conn.commit()
+
+    unfiltered = memory.recall("orchid", top_k=5)
+    assert unfiltered
+    assert {row["id"] for row in unfiltered} <= set(distractors)
+
+    filter_value = "decision" if filter_key == "source" else "2026-09-10"
+    filtered = memory.recall("orchid", top_k=5, **{filter_key: filter_value})
+    assert [(row["id"], row["tier"]) for row in filtered] == [(wanted, tier)]
+    assert filtered[0]["fts_score"] > 0.0
+
+
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize("global_match", [False, True])
+def test_filtered_fts_uses_recent_fallback_only_without_a_global_match(
+    tmp_path, monkeypatch, tier, global_match,
+):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_FACT_RECALL_ENABLED", "0")
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "pool.db")
+
+    def save(content, source):
+        opts = dict(source=source, scope="global", importance=0.9)
+        if tier == "working":
+            return memory.remember(content, **opts)
+        return memory.consolidate_to_episodic(content, [], **opts)
+
+    if global_match:
+        assert save("An orchid was put on the wooden shelf.", "archive")
+    substring = save("The orchidarium was installed near the window.", "decision")
+    assert substring
+
+    rows = memory.recall("orchid", source="decision", top_k=5, _track_recall=False)
+    if global_match:
+        assert rows == []
+    else:
+        assert [(row["id"], row["fts_score"]) for row in rows] == [(substring, 0.0)]
+
+
+@pytest.mark.parametrize(("table", "key"), [("fts_working", "id"), ("fts_episodes", "rowid")])
+def test_filtered_fts_match_presence_respects_read_scope(temp_db, table, key):
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    memory_table = "working_memory" if table == "fts_working" else "episodic_memory"
+    memory.conn.execute(
+        f"INSERT INTO {memory_table} (id, session_id, scope, channel_id, source, content, timestamp)"
+        " VALUES ('fixture', 'writer', 'session', 'catalog', 'archive', 'orchid', '2026-09-10')",
+    )
+    memory.conn.commit()
+    for channel, expected in (("elsewhere", False), ("catalog", True)):
+        scope, params = beam_module._recall_scope_where(
+            session_id="reader", cross_session=False, channel_id=channel,
+        )
+        scope += " AND channel_id = ?"
+        params = (*params, channel)
+        rows, has_other_matches = beam_module._fts_primary_rows(
+            memory.conn, table, key, "orchid", 20, ['"orchid"'],
+            filter_before_limit=True, where_sql=f"{scope} AND source = ?",
+            where_params=(*params, "decision"), scope_sql=scope, scope_params=params,
+        )
+        assert rows == []
+        assert has_other_matches is expected
+        assert not memory.conn.in_transaction
+
+
+def test_filtered_fts_presence_probe_shares_ranked_read_snapshot(temp_db, monkeypatch):
+    # A peer must commit while the reader's snapshot is still open.
+    monkeypatch.setenv("MNEMOSYNE_JOURNAL_MODE", "wal")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    if memory.conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+        pytest.skip("Concurrent reader and writer require SQLite WAL mode")
+    staged_rows = beam_module._fts_staged_rows
+
+    def insert_after_ranked_read(conn, *args, **kwargs):
+        rows = staged_rows(conn, *args, **kwargs)
+        with sqlite3.connect(temp_db) as writer:
+            writer.execute(
+                "INSERT INTO working_memory (id, session_id, source, content, timestamp)"
+                " VALUES ('fixture', 'test', 'decision', 'orchid', '2026-09-10')",
+            )
+        return rows
+
+    def read():
+        return beam_module._fts_primary_rows(
+            memory.conn, "fts_working", "id", "orchid", 20, ['"orchid"'],
+            filter_before_limit=True, where_sql="source = ?", where_params=("decision",),
+            scope_sql=None, scope_params=(),
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(beam_module, "_fts_staged_rows", insert_after_ranked_read)
+        assert read() == ([], False)
+    assert not memory.conn.in_transaction
+    memory.conn.execute("BEGIN")
+    try:
+        rows, has_other_matches = read()
+        assert [row["id"] for row in rows] == ["fixture"]
+        assert not has_other_matches
+        assert memory.conn.in_transaction
+    finally:
+        memory.conn.rollback()
 
 
 class TestCrossSessionRecall:
@@ -3544,3 +3734,42 @@ def test_remember_warns_when_embed_returns_wrong_count(temp_db, monkeypatch, cap
     assert "content for count mismatch check" not in msg, (
         f"WARNING log leaked memory content: {msg!r}"
     )
+
+
+def test_repair_vec_working_accepts_plain_sqlite_connection(temp_db):
+    """repair_vec_working must not depend on sqlite3.Row row_factory."""
+    pytest.importorskip("numpy")
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+
+    beam = BeamMemory(session_id="repair-plain-conn", db_path=temp_db)
+    _require_vec_working(beam.conn)
+
+    now = datetime.now().isoformat()
+    beam.conn.execute(
+        """
+        INSERT INTO working_memory
+            (id, content, source, timestamp, session_id, scope, importance)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("plain-conn-1", "needs vec backfill", "chat", now, "repair-plain-conn", "session", 0.5),
+    )
+    beam.conn.execute(
+        "INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)",
+        ("plain-conn-1", beam_module._embeddings.serialize(_unit_embedding()), "test"),
+    )
+    beam.conn.commit()
+
+    # Plain connection: no row_factory, so rows are tuples.
+    conn = sqlite3.connect(str(temp_db))
+    try:
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        assert conn.row_factory is None
+
+        result = beam_module.repair_vec_working(conn)
+
+        assert result.get("status") != "error", result.get("error")
+        assert result["inserted"] == 1
+        assert result["after"]["missing_vec_working_rows"] == 0
+    finally:
+        conn.close()
