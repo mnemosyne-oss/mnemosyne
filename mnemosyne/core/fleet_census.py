@@ -27,16 +27,13 @@ Scope, delimited on purpose:
     SQLite's ``mode=ro`` URI, so "no writes" is enforced by the engine
     rather than promised by this code, and the call site treats a census
     failure as a logged diagnostic rather than a consolidation failure.
-  - The shared surface is a preference slot, not a requirement. A fleet can
-    have no shared surface at all: it is named from the fleet root rather
-    than discovered, and a surface that is not a file is skipped rather than
-    failed (``federation_handshake._bank_is_probeable``) — refusing every
-    insert because a surface was never created would be fail-closed in the
-    wrong direction. When no surface exists, EVERY bank in the fleet is a
-    non-shared bank: the bound is then measured exclusively against the home
-    banks, and ``surface_home_twins`` is empty by construction rather than by
-    health. Reading that emptiness as a healthy shared tier would credit the
-    fleet with a surface it does not have.
+  - The handshake checks the configured shared surface first and skips paths
+    without a regular file
+    (``federation_handshake._check_bank_retrying``). The census reads the
+    discovered candidates or the caller's explicit bank list. It counts a
+    shared surface only when its path is among those candidates after path
+    resolution. An empty ``surface_home_twins`` can therefore reflect an
+    unmeasured surface or an absence of observed pairs.
   - The per-bank invariant (one order-normalized unique pair key) lives in
     the schema: the canonical DDL in ``veracity_consolidation`` for fresh
     banks, plus the E8 package migration for existing ones. This census is
@@ -166,17 +163,15 @@ def default_fleet_root() -> Path:
 def shared_db_path(root: Path) -> Path:
     """Return the shared-surface bank, resolved the way the MCP surface does.
 
-    Precedence matches ``mcp_tools._shared_db_path`` whenever an override is
-    set: an explicit ``MNEMOSYNE_SHARED_DB_PATH``, else
-    ``MNEMOSYNE_HOME``/data/shared. With NEITHER set the two resolvers do not
-    agree: this one falls back to ``<root>/mnemosyne/data/shared/mnemosyne.db``
-    (one file for the fleet), the MCP tools fall back to
-    ``$HERMES_HOME/mnemosyne/data/shared/mnemosyne.db`` (one file per profile).
-    A fleet that wants the census, the handshake and the shared tools to speak
-    about the same file has to set ``MNEMOSYNE_SHARED_DB_PATH`` (or
-    ``MNEMOSYNE_HOME``) fleet-wide; otherwise the census probes a surface the
-    shared tools never write, and ``surface_home_twins`` stays empty whatever
-    the home banks hold.
+    A common absolute ``MNEMOSYNE_SHARED_DB_PATH`` aligns this resolver with
+    ``mcp_tools._shared_db_path``. An absolute ``MNEMOSYNE_HOME`` can align
+    the paths when the shared database override is unset. With neither
+    override, this resolver uses
+    ``<root>/mnemosyne/data/shared/mnemosyne.db``, while the MCP tools use
+    ``$HERMES_HOME/mnemosyne/data/shared/mnemosyne.db``. The defaults agree
+    when both use the same root. When the roots differ, set the same override
+    for both processes to align the paths. The returned path classifies a
+    discovered or explicitly listed bank as shared.
     """
     override = os.environ.get("MNEMOSYNE_SHARED_DB_PATH")
     if override:

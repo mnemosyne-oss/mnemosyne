@@ -67,24 +67,26 @@ too narrow. It is a signal that the accepted scope needs an explanation: a
 genuinely shared fact that belongs on a surface, or a pair that should never
 have been recorded as a conflict.
 
-A fleet may have no shared surface at all. The surface is named from the fleet
-root rather than discovered, and a surface that is not a file is skipped rather
-than treated as a failure: refusing every insert because a surface was never
-created would be fail-closed in the wrong direction. When no surface exists,
-every bank in the fleet is a non-shared bank, the bound is measured
-exclusively against the home banks, and `surface_home_twins` is empty by
-construction rather than by health. An empty `surface_home_twins` is therefore
-not evidence of a healthy shared tier; confirm that the surface file exists
-before reading it that way.
+The handshake checks the configured shared-surface path first and skips
+paths without a regular file. The census reads the candidates returned
+by `discover_banks(root)`. Library callers can pass `banks` to replace that
+walk with an explicit list. The census uses the configured path to classify
+a bank as shared, so the file must be discovered or explicitly listed to
+count. For example, a shared database outside the fleet root is absent from
+the normal sleep-time census unless a discovered file symlink points to it.
+The bound describes the observed home banks. An empty `surface_home_twins`
+can mean there is no shared bank in the census or there are no observed
+pairs shared with a home bank.
 
-Whether the census and the shared tools describe the same file depends on the
-environment. `MNEMOSYNE_SHARED_DB_PATH` and `MNEMOSYNE_HOME` are the only
-settings that align them. With neither set, `fleet_census.shared_db_path()`
-resolves under the selected fleet root while `mcp_tools._shared_db_path()`
-resolves under `$HERMES_HOME/mnemosyne` — one candidate per profile. The census
-then probes a surface the shared tools never write, and a surface created only
-under the fleet root is never written by those tools either. Align the two
-variables fleet-wide before treating a surface as part of the fleet.
+Set a common absolute `MNEMOSYNE_SHARED_DB_PATH` to select the same file for
+both resolvers. Without that override, a shared absolute `MNEMOSYNE_HOME` can
+align both paths. With neither override, the census resolves under
+the selected fleet root and the MCP tools resolve under their Hermes home.
+Those defaults agree when the roots agree. They can diverge in a profile
+session whose fleet root is above the profile home, or when
+`MNEMOSYNE_FLEET_ROOT` selects a different root. To align the paths in that
+case, set the same explicit shared database path or Mnemosyne home for both
+processes and make sure the census includes the shared database.
 
 These are source guarantees. Existing installed releases must contain the
 short-timeout correction to provide them. The regression suite
