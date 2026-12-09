@@ -335,3 +335,54 @@ def test_flag_on_keeps_every_beam_result_when_no_canonical_row_is_admitted(emb, 
     flag_off = _recall(_provider(list(beam), []), query)
     assert [r["content"] for r in flag_off] == [SHORT, LONG]
     assert [r["content"] for r in flag_on] == [SHORT, LONG]
+
+
+def test_unmeasured_tail_row_keeps_its_slot_when_the_list_is_cut(emb, monkeypatch):
+    """Finding 6: not being displaced in order is not enough, the cut to `limit` must spare it too."""
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    query = "exact lexical phrase"
+    measured = {"content": "a weakly related note", "source": "fact", "score": 0.4, "dense_score": 0.2}
+    lexical = {"content": "exact lexical phrase in plain words", "source": "fact", "score": 0.3, "dense_score": 0.0}
+    close = {"name": "close", "category": "model:user", "body": "a closely related canonical summary"}
+    _scripted_pair(emb, query, close["body"], 0.5)
+    results = _recall(_provider([measured, lexical], [close]), query, limit=2)
+    assert [r["content"] for r in results] == [close["body"], lexical["content"]]
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [(4, ["u1", "m1", "u2", "m2"]), (3, ["u1", "m1", "u2"]), (2, ["u1", "u2"]), (1, ["u1"]), (0, [])],
+)
+def test_truncation_gives_unmeasured_rows_their_slots_first(limit, expected):
+    rows = [
+        {"content": "u1", "dense_score": 0.0},
+        {"content": "m1", "dense_score": 0.9},
+        {"content": "u2"},
+        {"content": "m2", "dense_score": 0.5},
+        {"content": "m3", "dense_score": 0.4},
+    ]
+    assert [r["content"] for r in mh._truncate_keeping_unmeasured(rows, limit)] == expected
+
+
+@pytest.mark.parametrize(
+    ("vec_type", "dense_path"), [("bit", False), ("int8", True), ("float32", True)]
+)
+def test_bit_storage_scores_are_not_compared_with_cosines(emb, monkeypatch, vec_type, dense_path):
+    """Finding 7: bit storage reports a Hamming proxy as dense_score, not a cosine.
+
+    The comparison is only valid against genuine cosines, so with bit storage
+    the existing merge runs. int8 and float32 rows are scored by exact blob
+    cosine and keep the dense path.
+    """
+    import mnemosyne.core.beam as core_beam
+
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    monkeypatch.setattr(core_beam, "_effective_vec_type", lambda conn, table="vec_episodes": vec_type)
+    beam = [_beam_row(emb, QUERY, "Caldrin research lens notes on volcanic soil", 0.31)]
+    p = _provider(beam, [UNRELATED])
+    p._beam.conn = object()
+    results = _recall(p, QUERY)
+    if dense_path:
+        assert [r["content"] for r in results] == ["Caldrin research lens notes on volcanic soil"]
+    else:
+        assert results[0]["canonical_name"] == "geology"

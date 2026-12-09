@@ -1241,6 +1241,49 @@ def _merge_canonical_by_dense(
     return merged
 
 
+def _truncate_keeping_unmeasured(rows: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+    """Cut `rows` to `limit`, giving every row with no measured dense_score its slot first.
+
+    `_merge_canonical_by_dense` never moves such a row below an admitted
+    canonical row, but a plain `[:limit]` slice can still drop it from the tail.
+    The remaining slots go to the other rows in their merged order, and the
+    result keeps the merged order. A non-positive `limit` slices as before.
+    """
+    if limit <= 0:
+        return list(rows[:limit])
+    if len(rows) <= limit:
+        return list(rows)
+    chosen = [i for i, r in enumerate(rows) if _measured_dense_score(r) is None][:limit]
+    room = limit - len(chosen)
+    for i in range(len(rows)):
+        if room <= 0:
+            break
+        if i not in chosen:
+            chosen.append(i)
+            room -= 1
+    return [rows[i] for i in sorted(chosen)]
+
+
+def _beam_dense_is_cosine(beam: Any) -> bool:
+    """False when the beam stores vectors as sign bits.
+
+    With bit storage the beam's `dense_score` is a Hamming-distance proxy that
+    sits on another scale than a cosine (a random pair scores near 0.75), so a
+    cosine cannot be compared with it. int8 and float32 rows are scored by
+    exact blob cosine. A core without the probe, or a failed probe, counts as
+    genuine cosine, which is the behaviour of every earlier version.
+    """
+    try:
+        from mnemosyne.core import beam as core_beam
+
+        probe = getattr(core_beam, "_effective_vec_type", None)
+        if probe is None:
+            return True
+        return all(probe(beam.conn, table) != "bit" for table in ("vec_working", "vec_episodes"))
+    except Exception:
+        return True
+
+
 
 def _p1b_home_key(home: Any = None) -> str:
     """Home key for call-time binding resolution (P1b, 2026-09-20 incident)."""
@@ -4435,7 +4478,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     from mnemosyne.core.canonical import CanonicalStore
                     store = CanonicalStore(db_path=self._beam.db_path, conn=self._beam.conn)
                     self._beam.canonical = store
-                if _recall_canonical_semantic_enabled():
+                if _recall_canonical_semantic_enabled() and _beam_dense_is_cosine(self._beam):
                     dense_canonical = _canonical_dense_rows(
                         store, self._canonical_owner(), query, list(results),
                         limit=max(2, min(top_k, 5)),
@@ -4449,9 +4492,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             # merge never compares raw scores across arms. When no canonical
             # row is admitted the beam list stays exactly as the beam made it.
             if dense_canonical:
-                results = _semantic_dedup_prefetch(
-                    _merge_canonical_by_dense(list(results), dense_canonical)
-                )[:top_k]
+                results = _truncate_keeping_unmeasured(
+                    _semantic_dedup_prefetch(
+                        _merge_canonical_by_dense(list(results), dense_canonical)
+                    ),
+                    top_k,
+                )
             if explain_payload is not None:
                 explain_payload.setdefault("provider", {})["canonical_dense_admitted"] = len(dense_canonical)
         elif canonical_rows:
