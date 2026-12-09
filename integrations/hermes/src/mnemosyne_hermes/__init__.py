@@ -1059,7 +1059,7 @@ def _canonical_recall_rows(store: Any, owner_id: str, query: str, *, limit: int 
 # would sit beside (self-calibrating, no new threshold), and inserts admitted
 # rows into the beam order without reordering the beam rows.
 
-_CANONICAL_VECTOR_CACHE: Dict[Tuple[str, str, str, str], Any] = {}
+_CANONICAL_VECTOR_CACHE: Dict[Tuple[Any, ...], Any] = {}
 _CANONICAL_VECTOR_CACHE_MAX = 4096
 _CANONICAL_EMBED_BATCH = 16
 
@@ -1068,6 +1068,47 @@ def _recall_canonical_semantic_enabled() -> bool:
     """Opt-in: score the canonical arm on the beam's dense scale."""
     val = os.environ.get("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "").strip().lower()
     return val in ("1", "true", "yes", "on")
+
+
+def _measured_dense_score(row: Dict[str, Any]) -> Optional[float]:
+    """The beam's own dense similarity for a row, or None when it has none.
+
+    The beam fills `dense_score` with 0.0 for rows it never embedded (a
+    lexical-only hit, an episodic row). That is a placeholder, not a
+    measurement, and a measured cosine of exactly 0.0 carries no semantic
+    signal either, so only a positive value counts as a reference.
+    """
+    value = row.get("dense_score")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if value > 0.0 else None
+
+
+def _canonical_embedding_identity(embedder: Any) -> Tuple[str, ...]:
+    """What a document vector depends on besides its text.
+
+    The core embedder reads the backend, the model, the document prefix and
+    the input caps at call time, so a vector built under one setting must not
+    be compared with a query vector built under another. Core versions that
+    lack one of these hooks contribute an empty part.
+    """
+
+    def ask(name: str, *args: Any, default: Any = "") -> Any:
+        fn = getattr(embedder, name, None)
+        if not callable(fn):
+            return default
+        try:
+            return fn(*args)
+        except Exception:
+            return default
+
+    model = str(getattr(embedder, "_DEFAULT_MODEL", "") or "")
+    api_url = str(ask("_effective_base_url")) if ask("_is_api_model", model, default=False) else ""
+    prefix = ask("_get_prefix", "doc", default=None)
+    if prefix is None:
+        prefix = os.environ.get("MNEMOSYNE_EMBEDDING_DOC_PREFIX", "")
+    return (api_url, model, str(prefix), repr(ask("_embedding_caps", default=())))
 
 
 def _canonical_dense_rows(
@@ -1083,8 +1124,9 @@ def _canonical_dense_rows(
     beside `beam_results`, each carrying `dense_score` (cosine to the query).
 
     Returns None when a dense comparison is not possible (no embedder, no
-    query vector, dimension mismatch, or no beam row with a `dense_score` to
-    calibrate against); the caller then keeps the existing merge. Never raises.
+    query vector, dimension mismatch, or no beam row with a measured
+    `dense_score` to calibrate against); the caller then keeps the existing
+    merge. Returns [] when the comparison ran and no row qualified. Never raises.
     """
     try:
         import hashlib
@@ -1092,10 +1134,7 @@ def _canonical_dense_rows(
 
         if embedder is None:
             from mnemosyne.core import embeddings as embedder  # type: ignore
-        beam_dense = [
-            float(r["dense_score"]) for r in beam_results
-            if isinstance(r.get("dense_score"), (int, float))
-        ]
+        beam_dense = [d for d in map(_measured_dense_score, beam_results) if d is not None]
         if not beam_dense:
             return None
         floor = min(beam_dense)
@@ -1112,12 +1151,23 @@ def _canonical_dense_rows(
             return None
         qv = qv / qn
 
+        owner = str(owner_id)
+        identity = _canonical_embedding_identity(embedder)
         keys = [
-            (str(owner_id), str(r.get("category") or ""), str(r.get("name") or ""),
-             hashlib.sha1(str(r["body"]).encode("utf-8")).hexdigest())
+            (owner, str(r.get("category") or ""), str(r.get("name") or ""),
+             hashlib.sha1(str(r["body"]).encode("utf-8")).hexdigest(), identity)
             for r in rows
         ]
-        missing = [i for i, k in enumerate(keys) if k not in _CANONICAL_VECTOR_CACHE]
+        # `vectors` holds every vector this call needs, whatever the shared
+        # cache keeps: the cap bounds retention, never the current merge.
+        vectors: Dict[Tuple[Any, ...], Any] = {}
+        missing = []
+        for i, k in enumerate(keys):
+            cached = _CANONICAL_VECTOR_CACHE.get(k)
+            if cached is None:
+                missing.append(i)
+            else:
+                vectors[k] = cached
         for start in range(0, len(missing), _CANONICAL_EMBED_BATCH):
             chunk = missing[start:start + _CANONICAL_EMBED_BATCH]
             vecs = embedder.embed([str(rows[i]["body"]) for i in chunk])
@@ -1128,10 +1178,17 @@ def _canonical_dense_rows(
                 n = float(np.linalg.norm(v))
                 if n == 0.0 or v.shape[0] != qv.shape[0]:
                     return None
-                if len(_CANONICAL_VECTOR_CACHE) >= _CANONICAL_VECTOR_CACHE_MAX:
-                    _CANONICAL_VECTOR_CACHE.clear()
-                _CANONICAL_VECTOR_CACHE[keys[i]] = v / n
-        sims = [float(np.dot(_CANONICAL_VECTOR_CACHE[k], qv)) for k in keys]
+                vectors[keys[i]] = v / n
+        # Keep what the next call can reuse: drop this owner's vectors whose
+        # body, backend or prefix is gone, then fill any room that is left.
+        live = set(keys)
+        for stale in [k for k in _CANONICAL_VECTOR_CACHE if k[0] == owner and k not in live]:
+            del _CANONICAL_VECTOR_CACHE[stale]
+        for i in missing:
+            if len(_CANONICAL_VECTOR_CACHE) >= _CANONICAL_VECTOR_CACHE_MAX:
+                break
+            _CANONICAL_VECTOR_CACHE[keys[i]] = vectors[keys[i]]
+        sims = [float(np.dot(vectors[k], qv)) for k in keys]
     except Exception:
         return None
 
@@ -1164,22 +1221,17 @@ def _merge_canonical_by_dense(
     """Insert dense-scored canonical rows into the beam order.
 
     Beam rows keep their order. Each canonical row goes before the first beam
-    row with a lower dense_score (a beam row with no dense_score counts as the
-    floor), and takes that row's `score` so a later stable sort by `score`
-    keeps the order. Raw `score` is never compared across the two arms.
+    row with a lower measured dense_score, and takes that row's `score` so a
+    later stable sort by `score` keeps the order. A beam row with no measured
+    dense_score (a lexical-only hit, an episodic row) has nothing to compare,
+    so it is never displaced. Raw `score` is never compared across the two arms.
     """
     merged = list(beam_results)
-    beam_dense = [
-        float(r["dense_score"]) for r in merged
-        if isinstance(r.get("dense_score"), (int, float))
-    ]
-    floor = min(beam_dense) if beam_dense else 0.0
     for row in sorted(dense_rows, key=lambda r: r["dense_score"], reverse=True):
         pos = len(merged)
         for i, r in enumerate(merged):
-            d = r.get("dense_score")
-            d = float(d) if isinstance(d, (int, float)) else floor
-            if row["dense_score"] > d:
+            d = _measured_dense_score(r)
+            if d is not None and row["dense_score"] > d:
                 pos = i
                 break
         neighbour = merged[pos] if pos < len(merged) else (merged[-1] if merged else None)
@@ -4394,10 +4446,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 canonical_rows = []
         if dense_canonical is not None:
             # Opt-in path: canonical rows carry the beam's dense scale, so the
-            # merge never compares raw scores across arms.
-            results = _semantic_dedup_prefetch(
-                _merge_canonical_by_dense(list(results), dense_canonical)
-            )[:top_k]
+            # merge never compares raw scores across arms. When no canonical
+            # row is admitted the beam list stays exactly as the beam made it.
+            if dense_canonical:
+                results = _semantic_dedup_prefetch(
+                    _merge_canonical_by_dense(list(results), dense_canonical)
+                )[:top_k]
             if explain_payload is not None:
                 explain_payload.setdefault("provider", {})["canonical_dense_admitted"] = len(dense_canonical)
         elif canonical_rows:

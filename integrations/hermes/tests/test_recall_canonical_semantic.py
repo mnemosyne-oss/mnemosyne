@@ -18,6 +18,7 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
+import mnemosyne_hermes as mh  # noqa: E402
 from mnemosyne_hermes import (  # noqa: E402
     _CANONICAL_VECTOR_CACHE,
     MnemosyneMemoryProvider,
@@ -39,8 +40,15 @@ class FakeEmbedder:
     def __init__(self):
         self.embedded_texts = []
         self.fail = False
+        # Scripted vectors for tests that need an exact cosine.
+        self.fixed = {}
+        # When set, documents embed as this text: a second backend that
+        # places the same body somewhere else.
+        self.doc_override = None
 
     def _vec(self, text):
+        if text in self.fixed:
+            return np.asarray(self.fixed[text], dtype=float)
         v = np.zeros(DIM)
         for t in _tokens(text):
             v[sum(ord(c) * (i + 1) for i, c in enumerate(t)) % DIM] += 1.0
@@ -55,7 +63,7 @@ class FakeEmbedder:
         if self.fail:
             raise RuntimeError("embedder down")
         self.embedded_texts.extend(texts)
-        return np.vstack([self._vec(t) for t in texts])
+        return np.vstack([self._vec(self.doc_override or t) for t in texts])
 
     def cos(self, a, b):
         va, vb = self._vec(a), self._vec(b)
@@ -129,7 +137,7 @@ def test_flag_on_unrelated_canonical_row_does_not_outrank_a_closer_beam_hit(emb,
 def test_flag_on_admits_a_paraphrase_canonical_row_the_lexical_arm_cannot_see(emb, monkeypatch):
     monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
     query = "Which automobile rule applies"
-    weak = _beam_row(emb, query, "School timetable for form three", 0.2)
+    weak = _beam_row(emb, query, "School timetable rule for form three", 0.2)
     rule = {"name": "car-rule", "category": "model:user", "body": "Prefer a car and keep the rule simple"}
     results = _recall(_provider([weak], [rule]), query)
     assert results[0]["canonical_name"] == "car-rule"
@@ -183,9 +191,147 @@ def test_vectors_are_cached_per_body_and_refreshed_when_the_body_changes(emb):
 def test_explain_reports_how_many_canonical_rows_were_admitted(emb, monkeypatch):
     monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
     query = "Which automobile rule applies"
-    weak = _beam_row(emb, query, "School timetable for form three", 0.2)
+    weak = _beam_row(emb, query, "School timetable rule for form three", 0.2)
     rule = {"name": "car-rule", "category": "model:user", "body": "Prefer a car and keep the rule simple"}
     p = _provider([weak], [rule])
     p._beam.recall = lambda *a, **k: {"results": [weak], "explain": {}}
     out = json.loads(p.handle_tool_call("mnemosyne_recall", {"query": query, "limit": 5, "explain": True}))
     assert out["explain"]["provider"]["canonical_dense_admitted"] == 1
+
+
+# --- Review findings on PR 1472 (reproduced by a maintainer, 2026-12-08) ----
+
+
+def _unit(*components):
+    v = np.zeros(DIM)
+    v[: len(components)] = components
+    return v / np.linalg.norm(v)
+
+
+def _scripted_pair(emb, query, body, cosine):
+    """Script the query and one canonical body so their cosine is exact."""
+    emb.fixed[query] = _unit(1.0, 0.0)
+    emb.fixed[body] = _unit(cosine, (1.0 - cosine**2) ** 0.5)
+
+
+def test_flag_on_keeps_a_lexical_only_core_hit_when_no_dense_score_is_comparable(emb, monkeypatch):
+    """Finding 1: dense_score 0.0 on an unembedded beam row is a placeholder.
+
+    An unrelated canonical row at cosine 0.10 must not replace the exact
+    lexical hit, which reports no measured similarity.
+    """
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    query = "exact lexical phrase"
+    hit = "exact lexical phrase appears here in plain words"
+    unrelated = {"name": "geology", "category": "model:user", "body": "basalt formations and coastal erosion"}
+    _scripted_pair(emb, query, unrelated["body"], 0.10)
+    beam = [{"content": hit, "source": "fact", "score": 0.5, "dense_score": 0.0}]
+    results = _recall(_provider(beam, [unrelated]), query, limit=1)
+    assert [r["content"] for r in results] == [hit]
+
+
+def test_lexical_only_hit_keeps_its_place_ahead_of_an_admitted_canonical_row(emb, monkeypatch):
+    """Finding 1, mixed list: only measured beam rows can be displaced."""
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    query = "exact lexical phrase"
+    lexical = {"content": "exact lexical phrase in plain words", "source": "fact", "score": 0.6, "dense_score": 0.0}
+    measured = {"content": "a weakly related note", "source": "fact", "score": 0.4, "dense_score": 0.2}
+    close = {"name": "close", "category": "model:user", "body": "a closely related canonical summary"}
+    _scripted_pair(emb, query, close["body"], 0.5)
+    results = _recall(_provider([lexical, measured], [close]), query)
+    assert [r["content"] for r in results] == [lexical["content"], close["body"], measured["content"]]
+
+
+def test_merge_never_displaces_a_beam_row_without_a_measured_dense_score():
+    beam = [
+        {"content": "lexical", "score": 0.40, "dense_score": 0.0},
+        {"content": "no key", "score": 0.35},
+        {"content": "measured", "score": 0.30, "dense_score": 0.3},
+    ]
+    canon = [{"content": "x", "score": 0.97, "dense_score": 0.6, "canonical_name": "x"}]
+    merged = _merge_canonical_by_dense(beam, canon)
+    assert [r["content"] for r in merged] == ["lexical", "no key", "x", "measured"]
+
+
+def test_cached_vectors_are_not_reused_after_the_embedding_backend_changes(emb, monkeypatch):
+    """Finding 2: the cache is scoped to the effective embedding backend."""
+    import mnemosyne.core.embeddings as real
+
+    state = {"url": "http://backend-a.invalid/v1"}
+    monkeypatch.setattr(real, "_is_api_model", lambda *_a, **_k: True)
+    monkeypatch.setattr(real, "_effective_base_url", lambda: state["url"])
+    beam = [_beam_row(emb, QUERY, "Caldrin notes on volcanic soil", 0.31)]
+    close = {"name": "lens", "category": "model:user", "body": "Caldrin research lens catalogue"}
+    store = FakeCanonicalStore([close])
+
+    first = _canonical_dense_rows(store, "default", QUERY, beam)
+    assert [r["canonical_name"] for r in first] == ["lens"]
+
+    state["url"] = "http://backend-b.invalid/v1"
+    emb.doc_override = "zzqx wvut"  # backend B places the same body far from the query
+    second = _canonical_dense_rows(store, "default", QUERY, beam)
+    assert second == []
+    assert emb.embedded_texts == [close["body"], close["body"]]
+
+
+def test_cached_vectors_are_not_reused_after_the_document_prefix_changes(emb, monkeypatch):
+    """Finding 5: the document prefix is part of the vector's identity."""
+    beam = [_beam_row(emb, QUERY, "Caldrin notes on volcanic soil", 0.31)]
+    close = {"name": "lens", "category": "model:user", "body": "Caldrin research lens catalogue"}
+    store = FakeCanonicalStore([close])
+    _canonical_dense_rows(store, "default", QUERY, beam)
+    _canonical_dense_rows(store, "default", QUERY, beam)
+    assert emb.embedded_texts == [close["body"]]  # same prefix: reused
+
+    monkeypatch.setenv("MNEMOSYNE_EMBEDDING_DOC_PREFIX", "passage: ")
+    _canonical_dense_rows(store, "default", QUERY, beam)
+    assert emb.embedded_texts == [close["body"], close["body"]]  # new prefix: re-embedded
+
+
+def test_dense_merge_completes_when_canonical_rows_outnumber_the_cache(emb, monkeypatch):
+    """Finding 3: the cap bounds what is kept, never what the current call needs."""
+    monkeypatch.setattr(mh, "_CANONICAL_VECTOR_CACHE_MAX", 4)
+    rows = [
+        {"name": f"filler{i}", "category": "model:user", "body": f"filler entry {i} about basalt"}
+        for i in range(6)
+    ]
+    rows.append({"name": "lens", "category": "model:user", "body": "Caldrin research lens catalogue"})
+    beam = [_beam_row(emb, QUERY, "Caldrin notes on volcanic soil", 0.31)]
+    store = FakeCanonicalStore(rows)
+
+    first = _canonical_dense_rows(store, "default", QUERY, beam)
+    assert first is not None
+    assert [r["canonical_name"] for r in first][0] == "lens"
+    assert len(_CANONICAL_VECTOR_CACHE) <= 4
+
+    before = len(emb.embedded_texts)
+    second = _canonical_dense_rows(store, "default", QUERY, beam)
+    assert second is not None
+    assert len(emb.embedded_texts) - before == len(rows) - 4  # only the overflow is embedded again
+
+
+def test_cache_drops_vectors_of_bodies_that_are_gone(emb):
+    beam = [_beam_row(emb, QUERY, "Caldrin notes on volcanic soil", 0.31)]
+    row = {"name": "lens", "category": "model:user", "body": "Caldrin research lens catalogue"}
+    store = FakeCanonicalStore([row])
+    _canonical_dense_rows(store, "default", QUERY, beam)
+    row["body"] = "Caldrin now studies glaciers"
+    _canonical_dense_rows(store, "default", QUERY, beam)
+    assert len(_CANONICAL_VECTOR_CACHE) == 1
+
+
+SHORT = "Atlas deployment approved"
+LONG = "Atlas deployment approved only after security review"
+
+
+@pytest.mark.parametrize("canonical_rows", [[], [UNRELATED]], ids=["empty-store", "nothing-admitted"])
+def test_flag_on_keeps_every_beam_result_when_no_canonical_row_is_admitted(emb, monkeypatch, canonical_rows):
+    """Finding 4: an empty admission result leaves the beam list as it was."""
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    query = "Atlas deployment approval"
+    beam = [_beam_row(emb, query, SHORT, 0.40), _beam_row(emb, query, LONG, 0.30)]
+    flag_on = _recall(_provider(list(beam), canonical_rows), query)
+    monkeypatch.delenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC")
+    flag_off = _recall(_provider(list(beam), []), query)
+    assert [r["content"] for r in flag_off] == [SHORT, LONG]
+    assert [r["content"] for r in flag_on] == [SHORT, LONG]
