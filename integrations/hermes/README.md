@@ -277,9 +277,21 @@ as a user memory provider.
 "$HERMES_PYTHON" -m mnemosyne_hermes.install install --python "$HERMES_PYTHON"
 ```
 
-If you are replacing a symlink from an earlier Mnemosyne install, add `--force`
-only after checking that the target is the Mnemosyne symlink you intend to
-replace. Add `--no-profile-links` to install only at the selected Hermes home.
+To switch an existing Mnemosyne symlink, first confirm that the selected
+Hermes home's `plugins/mnemosyne` is the symlink you intend to replace. Use
+`--force` together with `--no-profile-links`:
+
+```bash
+"$HERMES_PYTHON" -m mnemosyne_hermes.install --hermes-home /path/to/selected/hermes/home \
+    install --mode symlink --python "$HERMES_PYTHON" --force --no-profile-links
+```
+
+With profile linking enabled, `--force` can replace custom plugin directories
+in opted-in child profiles. The command above preserves those directories and
+unrelated links. It disables automatic profile linking and removes recognized
+Mnemosyne profile symlinks, so check which profiles rely on those links before
+switching.
+
 For a replaceable runtime, see the
 [wrapper installation guide](../../docs/hermes-integration.md#step-1-install).
 
