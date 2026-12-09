@@ -3,7 +3,6 @@
 import builtins
 from dataclasses import fields
 import hashlib
-import importlib.util
 import json
 import os
 import sqlite3
@@ -413,26 +412,7 @@ def test_api_route_is_distinct_and_not_probed(tmp_path):
     assert status["activity_evidence"] is None
 
 
-def test_runtime_missing_dependency_and_import_error_are_non_throwing(
-    tmp_path, monkeypatch
-):
-    from mnemosyne.core import embeddings
-
-    monkeypatch.setattr(embeddings, "TextEmbedding", None)
-    monkeypatch.setattr(embeddings, "_is_fastembed_available", lambda: False)
-    real_find = importlib.util.find_spec
-
-    def fastembed_absent(name, *args, **kwargs):
-        if name == "fastembed":
-            return None
-        return real_find(name, *args, **kwargs)
-
-    monkeypatch.setattr(importlib.util, "find_spec", fastembed_absent)
-    missing = doctor._embedding_runtime_status()
-    assert missing["backend"] == "fastembed_local"
-    assert missing["backend_available"] is False
-    assert missing["fastembed_installed"] is False
-
+def test_runtime_import_error_is_non_throwing(tmp_path, monkeypatch):
     real_import = builtins.__import__
 
     def reject_embeddings_import(name, *args, **kwargs):
@@ -870,17 +850,18 @@ def test_build_report_is_read_only_and_does_not_construct_or_call_embedding_rout
     assert not Path(f"{path}-shm").exists()
 
 
-@pytest.mark.parametrize("mode", ["broken", "preloaded"])
+@pytest.mark.parametrize("mode", ["missing", "broken", "preloaded"])
 def test_fastembed_runtime_status_in_isolated_process(tmp_path, monkeypatch, mode):
     """Distinguish package discovery from a usable backend without loading a model."""
-    package = tmp_path / "fastembed"
-    package.mkdir()
     marker = tmp_path / "import-attempted"
-    (package / "__init__.py").write_text(
-        f"from pathlib import Path; Path({str(marker)!r}).touch()\n"
-        "raise ImportError('broken native dependency')\n",
-        encoding="utf-8",
-    )
+    if mode != "missing":
+        package = tmp_path / "fastembed"
+        package.mkdir()
+        (package / "__init__.py").write_text(
+            f"from pathlib import Path; Path({str(marker)!r}).touch()\n"
+            "raise ImportError('broken native dependency')\n",
+            encoding="utf-8",
+        )
     # The availability probe imports NumPy but uses none of its API.
     (tmp_path / "numpy.py").touch()
     monkeypatch.setenv("MNEMOSYNE_EMBEDDINGS_VIA_API", "1")
@@ -895,6 +876,7 @@ import types
 
 mode = sys.argv[1]
 sys.path[:0] = sys.argv[2:]
+assert "fastembed" not in sys.modules
 if mode == "preloaded":
     class TextEmbedding:
         def __init__(self):
@@ -905,13 +887,13 @@ if mode == "preloaded":
     preloaded.TextEmbedding = TextEmbedding
     sys.modules["fastembed"] = preloaded
 else:
-    assert importlib.util.find_spec("fastembed") is not None
+    assert (importlib.util.find_spec("fastembed") is not None) is (mode == "broken")
 
 from mnemosyne import doctor
 
 result = doctor._embedding_runtime_status()
 assert result["backend"] == "fastembed_local", result
-assert result["fastembed_installed"] is True, result
+assert result["fastembed_installed"] is (mode != "missing"), result
 assert result["backend_available"] is (mode == "preloaded"), result
 assert result["configured_model"], result
 assert result["configured_dimension"] > 0, result
