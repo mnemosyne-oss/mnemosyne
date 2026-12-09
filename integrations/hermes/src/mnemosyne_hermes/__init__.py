@@ -994,6 +994,45 @@ def _canonical_whole_body_unit(
     return normalized in query_tokens
 
 
+def _canonical_rank_key(
+    row: Dict[str, Any],
+    *,
+    prefetch: bool = False,
+) -> tuple[Any, ...]:
+    """Deterministic ranking key for canonical recall and prefetch candidates.
+
+    Orders by lexical/provider relevance signals first (descending). On exact
+    score ties, applies a deliberate compactness tie-break (shorter body first;
+    this prefers compact facts over multi-KB cards on equal evidence without
+    claiming length establishes semantic relevance), followed by a deterministic
+    ``(category, name, content)`` final key for equal-length ties so results do
+    not depend on store iteration order.
+    """
+    score = float(row.get("score") or 0.0)
+    keyword_score = float(row.get("keyword_score") or 0.0)
+    compactness = len(str(row.get("content") or ""))
+    deterministic_tail = (
+        str(row.get("canonical_category") or ""),
+        str(row.get("canonical_name") or ""),
+        str(row.get("content") or ""),
+    )
+    if prefetch:
+        return (
+            not bool(row.get("_prefetch_canonical_priority")),
+            -_prefetch_adjusted_score(row),
+            -score,
+            -keyword_score,
+            compactness,
+            deterministic_tail,
+        )
+    return (
+        -score,
+        -keyword_score,
+        compactness,
+        deterministic_tail,
+    )
+
+
 def _canonical_recall_rows(store: Any, owner_id: str, query: str, *, limit: int = 3) -> List[Dict[str, Any]]:
     """Return canonical facts using the established explicit-recall contract."""
     cjk_ngram_size = _canonical_cjk_ngram_size(query)
@@ -1039,10 +1078,7 @@ def _canonical_recall_rows(store: Any, owner_id: str, query: str, *, limit: int 
             "canonical_name": row.get("name"),
             "canonical_owner": row.get("owner_id"),
         })
-    candidates.sort(
-        key=lambda r: (float(r.get("score") or 0.0), float(r.get("keyword_score") or 0.0)),
-        reverse=True,
-    )
+    candidates.sort(key=_canonical_rank_key)
     return candidates[:limit]
 
 
@@ -1216,10 +1252,7 @@ def _canonical_prefetch_rows(store: Any, owner_id: str, query: str, *, limit: in
         ]
     # Apply the same priority boundary before limiting as the provider does
     # before merging; otherwise stronger-priority rows can never reach it.
-    candidates.sort(
-        key=lambda r: (r["_prefetch_canonical_priority"], _prefetch_adjusted_score(r)),
-        reverse=True,
-    )
+    candidates.sort(key=lambda r: _canonical_rank_key(r, prefetch=True))
     for candidate in candidates:
         candidate.pop("_prefetch_overlap_count", None)
     # Near duplicates must not consume the candidate budget before provider
