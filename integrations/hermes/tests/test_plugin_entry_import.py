@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import hashlib
+from importlib.metadata import distributions
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,16 @@ def packaged_plugin(tmp_path_factory):
     with zipfile.ZipFile(wheel) as archive:
         archive.extractall(package)
     return package
+
+
+def test_packaged_plugin_keeps_hermes_exclusive_provider_marker(packaged_plugin):
+    """Hermes scans the wheel's entry-point source before loading enabled plugins."""
+    dist = next(d for d in distributions(path=[str(packaged_plugin)])
+                if d.metadata["Name"] == "mnemosyne-hermes")
+    plugin = next(ep for ep in dist.entry_points
+                  if ep.group == "hermes_agent.plugins" and ep.name == "mnemosyne")
+    source = packaged_plugin.joinpath(*plugin.module.split(".")).with_suffix(".py")
+    assert "register_memory_provider" in source.read_text(encoding="utf-8")[:8192]
 
 
 @pytest.mark.parametrize("platform", ["supported", "android", "emscripten", "legacy_android"])

@@ -434,13 +434,13 @@ always-injected memory tier. Existing user-edited copies are skipped by default;
 
 When you install via pipx, the package registers two entry points:
 
-- `hermes_agent.memory_providers` - discovered by Hermes' `discover_memory_providers()`
-  so `hermes memory status` sees it as an installed plugin
-- `hermes_agent.plugins` - discovered by Hermes' `PluginManager` for tool and
-  CLI registration. The target is `_mnemosyne_hermes_plugin:register`, a module
-  that does not import Mnemosyne. Hermes loads that target while resolving model
-  providers; `register(ctx)` imports the provider package only when PluginManager
-  actually calls it.
+- `hermes_agent.memory_providers` - makes Mnemosyne available to
+  `hermes memory status` and to profiles selecting `memory.provider: mnemosyne`.
+- `hermes_agent.plugins` - points to `_mnemosyne_hermes_plugin:register`.
+  Provider-aware Hermes versions classify this entry point as exclusive and
+  leave activation to the selected memory provider. Older plugin managers
+  that call `register(ctx)` directly still get tool and CLI registration.
+  Importing the entry-point module alone loads only standard-library modules.
 
 Hermes checks pipx-installed packages alongside directory-based plugins. No
 extra setup steps needed.

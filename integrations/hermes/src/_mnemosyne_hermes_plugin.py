@@ -1,8 +1,8 @@
-"""Plugins-group entry point. Importing this module must not import Mnemosyne.
+"""Lightweight plugins-group entry point for the Mnemosyne memory provider.
 
-Hermes provider discovery loads every enabled ``hermes_agent.plugins`` target.
-The memory provider stays registered there so PluginManager can still call
-``register(ctx)``. The heavy package is imported only inside that call.
+Hermes recognizes the ``register_memory_provider`` source marker here and
+keeps activation under memory-provider discovery. Plugin managers that call
+``register(ctx)`` directly import the provider package at that point.
 """
 from __future__ import annotations
 
