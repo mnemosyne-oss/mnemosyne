@@ -235,30 +235,47 @@ Release-artifact acceptance and the #1169 gate remain separate from preparation.
 
 ## Quickstart
 
-**Prerequisites:** Hermes Agent (pipx install), Python 3.10+, no API keys needed.
+Requires Hermes Agent and Python 3.10 or later. The provider works locally
+without API keys.
 
 ### Install
 
+#### Hermes releases with entry-point discovery
+
+Hermes reads the `hermes_agent.memory_providers` entry-point group from its own
+Python environment. For a runtime you manage directly, install the package
+using the interpreter that runs Hermes:
+
 ```bash
-pipx install mnemosyne-hermes
+/path/to/hermes/venv/bin/python -m pip install mnemosyne-hermes
 ```
 
-Hermes releases that discover the `hermes_agent.memory_providers` entry-point
-group can use the pipx-installed provider directly. For releases that discover
-providers from plugin directories, run the directory installer first.
+If that interpreter lacks pip, run
+`uv pip install --python /path/to/hermes/venv/bin/python mnemosyne-hermes`.
+For a managed or replaceable runtime, see the
+[wrapper installation guide](../../docs/hermes-integration.md#step-1-install).
 
 #### Older Hermes releases with directory-based discovery
 
-Run the installer for the target Hermes home. It creates
+On Linux, macOS or WSL with a mutable Hermes environment, use the directory
+installer with the Python interpreter that runs Hermes. It creates
 `$HERMES_HOME/plugins/mnemosyne`, which those releases discover as a user
-memory provider. Pass the Python interpreter used by the target Hermes runtime:
+memory provider.
 
 ```bash
+pipx install mnemosyne-hermes
 mnemosyne-hermes install --python /path/to/hermes/venv/bin/python
 ```
 
 Add `--no-profile-links` to install only at the selected Hermes home. For a
 replaceable runtime, see the [wrapper installation guide](../../docs/hermes-integration.md#step-1-install).
+
+#### Native Windows
+
+The directory installer defaults to wrapper mode. Follow
+[Native Windows local install and recovery](../../docs/hermes-integration.md#native-windows-local-install-and-recovery)
+to install `mnemosyne-hermes` and `mnemosyne-memory[embeddings]` into the
+selected Hermes Python before creating the wrapper.
 
 #### Select the provider and verify
 
@@ -434,7 +451,7 @@ always-injected memory tier. Existing user-edited copies are skipped by default;
 
 ### How it works
 
-When you install via pipx, the package registers two entry points:
+The package registers two entry points in the Python environment where it is installed:
 
 - `hermes_agent.memory_providers` - makes Mnemosyne available to
   `hermes memory status` and to profiles selecting `memory.provider: mnemosyne`.
@@ -452,8 +469,7 @@ For Hermes releases with directory-based provider discovery, use the
 ```bash
 git clone https://github.com/mnemosyne-oss/mnemosyne.git
 cd mnemosyne
-pip install -e .
-pipx install -e integrations/hermes   # replaces hook with editable path
+/path/to/hermes/venv/bin/python -m pip install -e . -e integrations/hermes
 ```
 
 ## Configuration
