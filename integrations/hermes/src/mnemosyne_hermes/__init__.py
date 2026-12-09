@@ -29,6 +29,7 @@ if sys.platform in {"android", "emscripten"} or (
     )
 
 from contextlib import contextmanager, nullcontext
+import importlib
 import json
 import logging
 import math
@@ -189,20 +190,17 @@ except Exception as _tool_schema_import_exc:  # pragma: no cover - broken instal
     )
     ALL_TOOL_SCHEMAS = []
 
-try:
-    from mnemosyne.batch_tool import (
-        BatchValidationError,
-        apply_beam_batch,
-        batch_validation_error_payload,
-        dry_run_batch,
-        validate_batch_operations,
-    )
-except Exception as _batch_tool_import_exc:  # pragma: no cover - broken install diagnostic path
-    logging.getLogger(__name__).warning(
-        "mnemosyne_batch helpers unavailable (%s); batch tool calls will return an error until mnemosyne-memory is upgraded.",
-        _batch_tool_import_exc,
-    )
+_batch_tool = None
+_BATCH_EXPORTS = (
+    "BatchValidationError",
+    "validate_batch_operations",
+    "batch_validation_error_payload",
+    "dry_run_batch",
+    "apply_beam_batch",
+)
 
+
+def _fallback_batch_tool():
     class BatchValidationError(ValueError):
         """Fallback validation error used when mnemosyne.batch_tool is unavailable."""
 
@@ -227,6 +225,73 @@ except Exception as _batch_tool_import_exc:  # pragma: no cover - broken install
             "failed_index": None,
             "action": None,
         }
+
+    return (
+        BatchValidationError,
+        validate_batch_operations,
+        batch_validation_error_payload,
+        dry_run_batch,
+        apply_beam_batch,
+    )
+
+
+def _bind_batch_tool(values):
+    global _batch_tool
+    _batch_tool = values
+    globals().update(zip(_BATCH_EXPORTS, values))
+    return values
+
+
+def _disable_batch_tools(exc: BaseException):
+    logging.getLogger(__name__).warning(
+        "mnemosyne_batch helpers unavailable (%s); batch tool calls will return an error until mnemosyne-memory is upgraded.",
+        exc,
+    )
+    return _bind_batch_tool(_fallback_batch_tool())
+
+
+def _load_batch_tool():
+    """Import batch helpers on first use, not when the plugin module loads.
+
+    ``mnemosyne.batch_tool`` imports the beam. Doing that at module scope makes
+    every Hermes process that loads this plugin pay for that stack before any
+    batch tool is called. Callers that read the names as module attributes go
+    through ``__getattr__``.
+    """
+    if _batch_tool is not None:
+        return _batch_tool
+    try:
+        from mnemosyne.batch_tool import (
+            BatchValidationError,
+            apply_beam_batch,
+            batch_validation_error_payload,
+            dry_run_batch,
+            validate_batch_operations,
+        )
+    except Exception as exc:  # pragma: no cover - broken install diagnostic path
+        return _disable_batch_tools(exc)
+    return _bind_batch_tool((
+        BatchValidationError,
+        validate_batch_operations,
+        batch_validation_error_payload,
+        dry_run_batch,
+        apply_beam_batch,
+    ))
+
+
+def __getattr__(name):
+    if name in _BATCH_EXPORTS:
+        return dict(zip(_BATCH_EXPORTS, _load_batch_tool()))[name]
+    # A package __getattr__ runs before implicit submodule import. Delegate
+    # so mnemosyne_hermes.cli still loads; only a missing submodule is an
+    # attribute error.
+    fullname = f"{__name__}.{name}"
+    try:
+        return importlib.import_module(fullname)
+    except ModuleNotFoundError as exc:
+        if exc.name != fullname:
+            raise
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
 
 try:
     from mnemosyne.hermes_config import read_hermes_config_key
@@ -929,6 +994,41 @@ def _canonical_whole_body_unit(
     return normalized in query_tokens
 
 
+def _canonical_rank_key(
+    row: Dict[str, Any],
+    *,
+    prefetch: bool = False,
+) -> tuple[Any, ...]:
+    """Deterministic ranking key for canonical recall and prefetch candidates.
+
+    Orders by lexical/provider relevance signals first (descending). On exact
+    score ties, applies a deliberate compactness tie-break (shorter body first;
+    this prefers compact facts over multi-KB cards on equal evidence without
+    claiming length establishes semantic relevance), followed by a deterministic
+    content-based final key for equal-length ties so results do not depend on
+    store iteration order or ``(category, name)`` ordering.
+    """
+    score = float(row.get("score") or 0.0)
+    keyword_score = float(row.get("keyword_score") or 0.0)
+    content = str(row.get("content") or "")
+    compactness = len(content)
+    if prefetch:
+        return (
+            not bool(row.get("_prefetch_canonical_priority")),
+            -_prefetch_adjusted_score(row),
+            -score,
+            -keyword_score,
+            compactness,
+            content,
+        )
+    return (
+        -score,
+        -keyword_score,
+        compactness,
+        content,
+    )
+
+
 def _canonical_recall_rows(store: Any, owner_id: str, query: str, *, limit: int = 3) -> List[Dict[str, Any]]:
     """Return canonical facts using the established explicit-recall contract."""
     cjk_ngram_size = _canonical_cjk_ngram_size(query)
@@ -974,10 +1074,7 @@ def _canonical_recall_rows(store: Any, owner_id: str, query: str, *, limit: int 
             "canonical_name": row.get("name"),
             "canonical_owner": row.get("owner_id"),
         })
-    candidates.sort(
-        key=lambda r: (float(r.get("score") or 0.0), float(r.get("keyword_score") or 0.0)),
-        reverse=True,
-    )
+    candidates.sort(key=_canonical_rank_key)
     return candidates[:limit]
 
 
@@ -1151,10 +1248,7 @@ def _canonical_prefetch_rows(store: Any, owner_id: str, query: str, *, limit: in
         ]
     # Apply the same priority boundary before limiting as the provider does
     # before merging; otherwise stronger-priority rows can never reach it.
-    candidates.sort(
-        key=lambda r: (r["_prefetch_canonical_priority"], _prefetch_adjusted_score(r)),
-        reverse=True,
-    )
+    candidates.sort(key=lambda r: _canonical_rank_key(r, prefetch=True))
     for candidate in candidates:
         candidate.pop("_prefetch_overlap_count", None)
     # Near duplicates must not consume the candidate budget before provider
@@ -3987,6 +4081,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         })
 
     def _handle_batch(self, args: Dict[str, Any]) -> str:
+        (
+            BatchValidationError,
+            validate_batch_operations,
+            batch_validation_error_payload,
+            dry_run_batch,
+            apply_beam_batch,
+        ) = _load_batch_tool()
         try:
             normalized = validate_batch_operations(args.get("operations"))
         except BatchValidationError as exc:

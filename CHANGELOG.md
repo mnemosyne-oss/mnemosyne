@@ -11,9 +11,11 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
 ### Fixed
+- **Report working-memory rows without compatibility embeddings (Refs #1465).** Diagnose now counts rows without an entry in `memory_embeddings`, including when the sqlite-vec table is unavailable. Its complete-coverage finding applies to all working rows only when that count is zero. The existing `vec_working` backfill and embedding-disabled behavior are unchanged.
 - **Reject truncated Hermes host and llama.cpp responses (follow-up to #1450).** Consolidation discards partial responses with explicit `finish_reason=length` and uses its existing fallback.
 - **Restore a quiesced WAL bank after backup or verify (follow-up to #1304 and #1384).** `mnemosyne restore --offline` lets SQLite clean up leftover WAL sidecars before replacing the target. Stop all bank clients for the entire restore. The default and emergency restore still refuse existing WAL sidecars.
 - **Keep matching memories in a full FTS pool (Refs #1447).** Linear recall with an explicit date or source filter fills the working and episodic FTS pools with eligible rows. When filters exclude every FTS match, recall uses the existing fallback rules without ranking the excluded rows. Enhanced recall refreshes cached results.
+- **The Hermes installer no longer treats a missing sqlite-vec as a missing core.** The runtime already continues without it. The interpreter probe was importing `sqlite_vec`, so a lexical install looked absent and the installer retried a native extra. The probe also runs the interpreter isolated from the working directory, so a Mnemosyne checkout beside the installer cannot pass for an installed core.
 
 ## [4.2.5] - 2026-12-06
 
