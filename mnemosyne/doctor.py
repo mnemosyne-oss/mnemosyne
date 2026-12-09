@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import sys
 import tempfile
 from typing import Any
 
@@ -643,9 +644,11 @@ def _embedding_runtime_status() -> dict[str, Any]:
             "disabled": disabled,
             "backend": backend,
             "backend_available": backend_available,
-            # Installed, not already imported. TextEmbedding stays unbound until a
-            # local model is constructed, so presence is a find_spec probe.
-            "fastembed_installed": importlib.util.find_spec("fastembed") is not None,
+            # A host-provided module can work without package metadata or a spec.
+            "fastembed_installed": (
+                sys.modules.get("fastembed") is not None
+                or importlib.util.find_spec("fastembed") is not None
+            ),
             "fastembed_version": version,
             "configured_model_raw": model,
             "configured_model": _safe_model_identifier(model),

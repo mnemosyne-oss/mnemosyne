@@ -59,6 +59,14 @@ __all__ = list(_lazy_exports.keys())
 import importlib.util
 import sys
 
-if sys.modules.get("mcp") is not None or importlib.util.find_spec("mcp") is not None:
+try:
+    _mcp_available = (
+        sys.modules.get("mcp") is not None or importlib.util.find_spec("mcp") is not None
+    )
+except ImportError:
+    # A host finder can signal that this optional package is unavailable.
+    _mcp_available = False
+
+if _mcp_available:
     _lazy_exports["run_mcp_server"] = (".mcp_server", "run_mcp_server")
     __all__.append("run_mcp_server")

@@ -10,7 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize('mode', ['discoverable', 'loaded', 'absent', 'resolve'])
+@pytest.mark.parametrize('mode', ['discoverable', 'loaded', 'absent', 'blocked', 'resolve'])
 def test_importing_mnemosyne_does_not_execute_mcp(mode):
     """Discovery is inert; resolving the export loads its real implementation."""
     code = '''
@@ -27,6 +27,8 @@ class Loader(importlib.abc.Loader):
         if mode != 'resolve': raise AssertionError('MCP executed during discovery')
 class Finder(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'mcp' and mode == 'blocked':
+            raise ModuleNotFoundError('MCP is disabled by the host', name=fullname)
         if fullname == 'mcp' and mode != 'absent':
             return importlib.util.spec_from_loader(fullname, Loader(), is_package=True)
 sys.meta_path.insert(0, Finder())
@@ -34,7 +36,7 @@ if mode == 'loaded': sys.modules['mcp']=types.ModuleType('mcp')
 if mode == 'absent': assert importlib.util.find_spec('mcp') is None
 import mnemosyne
 assert not executed, executed
-assert ('run_mcp_server' in mnemosyne.__all__) == (mode != 'absent')
+assert ('run_mcp_server' in mnemosyne.__all__) == (mode not in {'absent', 'blocked'})
 assert 'mnemosyne.mcp_server' not in sys.modules
 if mode != 'loaded': assert 'mcp' not in sys.modules
 if mode == 'resolve':
