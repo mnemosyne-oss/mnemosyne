@@ -5,6 +5,9 @@ from __future__ import annotations
 import importlib
 import importlib.abc
 import json
+import logging
+import math
+import os
 import sys
 import threading
 import types
@@ -83,6 +86,132 @@ def _tool_schemas(module):
 def _config_schema(module):
     provider = module.MnemosyneMemoryProvider.__new__(module.MnemosyneMemoryProvider)
     return {entry["key"]: entry for entry in provider.get_config_schema()}
+
+
+@pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
+def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, tmp_path):
+    from mnemosyne.core.beam import BeamMemory
+
+    provider = provider_modules[provider_name].MnemosyneMemoryProvider()
+    private = BeamMemory(session_id="private", db_path=tmp_path / "private.db")
+    shared = BeamMemory(session_id="shared", db_path=tmp_path / "shared.db")
+    provider._beam = private
+    provider._shared_surface_read = True
+    provider._surface_beam = shared
+
+    matching_private = private.remember(
+        "An orchid from Borneo was recorded under a newly revised genus.",
+        source=" decision ",
+        scope="global",
+    )
+    matching_shared = shared.remember(
+        "The orchid exhibition opens downtown on Tuesday with a brass quartet.",
+        source=" decision ",
+        scope="global",
+    )
+    wrong_source = shared.remember(
+        "The carpenter carved an orchid into the cedar headboard as a wedding gift.",
+        source="decision",
+        scope="global",
+    )
+    too_late = shared.remember(
+        "Dried orchid roots form the base of a traditional summer drink.",
+        source=" decision ",
+        scope="global",
+    )
+    too_early = shared.remember(
+        "Our orchid label shows the location of the inventory binder.",
+        source=" decision ",
+        scope="global",
+    )
+    assert all((matching_private, matching_shared, wrong_source, too_late, too_early))
+    private.conn.execute(
+        "UPDATE working_memory SET timestamp = ? WHERE id = ?",
+        ("2026-09-10T12:00:00+00:00", matching_private),
+    )
+    shared.conn.executemany(
+        "UPDATE working_memory SET timestamp = ? WHERE id = ?",
+        [
+            ("2026-09-10T12:00:00+00:00", matching_shared),
+            ("2026-09-10T12:00:00+00:00", wrong_source),
+            ("2026-09-12T12:00:00+00:00", too_late),
+            ("2026-09-09T12:00:00+00:00", too_early),
+        ],
+    )
+    private.conn.commit()
+    shared.conn.commit()
+
+    args = {"query": "orchid", "limit": 10}
+    try:
+        unfiltered = json.loads(provider.handle_tool_call(
+            "mnemosyne_recall", {**args, "from_date": "", "source": " "}
+        ))
+        assert {row["id"] for row in unfiltered["results"]} == {
+            matching_private, matching_shared, wrong_source, too_late, too_early,
+        }
+
+        filtered = json.loads(provider.handle_tool_call("mnemosyne_recall", {
+            **args,
+            "from_date": "2026-09-10",
+            "to_date": "2026-09-11",
+            "source": " decision ",
+            "explain": True,
+        }))
+        assert {row["id"] for row in filtered["results"]} == {
+            matching_private, matching_shared,
+        }
+        assert filtered["explain"]["provider"]["shared_surface_untraced"] == 1
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("effective_filter", [
+    {"source": "decision"},
+    {"from_date": "2026-09-10"},
+    {"to_date": "2026-09-11"},
+])
+def test_filtered_standalone_recall_skips_canonical_enrichment(
+    provider_modules, tmp_path, effective_filter,
+):
+    from mnemosyne.core.beam import BeamMemory
+    from mnemosyne.core.canonical import CanonicalStore
+
+    provider = provider_modules["mnemosyne_hermes"].MnemosyneMemoryProvider()
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "memory.db")
+    provider._beam = memory
+    memory.canonical = CanonicalStore(db_path=memory.db_path, conn=memory.conn)
+    saved = memory.canonical.remember(
+        "default", "fact", "plant exhibit", "The orchid exhibition welcomes visitors on Thursday."
+    )
+    assert saved["status"] == "created"
+    private_id = memory.remember(
+        "The orchid exhibition announced an evening tour with a brass quartet.",
+        source="decision",
+        scope="global",
+    )
+    assert private_id
+    memory.conn.execute(
+        "UPDATE working_memory SET timestamp = ? WHERE id = ?",
+        ("2026-09-10T12:00:00+00:00", private_id),
+    )
+    memory.conn.commit()
+
+    def recall(filters):
+        payload = json.loads(provider.handle_tool_call(
+            "mnemosyne_recall", {"query": "orchid exhibition", **filters},
+        ))
+        return payload["results"]
+
+    try:
+        assert any(row["tier"] == "canonical" for row in recall({}))
+        assert any(row["tier"] == "canonical" for row in recall(
+            {"source": " ", "from_date": "", "to_date": "\t"}
+        ))
+        filtered = recall(effective_filter)
+        assert any(row.get("id") == private_id for row in filtered)
+        assert all(row["tier"] != "canonical" for row in filtered)
+    finally:
+        provider.shutdown()
 
 
 def test_import_module_restores_prior_package_identity():
@@ -828,6 +957,7 @@ def test_uninitialized_primary_tool_call_diverges_by_provider(
         "status": "memory_unavailable",
         "tool": "mnemosyne_remember",
         "reason": "Mnemosyne not initialized",
+        "reason_code": "never_initialized",
         "error": "Mnemosyne unavailable: Mnemosyne not initialized",
     }
 
@@ -2243,6 +2373,75 @@ def test_provider_persona_prompt_injection_matches(tmp_path, provider_modules):
         assert "expected persona/privacy rule" in block
 
 
+@pytest.mark.parametrize("symbol", ["ASCII", "⏳", "🌙"])
+def test_provider_persona_prompt_reads_utf8_under_cp1252_default(
+    tmp_path, monkeypatch, provider_modules, symbol
+):
+    persona_file = tmp_path / "persona.md"
+    content = f"# Persona\n\n- Night mode {symbol} active.\n"
+    persona_file.write_bytes(content.encode("utf-8"))
+    original_read_text = Path.read_text
+    reads = []
+
+    def cp1252_default(path, *args, **kwargs):
+        if path == persona_file:
+            reads.append(kwargs.get("encoding"))
+        if "encoding" not in kwargs:
+            kwargs["encoding"] = "cp1252"
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", cp1252_default)
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        provider.PERSONA_FILE = persona_file
+        expected = f"# L3 Persona (Active Behavioral Rules)\n{content}"
+        assert provider.system_prompt_block().endswith(expected)
+        assert provider.system_prompt_block().endswith(expected)
+    assert reads == ["utf-8", "utf-8"]
+
+
+def test_provider_persona_prompt_rejects_malformed_utf8(tmp_path, provider_modules):
+    persona_file = tmp_path / "persona.md"
+    persona_file.write_bytes(b"# Persona\n\n- invalid \xff\n")
+
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        provider.PERSONA_FILE = persona_file
+        assert "# L3 Persona" not in provider.system_prompt_block()
+        assert provider._persona_cache == {"mtime": None, "content": None}
+
+
+def test_provider_persona_prompt_recovers_after_invalid_replacement(tmp_path, provider_modules):
+    persona_file = tmp_path / "persona.md"
+    providers = []
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        provider.PERSONA_FILE = persona_file
+        providers.append(provider)
+
+    original = "Original persona ⏳"
+    restored = "Restored persona 🌙"
+    revisions = [
+        (original.encode("utf-8"), original),
+        (b"Invalid persona \xff", None),
+        (restored.encode("utf-8"), restored),
+    ]
+    for revision, (payload, expected) in enumerate(revisions):
+        persona_file.write_bytes(payload)
+        mtime = 1_700_000_000 + 2 * revision
+        os.utime(persona_file, (mtime, mtime))
+        for provider in providers:
+            block = provider.system_prompt_block()
+            if expected is None:
+                assert "# L3 Persona" not in block
+                assert original not in block
+            else:
+                assert block.endswith(f"# L3 Persona (Active Behavioral Rules)\n{expected}")
+
+
 def test_provider_persona_prompt_silent_when_disabled_or_missing(tmp_path, provider_modules):
     persona_file = tmp_path / "persona.md"
     persona_file.write_text("# Persona\n\n- should stay hidden when disabled\n")
@@ -2691,6 +2890,137 @@ def test_scoped_replay_serializes_background_beam_snapshots(
             "author_id": "active-author",
             "author_type": "human",
         }
+
+
+@pytest.mark.parametrize("module_name", ["hermes_memory_provider", "mnemosyne_hermes"])
+@pytest.mark.parametrize("hook", ["auto-sleep", "session-end"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "consolidated",
+        "no_op",
+        "empty_consolidated",
+        "missing_counts",
+        "negative_count",
+        "boolean_items",
+        "boolean_summaries",
+        "string_items",
+        "string_summaries",
+        "failed",
+        "late",
+        "unknown",
+    ],
+)
+def test_background_sleep_logs_terminal_outcome(
+    provider_modules, monkeypatch, caplog, module_name, hook, case
+):
+    module = provider_modules[module_name]
+    provider, _beam = _replay_lock_provider(module)
+    provider._auto_sleep_threshold = 0
+    provider._AUTO_SLEEP_TIMEOUT_SECONDS = 0 if case == "late" else 5
+    provider.SESSION_END_SLEEP_TIMEOUT_SECONDS = provider._AUTO_SLEEP_TIMEOUT_SECONDS
+    budget_method = (
+        "_reserve_reflection_budget_locked"
+        if module_name == "mnemosyne_hermes"
+        else "_reserve_reflection_budget"
+    )
+    monkeypatch.setattr(provider, budget_method, lambda _reason: None)
+    release = threading.Event()
+    threads = []
+    thread_class = threading.Thread
+    invalid_counts = {
+        "boolean_items": {"items_consolidated": True},
+        "boolean_summaries": {"summaries_created": True},
+        "string_items": {"items_consolidated": "7"},
+        "string_summaries": {"summaries_created": "2"},
+    }
+
+    class WorkerBeam:
+        def __init__(self, **kwargs):
+            pass
+
+        def sleep(self):
+            if case == "late":
+                assert release.wait(timeout=5)
+            if case == "failed":
+                raise RuntimeError("private worker error")
+            if case == "unknown":
+                return None
+            if case == "no_op":
+                return {"status": "no_op", "message": "private result text"}
+            if case == "empty_consolidated":
+                return {
+                    "status": "consolidated",
+                    "items_consolidated": 0,
+                    "summaries_created": 0,
+                    "claims_lost": 1,
+                }
+            if case == "missing_counts":
+                return {"status": "consolidated"}
+            if case == "negative_count":
+                return {"status": "consolidated", "items_consolidated": 0, "summaries_created": -1}
+            return {
+                "status": "consolidated",
+                "items_consolidated": 7,
+                "summaries_created": 2,
+                "consolidated_ids": ["private-memory-id"],
+                **invalid_counts.get(case, {}),
+            }
+
+    def capture_thread(*args, **kwargs):
+        thread = thread_class(*args, **kwargs)
+        threads.append(thread)
+        return thread
+
+    def outcome_records():
+        return [
+            record for record in caplog.records
+            if f"Mnemosyne {hook} worker finished:" in record.getMessage()
+        ]
+
+    monkeypatch.setattr(module, "_get_beam_class", lambda: WorkerBeam)
+    monkeypatch.setattr(module.threading, "Thread", capture_thread)
+    with caplog.at_level("DEBUG", logger=module.__name__):
+        try:
+            if hook == "auto-sleep":
+                provider._maybe_auto_sleep()
+            else:
+                provider.on_session_end([])
+            if case == "late":
+                assert "consolidation deferred" in caplog.text
+                assert outcome_records() == []
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(timeout=5)
+
+    assert len(threads) == 1
+    assert not threads[0].is_alive()
+    records = outcome_records()
+    assert len(records) == 1
+    record = records[0]
+    expected_outcome = {
+        "late": "consolidated",
+        "empty_consolidated": "consolidated",
+        "missing_counts": "unknown",
+        "negative_count": "unknown",
+    }.get(case, case)
+    if case in invalid_counts:
+        expected_outcome = "unknown"
+    message = record.getMessage()
+    assert f"outcome={expected_outcome} " in message
+    assert record.levelno == (logging.WARNING if case == "failed" else logging.INFO)
+    assert " elapsed_ms=" in message
+    elapsed_ms = float(message.split(" elapsed_ms=", 1)[1].split()[0])
+    assert math.isfinite(elapsed_ms) and elapsed_ms >= 0
+    if expected_outcome == "consolidated":
+        items, summaries = (0, 0) if case == "empty_consolidated" else (7, 2)
+        assert f"items_consolidated={items} summaries_created={summaries}" in message
+    if expected_outcome == "no_op":
+        assert "items_consolidated=0 summaries_created=0" in message
+    if case == "failed":
+        assert "error_type=RuntimeError" in message
+    assert "private" not in caplog.text
 
 
 def test_scoped_replay_serializes_complete_root_prefetch(

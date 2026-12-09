@@ -277,6 +277,7 @@ def _get_connection(db_path = None) -> sqlite3.Connection:
         _thread_local.conn.execute(f"PRAGMA journal_mode={journal_mode()}")
         _thread_local.conn.execute("PRAGMA busy_timeout=5000")
         _thread_local.conn.execute("PRAGMA foreign_keys=ON")
+        _thread_local.conn.execute("PRAGMA secure_delete=ON")
         # Load sqlite-vec extension for vector search (matches beam._get_connection)
         try:
             import sqlite_vec
@@ -637,12 +638,22 @@ class Mnemosyne:
         write and control its id -- media ingest, importers -- should call
         BeamMemory.remember directly rather than going through here.
         """
-        from mnemosyne.core.filters import admit_memory_write, current_write_policy
+        from mnemosyne.core.filters import (
+            admit_memory_metadata,
+            admit_memory_write,
+            current_write_policy,
+        )
 
         policy = current_write_policy()
         if not admit_memory_write(
             content, write_kind=_write_kind, policy=policy
         )[0]:
+            return None
+        # Screen metadata before sanitization writes blob files; beam.remember
+        # re-checks it, but by then an orphan blob would already be on disk.
+        if not admit_memory_metadata(
+            metadata, write_kind=_write_kind, policy=policy
+        ):
             return None
 
         # BEAM write first (generates its own ID). Extract flags are passed
@@ -897,6 +908,7 @@ class Mnemosyne:
         """Delete a memory by ID from legacy, working, or episodic storage."""
         emit_invalidation = True
         with _deferred_commits(self.conn, immediate=True):
+            self.beam._ensure_secure_delete(self.conn)
             cursor = self.conn.cursor()
             # Authorize from the authoritative BEAM row before deleting either
             # representation. A global row may be removed cross-session, but
@@ -924,8 +936,13 @@ class Mnemosyne:
                         "DELETE FROM memories WHERE id = ? AND session_id = ?",
                         (memory_id, self.session_id),
                     )
+                    legacy_deleted = cursor.rowcount > 0
                     self.conn.commit()
                     result = self.beam.forget_episodic(memory_id)
+                    if legacy_deleted and not result:
+                        if not self.beam._memory_has_surviving_parent(cursor, memory_id):
+                            self.beam._forget_consolidated_fact_source(cursor, memory_id)
+                        self.beam._finalize_forget_after_commit("forget_legacy")
                     emit_invalidation = result
             else:
                 cursor.execute(
@@ -1454,26 +1471,41 @@ class Mnemosyne:
 # Global instance for module-level convenience functions
 _default_instance = None
 _default_bank = "default"
+# Instance for the most recent per-call ``bank=`` other than the default.
+_per_call_instance = None
 
 
 def _get_default(bank: str = None):
-    """Get or create the default Mnemosyne instance. Supports bank switching."""
-    global _default_instance, _default_bank
-    target_bank = bank or _default_bank or "default"
-    if _default_instance is None or _default_instance.bank != target_bank:
-        _default_bank = target_bank
-        _default_instance = Mnemosyne(bank=target_bank)
-    return _default_instance
+    """Return the module-level Mnemosyne instance for ``bank``.
+
+    Without ``bank`` this is the default instance, on the bank selected by
+    ``set_bank()``. A per-call ``bank`` is served from a second cached
+    instance, so it never becomes the default for later calls.
+    """
+    global _default_instance, _per_call_instance
+    default_bank = _default_bank or "default"
+    target_bank = bank or default_bank
+    if target_bank == default_bank:
+        instance = _default_instance
+        if instance is None or instance.bank != default_bank:
+            instance = _default_instance = Mnemosyne(bank=default_bank)
+        return instance
+    instance = _per_call_instance
+    if instance is None or instance.bank != target_bank:
+        instance = _per_call_instance = Mnemosyne(bank=target_bank)
+    return instance
 
 
 def set_bank(bank: str):
     """
     Switch the global default memory bank.
-    All subsequent module-level calls (remember, recall, etc.) will use this bank.
+    All subsequent module-level calls (remember, recall, etc.) that do not
+    pass ``bank=`` will use this bank.
     """
-    global _default_bank, _default_instance
+    global _default_bank, _default_instance, _per_call_instance
     _default_bank = bank
     _default_instance = None  # Force re-creation on next access
+    _per_call_instance = None
 
 
 def get_bank() -> str:
@@ -1578,6 +1610,6 @@ def scratchpad_read(bank: str = None) -> List[Dict]:
     return _get_default(bank).scratchpad_read()
 
 
-def scratchpad_clear():
+def scratchpad_clear(bank: str = None):
     """Clear scratchpad using the global instance"""
-    return _get_default().scratchpad_clear()
+    return _get_default(bank).scratchpad_clear()

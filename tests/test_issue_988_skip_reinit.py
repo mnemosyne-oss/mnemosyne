@@ -75,14 +75,15 @@ def test_first_skip_context_init_is_distinct_from_reset(tmp_path, caplog):
 
 def test_never_initialized_reason_code_is_distinct():
     provider = MnemosyneMemoryProvider()
-    provider._agent_context = "subagent"
-
     payload = json.loads(
-        provider.handle_tool_call("mnemosyne_remember", {"content": "x"})
+        provider.handle_tool_call(
+            "mnemosyne_batch",
+            {"dry_run": True, "operations": [{"action": "remember", "content": "x"}]},
+        )
     )
 
     assert payload["reason_code"] == "never_initialized"
-    assert payload["reason"] == "Mnemosyne not initialized"
+    assert payload["error"] == "preview_unavailable"
 
 
 def test_initialization_failure_has_its_own_reason_code(monkeypatch, tmp_path):

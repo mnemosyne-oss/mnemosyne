@@ -218,12 +218,14 @@ class EpisodicGraph:
         else:
             self.db_path = db_path or Path.home() / ".hermes" / "mnemosyne" / "data" / "mnemosyne.db"
             self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self.conn.execute("PRAGMA secure_delete=ON")
         self.conn.row_factory = sqlite3.Row
         self._owns_connection = conn is None
         self._init_tables()
     
     def _init_tables(self):
         """Initialize episodic graph schema."""
+        owns_transaction = not self.conn.in_transaction
         cursor = self.conn.cursor()
         
         # Gists table
@@ -275,7 +277,8 @@ class EpisodicGraph:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_edges_target ON graph_edges(target)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_edges_type ON graph_edges(edge_type)")
         
-        self.conn.commit()
+        if owns_transaction:
+            self.conn.commit()
     
     # --- Gist Extraction (Rule-based, zero LLM) ---
     
