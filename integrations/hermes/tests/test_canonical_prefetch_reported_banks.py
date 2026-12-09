@@ -109,8 +109,10 @@ def test_function_word_inversion_does_not_render_the_board_rule(provider):
 @pytest.mark.parametrize(
     ("login_body", "expected"),
     [
-        ("Vaultwarden Login laeuft ueber das Haupt-Passwort.", ["backup", "totp"]),
-        ("Vaultwarden Login schuetzt das Passwort.", ["backup", "login", "totp"]),
+        # Exact score ties (score=0.96, keyword_score=1.0) intentionally order
+        # by compactness (#1320): login (40 chars) < totp (51) < backup (62).
+        ("Vaultwarden Login laeuft ueber das Haupt-Passwort.", ["totp", "backup"]),
+        ("Vaultwarden Login schuetzt das Passwort.", ["login", "totp", "backup"]),
     ],
     ids=["compound-two-admitted", "separate-token-three-admitted"],
 )
