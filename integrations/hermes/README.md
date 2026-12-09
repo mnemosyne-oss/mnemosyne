@@ -257,18 +257,31 @@ For a managed or replaceable runtime, see the
 
 #### Older Hermes releases with directory-based discovery
 
-On Linux, macOS or WSL with a mutable Hermes environment, use the directory
-installer with the Python interpreter that runs Hermes. It creates
-`$HERMES_HOME/plugins/mnemosyne`, which those releases discover as a user
-memory provider.
+On Linux, macOS or WSL with a Hermes environment you manage directly, install
+or upgrade the provider and Core 4.0.0 or later in the Python that runs Hermes.
+An importable Core 3.x can pass the directory installer's bootstrap check but
+lacks APIs the current provider needs.
 
 ```bash
-pipx install mnemosyne-hermes
-mnemosyne-hermes install --python /path/to/hermes/venv/bin/python
+HERMES_PYTHON=/path/to/hermes/venv/bin/python
+"$HERMES_PYTHON" -m pip install --upgrade 'mnemosyne-memory[embeddings]>=4.0.0' mnemosyne-hermes
 ```
 
-Add `--no-profile-links` to install only at the selected Hermes home. For a
-replaceable runtime, see the [wrapper installation guide](../../docs/hermes-integration.md#step-1-install).
+If Hermes' Python lacks pip, use
+`uv pip install --python "$HERMES_PYTHON" --upgrade 'mnemosyne-memory[embeddings]>=4.0.0' mnemosyne-hermes`.
+Once installation succeeds, run the directory installer with that same Python.
+It creates `$HERMES_HOME/plugins/mnemosyne`, which these Hermes releases discover
+as a user memory provider.
+
+```bash
+"$HERMES_PYTHON" -m mnemosyne_hermes.install install --python "$HERMES_PYTHON"
+```
+
+If you are replacing a symlink from an earlier Mnemosyne install, add `--force`
+only after checking that the target is the Mnemosyne symlink you intend to
+replace. Add `--no-profile-links` to install only at the selected Hermes home.
+For a replaceable runtime, see the
+[wrapper installation guide](../../docs/hermes-integration.md#step-1-install).
 
 #### Native Windows
 
