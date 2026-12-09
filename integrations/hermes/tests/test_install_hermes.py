@@ -741,6 +741,37 @@ def test_root_only_transition_removes_only_recognized_profile_links(
     assert marker.read_text(encoding="utf-8") == "keep"
 
 
+def test_cli_forced_symlink_switch_preserves_custom_child_profile(tmp_path):
+    _skip_on_windows()
+    root = tmp_path / "plugins" / "mnemosyne"
+    previous_package = tmp_path / "previous-package"
+    previous_package.mkdir()
+    root.parent.mkdir()
+    root.symlink_to(previous_package, target_is_directory=True)
+
+    custom_profile = _make_profile(tmp_path, "custom", "mnemosyne")
+    custom_target = custom_profile / "plugins" / "mnemosyne"
+    custom_target.mkdir(parents=True)
+    custom_file = custom_target / "custom.py"
+    custom_file.write_bytes(b"# local profile customization\n")
+
+    shared_profile = _make_profile(tmp_path, "shared", "mnemosyne")
+    shared_link = shared_profile / "plugins" / "mnemosyne"
+    shared_link.parent.mkdir()
+    shared_link.symlink_to(_source(), target_is_directory=True)
+
+    args = [
+        "--hermes-home", str(tmp_path), "install", "--mode", "symlink",
+        "--python", sys.executable, "--force", "--no-profile-links",
+    ]
+    assert install_mod.main(args) == 0
+
+    assert root.is_symlink() and root.resolve() == _source().resolve()
+    assert custom_target.is_dir() and not custom_target.is_symlink()
+    assert custom_file.read_bytes() == b"# local profile customization\n"
+    assert not shared_link.exists() and not shared_link.is_symlink()
+
+
 def test_root_only_cleanup_preserves_link_repointed_after_snapshot(tmp_path, monkeypatch):
     _skip_on_windows()
     child = _make_profile(tmp_path, "child", "mnemosyne")
