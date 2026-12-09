@@ -429,7 +429,7 @@ def _load_llm():
     return None
 
 
-def _call_local_llm(prompt: str) -> Optional[str]:
+def _call_local_llm(prompt: str, *, require_complete: bool = False) -> Optional[str]:
     """Run inference on the local LLM using whichever backend is loaded."""
     llm = _load_llm()
     if llm is None:
@@ -445,7 +445,7 @@ def _call_local_llm(prompt: str) -> Optional[str]:
                 temperature=0.3,
             )
             choices = response.get("choices", [])
-            if choices:
+            if choices and (not require_complete or choices[0].get("finish_reason") != "length"):
                 return choices[0].get("message", {}).get("content", "")
             return None
         else:
@@ -925,10 +925,13 @@ def _call_remote_llm_with_model(
                 return (None, None, exc)
 
         choices = data.get("choices", []) if isinstance(data, dict) else []
-        if choices and choices[0].get("message", {}).get("content"):
-            return (choices[0]["message"]["content"], status, None)
         first = choices[0] if choices and isinstance(choices[0], dict) else {}
         message = first.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if content:
+            if first.get("finish_reason") == "length":
+                return (None, status, RuntimeError("finish_reason=length, content incomplete"))
+            return (content, status, None)
         usage = data.get("usage") if isinstance(data, dict) else None
         details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
         return (None, status, EmptyAnswer(
@@ -1045,7 +1048,7 @@ def _summarize_memories(
                 cleaned = _sanitize_consolidation_output(text)
                 if cleaned:
                     return cleaned
-            raw = _call_local_llm(prompt)
+            raw = _call_local_llm(prompt, require_complete=True)
             if raw:
                 cleaned = _clean_output(raw)
                 if _is_invalid_reasoning_output(cleaned):
@@ -1067,7 +1070,7 @@ def _summarize_memories(
                     return cleaned
 
         # 2. Local LLM (llama-cpp-python or ctransformers fallback).
-        raw = _call_local_llm(prompt)
+        raw = _call_local_llm(prompt, require_complete=True)
         if raw:
             cleaned = _clean_output(raw)
             if _is_invalid_reasoning_output(cleaned):

@@ -436,6 +436,13 @@ def _handle_recall(arguments: Dict[str, Any]) -> Dict[str, Any]:
     fts_weight = arguments.get("fts_weight")
     importance_weight = arguments.get("importance_weight")
     explain = bool(arguments.get("explain", False))
+    # Optional filters Mnemosyne.recall() already accepts; a blank string is
+    # "omitted" (same convention as query_time above), never a filter on "".
+    filter_kwargs = {}
+    for filter_key in ("from_date", "to_date", "source"):
+        value = arguments.get(filter_key)
+        if isinstance(value, str) and value.strip():
+            filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
 
     mem = _create_instance(author_id=arguments.get("author_id"), author_type=arguments.get("author_type"), channel_id=arguments.get("channel_id"), bank=bank)
     recall_payload = mem.recall(
@@ -448,6 +455,7 @@ def _handle_recall(arguments: Dict[str, Any]) -> Dict[str, Any]:
         fts_weight=fts_weight,
         importance_weight=importance_weight,
         explain=explain,
+        **filter_kwargs,
     )
     if explain:
         results = recall_payload.get("results", [])
@@ -487,6 +495,7 @@ def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
     if kind not in {"meta", "preference", "correction", "identity"}:
         return {"error": "kind must be one of: meta, preference, correction, identity"}
     importance = max(0.0, min(float(arguments.get("importance", 0.8)), 1.0))
+    veracity = arguments.get("veracity", "unknown")
     metadata = arguments.get("metadata") or {}
     if not isinstance(metadata, dict):
         return {"error": "metadata must be an object"}
@@ -513,6 +522,7 @@ def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
             metadata=meta,
             scope="global",
             memory_id=stable_id,
+            veracity=veracity,
             _write_policy_content=content,
         )
     except MemoryIdConflictError:

@@ -175,6 +175,11 @@ mnemosyne import backup.json
 mnemosyne sync --db-path /path/to/mnemosyne.db --remote https://my-vps:8765
 ```
 
+`mnemosyne diagnose` reports working-memory rows without a stored compatibility
+embedding separately from `vec_working` index coverage. `--repair-vec-working`
+copies existing embeddings into the index; it does not create embeddings for
+vectorless rows.
+
 Human-readable `recall` output reads the current full content of selected
 working-memory, episodic-memory and MEMORIA hits. Ranking and scores stay the
 same; public `recall()` results, JSON output and cached payloads retain their
@@ -290,6 +295,7 @@ results = beam.recall("editor preferences", top_k=5)
 - **TripleStore** -- Temporal knowledge graph with version chains
 
 **Hybrid scoring:** 50% vector similarity + 30% FTS5 rank + 20% importance, all inside SQLite.
+With a write-date or source filter, linear recall applies the filter before filling the primary FTS candidate pool.
 
 **Binary vectors:** Information-theoretic binarization (MIB) compresses 384-dim float32 embeddings into 48 bytes -- 32x reduction. Hamming distance entirely within SQLite. No ANN indices, no external vector DB.
 

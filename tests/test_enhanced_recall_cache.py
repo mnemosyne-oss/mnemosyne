@@ -275,7 +275,7 @@ def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     )
 
 
-@pytest.mark.parametrize("previous_version", [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26])
+@pytest.mark.parametrize("previous_version", range(6, 32))
 def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     enhanced, monkeypatch, tmp_path: Path, previous_version: int
 ):
@@ -299,6 +299,11 @@ def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     expansion hits. Version 24 predates saturation based on regular FTS
     matches. Version 25 predates supplemental episodic Kana recall.
     Version 26 predates counting only visible ranked hits toward its cap.
+    Version 27 predates end-of-day inclusion in date-filtered recall.
+    Version 28 predates date and source filtering of episodic fact matches.
+    Version 29 predates date and source filtering of the opt-in fact merge.
+    Version 30 predates filtering linear FTS candidates before the pool limit.
+    Version 31 predates checking unfiltered MATCH presence when the eligible pool is empty.
     The ``v2:`` key prefix stays fixed for QueryCache.
     """
     memory, calls = enhanced
@@ -2345,3 +2350,27 @@ def test_warm_persistent_cache_does_not_serve_a_pre_clamp_score(monkeypatch, tmp
         f"({calls_after_first} after the first); the second request must be a cache hit, "
         "otherwise a cache that never reads would pass this test"
     )
+
+
+@pytest.mark.parametrize(("setting", "changed", "equivalent"), [
+    ("MNEMOSYNE_WM_CJK_BIGRAM", "1", " YeS "),
+    ("MNEMOSYNE_WM_VEC_WEIGHT", "0.7", "0.70"),
+    ("MNEMOSYNE_WM_SEM_GATE", "0.95", "0.950"),
+])
+def test_working_memory_recall_settings_partition_enhanced_cache(
+    enhanced, monkeypatch, setting, changed, equivalent,
+):
+    memory, calls = enhanced
+    monkeypatch.delenv(setting, raising=False)
+    initial = _call(memory, "耐火レンガの断熱")
+    assert _call(memory, "耐火レンガの断熱") == initial
+    assert len(calls) == 1
+
+    monkeypatch.setenv(setting, changed)
+    updated = _call(memory, "耐火レンガの断熱")
+    assert updated != initial
+    assert len(calls) == 2
+
+    monkeypatch.setenv(setting, equivalent)
+    assert _call(memory, "耐火レンガの断熱") == updated
+    assert len(calls) == 2
