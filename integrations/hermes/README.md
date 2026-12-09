@@ -297,13 +297,16 @@ unrelated links. It disables automatic profile linking and removes recognized
 Mnemosyne profile symlinks, so check which profiles rely on those links before
 switching.
 
-After every switch, including one that exits with status `0`, inspect
-`profiles/*/plugins/mnemosyne` under the selected Hermes home. Compare each
-symlink's resolved destination with the destination you recorded before the
-switch. Links to the previous provider can remain after a successful run. For
-a home-only install, remove only confirmed installer-managed symlinks that
-still point to the previous provider. Keep custom plugin directories and
-unrelated symlinks.
+After every switch, including one that exits with status `0`, verify that the
+selected home's `plugins/mnemosyne` resolves to the new provider. Inspect every
+`profiles/*/plugins/mnemosyne` symlink in that home, including profiles that
+currently select another provider. Compare each resolved destination with the
+new provider's directory. Review any different destination or broken link.
+
+For a home-only install, remove only symlinks you can confirm are stale and
+were created by the Mnemosyne installer. Keep custom plugin directories,
+links intentionally pointing to another installation, and links whose
+ownership you cannot confirm.
 
 If profile cleanup fails, the selected home may already point to the new
 provider. Fix the reported filesystem error and inspect the links before
