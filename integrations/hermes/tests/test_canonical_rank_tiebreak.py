@@ -8,8 +8,9 @@ Covers equal-evidence canonical ties across both ``_canonical_prefetch_rows`` an
   policy (length is a compactness tie-break, not a claim of semantic relevance).
 - Longer-correct-answer control proves stronger lexical evidence still outranks
   a shorter card.
-- Equal-length ties resolve deterministically by ``(category, name)`` regardless
-  of store supply order.
+- Equal-length ties resolve deterministically by ``content`` regardless of
+  store supply order or ``(category, name)`` ordering.
+- Prefetch priority continues to dominate compactness on equal scores.
 """
 
 from __future__ import annotations
@@ -165,23 +166,25 @@ def test_longer_correct_answer_with_stronger_evidence_outranks_shorter_card(stor
 
 
 @pytest.mark.parametrize("helper", [_canonical_prefetch_rows, _canonical_recall_rows])
-def test_equal_length_ties_resolve_deterministically_independent_of_store_order(helper):
+def test_equal_length_ties_resolve_deterministically_independent_of_store_and_slot_order(helper):
     body_a = "Alex will live in Boston with roommates."
     body_b = "Alex will live in Denver with roommates."
     assert len(body_a) == len(body_b)
 
+    # Give body_a a lexicographically later (category, name) than body_b so
+    # any hidden dependency on category/name ordering would flip the winner.
     row_a = {
         "owner_id": "synthetic-owner",
-        "category": "alpha",
-        "name": "slot-a",
+        "category": "zzz",
+        "name": "slot-z",
         "body": body_a,
         "valid_from": "2026-01-01",
         "created_at": "2026-01-01",
     }
     row_b = {
         "owner_id": "synthetic-owner",
-        "category": "beta",
-        "name": "slot-b",
+        "category": "aaa",
+        "name": "slot-a",
         "body": body_b,
         "valid_from": "2026-01-01",
         "created_at": "2026-01-01",
@@ -190,39 +193,39 @@ def test_equal_length_ties_resolve_deterministically_independent_of_store_order(
     forward = helper(_OrderedStubStore([row_a, row_b]), "synthetic-owner", QUERY, limit=5)
     reversed_order = helper(_OrderedStubStore([row_b, row_a]), "synthetic-owner", QUERY, limit=5)
 
-    assert [r["canonical_name"] for r in forward] == ["slot-a", "slot-b"]
-    assert [r["canonical_name"] for r in reversed_order] == ["slot-a", "slot-b"]
+    assert [r["content"] for r in forward] == [body_a, body_b]
+    assert [r["content"] for r in reversed_order] == [body_a, body_b]
 
 
-def test_canonical_rank_key_orders_evidence_then_compactness_then_identity():
+def test_canonical_rank_key_orders_evidence_then_compactness_then_content():
     higher = {
         "score": 0.96,
         "keyword_score": 0.80,
-        "content": "x" * 500,
+        "content": "z" * 500,
         "canonical_category": "z",
         "canonical_name": "z",
-        "_prefetch_canonical_priority": True,
-    }
-    shorter = {
-        "score": 0.90,
-        "keyword_score": 0.66,
-        "content": "x" * 40,
-        "canonical_category": "z",
-        "canonical_name": "z",
-        "_prefetch_canonical_priority": True,
-    }
-    longer = {
-        "score": 0.90,
-        "keyword_score": 0.66,
-        "content": "x" * 400,
-        "canonical_category": "a",
-        "canonical_name": "a",
         "_prefetch_canonical_priority": True,
     }
     equal_len_first = {
         "score": 0.90,
         "keyword_score": 0.66,
-        "content": "y" * 40,
+        "content": "a" * 40,
+        "canonical_category": "z",
+        "canonical_name": "z",
+        "_prefetch_canonical_priority": True,
+    }
+    equal_len_second = {
+        "score": 0.90,
+        "keyword_score": 0.66,
+        "content": "b" * 40,
+        "canonical_category": "a",
+        "canonical_name": "a",
+        "_prefetch_canonical_priority": True,
+    }
+    longer = {
+        "score": 0.90,
+        "keyword_score": 0.66,
+        "content": "a" * 400,
         "canonical_category": "a",
         "canonical_name": "a",
         "_prefetch_canonical_priority": True,
@@ -230,15 +233,50 @@ def test_canonical_rank_key_orders_evidence_then_compactness_then_identity():
 
     for prefetch in (False, True):
         ordered = sorted(
-            [longer, shorter, equal_len_first, higher],
+            [longer, equal_len_second, equal_len_first, higher],
             key=lambda row: _canonical_rank_key(row, prefetch=prefetch),
         )
-        assert [
-            (r["canonical_category"], r["canonical_name"], len(r["content"]))
-            for r in ordered
-        ] == [
-            ("z", "z", 500),
-            ("a", "a", 40),
-            ("z", "z", 40),
-            ("a", "a", 400),
+        assert [(r["content"][0], len(r["content"])) for r in ordered] == [
+            ("z", 500),
+            ("a", 40),
+            ("b", 40),
+            ("a", 400),
         ]
+
+
+def test_prefetch_priority_dominates_compactness_on_equal_score():
+    """Prefetch priority must still outrank a shorter non-priority row on equal score."""
+    long_priority = {
+        "score": 0.90,
+        "keyword_score": 0.66,
+        "content": "x" * 500,
+        "canonical_category": "z",
+        "canonical_name": "long-priority",
+        "_prefetch_canonical_priority": True,
+    }
+    short_non_priority = {
+        "score": 0.90,
+        "keyword_score": 0.66,
+        "content": "x" * 40,
+        "canonical_category": "a",
+        "canonical_name": "short-non-priority",
+        "_prefetch_canonical_priority": False,
+    }
+
+    ordered_prefetch = sorted(
+        [short_non_priority, long_priority],
+        key=lambda row: _canonical_rank_key(row, prefetch=True),
+    )
+    assert [r["canonical_name"] for r in ordered_prefetch] == [
+        "long-priority",
+        "short-non-priority",
+    ]
+
+    ordered_recall = sorted(
+        [short_non_priority, long_priority],
+        key=lambda row: _canonical_rank_key(row, prefetch=False),
+    )
+    assert [r["canonical_name"] for r in ordered_recall] == [
+        "short-non-priority",
+        "long-priority",
+    ]

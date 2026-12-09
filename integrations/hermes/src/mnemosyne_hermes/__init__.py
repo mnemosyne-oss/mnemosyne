@@ -1005,17 +1005,13 @@ def _canonical_rank_key(
     score ties, applies a deliberate compactness tie-break (shorter body first;
     this prefers compact facts over multi-KB cards on equal evidence without
     claiming length establishes semantic relevance), followed by a deterministic
-    ``(category, name, content)`` final key for equal-length ties so results do
-    not depend on store iteration order.
+    content-based final key for equal-length ties so results do not depend on
+    store iteration order or ``(category, name)`` ordering.
     """
     score = float(row.get("score") or 0.0)
     keyword_score = float(row.get("keyword_score") or 0.0)
-    compactness = len(str(row.get("content") or ""))
-    deterministic_tail = (
-        str(row.get("canonical_category") or ""),
-        str(row.get("canonical_name") or ""),
-        str(row.get("content") or ""),
-    )
+    content = str(row.get("content") or "")
+    compactness = len(content)
     if prefetch:
         return (
             not bool(row.get("_prefetch_canonical_priority")),
@@ -1023,13 +1019,13 @@ def _canonical_rank_key(
             -score,
             -keyword_score,
             compactness,
-            deterministic_tail,
+            content,
         )
     return (
         -score,
         -keyword_score,
         compactness,
-        deterministic_tail,
+        content,
     )
 
 
