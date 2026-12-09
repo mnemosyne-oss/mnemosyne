@@ -2974,8 +2974,10 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
                 conn._real_commit()
             else:
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-        except sqlite3.Error as exc:
-            logger.error("_deferred_commits: finalization failed: %s", exc)
+        except BaseException as exc:
+            # Finalization can be interrupted while a deferred optimize runs.
+            if isinstance(exc, sqlite3.Error):
+                logger.error("_deferred_commits: finalization failed: %s", exc)
             conn._pending_fts_optimize = prior_pending_fts
             try:
                 if owns_transaction:
