@@ -123,6 +123,8 @@ def test_parse_explicit_day_formats(text, expected):
     ("31  November 2026 then September 2026", date(2026, 9, 1)),
     ("31st \t November 2026 then Sep 2026", date(2026, 9, 1)),
     ("31  November 2026 then 29th \t February 2026 then Sep 2026", date(2026, 9, 1)),
+    ("September 2026 then 31  November 2026", date(2026, 9, 1)),
+    ("Sep 2026 then 29th  February 2026", date(2026, 9, 1)),
 ])
 def test_parse_explicit_month_formats(text, expected):
     from mnemosyne.core.temporal_parser import parse_nl_date
