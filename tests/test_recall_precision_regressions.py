@@ -221,6 +221,50 @@ class TestRecallPrecisionRegressions(unittest.TestCase):
         self.assertTrue(results)
         self.assertNotIn("[MEMORIA", results[0]["content"])
 
+    def test_memoria_date_or_sequence_fact_does_not_force_top_slot_polyphonic(self):
+        from unittest.mock import patch
+
+        import numpy as np
+
+        import mnemosyne.core.beam as bm
+
+        query_vec = np.ones(384, dtype=np.float32)
+        query_vec /= np.linalg.norm(query_vec)
+        with (
+            patch.dict(os.environ, {"MNEMOSYNE_POLYPHONIC_RECALL": "1"}),
+            patch.object(bm._embeddings, "available", lambda: True),
+            patch.object(bm._embeddings, "embed_query", lambda text: query_vec),
+            patch.object(
+                bm._embeddings,
+                "embed",
+                lambda texts: np.stack([query_vec for _ in texts]),
+            ),
+        ):
+            beam = BeamMemory(session_id="precision-poly", db_path=Path(self.tmp.name) / "poly.db")
+            try:
+                for content in self.memories.values():
+                    beam.remember(
+                        content,
+                        source="imported_fixture",
+                        importance=0.6,
+                        scope="global",
+                        veracity="imported",
+                    )
+                beam.memoria_retrieve = lambda query, top_k: {
+                    "source": "timelines",
+                    "context": "[Date] checkpoint_review: June 5, 2026",
+                }
+                results = beam.recall(
+                    "Where is the Orion runner jar and how should it bind?",
+                    top_k=5,
+                )
+                self.assertTrue(results)
+                self.assertLessEqual(len(results), 5)
+                self.assertNotIn("[MEMORIA", results[0]["content"])
+                self.assertTrue(all(r.get("tier") != "memoria" for r in results))
+            finally:
+                beam.conn.close()
+
     def test_multi_fact_query_keeps_separate_aspects_in_top_results(self):
         self.beam.remember(
             "Ava profile URL is https://example.test/ava for her professional page.",

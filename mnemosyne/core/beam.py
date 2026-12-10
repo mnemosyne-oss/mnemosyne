@@ -10417,6 +10417,41 @@ class BeamMemory:
             ]
         return result
 
+    _MEMORIA_RELEVANCE_MIN = 0.35
+
+    def _retrieve_gated_memoria(
+        self,
+        query: str,
+        lexical_query: Optional[_LexicalQuery] = None,
+        *,
+        top_k: int = 3,
+    ) -> Optional[Tuple[Dict, str, float]]:
+        """Run ``memoria_retrieve`` and admit the supplement only when its
+        context clears the shared lexical relevance floor.
+
+        MEMORIA facts are regex-derived and can match on generic dates,
+        sequences, or unit hints alone, so both linear and polyphonic recall
+        gate them through the same lexical overlap check before ranking.
+        """
+        memoria_result = self.memoria_retrieve(query, top_k=top_k)
+        if not memoria_result:
+            return None
+        source = memoria_result.get("source")
+        if not source or source == "fallback":
+            return None
+        ctx = memoria_result.get("context", "")
+        if not ctx:
+            return None
+        if lexical_query is None:
+            query_lower = query.lower()
+            lexical_query = _prepare_lexical_query(
+                _recall_tokens(query_lower), query_lower
+            )
+        relevance = _lexical_relevance_for_query(lexical_query, ctx)
+        if relevance < self._MEMORIA_RELEVANCE_MIN:
+            return None
+        return memoria_result, ctx, relevance
+
     @staticmethod
     def _classify_ability(query: str) -> str:
         """Classify a question into BEAM ability based on keywords.
@@ -12231,55 +12266,55 @@ class BeamMemory:
         # (dates/sequences); they must show meaningful lexical overlap before
         # entering the result set.
         try:
-            _memoria_result = self.memoria_retrieve(query, top_k=3)
-            if _memoria_result and _memoria_result.get("source") != "fallback":
-                _ctx = _memoria_result.get("context", "")
-                _memoria_relevance = _lexical_relevance_for_query(lexical_query, _ctx)
-                if _ctx and _memoria_relevance >= 0.35:
-                    results.append({
-                        "id": f"memoria_{_memoria_result['source']}",
-                        "content": f"[MEMORIA {_memoria_result['source']}]\n{_ctx}",
-                        "source": f"memoria_{_memoria_result['source']}",
-                        "score": round(min(0.6, _memoria_relevance * 0.6), 4),
-                        "tier": "memoria",
-                        "fts_score": 0.0,
-                        "dense_score": 0.0,
-                        "keyword_score": round(_memoria_relevance, 4),
-                        "importance": 0.5,
-                        "timestamp": "",
-                        "session_id": self.session_id,
-                    })
-                    _source_ids = [
-                        sid for sid in _memoria_result.get("source_memory_ids", [])
-                        if sid
-                    ]
-                    if _source_ids:
-                        _src_rows = _select_recall_rows_by_ids(
-                            self.conn, "SELECT id, content, source, timestamp, importance, scope, veracity "
-                            "FROM working_memory WHERE id IN ({placeholders}) AND " + wm_where,
-                            _source_ids, wm_params,
+            _gated_memoria = self._retrieve_gated_memoria(
+                query, lexical_query=lexical_query, top_k=3
+            )
+            if _gated_memoria is not None:
+                _memoria_result, _ctx, _memoria_relevance = _gated_memoria
+                results.append({
+                    "id": f"memoria_{_memoria_result['source']}",
+                    "content": f"[MEMORIA {_memoria_result['source']}]\n{_ctx}",
+                    "source": f"memoria_{_memoria_result['source']}",
+                    "score": round(min(0.6, _memoria_relevance * 0.6), 4),
+                    "tier": "memoria",
+                    "fts_score": 0.0,
+                    "dense_score": 0.0,
+                    "keyword_score": round(_memoria_relevance, 4),
+                    "importance": 0.5,
+                    "timestamp": "",
+                    "session_id": self.session_id,
+                })
+                _source_ids = [
+                    sid for sid in _memoria_result.get("source_memory_ids", [])
+                    if sid
+                ]
+                if _source_ids:
+                    _src_rows = _select_recall_rows_by_ids(
+                        self.conn, "SELECT id, content, source, timestamp, importance, scope, veracity "
+                        "FROM working_memory WHERE id IN ({placeholders}) AND " + wm_where,
+                        _source_ids, wm_params,
+                    )
+                    for _row in _src_rows:
+                        memoria_source_id = f"memoria_source_{_row['id']}"
+                        _track_literal_content(
+                            "memoria_source", memoria_source_id, _row["content"]
                         )
-                        for _row in _src_rows:
-                            memoria_source_id = f"memoria_source_{_row['id']}"
-                            _track_literal_content(
-                                "memoria_source", memoria_source_id, _row["content"]
-                            )
-                            results.append({
-                                "id": memoria_source_id,
-                                "content": _row["content"][:RECALL_CONTENT_CAP],
-                                "source": _row["source"],
-                                "timestamp": _row["timestamp"],
-                                "tier": "memoria_source",
-                                "score": round(min(0.59, 0.2 + _memoria_relevance * 0.8), 4),
-                                "fts_score": 0.0,
-                                "dense_score": 0.0,
-                                "keyword_score": round(_memoria_relevance, 4),
-                                "importance": _row["importance"],
-                                "scope": _row["scope"] if "scope" in _row.keys() else "session",
-                                "veracity": _row["veracity"] if "veracity" in _row.keys() else "unknown",
-                                "source_memory_id": _row["id"],
-                            })
-                    results.sort(key=lambda x: x["score"], reverse=True)
+                        results.append({
+                            "id": memoria_source_id,
+                            "content": _row["content"][:RECALL_CONTENT_CAP],
+                            "source": _row["source"],
+                            "timestamp": _row["timestamp"],
+                            "tier": "memoria_source",
+                            "score": round(min(0.59, 0.2 + _memoria_relevance * 0.8), 4),
+                            "fts_score": 0.0,
+                            "dense_score": 0.0,
+                            "keyword_score": round(_memoria_relevance, 4),
+                            "importance": _row["importance"],
+                            "scope": _row["scope"] if "scope" in _row.keys() else "session",
+                            "veracity": _row["veracity"] if "veracity" in _row.keys() else "unknown",
+                            "source_memory_id": _row["id"],
+                        })
+                results.sort(key=lambda x: x["score"], reverse=True)
         except Exception:
             pass  # MEMORIA retrieval is best-effort
 
@@ -12617,7 +12652,13 @@ class BeamMemory:
                 "embedding_dimension": getattr(_embeddings, "EMBEDDING_DIM", None),
                 "embedding_query_prefix": os.environ.get("MNEMOSYNE_EMBEDDING_QUERY_PREFIX", ""),
                 "beam_optimizations": _BEAM_MODE,
-                "polyphonic_recall": os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1",
+                # Invalidate cached polyphonic entries predating gated RRF
+                # MEMORIA fusion without disturbing linear-path cache keys.
+                "polyphonic_recall": (
+                    "gated_memoria_rrf"
+                    if os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1"
+                    else False
+                ),
                 "query_intent": os.environ.get("MNEMOSYNE_QUERY_INTENT", "0") == "1",
                 # Invalidate the old permissive fallback only for cached
                 # recall with the optional fact arm enabled.
@@ -13195,6 +13236,54 @@ class BeamMemory:
             veracity=veracity, memory_type=memory_type,
             from_date=from_date, to_date=to_date, source=source, topic=topic,
         )
+        # --- MEMORIA structured fact supplement (gated voice for RRF) ---
+        # Apply the same lexical relevance gate as the linear path before
+        # handing the supplement to PolyphonicRecallEngine._combine_voices so
+        # it participates in RRF (1 / (60 + rank)) rather than forcing slot 0
+        # at a hardcoded 0.95 above the RRF scale (#1299).
+        memoria_voice_results = []
+        memoria_entry_data = None
+        try:
+            _gated_memoria = self._retrieve_gated_memoria(query, top_k=3)
+            if _gated_memoria is not None:
+                from mnemosyne.core.polyphonic_recall import RecallResult as _PolyRecallResult
+
+                _memoria_result, _ctx, _memoria_relevance = _gated_memoria
+                _memoria_source = _memoria_result["source"]
+                _memoria_public_id = f"memoria_{_memoria_source}"
+                _memoria_internal_id = f"\x00memoria:{_memoria_source}"
+                _memoria_content = f"[MEMORIA {_memoria_source}]\n{_ctx}"
+                memoria_voice_results = [
+                    _PolyRecallResult(
+                        memory_id=_memoria_internal_id,
+                        score=_memoria_relevance,
+                        voice="memoria",
+                        metadata={
+                            "_memoria_supplement": True,
+                            "content": _memoria_content,
+                            "keyword_score": round(_memoria_relevance, 4),
+                        },
+                    )
+                ]
+                memoria_entry_data = (
+                    _memoria_internal_id,
+                    {
+                        "id": _memoria_public_id,
+                        "content": _memoria_content,
+                        "source": _memoria_public_id,
+                        "tier": "memoria",
+                        "fts_score": 0.0,
+                        "dense_score": 0.0,
+                        "keyword_score": round(_memoria_relevance, 4),
+                        "importance": 0.5,
+                        "veracity": "inferred",
+                        "timestamp": "",
+                        "session_id": self.session_id,
+                    },
+                )
+        except Exception:
+            logger.info("MEMORIA retrieval failed, skipping", exc_info=True)
+
         try:
             polyphonic_results = engine.recall(
                 query=query,
@@ -13218,6 +13307,11 @@ class BeamMemory:
                 **(
                     {"exclude_captures": exclude_captures}
                     if exclude_captures
+                    else {}
+                ),
+                **(
+                    {"extra_voices": (memoria_voice_results,)}
+                    if memoria_voice_results
                     else {}
                 ),
             )
@@ -13249,18 +13343,25 @@ class BeamMemory:
             memory_id = r.memory_id
             if memory_id.startswith("cf_"):
                 continue
-            # Apply caller-supplied filters and the always-on
-            # isolation/validity contract to each tier the hit could be in.
-            row_dict = self._fetch_polyphonic_row(
-                cursor, memory_id, tier=r.metadata.get("_self_echo_tier"),
-                passes=lambda d: self._polyphonic_row_passes_filters(
-                    d, from_date=from_date, to_date_exclusive=to_date_exclusive,
-                    source=source, topic=topic, author_id=author_id,
-                    author_type=author_type, channel_id=channel_id,
-                    veracity=veracity, memory_type=memory_type, now_iso=now_iso,
-                    cross_session=cross_session,
-                ),
-            )
+            if (
+                memoria_entry_data is not None
+                and r.metadata.get("_memoria_supplement")
+                and memory_id == memoria_entry_data[0]
+            ):
+                row_dict = dict(memoria_entry_data[1])
+            else:
+                # Apply caller-supplied filters and the always-on
+                # isolation/validity contract to each tier the hit could be in.
+                row_dict = self._fetch_polyphonic_row(
+                    cursor, memory_id, tier=r.metadata.get("_self_echo_tier"),
+                    passes=lambda d: self._polyphonic_row_passes_filters(
+                        d, from_date=from_date, to_date_exclusive=to_date_exclusive,
+                        source=source, topic=topic, author_id=author_id,
+                        author_type=author_type, channel_id=channel_id,
+                        veracity=veracity, memory_type=memory_type, now_iso=now_iso,
+                        cross_session=cross_session,
+                    ),
+                )
             if row_dict is None:
                 continue
 
@@ -13335,27 +13436,6 @@ class BeamMemory:
                             f"last_recalled = ? WHERE id IN ({placeholders}) AND {rec_scope}",
                             (now_iso, *chunk, *rec_scope_params),
                         )
-
-        # --- MEMORIA structured fact supplement (polyphonic path) ---
-        try:
-            _memoria_result = self.memoria_retrieve(query, top_k=3)
-            if _memoria_result and _memoria_result.get("source") != "fallback":
-                _ctx = _memoria_result.get("context", "")
-                if _ctx:
-                    final.insert(0, {
-                        "id": f"memoria_{_memoria_result['source']}",
-                        "content": f"[MEMORIA {_memoria_result['source']}]\n{_ctx}",
-                        "source": f"memoria_{_memoria_result['source']}",
-                        "score": 0.95,
-                        "tier": "memoria",
-                        "fts_score": 0.0,
-                        "dense_score": 0.0,
-                        "importance": 0.9,
-                        "timestamp": "",
-                        "session_id": self.session_id,
-                    })
-        except Exception:
-            logger.info("Regex extraction failed, skipping", exc_info=True)
 
         return final
 

@@ -152,7 +152,8 @@ class PolyphonicRecallEngine:
                episodic_params: Sequence[Any] = (),
                scope_where: Optional[str] = None,
                scope_params: Sequence[Any] = (),
-               exclude_captures: Optional[ExclusionSnapshot] = None) -> List[PolyphonicResult]:
+               exclude_captures: Optional[ExclusionSnapshot] = None,
+               extra_voices: Sequence[Sequence[RecallResult]] = ()) -> List[PolyphonicResult]:
         """
         Polyphonic recall: all 4 voices in parallel, then combine.
 
@@ -190,6 +191,13 @@ class PolyphonicRecallEngine:
                 Exclude working contributions before ranking/dedup/fusion.
                 Untyped graph/fact hits with dual-tier IDs abstain rather than
                 borrowing a working score for an episodic representation.
+            extra_voices: Optional additional ranked voice lists (e.g., gated
+                MEMORIA structured-fact candidates) fused through the same
+                RRF ``_combine_voices`` formula alongside the four built-in
+                voices. Pre-scoped synthetic supplements marked with
+                ``metadata["_memoria_supplement"]`` are retained across
+                ``_drop_out_of_scope`` and carry their content directly for
+                diversity reranking.
 
         Returns:
             List of PolyphonicResult, sorted by combined score
@@ -242,7 +250,7 @@ class PolyphonicRecallEngine:
             **({"excluded_wm_ids": excluded} if excluded else {})
         )
         combined = self._combine_voices(
-            vector_results, graph_results, fact_results, temporal_results
+            vector_results, graph_results, fact_results, temporal_results, *extra_voices
         )
         if scope_where is not None:
             self._drop_out_of_scope(combined, scope_where, scope_params)
@@ -1122,6 +1130,17 @@ class PolyphonicRecallEngine:
         if not results:
             return
 
+        # Pre-scoped synthetic supplements (e.g., gated MEMORIA facts) do not
+        # live in working_memory or episodic_memory and have already enforced
+        # session/liveness scoping.
+        prescoped_ids = {
+            mid for mid, res in results.items()
+            if res.metadata.get("_memoria_supplement")
+        }
+        memory_ids = tuple(mid for mid in results if mid not in prescoped_ids)
+        if not memory_ids:
+            return
+
         if self.conn is not None:
             conn = self.conn
             own_conn = False
@@ -1131,7 +1150,6 @@ class PolyphonicRecallEngine:
             own_conn = True
 
         try:
-            memory_ids = tuple(results)
             in_scope, out_of_scope = set(), set()
             now_iso = datetime.now(timezone.utc).isoformat()
             for table in ("working_memory", "episodic_memory"):
@@ -1162,7 +1180,7 @@ class PolyphonicRecallEngine:
                     ).fetchall()
                     for row in rows:
                         (in_scope if row["visible"] else out_of_scope).add(row["id"])
-            for memory_id in set(results) - in_scope:
+            for memory_id in set(memory_ids) - in_scope:
                 del results[memory_id]
         finally:
             if own_conn:
@@ -1171,6 +1189,13 @@ class PolyphonicRecallEngine:
     def _hydrate_result_content(self, results: Dict[str, PolyphonicResult]) -> None:
         """Attach source content before applying content-based diversity ranking."""
         if not results:
+            return
+
+        memory_ids = tuple(
+            mid for mid, res in results.items()
+            if not res.metadata.get("_memoria_supplement")
+        )
+        if not memory_ids:
             return
 
         if self.conn is not None:
@@ -1182,7 +1207,6 @@ class PolyphonicRecallEngine:
             own_conn = True
 
         try:
-            memory_ids = tuple(results)
             for table in ("working_memory", "episodic_memory"):
                 tier = "working" if table == "working_memory" else "episodic"
                 # Chunked under SQLite's bound-variable limit, as the vec scans do.
