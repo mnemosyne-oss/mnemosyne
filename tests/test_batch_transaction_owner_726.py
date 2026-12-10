@@ -580,6 +580,15 @@ def _plain_factory_cursor(conn):
     return conn.cursor(factory=sqlite3.Cursor)
 
 
+def _plain_executescript(cursor):
+    # Python 3.11+ commits in C before the script (the authorizer refuses it).
+    # Python 3.10 dispatches to the Python-level commit(), which the batch
+    # defers, so the batch is still open; fail it to exercise the rollback.
+    cursor.executescript("SELECT 1;")
+    assert cursor.connection.in_transaction
+    raise sqlite3.DatabaseError("batch still open after executescript")
+
+
 _PLAIN_CURSOR_ATTEMPTS = [
     pytest.param(_held_shortcut_cursor, lambda cur: cur.execute("COMMIT"), id="held-commit"),
     pytest.param(_held_shortcut_cursor, lambda cur: cur.execute("END"), id="held-end"),
@@ -591,7 +600,7 @@ _PLAIN_CURSOR_ATTEMPTS = [
     ),
     pytest.param(
         _held_shortcut_cursor,
-        lambda cur: cur.executescript("SELECT 1;"),
+        _plain_executescript,
         id="held-executescript",
     ),
     pytest.param(_plain_factory_cursor, lambda cur: cur.execute("COMMIT"), id="factory-commit"),
@@ -605,7 +614,7 @@ _PLAIN_CURSOR_ATTEMPTS = [
     ),
     pytest.param(
         _plain_factory_cursor,
-        lambda cur: cur.executescript("SELECT 1;"),
+        _plain_executescript,
         id="factory-executescript",
     ),
     pytest.param(
@@ -740,7 +749,9 @@ def test_committing_config_change_cannot_escape_a_deferred_batch(
     if caller_owned:
         conn.execute("INSERT INTO markers VALUES ('caller')")
 
-    with pytest.raises(sqlite3.DatabaseError):
+    # Python 3.10's raw C setter reports the refused COMMIT as SystemError
+    # (chained from "not authorized"); newer versions raise it directly.
+    with pytest.raises((sqlite3.DatabaseError, SystemError)):
         with _deferred_commits(conn, immediate=True):
             assert beam.forget_working(target_id)
             change(conn)
