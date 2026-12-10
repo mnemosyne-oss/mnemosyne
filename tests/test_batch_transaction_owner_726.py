@@ -1106,3 +1106,63 @@ def test_skipped_mode_restore_applies_once_the_caller_transaction_ends(tmp_path,
 
 def _db_path(conn):
     return conn.execute("PRAGMA database_list").fetchone()[2]
+
+
+@pytest.mark.parametrize("caller_cursor", ["tracked", "plain"])
+def test_trace_callback_cannot_use_a_tracked_savepoint_grant(tmp_path, caller_cursor):
+    conn = _beam(tmp_path).conn
+    conn.execute("CREATE TABLE markers (value TEXT)")
+    conn.commit()
+    plain = conn.cursor(factory=sqlite3.Cursor)
+    (plain if caller_cursor == "plain" else conn).execute("SAVEPOINT caller")
+    conn.execute("INSERT INTO markers VALUES ('caller')")
+    attempts = []
+
+    def release_caller(statement):
+        if statement == "SAVEPOINT child":
+            try:
+                plain.execute("RELEASE caller")
+            except sqlite3.DatabaseError as exc:
+                attempts.append(type(exc))
+            else:
+                attempts.append(None)
+
+    with pytest.raises(RuntimeError, match="forced"):
+        with _deferred_commits(conn):
+            conn.execute("INSERT INTO markers VALUES ('batch')")
+            conn.set_trace_callback(release_caller)
+            try:
+                conn.execute("SAVEPOINT child")  # Validated and granted.
+            finally:
+                conn.set_trace_callback(None)
+            conn.execute("RELEASE child")
+            raise RuntimeError("forced")
+
+    assert attempts and None not in attempts
+    assert conn.in_transaction
+    assert [row[0] for row in conn.execute("SELECT value FROM markers")] == ["caller"]
+    conn.execute("RELEASE caller")
+    assert not conn.in_transaction
+
+
+def test_explicit_setting_after_a_batch_replaces_its_pending_restore(tmp_path):
+    conn = _beam(tmp_path).conn
+    conn.execute("CREATE TABLE markers (value TEXT)")
+    conn.commit()
+    sqlite3.Connection.isolation_level.__set__(conn, None)
+    conn.execute("BEGIN")
+    conn.execute("INSERT INTO markers VALUES ('caller')")
+
+    with _deferred_commits(conn):
+        sqlite3.Connection.isolation_level.__set__(conn, "EXCLUSIVE")
+    assert conn._pending_transaction_control == {"isolation_level": None}
+
+    conn.isolation_level = "IMMEDIATE"  # The caller's newer, explicit choice.
+    assert not conn._pending_transaction_control
+    conn.commit()
+
+    assert conn.isolation_level == "IMMEDIATE"
+    conn.execute("INSERT INTO markers VALUES ('implicit transaction')")
+    assert conn.in_transaction
+    conn.commit()
+    conn.isolation_level = ""
