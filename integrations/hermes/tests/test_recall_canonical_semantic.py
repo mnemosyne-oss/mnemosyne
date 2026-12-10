@@ -426,7 +426,7 @@ def test_bit_storage_scores_are_not_compared_with_cosines(emb, monkeypatch, vec_
 
 
 class FakeBeamWithStoredVectors(FakeBeam):
-    """A beam with a real `memory_embeddings` table, as the core writes it for working rows."""
+    """A beam with the real tables the core writes for a working row: `memory_embeddings` and `working_memory`."""
 
     def __init__(self, results):
         super().__init__(results)
@@ -434,17 +434,23 @@ class FakeBeamWithStoredVectors(FakeBeam):
 
         self.conn = sqlite3.connect(":memory:")
         self.conn.execute(
-            "CREATE TABLE memory_embeddings (memory_id TEXT, embedding_json TEXT, model TEXT)"
+            "CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY, embedding_json TEXT NOT NULL, "
+            "model TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
         )
+        self.conn.execute("CREATE TABLE working_memory (id TEXT PRIMARY KEY, content TEXT, validated_at TIMESTAMP)")
 
-    def store(self, memory_id, cosine_to_query, model=None, raw=None):
+    def store(self, memory_id, cosine_to_query, model=None, raw=None,
+              embedded_at="2026-01-01 10:00:00", validated_at=None):
         import mnemosyne.core.embeddings as real
 
         vector = list(_unit(cosine_to_query, (1.0 - cosine_to_query**2) ** 0.5))
         payload = raw if raw is not None else json.dumps([float(x) for x in vector])
         self.conn.execute(
-            "INSERT INTO memory_embeddings VALUES (?, ?, ?)",
-            (memory_id, payload, model or real._DEFAULT_MODEL),
+            "INSERT INTO memory_embeddings VALUES (?, ?, ?, ?)",
+            (memory_id, payload, model or real._DEFAULT_MODEL, embedded_at),
+        )
+        self.conn.execute(
+            "INSERT OR REPLACE INTO working_memory VALUES (?, ?, ?)", (memory_id, "", validated_at)
         )
 
 
@@ -558,3 +564,99 @@ def test_one_unusable_stored_vector_does_not_discard_the_usable_ones(emb, monkey
     p._beam.store("L2", 0.50, raw="[0.1, 0.2]")  # wrong dimension: this row stays unmeasured
     results = _recall(p, P_QUERY)
     assert [r["content"] for r in results] == [bad["content"], P_CANON["body"], lexical, measured]
+
+
+# --- Finding 10: a stored vector must be known to be fresh -----------------
+
+
+@pytest.mark.parametrize(
+    ("setup", "placed"),
+    [
+        pytest.param({"validated_at": None}, True, id="never-validated"),
+        pytest.param({"validated_at": "2026-01-01 09:59:59"}, True, id="validated-before-the-vector"),
+        pytest.param({"validated_at": "2026-01-02 08:00:00"}, False, id="content-updated-after-the-vector"),
+        pytest.param({"validated_at": "2026-01-01 10:00:00"}, False, id="same-second-cannot-be-ordered"),
+    ],
+)
+def test_a_vector_older_than_the_last_validation_is_not_used_for_placement(emb, monkeypatch, setup, placed):
+    """Finding 10: `mnemosyne_validate update` rewrites `content` and leaves the old vector in place.
+
+    The beam never re-reads that vector for an unmeasured row, but the placement does, so a stored
+    cosine of 0.40 would put the canonical row ahead of the updated answer. A row whose vector is not
+    known to be newer than its last validation is left unmeasured, as before.
+    """
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, measured = _stored_vector_setup(emb, 0.40, **setup)
+    results = [r["content"] for r in _recall(p, P_QUERY)]
+    if placed:
+        assert results == [P_CANON["body"], lexical, measured]
+    else:
+        assert results == [lexical, P_CANON["body"], measured]
+
+
+def test_a_vector_written_after_the_validation_is_used_again(emb, monkeypatch):
+    """A reindex or a core update re-embeds the row: the new vector is newer than the validation."""
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, measured = _stored_vector_setup(
+        emb, 0.40, embedded_at="2026-01-03 12:00:00", validated_at="2026-01-02 08:00:00"
+    )
+    assert [r["content"] for r in _recall(p, P_QUERY)] == [P_CANON["body"], lexical, measured]
+
+
+@pytest.mark.parametrize("drop", ["working_memory", "validated_at"])
+def test_a_store_that_cannot_show_freshness_leaves_the_row_unmeasured(emb, monkeypatch, drop):
+    """No `working_memory` table, or one without `validated_at`: freshness cannot be established."""
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, measured = _stored_vector_setup(emb, 0.40)
+    if drop == "working_memory":
+        p._beam.conn.execute("DROP TABLE working_memory")
+    else:
+        p._beam.conn.execute("ALTER TABLE working_memory DROP COLUMN validated_at")
+    assert [r["content"] for r in _recall(p, P_QUERY)] == [lexical, P_CANON["body"], measured]
+
+
+# --- Finding 11: the placement must survive a later sort by score ----------
+
+
+def _score_sorted(rows):
+    """What the shared-surface step does: a stable sort by score, highest first."""
+    return sorted(rows, key=lambda r: r.get("score") or 0.0, reverse=True)
+
+
+@pytest.mark.parametrize(
+    "scores",
+    [
+        pytest.param((0.05, 0.09, 0.07), id="unmeasured-row-scores-below-the-next-row"),
+        pytest.param((0.11, 0.09, 0.07), id="score-monotonic-beam"),
+        pytest.param((0.05, 0.20, 0.01), id="a-later-row-scores-far-above-the-neighbour"),
+    ],
+)
+def test_a_canonical_row_stays_ahead_of_every_row_it_was_placed_before_after_a_score_sort(scores):
+    """Finding 11: the core returns beam rows out of score order (25 of 92 lists on the synthetic bank).
+
+    Copying only the neighbour's score lets a later, higher-scored row jump above the canonical row.
+    """
+    beam = [
+        {"id": "L1", "content": "l", "score": scores[0], "dense_score": 0.0},
+        {"id": "M1", "content": "m1", "score": scores[1], "dense_score": 0.30},
+        {"id": "M2", "content": "m2", "score": scores[2], "dense_score": 0.20},
+    ]
+    canon = [{"content": "x", "score": 0.97, "dense_score": 0.6, "canonical_name": "x"}]
+    merged = _merge_canonical_by_dense(beam, canon, probe={"L1": 0.4})
+    assert [r["content"] for r in merged] == ["x", "l", "m1", "m2"]
+    assert [r["content"] for r in _score_sorted(merged)][0] == "x"
+
+
+def test_the_stored_vector_placement_survives_the_shared_surface_sort(emb, monkeypatch):
+    """End to end through the handler: a shared surface is read, then the merged list is sorted by score."""
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, measured = _stored_vector_setup(emb, 0.40)
+    p._beam.results[0]["score"] = 0.05  # the word-only row scores below the measured row that follows it
+    p._shared_surface_read = True
+    p._shared_surface_bank = "shared"
+    p._ensure_surface_beam = lambda: None
+    p._surface_beam = FakeBeam([{"content": "a shared note", "source": "fact", "score": 0.01, "dense_score": 0.2}])
+    results = _recall(p, P_QUERY)
+    order = [r["content"] for r in results]
+    assert order.index(P_CANON["body"]) < order.index(lexical)
+    assert order.index(P_CANON["body"]) < order.index(measured)

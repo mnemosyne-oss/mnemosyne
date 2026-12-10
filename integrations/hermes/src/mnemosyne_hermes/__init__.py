@@ -1120,9 +1120,13 @@ def _stored_beam_cosines(
     so its `dense_score` is a 0.0 placeholder. The beam still stores the
     float vector of every working row, so the number the beam would have
     reported is one query away and costs no embedder call. The result only
-    decides where a canonical row goes. It never changes the row, and a
-    row without a usable vector (no table, another model, bad JSON, another
-    dimension, a zero vector, an episodic row) is simply left out. Never raises.
+    decides where a canonical row goes. It never changes the row. A row
+    without a usable vector is simply left out: no table, another model,
+    bad JSON, another dimension, a zero vector, an episodic row, or a
+    vector that is not known to be newer than the row's last validation
+    (`mnemosyne_validate update` rewrites `content` and leaves the old
+    vector in place). A store that cannot show that freshness (no
+    `working_memory.validated_at`) yields nothing. Never raises.
     """
     try:
         import numpy as np
@@ -1138,11 +1142,15 @@ def _stored_beam_cosines(
             return {}
         marks = ",".join("?" * len(ids))
         found: Dict[str, float] = {}
-        for memory_id, payload, row_model in conn.execute(
-            f"SELECT memory_id, embedding_json, model FROM memory_embeddings WHERE memory_id IN ({marks})",
+        for memory_id, payload, row_model, embedded_at, validated_at in conn.execute(
+            "SELECT me.memory_id, me.embedding_json, me.model, me.created_at, wm.validated_at "
+            "FROM memory_embeddings me JOIN working_memory wm ON wm.id = me.memory_id "
+            f"WHERE me.memory_id IN ({marks})",
             ids,
         ):
             if model and row_model != model:
+                continue
+            if validated_at is not None and (embedded_at is None or str(validated_at) >= str(embedded_at)):
                 continue
             try:
                 v = np.asarray(json.loads(payload), dtype="float64").reshape(-1)
@@ -1277,12 +1285,16 @@ def _merge_canonical_by_dense(
     """Insert dense-scored canonical rows into the beam order.
 
     Beam rows keep their order. Each canonical row goes before the first beam
-    row with a lower dense_score, and takes that row's `score` so a later
-    stable sort by `score` keeps the order. A beam row the beam never scored
-    (a lexical-only hit, an episodic row) is compared by `probe`, the cosine
-    of its stored vector (see `_stored_beam_cosines`), keyed by row id. A row
-    with neither has nothing to compare, so it is never displaced. Raw `score`
-    is never compared across the two arms.
+    row with a lower dense_score. It takes the highest `score` among the rows
+    it was placed ahead of (the last row's score when it goes last), so a
+    later stable sort by `score` keeps it ahead of every one of them. The
+    neighbour's score alone is not enough: the core returns beam rows out of
+    score order, so a later row can outscore the neighbour and jump over the
+    canonical row. A beam row the beam never scored (a lexical-only hit, an
+    episodic row) is compared by `probe`, the cosine of its stored vector
+    (see `_stored_beam_cosines`), keyed by row id. A row with neither has
+    nothing to compare, so it is never displaced. Raw `score` is never
+    compared across the two arms.
     """
     merged = list(beam_results)
 
@@ -1292,6 +1304,12 @@ def _merge_canonical_by_dense(
             return probe.get(str(row["id"]))
         return measured
 
+    def numeric_score(row: Dict[str, Any]) -> Optional[float]:
+        value = row.get("score")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
+
     for row in sorted(dense_rows, key=lambda r: r["dense_score"], reverse=True):
         pos = len(merged)
         for i, r in enumerate(merged):
@@ -1299,9 +1317,11 @@ def _merge_canonical_by_dense(
             if d is not None and row["dense_score"] > d:
                 pos = i
                 break
-        neighbour = merged[pos] if pos < len(merged) else (merged[-1] if merged else None)
-        if neighbour is not None and isinstance(neighbour.get("score"), (int, float)):
-            row = dict(row, score=float(neighbour["score"]))
+        ahead_of = [s for s in map(numeric_score, merged[pos:]) if s is not None]
+        if ahead_of:
+            row = dict(row, score=max(ahead_of))
+        elif merged and numeric_score(merged[-1]) is not None:
+            row = dict(row, score=numeric_score(merged[-1]))
         merged.insert(pos, row)
     return merged
 
