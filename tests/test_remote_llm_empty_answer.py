@@ -33,7 +33,7 @@ from mnemosyne.core.beam import BeamMemory
 class _Stub:
     """A minimal chat-completions endpoint that records what it was sent."""
 
-    def __init__(self, reply, status=200):
+    def __init__(self, reply, status=200, *, reject_stop=False):
         self.reply = reply
         self.status = status
         self.requests = []
@@ -45,9 +45,20 @@ class _Stub:
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
-                outer.requests.append(json.loads(self.rfile.read(length).decode()))
-                body = json.dumps(outer.reply).encode()
-                self.send_response(outer.status)
+                request = json.loads(self.rfile.read(length).decode())
+                outer.requests.append(request)
+                reply, status = outer.reply, outer.status
+                if reject_stop and "stop" in request:
+                    reply = {
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": "stop: Responses does not support stop sequences",
+                        },
+                    }
+                    status = 400
+                body = json.dumps(reply).encode()
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -301,6 +312,34 @@ def _select_transport(monkeypatch, transport):
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", without_httpx)
+
+
+@pytest.mark.parametrize("transport", ["httpx", "urllib"])
+@pytest.mark.parametrize("stop", [None, ["</s>", "<|user|>"]], ids=["default", "configured"])
+def test_remote_summary_stop_sequences_are_opt_in(monkeypatch, transport, stop):
+    stub = _Stub(TEXT_ANSWER, reject_stop=stop is None)
+    try:
+        _select_transport(monkeypatch, transport)
+        monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", False)
+        monkeypatch.setattr(local_llm, "LLM_BASE_URL", stub.base_url)
+        monkeypatch.setattr(local_llm, "LLM_API_KEY", "")
+        monkeypatch.setattr(local_llm, "LLM_REMOTE_MODEL", "fixture")
+        monkeypatch.setattr(local_llm, "LLM_FALLBACK_MODELS", [])
+        monkeypatch.setattr(local_llm, "_llm_available", False)
+        extra_body = {"stop": stop} if stop is not None else {}
+        monkeypatch.setattr(local_llm, "LLM_EXTRA_BODY", extra_body)
+
+        summary = local_llm.summarize_memories(["memory one"])
+
+        assert summary == "memory one, summarized", local_llm.last_llm_failure()
+        assert len(stub.requests) == 1
+        if stop is None:
+            assert "stop" not in stub.requests[0]
+        else:
+            assert stub.requests[0]["stop"] == stop
+    finally:
+        stub.close()
 
 
 @pytest.mark.parametrize("transport", ["httpx", "urllib"])
