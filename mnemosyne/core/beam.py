@@ -19,6 +19,7 @@ import contextlib
 import itertools
 import logging
 import sqlite3
+import sys
 import json
 import hashlib
 import threading
@@ -2448,6 +2449,10 @@ _SQL_SAVEPOINT_TOKEN = re.compile(
     rf"""(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|`(?:[^`]|``)*`|\[[^\]]*\]|[{_SQL_IDENTIFIER_CHARS}]+)"""
 )
 _SQLITE_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+# Authorizer action codes (sqlite3.h). SQLITE_SAVEPOINT is not exported by
+# every supported Python version, so fall back to the stable C value.
+_SQLITE_AUTH_TRANSACTION = getattr(sqlite3, "SQLITE_TRANSACTION", 22)
+_SQLITE_AUTH_SAVEPOINT = getattr(sqlite3, "SQLITE_SAVEPOINT", 32)
 
 
 def _transaction_statement(sql: str) -> Tuple[str, Optional[str]]:
@@ -2561,6 +2566,9 @@ class _BeamConnection(sqlite3.Connection):
         )
         self._defer_commit = False
         self._deferred_savepoint_depth: Optional[int] = None
+        # Authorizer chaining for the deferred-batch boundary guard.
+        self._caller_authorizer: Optional[Callable[..., int]] = None
+        self._batch_authorizer_installed = False
         self._savepoint_counter = 0
         self._vec_working_count_cache: Optional[Tuple[int, int, int]] = None
         # After-commit hooks (see #963): callables fired once, after the
@@ -2686,6 +2694,82 @@ class _BeamConnection(sqlite3.Connection):
         if self.in_transaction:
             self._real_commit()
         return super().executescript(sql_script)
+
+    # Assigning isolation_level (and, on 3.12+, autocommit) can commit an
+    # open transaction inside CPython's C setter, bypassing commit() and the
+    # statement guards. Reject the change while a batch owns the boundary.
+    @property
+    def isolation_level(self):
+        return sqlite3.Connection.isolation_level.__get__(self)
+
+    @isolation_level.setter
+    def isolation_level(self, value):
+        self._reject_config_change_in_deferred_batch("isolation_level")
+        sqlite3.Connection.isolation_level.__set__(self, value)
+
+    if hasattr(sqlite3.Connection, "autocommit"):
+
+        @property
+        def autocommit(self):
+            return sqlite3.Connection.autocommit.__get__(self)
+
+        @autocommit.setter
+        def autocommit(self, value):
+            self._reject_config_change_in_deferred_batch("autocommit")
+            sqlite3.Connection.autocommit.__set__(self, value)
+
+    def _reject_config_change_in_deferred_batch(self, attribute: str) -> None:
+        if self._deferred_savepoint_depth is not None:
+            raise sqlite3.ProgrammingError(f"Cannot change {attribute} inside a deferred batch")
+
+    def set_authorizer(self, authorizer_callback):
+        """Record the caller's authorizer so a batch can chain to it.
+
+        SQLite holds one authorizer per connection. While a deferred batch
+        has its boundary guard installed, the caller's callback is consulted
+        from inside that guard and is reinstalled when the batch ends.
+        """
+        self._caller_authorizer = authorizer_callback
+        if not self._batch_authorizer_installed:
+            self._install_sqlite_authorizer(authorizer_callback)
+
+    def _install_sqlite_authorizer(self, authorizer_callback) -> None:
+        # Python 3.10 cannot clear an authorizer with None.
+        if authorizer_callback is None and sys.version_info < (3, 11):
+            authorizer_callback = _allow_all_authorizer
+        super().set_authorizer(authorizer_callback)
+
+    def _install_batch_authorizer(self) -> None:
+        self._install_sqlite_authorizer(self._deferred_batch_authorizer)
+        self._batch_authorizer_installed = True
+
+    def _remove_batch_authorizer(self) -> None:
+        self._batch_authorizer_installed = False
+        self._install_sqlite_authorizer(self._caller_authorizer)
+
+    def _deferred_batch_authorizer(self, action, arg1, arg2, database, trigger) -> int:
+        """SQLite-level backstop for the batch boundary.
+
+        The Python guards only see statements routed through this class or
+        _BeamCursor. A plain cursor (the C shortcut behind an execute() taken
+        before the batch, or ``cursor(factory=sqlite3.Cursor)``) and C-level
+        commits reach SQLite directly. The authorizer runs at prepare time for
+        every statement on the connection, whatever its origin, and SQLite
+        hands it the already parsed and dequoted savepoint name.
+        """
+        depth = self._deferred_savepoint_depth
+        if depth is not None:
+            if action == _SQLITE_AUTH_TRANSACTION and arg1 != "BEGIN":
+                # A nested BEGIN fails on its own; COMMIT/END/ROLLBACK would
+                # end the transaction the batch protects.
+                return sqlite3.SQLITE_DENY
+            if action == _SQLITE_AUTH_SAVEPOINT and arg1 in {"RELEASE", "ROLLBACK"}:
+                name = (arg2 or "").translate(_SQLITE_ASCII_LOWER)
+                if not any(mark == name for mark, _ in self._savepoint_hook_marks[depth:]):
+                    return sqlite3.SQLITE_DENY
+        if self._caller_authorizer is not None:
+            return self._caller_authorizer(action, arg1, arg2, database, trigger)
+        return sqlite3.SQLITE_OK
 
     def _reject_commit_in_deferred_batch(self) -> None:
         if self._deferred_savepoint_depth is not None:
@@ -2978,6 +3062,22 @@ def _write_locked_transaction(
             raise
 
 
+def _allow_all_authorizer(*_args) -> int:
+    return sqlite3.SQLITE_OK
+
+
+def _rollback_owned_batch(conn: "_BeamConnection", autocommit_mode) -> None:
+    """Roll back a batch-owned transaction even if commit control was changed.
+
+    ``Connection.rollback()`` is a no-op in autocommit mode (Python 3.12+),
+    which CPython's raw C setter can switch on even after the batch guard
+    refused its COMMIT. Restore the mode the batch started with first.
+    """
+    if autocommit_mode is not None and conn.autocommit != autocommit_mode:
+        sqlite3.Connection.autocommit.__set__(conn, autocommit_mode)
+    conn.rollback()
+
+
 @contextlib.contextmanager
 def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
     """Defer nested commits without stealing a caller-owned transaction.
@@ -3002,9 +3102,15 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
         conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     else:
         conn.execute(f"SAVEPOINT {savepoint}")
+    # Only the outermost batch installs the SQLite authorizer; nested batches
+    # share it, and it reads the current depth on every prepare.
+    installs_authorizer = previous_savepoint_depth is None
+    autocommit_mode = getattr(conn, "autocommit", None)
     conn._defer_commit = True
     conn._deferred_savepoint_depth = len(conn._savepoint_hook_marks)
     try:
+        if installs_authorizer:
+            conn._install_batch_authorizer()
         yield
     except BaseException:
         # BaseException: an interrupt must not leave the write lock held or
@@ -3014,7 +3120,7 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
         conn._pending_fts_optimize = prior_pending_fts
         try:
             if owns_transaction:
-                conn.rollback()
+                _rollback_owned_batch(conn, autocommit_mode)
             else:
                 conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -3038,7 +3144,7 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
             conn._pending_fts_optimize = prior_pending_fts
             try:
                 if owns_transaction:
-                    conn.rollback()
+                    _rollback_owned_batch(conn, autocommit_mode)
                 else:
                     conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                     conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -3049,6 +3155,8 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
         # Preserve an enclosing deferral scope if this context was nested.
         conn._defer_commit = previously_deferred
         conn._deferred_savepoint_depth = previous_savepoint_depth
+        if installs_authorizer:
+            conn._remove_batch_authorizer()
 
 
 class _EnrichmentLockBusy(sqlite3.OperationalError):
