@@ -230,6 +230,7 @@ def parse_nl_date(
         except ValueError:
             pass
 
+    day_span_idx = 0
     for m in re.finditer(
         r'(?<!\d\s)(?<!\d(?:st|nd|rd|th)\s)(?<!\d\.\s)'
         r'\b(january|february|march|april|may|june|july|august|'
@@ -237,7 +238,17 @@ def parse_nl_date(
         r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\b',
         text_lower
     ):
-        if any(day_match.start() <= m.start() < day_match.end() for day_match in day_first_matches):
+        # Both match lists are ordered by start; advance past day spans that end
+        # at or before this month so the scan stays linear.
+        while (
+            day_span_idx < len(day_first_matches)
+            and day_first_matches[day_span_idx].end() <= m.start()
+        ):
+            day_span_idx += 1
+        if (
+            day_span_idx < len(day_first_matches)
+            and day_first_matches[day_span_idx].start() <= m.start()
+        ):
             continue
         try:
             d = date(int(m.group(2)), MONTH_MAP[m.group(1)], 1)

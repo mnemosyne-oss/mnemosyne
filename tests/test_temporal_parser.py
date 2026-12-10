@@ -259,5 +259,46 @@ def test_extract_explicit_date_formats(text, expected_date, precision, tags):
     }
 
 
+@pytest.mark.parametrize("text, event_date, precision, tags", [
+    ("Release fixed on 02.09.2026", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("Release fixed on 2 September 2026", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("Release fixed on 2026/09/02", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("Release fixed in September 2026", "2026-09-01", "month", ["2026-09"]),
+])
+def test_remember_persists_explicit_date_formats(
+    tmp_path, monkeypatch, text, event_date, precision, tags
+):
+    """remember() stores the exact date, precision and tags (literal expectations)."""
+    import json
+    import sqlite3
+
+    import mnemosyne.core.beam as bm
+
+    monkeypatch.setattr(bm._embeddings, "available", lambda: False)
+    db_path = tmp_path / "memory.db"
+    memory = bm.BeamMemory(session_id="temporal-persist", db_path=db_path)
+    memory_id = memory.remember(text, source="user", extract_entities=False)
+    memory.conn.close()
+
+    # Reopen the database from disk to prove the values were committed.
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute(
+            "SELECT event_date, event_date_precision, temporal_tags "
+            "FROM working_memory WHERE id = ?",
+            (memory_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert row is not None
+    assert row[0] == event_date
+    assert row[1] == precision
+    assert json.loads(row[2]) == tags
+
+
 if __name__ == "__main__":
     unittest.main()
