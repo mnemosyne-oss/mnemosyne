@@ -2539,6 +2539,10 @@ class _BeamConnection(sqlite3.Connection):
         # into the outer scope); full commit()/rollback() resets the
         # stack. Names are matched case-insensitively, innermost first.
         self._savepoint_hook_marks: List[Tuple[str, int]] = []
+        # FTS5 tables queued for a single merged `optimize` at the end of a
+        # `_deferred_commits` batch (see #1461). Preserves insertion order while
+        # deduplicating repeated deletes in the same batch.
+        self._pending_fts_optimize: Dict[str, None] = {}
 
     def _next_savepoint_name(self, purpose: str) -> str:
         """Return a connection-local, SQLite-safe savepoint identifier."""
@@ -2564,6 +2568,7 @@ class _BeamConnection(sqlite3.Connection):
         # untrustworthy and queued side effects must not survive it.
         self._after_commit_hooks.clear()
         self._savepoint_hook_marks.clear()
+        self._pending_fts_optimize.clear()
         super().rollback()
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -2576,6 +2581,7 @@ class _BeamConnection(sqlite3.Connection):
             if had_transaction:
                 self._after_commit_hooks.clear()
                 self._savepoint_hook_marks.clear()
+                self._pending_fts_optimize.clear()
             raise
         if had_transaction and not self.in_transaction:
             self._savepoint_hook_marks.clear()
@@ -2583,6 +2589,7 @@ class _BeamConnection(sqlite3.Connection):
                 self._drain_after_commit_hooks()
             else:
                 self._after_commit_hooks.clear()
+                self._pending_fts_optimize.clear()
         return result
 
     def cursor(self, factory=None):
@@ -2672,6 +2679,7 @@ class _BeamConnection(sqlite3.Connection):
                 # same treatment as rollback().
                 self._after_commit_hooks.clear()
                 self._savepoint_hook_marks.clear()
+                self._pending_fts_optimize.clear()
             return
         key = name.casefold()
         marks = self._savepoint_hook_marks
@@ -2707,6 +2715,15 @@ class _BeamConnection(sqlite3.Connection):
                 hook()
             except Exception:
                 logger.exception("after-commit hook failed; skipping")
+
+    def _flush_pending_fts_optimize(self) -> None:
+        """Run one FTS5 optimize per affected table queued during a batch."""
+        if not self._pending_fts_optimize:
+            return
+        tables = list(self._pending_fts_optimize)
+        self._pending_fts_optimize.clear()
+        for table_name in tables:
+            BeamMemory._run_fts_optimize(self, table_name)
 
     def _real_commit(self) -> None:
         """Force a real commit regardless of the defer flag.
@@ -2926,6 +2943,7 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
     owns_transaction = not conn.in_transaction
     savepoint = conn._next_savepoint_name("deferred_commits")
     previously_deferred = conn._defer_commit
+    prior_pending_fts = dict(conn._pending_fts_optimize)
     if owns_transaction:
         conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     else:
@@ -2937,6 +2955,7 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
         # BaseException: an interrupt must not leave the write lock held or
         # a queued after-commit hook behind for the next unrelated commit.
         conn._defer_commit = previously_deferred
+        conn._pending_fts_optimize = prior_pending_fts
         try:
             if owns_transaction:
                 conn.rollback()
@@ -2949,12 +2968,17 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
     else:
         conn._defer_commit = previously_deferred
         try:
+            if not previously_deferred:
+                conn._flush_pending_fts_optimize()
             if owns_transaction:
                 conn._real_commit()
             else:
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-        except sqlite3.Error as exc:
-            logger.error("_deferred_commits: finalization failed: %s", exc)
+        except BaseException as exc:
+            # Finalization can be interrupted while a deferred optimize runs.
+            if isinstance(exc, sqlite3.Error):
+                logger.error("_deferred_commits: finalization failed: %s", exc)
+            conn._pending_fts_optimize = prior_pending_fts
             try:
                 if owns_transaction:
                     conn.rollback()
@@ -9216,8 +9240,8 @@ class BeamMemory:
             pass
 
     @staticmethod
-    def _optimize_fts_table(cursor, table_name: str) -> None:
-        """Merge FTS5 delete tombstones so deleted tokens leave shadow tables."""
+    def _run_fts_optimize(cursor, table_name: str) -> None:
+        """Execute FTS5 optimize for *table_name* if it exists."""
         if (
             cursor.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -9226,6 +9250,20 @@ class BeamMemory:
             is not None
         ):
             cursor.execute(f"INSERT INTO {table_name}({table_name}) VALUES('optimize')")
+
+    @staticmethod
+    def _optimize_fts_table(cursor, table_name: str) -> None:
+        """Merge FTS5 delete tombstones so deleted tokens leave shadow tables.
+
+        Inside a ``_deferred_commits`` batch on a ``_BeamConnection``, defers
+        optimization so each affected FTS5 index is optimized once at the end
+        of the batch instead of once per forgotten row (#1461).
+        """
+        conn = getattr(cursor, "connection", cursor)
+        if isinstance(conn, _BeamConnection) and conn._defer_commit:
+            conn._pending_fts_optimize[table_name] = None
+            return
+        BeamMemory._run_fts_optimize(cursor, table_name)
 
     @staticmethod
     def _delete_unambiguous_memory_children(cursor, memory_id: str) -> None:
