@@ -694,7 +694,14 @@ def test_plain_cursor_cannot_end_the_caller_savepoint(tmp_path, release, make_cu
     assert not conn.in_transaction
 
 
-def test_plain_cursor_can_release_and_roll_back_batch_owned_savepoints(tmp_path):
+@pytest.mark.parametrize(
+    "statement",
+    ["SAVEPOINT child", "RELEASE inner", "ROLLBACK TO inner", 'RELEASE "INNER"'],
+)
+def test_plain_cursor_cannot_control_savepoints_inside_a_batch(tmp_path, statement):
+    # Savepoints made by a plain cursor are invisible to the tracked marks,
+    # so a batch refuses savepoint control from plain cursors altogether
+    # instead of letting an untracked name pass for a batch-owned one.
     conn = _beam(tmp_path).conn
     conn.execute("CREATE TABLE markers (value TEXT)")
     conn.commit()
@@ -702,19 +709,27 @@ def test_plain_cursor_can_release_and_roll_back_batch_owned_savepoints(tmp_path)
 
     with _deferred_commits(conn):
         conn.execute("INSERT INTO markers VALUES ('batch')")
-        conn.execute('SAVEPOINT "Inner"')
-        conn.execute("INSERT INTO markers VALUES ('discard')")
-        plain.execute("ROLLBACK TO /* x */ inner")
-        conn.execute("SAVEPOINT kept")
-        conn.execute("INSERT INTO markers VALUES ('kept')")
-        plain.execute('RELEASE "KEPT"')
-        conn.execute('RELEASE "inner"')
+        conn.execute("SAVEPOINT inner")
+        conn.execute("INSERT INTO markers VALUES ('inner')")
+        with pytest.raises(sqlite3.DatabaseError):
+            plain.execute(statement)
+        # The tracked path still controls batch-owned savepoints.
+        conn.execute("ROLLBACK TO inner")
+        conn.execute("RELEASE inner")
+        conn.cursor().execute("SAVEPOINT kept")
+        conn.cursor().execute("INSERT INTO markers VALUES ('kept')")
+        conn.cursor().execute('RELEASE "KEPT"')
 
     assert not conn.in_transaction
     assert [row[0] for row in conn.execute("SELECT value FROM markers ORDER BY rowid")] == [
         "batch",
         "kept",
     ]
+    # Outside a batch plain cursors control savepoints as usual.
+    plain.execute("SAVEPOINT after")
+    plain.execute("INSERT INTO markers VALUES ('after')")
+    plain.execute("RELEASE after")
+    assert not conn.in_transaction
 
 
 _CONFIG_CHANGES = [
@@ -863,13 +878,23 @@ def test_regular_batch_rollback_restores_rows_and_removes_the_authorizer(
     if caller_owned:
         conn.execute("INSERT INTO markers VALUES ('caller')")
 
-    with pytest.raises(RuntimeError, match="forced"):
-        with _deferred_commits(conn):
-            conn.execute("INSERT INTO markers VALUES ('batch')")
-            assert beam.forget_working(target_id)
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        with pytest.raises(RuntimeError, match="forced"):
             with _deferred_commits(conn):
-                conn.execute("INSERT INTO markers VALUES ('nested')")
-            raise RuntimeError("forced")
+                conn.execute("INSERT INTO markers VALUES ('batch')")
+                assert beam.forget_working(target_id)
+                with _deferred_commits(conn):
+                    conn.execute("INSERT INTO markers VALUES ('nested')")
+                raise RuntimeError("forced")
+    finally:
+        conn.set_trace_callback(None)
+    batch_savepoints = [
+        statement.split()[-1]
+        for statement in statements
+        if statement.startswith("SAVEPOINT mnemosyne_deferred_commits_")
+    ]
 
     assert conn._deferred_savepoint_depth is None
     assert not conn._defer_commit
@@ -881,10 +906,13 @@ def test_regular_batch_rollback_restores_rows_and_removes_the_authorizer(
     ).fetchone()[0] == 1
     expected = ["caller"] if caller_owned else []
     assert [row[0] for row in conn.execute("SELECT value FROM markers")] == expected
-    # The batch savepoint is gone, so cleanup did not fail silently.
+    # Every savepoint this batch opened is gone, so cleanup did not fail
+    # silently after a successful ROLLBACK TO.
+    assert len(batch_savepoints) == (2 if caller_owned else 1)
     if caller_owned:
-        with pytest.raises(sqlite3.OperationalError, match="no such savepoint"):
-            conn.execute("RELEASE SAVEPOINT mnemosyne_deferred_commits_1")
+        for savepoint in batch_savepoints:
+            with pytest.raises(sqlite3.OperationalError, match="no such savepoint"):
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
         conn.rollback()
     plain = conn.cursor(factory=sqlite3.Cursor)
     plain.execute("BEGIN")
@@ -927,7 +955,7 @@ def test_batch_guard_chains_to_and_restores_the_caller_authorizer(tmp_path):
 # --- Authorizer decisions and CPython's prepared-statement cache -------------
 
 
-def test_cached_release_is_checked_again_after_a_nested_batch_starts(tmp_path):
+def test_plain_cursor_cannot_reuse_a_statement_the_tracked_path_prepared(tmp_path):
     conn = _beam(tmp_path).conn
     conn.execute("CREATE TABLE markers (value TEXT)")
     conn.commit()
@@ -936,16 +964,17 @@ def test_cached_release_is_checked_again_after_a_nested_batch_starts(tmp_path):
     with _deferred_commits(conn):
         conn.execute("INSERT INTO markers VALUES ('outer')")
         conn.execute("SAVEPOINT sp")
-        plain.execute("RELEASE sp")  # Batch-owned: allowed, and now cached.
-        conn._track_savepoint_statement("RELEASE sp")  # Mirror the plain release.
+        conn.execute("RELEASE sp")  # Tracked and allowed; SQLite caches it.
         conn.execute("SAVEPOINT sp")
         with pytest.raises(RuntimeError, match="nested"):
             with _deferred_commits(conn):
                 conn.execute("INSERT INTO markers VALUES ('nested')")
-                # `sp` is below the nested batch now; the cached statement
-                # must not skip the new decision.
+                # `sp` is below the nested batch. Neither the cached tracked
+                # decision nor the plain cursor may release it.
                 with pytest.raises(sqlite3.DatabaseError):
                     plain.execute("RELEASE sp")
+                with pytest.raises(sqlite3.ProgrammingError, match="deferred batch"):
+                    conn.execute("RELEASE sp")
                 raise RuntimeError("nested failure")
         # The nested rollback found its savepoint, so `sp` survived it.
         conn.execute("RELEASE sp")
@@ -954,20 +983,28 @@ def test_cached_release_is_checked_again_after_a_nested_batch_starts(tmp_path):
     assert [row[0] for row in conn.execute("SELECT value FROM markers")] == ["outer"]
 
 
-def test_cached_release_cannot_fall_through_to_a_protected_savepoint(tmp_path):
+@pytest.mark.parametrize("caller_cursor", ["tracked", "plain"])
+def test_released_inner_name_cannot_fall_through_to_the_caller_savepoint(
+    tmp_path, caller_cursor
+):
     conn = _beam(tmp_path).conn
     conn.execute("CREATE TABLE markers (value TEXT)")
-    conn.execute("SAVEPOINT x")
-    conn.execute("INSERT INTO markers VALUES ('caller')")
+    conn.commit()
     plain = conn.cursor(factory=sqlite3.Cursor)
+    # A caller savepoint made through a plain cursor is not tracked at all.
+    (plain if caller_cursor == "plain" else conn).execute("SAVEPOINT x")
+    conn.execute("INSERT INTO markers VALUES ('caller')")
 
     with pytest.raises(sqlite3.DatabaseError):
         with _deferred_commits(conn):
             conn.execute("INSERT INTO markers VALUES ('batch')")
             conn.execute("SAVEPOINT x")
-            # The name also belongs to the caller. A first release could be
-            # cached and, run again, would release the caller's savepoint.
-            plain.execute("RELEASE x")
+            conn.execute("RELEASE x")  # Releases the batch's own `x`.
+            # Run again, through either path, the same text would now
+            # release the caller's `x` and commit the transaction.
+            with pytest.raises(sqlite3.DatabaseError):
+                plain.execute("RELEASE x")
+            conn.execute("RELEASE x")
 
     assert conn.in_transaction
     assert [row[0] for row in conn.execute("SELECT value FROM markers")] == ["caller"]
@@ -1020,3 +1057,52 @@ def test_raw_non_committing_setter_is_restored_after_a_successful_batch(
     assert [row[0] for row in conn.execute("SELECT value FROM markers ORDER BY rowid")] == expected
     if caller_owned:
         conn.commit()
+
+
+@pytest.mark.parametrize("finish", ["commit", "rollback", "sql-commit", "sql-rollback"])
+def test_skipped_mode_restore_applies_once_the_caller_transaction_ends(tmp_path, finish):
+    conn = _beam(tmp_path).conn
+    conn.execute("CREATE TABLE markers (value TEXT)")
+    conn.commit()
+    sqlite3.Connection.isolation_level.__set__(conn, None)
+    conn.execute("BEGIN")
+    conn.execute("INSERT INTO markers VALUES ('caller')")
+
+    with _deferred_commits(conn):
+        conn.execute("INSERT INTO markers VALUES ('batch')")
+        sqlite3.Connection.isolation_level.__set__(conn, "EXCLUSIVE")
+
+    # Restoring None now would commit the caller's work, so it waits.
+    assert conn.in_transaction
+    assert conn.isolation_level == "EXCLUSIVE"
+    # A later batch inside the same caller transaction keeps the real baseline.
+    with _deferred_commits(conn):
+        conn.execute("INSERT INTO markers VALUES ('second batch')")
+    assert conn.in_transaction
+
+    if finish == "commit":
+        conn.commit()
+    elif finish == "rollback":
+        conn.rollback()
+    elif finish == "sql-commit":
+        conn.execute("COMMIT")
+    else:
+        conn.execute("ROLLBACK")
+
+    assert not conn.in_transaction
+    assert conn.isolation_level is None
+    assert not conn._pending_transaction_control
+    conn.execute("INSERT INTO markers VALUES ('autocommitted')")
+    assert not conn.in_transaction
+    expected = ["autocommitted"]
+    if finish.endswith("commit") and not finish.endswith("rollback"):
+        expected = ["caller", "batch", "second batch", "autocommitted"]
+    with sqlite3.connect(_db_path(conn)) as outside:
+        assert [
+            row[0] for row in outside.execute("SELECT value FROM markers ORDER BY rowid")
+        ] == expected
+    sqlite3.Connection.isolation_level.__set__(conn, "")
+
+
+def _db_path(conn):
+    return conn.execute("PRAGMA database_list").fetchone()[2]
