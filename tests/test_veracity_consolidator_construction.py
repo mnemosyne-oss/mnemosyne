@@ -136,3 +136,41 @@ def test_existing_consolidated_facts_keep_their_known_attribution(temp_db):
             fact.id: (fact.mention_count, fact.sources, fact.all_mentions_attributed)
             for fact in reopened.get_consolidated_facts()
         } == {"known": (2, ["receipt"], True), "ambiguous": (3, ["receipt"], False)}
+
+
+def test_lifecycle_states_and_disjoint_windows_do_not_queue_contradictions(tmp_path: Path):
+    """Ephemeral lifecycle sequences and disjoint validity windows are not contradictions (#1453)."""
+    from mnemosyne.core.veracity_consolidation import VeracityConsolidator
+
+    db_path = tmp_path / "contradictions.db"
+    cons = VeracityConsolidator(db_path=db_path, federation_probe=False)
+    try:
+        # 1. Overlapping lifecycle state sequences should not create conflicts.
+        cons.consolidate_fact("Hermes", "is", "restarting", veracity="confirmed")
+        cons.consolidate_fact("Hermes", "is", "back", veracity="confirmed")
+        cons.consolidate_fact("Gateway", "is", "restarting", veracity="confirmed")
+        cons.consolidate_fact("Gateway", "is", "shutting", veracity="confirmed")
+
+        # 2. Disjoint validity windows should not create conflicts even for non-state objects.
+        cons.consolidate_fact("User", "lives_in", "Berlin", veracity="confirmed")
+        cons.conn.execute(
+            "UPDATE consolidated_facts SET first_seen='2026-01-01T00:00:00', "
+            "last_seen='2026-01-31T23:59:59' WHERE subject='User' AND object='Berlin'"
+        )
+        cons.conn.commit()
+        cons.consolidate_fact("User", "lives_in", "Paris", veracity="confirmed")
+
+        has_pending_table = cons.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conflict_probe_pending'"
+        ).fetchone()
+        assert has_pending_table is None
+        assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 0
+
+        # 3. Overlapping non-lifecycle facts still queue a contradiction.
+        cons.consolidate_fact("Project", "uses", "PostgreSQL", veracity="confirmed")
+        cons.consolidate_fact("Project", "uses", "MySQL", veracity="confirmed")
+        pending_count = cons.conn.execute("SELECT COUNT(*) FROM conflict_probe_pending").fetchone()[0]
+        conflicts_count = cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0]
+        assert pending_count + conflicts_count == 1
+    finally:
+        cons.conn.close()

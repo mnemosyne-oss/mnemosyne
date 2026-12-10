@@ -31,10 +31,77 @@ import threading
 import time
 import unicodedata
 from mnemosyne.core.journal import journal_mode
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 from dataclasses import dataclass
 from pathlib import Path
+
+_EPHEMERAL_STATE_WORDS = frozenset({
+    "restarting",
+    "shutting",
+    "back",
+    "up",
+    "down",
+    "over",
+    "offline",
+    "online",
+    "stuck",
+    "busy",
+    "failing",
+    "starting",
+    "stopping",
+    "stopped",
+    "running",
+    "idle",
+    "ready",
+    "loading",
+    "paused",
+    "resumed",
+    "connected",
+    "disconnected",
+})
+
+
+def _parse_iso_ts(value: Optional[str]) -> Optional[datetime]:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+_WINDOW_OVERLAP_TOLERANCE = timedelta(days=1)
+
+
+def _windows_overlap(
+    first_a: Optional[str],
+    last_a: Optional[str],
+    first_b: Optional[str],
+    last_b: Optional[str],
+) -> bool:
+    """Return True if [first_a, last_a] and [first_b, last_b] overlap within tolerance."""
+    fa, la = _parse_iso_ts(first_a), _parse_iso_ts(last_a)
+    fb, lb = _parse_iso_ts(first_b), _parse_iso_ts(last_b)
+    if fa is None or la is None or fb is None or lb is None:
+        return True
+    return fa <= lb + _WINDOW_OVERLAP_TOLERANCE and fb <= la + _WINDOW_OVERLAP_TOLERANCE
+
+
+def _is_non_contradicting_pair(
+    obj_a: str,
+    first_a: Optional[str],
+    last_a: Optional[str],
+    obj_b: str,
+    first_b: Optional[str],
+    last_b: Optional[str],
+) -> bool:
+    """Exclude lifecycle state sequences and disjoint validity windows from contradictions."""
+    norm_a = obj_a.strip().lower()
+    norm_b = obj_b.strip().lower()
+    if norm_a in _EPHEMERAL_STATE_WORDS and norm_b in _EPHEMERAL_STATE_WORDS:
+        return True
+    return not _windows_overlap(first_a, last_a, first_b, last_b)
 
 
 def compute_fact_id(subject: str, predicate: str, object: str) -> str:
@@ -651,6 +718,15 @@ class VeracityConsolidator:
                 # _drain_pending_conflict_probes for the lock-scope and
                 # no-lost-contradictions guarantees.
                 for conflict in conflicts:
+                    if _is_non_contradicting_pair(
+                        object,
+                        now,
+                        now,
+                        conflict["object"],
+                        conflict["first_seen"],
+                        conflict["last_seen"],
+                    ):
+                        continue
                     self._enqueue_conflict_pair(
                         cursor, fact_id, conflict["id"], "contradiction",
                     )
@@ -1244,6 +1320,15 @@ class VeracityConsolidator:
                         break
                     if deadline is not None and time.monotonic() >= deadline:
                         break
+                    if _is_non_contradicting_pair(
+                        row["object"],
+                        row["first_seen"],
+                        row["last_seen"],
+                        conflict["object"],
+                        conflict["first_seen"],
+                        conflict["last_seen"],
+                    ):
+                        continue
                     # Auto-resolve: higher confidence wins
                     if row["confidence"] > conflict["confidence"]:
                         self.resolve_conflict_by_facts(
