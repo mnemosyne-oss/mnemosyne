@@ -738,12 +738,13 @@ if hasattr(sqlite3.Connection, "autocommit"):
 @pytest.mark.parametrize("change", _CONFIG_CHANGES)
 @pytest.mark.parametrize("caller_owned", [False, True])
 def test_committing_config_change_cannot_escape_a_deferred_batch(
-    tmp_path, request, change, caller_owned
+    tmp_path, change, caller_owned
 ):
     beam = _beam(tmp_path)
     target_id = beam.remember("greenhouse thermostat")
     conn = beam.conn
     isolation_before = conn.isolation_level
+    autocommit_before = getattr(conn, "autocommit", None)
     conn.execute("CREATE TABLE markers (value TEXT)")
     conn.commit()
     if caller_owned:
@@ -756,10 +757,11 @@ def test_committing_config_change_cannot_escape_a_deferred_batch(
             assert beam.forget_working(target_id)
             change(conn)
 
-    if "c-setter" not in request.node.callspec.id:
-        # The Python setter refuses up front; CPython's raw C setter may
-        # already have switched the mode before its COMMIT was refused.
-        assert conn.isolation_level == isolation_before
+    # The Python setter refuses up front. CPython's raw C setter switches the
+    # mode before its COMMIT is refused, and the batch restores it on exit.
+    assert conn.isolation_level == isolation_before
+    if hasattr(sqlite3.Connection, "autocommit"):
+        assert conn.autocommit == autocommit_before
     assert conn.in_transaction is caller_owned
     assert beam.get(target_id) is not None
     assert conn.execute(
@@ -920,3 +922,101 @@ def test_batch_guard_chains_to_and_restores_the_caller_authorizer(tmp_path):
         conn.set_authorizer(None)
     assert conn.execute("SELECT COUNT(*) FROM secrets").fetchone()[0] == 0
     assert conn.execute("SELECT value FROM markers").fetchone()[0] == "batch"
+
+
+# --- Authorizer decisions and CPython's prepared-statement cache -------------
+
+
+def test_cached_release_is_checked_again_after_a_nested_batch_starts(tmp_path):
+    conn = _beam(tmp_path).conn
+    conn.execute("CREATE TABLE markers (value TEXT)")
+    conn.commit()
+    plain = conn.cursor(factory=sqlite3.Cursor)
+
+    with _deferred_commits(conn):
+        conn.execute("INSERT INTO markers VALUES ('outer')")
+        conn.execute("SAVEPOINT sp")
+        plain.execute("RELEASE sp")  # Batch-owned: allowed, and now cached.
+        conn._track_savepoint_statement("RELEASE sp")  # Mirror the plain release.
+        conn.execute("SAVEPOINT sp")
+        with pytest.raises(RuntimeError, match="nested"):
+            with _deferred_commits(conn):
+                conn.execute("INSERT INTO markers VALUES ('nested')")
+                # `sp` is below the nested batch now; the cached statement
+                # must not skip the new decision.
+                with pytest.raises(sqlite3.DatabaseError):
+                    plain.execute("RELEASE sp")
+                raise RuntimeError("nested failure")
+        # The nested rollback found its savepoint, so `sp` survived it.
+        conn.execute("RELEASE sp")
+
+    assert not conn.in_transaction
+    assert [row[0] for row in conn.execute("SELECT value FROM markers")] == ["outer"]
+
+
+def test_cached_release_cannot_fall_through_to_a_protected_savepoint(tmp_path):
+    conn = _beam(tmp_path).conn
+    conn.execute("CREATE TABLE markers (value TEXT)")
+    conn.execute("SAVEPOINT x")
+    conn.execute("INSERT INTO markers VALUES ('caller')")
+    plain = conn.cursor(factory=sqlite3.Cursor)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        with _deferred_commits(conn):
+            conn.execute("INSERT INTO markers VALUES ('batch')")
+            conn.execute("SAVEPOINT x")
+            # The name also belongs to the caller. A first release could be
+            # cached and, run again, would release the caller's savepoint.
+            plain.execute("RELEASE x")
+
+    assert conn.in_transaction
+    assert [row[0] for row in conn.execute("SELECT value FROM markers")] == ["caller"]
+    conn.execute("RELEASE x")
+    assert not conn.in_transaction
+
+
+def test_authorizer_swapped_inside_a_batch_rechecks_cached_statements(tmp_path):
+    conn = _beam(tmp_path).conn
+    conn.execute("CREATE TABLE secrets (value TEXT)")
+    conn.commit()
+    query = "SELECT COUNT(*) FROM secrets"
+
+    def deny_secrets(action, arg1, *_):
+        if action == sqlite3.SQLITE_READ and arg1 == "secrets":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    try:
+        with _deferred_commits(conn):
+            assert conn.execute(query).fetchone()[0] == 0  # Cached, allowed.
+            conn.set_authorizer(deny_secrets)
+            with pytest.raises(sqlite3.DatabaseError):
+                conn.execute(query)
+            conn.set_authorizer(None)
+            assert conn.execute(query).fetchone()[0] == 0
+        assert not conn.in_transaction
+    finally:
+        conn.set_authorizer(None)
+
+
+@pytest.mark.parametrize("caller_owned", [False, True])
+def test_raw_non_committing_setter_is_restored_after_a_successful_batch(
+    tmp_path, caller_owned
+):
+    conn = _beam(tmp_path).conn
+    before = conn.isolation_level
+    conn.execute("CREATE TABLE markers (value TEXT)")
+    conn.commit()
+    if caller_owned:
+        conn.execute("INSERT INTO markers VALUES ('caller')")
+
+    with _deferred_commits(conn):
+        conn.execute("INSERT INTO markers VALUES ('batch')")
+        sqlite3.Connection.isolation_level.__set__(conn, "EXCLUSIVE")
+
+    assert conn.isolation_level == before
+    assert conn.in_transaction is caller_owned
+    expected = ["caller", "batch"] if caller_owned else ["batch"]
+    assert [row[0] for row in conn.execute("SELECT value FROM markers ORDER BY rowid")] == expected
+    if caller_owned:
+        conn.commit()
