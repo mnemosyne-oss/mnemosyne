@@ -2437,12 +2437,12 @@ def _init_beam_locked(db_path: Path) -> BeamInitResult:
 
 
 _LEADING_SQL_COMMENTS_RE = re.compile(
-    r"(?:\s|--[^\r\n]*(?:\r\n|\r|\n|$)|/\*.*?\*/)*", re.DOTALL
+    r"(?:[\s;]|--[^\r\n]*(?:\r\n|\r|\n|$)|/\*.*?\*/)*", re.DOTALL
 )
 
 
 def _strip_leading_sql_comments(sql):
-    """Return SQL after whitespace and complete leading comments."""
+    """Return SQL after whitespace, empty statements and complete leading comments."""
     if not isinstance(sql, str):
         return sql
     return _LEADING_SQL_COMMENTS_RE.sub("", sql, count=1)
@@ -2457,6 +2457,10 @@ _SAVEPOINT_STMT_RE = re.compile(
 )
 
 
+def _savepoint_name(match):
+    return match["dq"] or match["sq"] or match["br"] or match["bt"] or match["bare"]
+
+
 class _BeamCursor(sqlite3.Cursor):
     """Cursor that mirrors savepoint scope for after-commit hooks.
 
@@ -2468,6 +2472,9 @@ class _BeamCursor(sqlite3.Cursor):
 
     def execute(self, sql, *args, **kwargs):
         conn = self.connection
+        check_boundary = getattr(conn, "_check_deferred_commit_statement", None)
+        if check_boundary is not None:
+            check_boundary(sql)
         track = getattr(conn, "_track_savepoint_statement", None)
         release_check = getattr(conn, "_release_may_commit", None)
         # Pre-state must be read before execution: after a RELEASE that
@@ -2524,6 +2531,7 @@ class _BeamConnection(sqlite3.Connection):
             "mnemosyne_summary_has_source", 3, _structured_summary_has_source, deterministic=True,
         )
         self._defer_commit = False
+        self._deferred_savepoint_depth: Optional[int] = None
         self._savepoint_counter = 0
         self._vec_working_count_cache: Optional[Tuple[int, int, int]] = None
         # After-commit hooks (see #963): callables fired once, after the
@@ -2570,6 +2578,11 @@ class _BeamConnection(sqlite3.Connection):
         self._savepoint_hook_marks.clear()
         self._pending_fts_optimize.clear()
         super().rollback()
+
+    def __enter__(self):
+        # sqlite3's connection context owns a commit or rollback in C.
+        self._reject_commit_in_deferred_batch()
+        return super().__enter__()
 
     def __exit__(self, exc_type, exc_value, traceback):
         # sqlite3 finishes the transaction in C when leaving `with conn:`.
@@ -2618,6 +2631,10 @@ class _BeamConnection(sqlite3.Connection):
         commit deferral is active, in which case the deferred
         finalization drains them.
         """
+        if self._deferred_savepoint_depth is not None:
+            # The shortcut normally returns a plain sqlite3 cursor. Keep
+            # subsequent calls on that cursor inside the same batch boundary.
+            return self.cursor().execute(sql, *args, **kwargs)
         release_may_commit = self._release_may_commit(sql)
         cursor = super().execute(sql, *args, **kwargs)
         self._track_savepoint_statement(sql)
@@ -2626,11 +2643,42 @@ class _BeamConnection(sqlite3.Connection):
             self._drain_after_commit_hooks()
         return cursor
 
+    def executemany(self, sql, *args, **kwargs):
+        if self._deferred_savepoint_depth is not None:
+            return self.cursor().executemany(sql, *args, **kwargs)
+        return super().executemany(sql, *args, **kwargs)
+
     def executescript(self, sql_script):
         """Drain hooks at SQLite's implicit pre-script commit (see #963)."""
         if self.in_transaction:
             self._real_commit()
         return super().executescript(sql_script)
+
+    def _reject_commit_in_deferred_batch(self) -> None:
+        if self._deferred_savepoint_depth is not None:
+            raise sqlite3.ProgrammingError("Cannot commit inside a deferred batch")
+
+    def _check_deferred_commit_statement(self, sql) -> None:
+        """Protect the batch and caller savepoints while allowing inner scopes to release."""
+        depth = self._deferred_savepoint_depth
+        if depth is None or not isinstance(sql, str):
+            return
+        match = _SAVEPOINT_STMT_RE.match(_strip_leading_sql_comments(sql))
+        if match is None:
+            return
+        verb = match["verb"].upper()
+        if verb in {"COMMIT", "END"}:
+            self._reject_commit_in_deferred_batch()
+        if verb == "RELEASE":
+            name = _savepoint_name(match)
+            if name is None:
+                return
+            key = name.casefold()
+            for idx in range(len(self._savepoint_hook_marks) - 1, -1, -1):
+                if self._savepoint_hook_marks[idx][0] == key:
+                    if idx < depth:
+                        self._reject_commit_in_deferred_batch()
+                    break
 
     def _release_may_commit(self, sql) -> bool:
         """True when this RELEASE could implicitly commit (see #963)."""
@@ -2666,13 +2714,7 @@ class _BeamConnection(sqlite3.Connection):
         if match is None:
             return
         verb = match.group("verb").upper()
-        name = (
-            match.group("dq")
-            or match.group("sq")
-            or match.group("br")
-            or match.group("bt")
-            or match.group("bare")
-        )
+        name = _savepoint_name(match)
         if name is None:
             if verb == "ROLLBACK":
                 # Bare ROLLBACK via raw SQL ends the whole transaction:
@@ -2728,6 +2770,7 @@ class _BeamConnection(sqlite3.Connection):
     def _real_commit(self) -> None:
         """Force a real commit regardless of the defer flag.
         Used by `_deferred_commits` on successful exit."""
+        self._reject_commit_in_deferred_batch()
         had_transaction = self.in_transaction
         super().commit()
         if had_transaction:
@@ -2943,18 +2986,21 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
     owns_transaction = not conn.in_transaction
     savepoint = conn._next_savepoint_name("deferred_commits")
     previously_deferred = conn._defer_commit
+    previous_savepoint_depth = conn._deferred_savepoint_depth
     prior_pending_fts = dict(conn._pending_fts_optimize)
     if owns_transaction:
         conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     else:
         conn.execute(f"SAVEPOINT {savepoint}")
     conn._defer_commit = True
+    conn._deferred_savepoint_depth = len(conn._savepoint_hook_marks)
     try:
         yield
     except BaseException:
         # BaseException: an interrupt must not leave the write lock held or
         # a queued after-commit hook behind for the next unrelated commit.
         conn._defer_commit = previously_deferred
+        conn._deferred_savepoint_depth = previous_savepoint_depth
         conn._pending_fts_optimize = prior_pending_fts
         try:
             if owns_transaction:
@@ -2967,6 +3013,7 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
         raise
     else:
         conn._defer_commit = previously_deferred
+        conn._deferred_savepoint_depth = previous_savepoint_depth
         try:
             if not previously_deferred:
                 conn._flush_pending_fts_optimize()
@@ -2991,6 +3038,7 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
     finally:
         # Preserve an enclosing deferral scope if this context was nested.
         conn._defer_commit = previously_deferred
+        conn._deferred_savepoint_depth = previous_savepoint_depth
 
 
 class _EnrichmentLockBusy(sqlite3.OperationalError):

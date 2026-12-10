@@ -23,6 +23,80 @@ def _count_content(conn, content):
     ).fetchone()[0]
 
 
+def _connection_context(conn):
+    with conn:
+        pass
+
+
+@pytest.mark.parametrize(
+    "attempt_commit",
+    [
+        pytest.param(lambda c: c.executescript("SELECT 1;"), id="connection-script"),
+        pytest.param(lambda c: c.cursor().executescript("SELECT 1;"), id="cursor-script"),
+        pytest.param(_connection_context, id="connection-context"),
+        pytest.param(lambda c: c.execute("COMMIT"), id="connection-sql"),
+        pytest.param(lambda c: c.cursor().execute("; /* note */ END"), id="cursor-sql"),
+        pytest.param(lambda c: c.execute("SELECT 1").execute("COMMIT"), id="shortcut-cursor"),
+        pytest.param(
+            lambda c: c.executemany(
+                "INSERT INTO markers VALUES (?)", [("extra",)]
+            ).execute("COMMIT"),
+            id="executemany-cursor",
+        ),
+    ],
+)
+@pytest.mark.parametrize("caller_owned", [False, True])
+def test_deferred_batch_rejects_early_commit(tmp_path, attempt_commit, caller_owned):
+    beam = _beam(tmp_path)
+    target_id = beam.remember("greenhouse thermostat")
+    conn = beam.conn
+    conn.execute("CREATE TABLE markers (value TEXT)")
+    conn.commit()
+    if caller_owned:
+        conn.execute("INSERT INTO markers VALUES ('caller')")
+
+    with pytest.raises(sqlite3.ProgrammingError, match="deferred batch"):
+        with _deferred_commits(conn, immediate=True):
+            conn.execute("INSERT INTO markers VALUES ('batch')")
+            assert beam.forget_working(target_id)
+            assert list(conn._pending_fts_optimize) == ["fts_working"]
+            conn.commit()  # Ordinary helper commits are still deferred.
+            attempt_commit(conn)
+
+    assert conn.in_transaction is caller_owned
+    assert not conn._defer_commit
+    assert not conn._pending_fts_optimize
+    assert beam.get(target_id) is not None
+    assert conn.execute(
+        "SELECT COUNT(*) FROM fts_working WHERE fts_working MATCH 'greenhouse'"
+    ).fetchone()[0] == 1
+    if caller_owned:
+        assert [row[0] for row in conn.execute("SELECT value FROM markers")] == ["caller"]
+        conn.rollback()
+    assert conn.execute("SELECT COUNT(*) FROM markers").fetchone()[0] == 0
+    with _deferred_commits(conn):
+        conn.execute("INSERT INTO markers VALUES ('later')")
+    assert not conn.in_transaction
+    assert conn.execute("SELECT value FROM markers").fetchone()[0] == "later"
+
+
+def test_deferred_batch_cannot_release_an_outer_savepoint(tmp_path):
+    conn = _beam(tmp_path).conn
+    conn.execute("CREATE TABLE markers (value TEXT)")
+    conn.execute("SAVEPOINT caller")
+    conn.execute("INSERT INTO markers VALUES ('caller')")
+
+    with pytest.raises(sqlite3.ProgrammingError, match="deferred batch"):
+        with _deferred_commits(conn):
+            conn.execute("INSERT INTO markers VALUES ('batch')")
+            conn.cursor().execute("RELEASE SAVEPOINT caller")
+
+    assert conn.in_transaction
+    assert [row[0] for row in conn.execute("SELECT value FROM markers")] == ["caller"]
+    conn.execute("RELEASE SAVEPOINT caller")
+    assert not conn.in_transaction
+
+
 def test_caller_owned_batch_releases_savepoint_and_outer_rollback_removes_batch_writes(
     tmp_path,
 ):
