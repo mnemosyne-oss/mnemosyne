@@ -216,6 +216,20 @@ jobs:
           print('embedding model cached')
           "
 
+      - name: Run FTS5 compatibility checks on SQLite 3.42+
+        if: matrix.python-version == '3.13'
+        run: |
+          python - <<'PY'
+          import sqlite3
+
+          print(f"SQLite writer: {sqlite3.sqlite_version}", flush=True)
+          if sqlite3.sqlite_version_info < (3, 42, 0):
+              raise SystemExit("FTS5 compatibility checks require SQLite 3.42 or newer")
+          PY
+          python -m pytest -v --tb=short \
+            tests/test_forget_secure_delete_1413.py::test_batch_forget_optimizes_each_fts_table_once_and_purges_disk \
+            tests/test_forget_secure_delete_1413.py::test_batch_forget_optimizes_facts_once
+
       - name: Run core tests
         run: pytest tests/ -v --tb=short --timeout=900 --timeout-method=thread
 
