@@ -420,3 +420,141 @@ def test_bit_storage_scores_are_not_compared_with_cosines(emb, monkeypatch, vec_
         assert [r["content"] for r in results] == ["Caldrin research lens notes on volcanic soil"]
     else:
         assert results[0]["canonical_name"] == "geology"
+
+
+# --- Finding 9: a word-only beam row is placed by its stored vector ---------
+
+
+class FakeBeamWithStoredVectors(FakeBeam):
+    """A beam with a real `memory_embeddings` table, as the core writes it for working rows."""
+
+    def __init__(self, results):
+        super().__init__(results)
+        import sqlite3
+
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.execute(
+            "CREATE TABLE memory_embeddings (memory_id TEXT, embedding_json TEXT, model TEXT)"
+        )
+
+    def store(self, memory_id, cosine_to_query, model=None, raw=None):
+        import mnemosyne.core.embeddings as real
+
+        vector = list(_unit(cosine_to_query, (1.0 - cosine_to_query**2) ** 0.5))
+        payload = raw if raw is not None else json.dumps([float(x) for x in vector])
+        self.conn.execute(
+            "INSERT INTO memory_embeddings VALUES (?, ?, ?)",
+            (memory_id, payload, model or real._DEFAULT_MODEL),
+        )
+
+
+P_QUERY = "Caldrin research lens"
+P_CANON = {"name": "lens", "category": "model:user", "body": "Caldrin catalogs the research lens collection"}
+
+
+def _stored_vector_setup(emb, lexical_cosine, **store_kwargs):
+    """A word-only row (dense_score 0.0), a measured row at 0.30 and a canonical row at 0.60."""
+    lexical = {"id": "L1", "content": "[USER] please remind me about the garden watering rota", "source": "conversation",
+               "score": 0.11, "dense_score": 0.0, "tier": "working"}
+    measured = {"id": "M1", "content": "Basalt formations erode along the northern coast", "source": "fact",
+                "score": 0.09, "dense_score": 0.30, "tier": "working"}
+    _scripted_pair(emb, P_QUERY, P_CANON["body"], 0.60)
+    p = _provider([lexical, measured], [P_CANON])
+    p._beam = FakeBeamWithStoredVectors([lexical, measured])
+    p._beam.canonical = FakeCanonicalStore([P_CANON])
+    if lexical_cosine is not None:
+        p._beam.store("L1", lexical_cosine, **store_kwargs)
+    return p, lexical["content"], measured["content"]
+
+
+def test_word_only_row_that_is_less_close_than_a_canonical_row_is_placed_behind_it(emb, monkeypatch):
+    """Before: a word-only row has no measured cosine, so it kept the top slot whatever its meaning.
+
+    Its stored vector is the beam's own measurement, so the canonical row at 0.60 now goes ahead of
+    a word-only row at 0.40.
+    """
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, measured = _stored_vector_setup(emb, 0.40)
+    results = _recall(p, P_QUERY)
+    assert [r["content"] for r in results] == [P_CANON["body"], lexical, measured]
+
+
+def test_word_only_row_that_is_closer_than_the_canonical_row_keeps_the_top_slot(emb, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, measured = _stored_vector_setup(emb, 0.90)
+    results = _recall(p, P_QUERY)
+    assert [r["content"] for r in results] == [lexical, P_CANON["body"], measured]
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        pytest.param({"lexical_cosine": None}, id="no-stored-vector"),
+        pytest.param({"lexical_cosine": 0.40, "model": "another/embedding-model"}, id="other-model"),
+        pytest.param({"lexical_cosine": 0.40, "raw": "not json"}, id="bad-json"),
+        pytest.param({"lexical_cosine": 0.40, "raw": "[0.1, 0.2, 0.3]"}, id="wrong-dimension"),
+        pytest.param({"lexical_cosine": 0.40, "raw": json.dumps([0.0] * DIM)}, id="zero-vector"),
+    ],
+)
+def test_an_unusable_stored_vector_leaves_the_row_unmeasured(emb, monkeypatch, setup):
+    """No usable measurement means the earlier rule: the word-only row is never displaced."""
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, measured = _stored_vector_setup(emb, **setup)
+    results = _recall(p, P_QUERY)
+    assert [r["content"] for r in results] == [lexical, P_CANON["body"], measured]
+
+
+def test_episodic_rows_are_not_looked_up_in_the_working_vector_table(emb, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, measured = _stored_vector_setup(emb, 0.40)
+    p._beam.results[0]["tier"] = "episodic"
+    results = _recall(p, P_QUERY)
+    assert [r["content"] for r in results] == [lexical, P_CANON["body"], measured]
+
+
+def test_measuring_a_word_only_row_costs_no_embedder_call(emb, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, measured = _stored_vector_setup(emb, 0.40)
+    _recall(p, P_QUERY)
+    assert lexical not in emb.embedded_texts
+    assert measured not in emb.embedded_texts
+
+
+def test_a_measured_word_only_row_still_keeps_its_slot_when_the_list_is_cut(emb, monkeypatch):
+    """The stored vector only decides placement. The row has still no beam measurement, so it is kept."""
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, _measured = _stored_vector_setup(emb, 0.20)  # less close than the measured row (0.30)
+    results = _recall(p, P_QUERY, limit=2)
+    assert [r["content"] for r in results] == [P_CANON["body"], lexical]
+
+
+def test_the_stored_vector_cosine_is_not_added_to_the_returned_rows(emb, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, _measured = _stored_vector_setup(emb, 0.40)
+    row = next(r for r in _recall(p, P_QUERY) if r["content"] == lexical)
+    assert row["dense_score"] == 0.0
+    assert not [k for k in row if k.startswith("_") or "probe" in k]
+
+
+def test_merge_places_a_row_by_its_probe_value_only_when_it_has_no_measured_score():
+    beam = [
+        {"id": "L1", "content": "l", "score": 0.4, "dense_score": 0.0},
+        {"id": "M1", "content": "m", "score": 0.3, "dense_score": 0.5},
+    ]
+    canon = [{"content": "x", "score": 0.97, "dense_score": 0.6, "canonical_name": "x"}]
+    assert [r["content"] for r in _merge_canonical_by_dense(beam, canon)] == ["l", "x", "m"]
+    assert [r["content"] for r in _merge_canonical_by_dense(beam, canon, probe={"L1": 0.4})] == ["x", "l", "m"]
+    assert [r["content"] for r in _merge_canonical_by_dense(beam, canon, probe={"L1": 0.9})] == ["l", "x", "m"]
+    # a measured row ignores the probe
+    assert [r["content"] for r in _merge_canonical_by_dense(beam, canon, probe={"M1": 0.1})] == ["l", "x", "m"]
+
+
+def test_one_unusable_stored_vector_does_not_discard_the_usable_ones(emb, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_CANONICAL_SEMANTIC", "1")
+    p, lexical, measured = _stored_vector_setup(emb, 0.40)
+    bad = {"id": "L2", "content": "[USER] another word-only note about tide tables", "source": "conversation",
+           "score": 0.10, "dense_score": 0.0, "tier": "working"}
+    p._beam.results.insert(0, bad)
+    p._beam.store("L2", 0.50, raw="[0.1, 0.2]")  # wrong dimension: this row stays unmeasured
+    results = _recall(p, P_QUERY)
+    assert [r["content"] for r in results] == [bad["content"], P_CANON["body"], lexical, measured]

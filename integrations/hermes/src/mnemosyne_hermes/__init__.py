@@ -1111,6 +1111,52 @@ def _canonical_embedding_identity(embedder: Any) -> Tuple[str, ...]:
     return (api_url, model, str(prefix), repr(ask("_embedding_caps", default=())))
 
 
+def _stored_beam_cosines(
+    conn: Any, beam_results: List[Dict[str, Any]], qv: Any, model: str
+) -> Dict[str, float]:
+    """Cosine of the query and the stored vector of each beam row that has no measured dense_score.
+
+    A lexical-only hit is a real match whose vector the beam never scored,
+    so its `dense_score` is a 0.0 placeholder. The beam still stores the
+    float vector of every working row, so the number the beam would have
+    reported is one query away and costs no embedder call. The result only
+    decides where a canonical row goes. It never changes the row, and a
+    row without a usable vector (no table, another model, bad JSON, another
+    dimension, a zero vector, an episodic row) is simply left out. Never raises.
+    """
+    try:
+        import numpy as np
+
+        ids = [
+            str(r["id"])
+            for r in beam_results
+            if _measured_dense_score(r) is None
+            and r.get("id") is not None
+            and r.get("tier", "working") == "working"
+        ]
+        if not ids or conn is None:
+            return {}
+        marks = ",".join("?" * len(ids))
+        found: Dict[str, float] = {}
+        for memory_id, payload, row_model in conn.execute(
+            f"SELECT memory_id, embedding_json, model FROM memory_embeddings WHERE memory_id IN ({marks})",
+            ids,
+        ):
+            if model and row_model != model:
+                continue
+            try:
+                v = np.asarray(json.loads(payload), dtype="float64").reshape(-1)
+            except (TypeError, ValueError):
+                continue
+            n = float(np.linalg.norm(v))
+            if n == 0.0 or v.shape[0] != qv.shape[0]:
+                continue
+            found[str(memory_id)] = float(np.dot(v / n, qv))
+        return found
+    except Exception:
+        return {}
+
+
 def _canonical_dense_rows(
     store: Any,
     owner_id: str,
@@ -1119,6 +1165,8 @@ def _canonical_dense_rows(
     *,
     limit: int = 3,
     embedder: Any = None,
+    beam_conn: Any = None,
+    probe_out: Optional[Dict[str, float]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Return owner canonical facts that are semantically close enough to rank
     beside `beam_results`, each carrying `dense_score` (cosine to the query).
@@ -1150,6 +1198,12 @@ def _canonical_dense_rows(
         if qn == 0.0:
             return None
         qv = qv / qn
+        if probe_out is not None:
+            probe_out.update(
+                _stored_beam_cosines(
+                    beam_conn, beam_results, qv, str(getattr(embedder, "_DEFAULT_MODEL", "") or "")
+                )
+            )
 
         owner = str(owner_id)
         identity = _canonical_embedding_identity(embedder)
@@ -1216,21 +1270,32 @@ def _canonical_dense_rows(
 
 
 def _merge_canonical_by_dense(
-    beam_results: List[Dict[str, Any]], dense_rows: List[Dict[str, Any]]
+    beam_results: List[Dict[str, Any]],
+    dense_rows: List[Dict[str, Any]],
+    probe: Optional[Dict[str, float]] = None,
 ) -> List[Dict[str, Any]]:
     """Insert dense-scored canonical rows into the beam order.
 
     Beam rows keep their order. Each canonical row goes before the first beam
-    row with a lower measured dense_score, and takes that row's `score` so a
-    later stable sort by `score` keeps the order. A beam row with no measured
-    dense_score (a lexical-only hit, an episodic row) has nothing to compare,
-    so it is never displaced. Raw `score` is never compared across the two arms.
+    row with a lower dense_score, and takes that row's `score` so a later
+    stable sort by `score` keeps the order. A beam row the beam never scored
+    (a lexical-only hit, an episodic row) is compared by `probe`, the cosine
+    of its stored vector (see `_stored_beam_cosines`), keyed by row id. A row
+    with neither has nothing to compare, so it is never displaced. Raw `score`
+    is never compared across the two arms.
     """
     merged = list(beam_results)
+
+    def reference(row: Dict[str, Any]) -> Optional[float]:
+        measured = _measured_dense_score(row)
+        if measured is None and probe and row.get("id") is not None:
+            return probe.get(str(row["id"]))
+        return measured
+
     for row in sorted(dense_rows, key=lambda r: r["dense_score"], reverse=True):
         pos = len(merged)
         for i, r in enumerate(merged):
-            d = _measured_dense_score(r)
+            d = reference(r)
             if d is not None and row["dense_score"] > d:
                 pos = i
                 break
@@ -4471,6 +4536,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # filtered recall uses write-time tags and timestamps from Beam.
         canonical_rows = []
         dense_canonical = None
+        probe: Dict[str, float] = {}
         if not filter_kwargs:
             try:
                 store = getattr(self._beam, "canonical", None)
@@ -4482,6 +4548,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     dense_canonical = _canonical_dense_rows(
                         store, self._canonical_owner(), query, list(results),
                         limit=max(2, min(top_k, 5)),
+                        beam_conn=getattr(self._beam, "conn", None), probe_out=probe,
                     )
                 if dense_canonical is None:
                     canonical_rows = _canonical_recall_rows(store, self._canonical_owner(), query, limit=max(2, min(top_k, 5)))
@@ -4494,7 +4561,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if dense_canonical:
                 results = _truncate_keeping_unmeasured(
                     _semantic_dedup_prefetch(
-                        _merge_canonical_by_dense(list(results), dense_canonical),
+                        _merge_canonical_by_dense(list(results), dense_canonical, probe=probe),
                         preserve_canonical_extensions=True,
                     ),
                     top_k,
