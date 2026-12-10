@@ -320,6 +320,9 @@ except Exception as _persona_import_exc:  # pragma: no cover - graceful import f
         PERSONA_FILE = Path.home() / ".hermes" / "memory" / "persona.md"
         PERSONA_TOKEN_CAP = 1500
 
+        def _persona_hermes_home(self) -> Optional[Path]:
+            return None
+
         def _persona_block(self) -> str:
             return ""
 
@@ -2885,6 +2888,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _session_id(self, value):
         self._write_slot()["session_id"] = value
 
+    def _persona_hermes_home(self):
+        slot = self._binding_slot()
+        if "hermes_home" in slot:
+            return slot["hermes_home"] or None
+        parent = getattr(super(), "_persona_hermes_home", None)
+        return parent() if callable(parent) else (getattr(self, "_hermes_home", None) or None)
+
     def initialize(self, session_id: str, **kwargs) -> None:
         """Initialize Mnemosyne beam for this session."""
         _announce_embedding_engine_unavailable()
@@ -2989,6 +2999,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # half-built slot reads as beam=None, which every entry point already
         # handles — no silent reroute either way.
         self.__dict__["_ambient_key"] = init_key
+        self._write_slot()["hermes_home"] = self._hermes_home
         self._beam = None
         self._init_error = None
         self._unavailable_reason_code = "never_initialized"
