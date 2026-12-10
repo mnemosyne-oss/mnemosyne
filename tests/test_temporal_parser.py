@@ -140,6 +140,8 @@ def test_parse_explicit_month_formats(text, expected):
     "29 February 2026", "31 November 2026", "32 September 2026",
     "31st November 2026", "32nd September 2026", "33rd September 2026",
     "29th February 2026", "29. February 2026",
+    "29.  February 2026", "29.   February 2026", "29.\tFebruary 2026",
+    "29. \t February 2026",
 ])
 def test_invalid_explicit_dates_fall_through(text):
     from mnemosyne.core.temporal_parser import parse_nl_date

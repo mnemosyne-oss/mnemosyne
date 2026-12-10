@@ -230,9 +230,12 @@ def parse_nl_date(
         except ValueError:
             pass
 
+    # "29. February 2026" is a dotted day; lookbehinds cannot cover variable
+    # whitespace, so record where each digit-dot-whitespace run ends instead.
+    dotted_day_ends = {m.end() for m in re.finditer(r'\d\.\s+', text_lower)}
     day_span_idx = 0
     for m in re.finditer(
-        r'(?<!\d\s)(?<!\d(?:st|nd|rd|th)\s)(?<!\d\.\s)'
+        r'(?<!\d\s)(?<!\d(?:st|nd|rd|th)\s)'
         r'\b(january|february|march|april|may|june|july|august|'
         r'september|october|november|december|'
         r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\b',
@@ -245,6 +248,8 @@ def parse_nl_date(
             and day_first_matches[day_span_idx].end() <= m.start()
         ):
             day_span_idx += 1
+        if m.start() in dotted_day_ends:
+            continue
         if (
             day_span_idx < len(day_first_matches)
             and day_first_matches[day_span_idx].start() <= m.start()
