@@ -579,6 +579,102 @@ def test_interrupt_during_batch_optimize_rolls_back_deletes(
         _close_bank(db_path, beam)
 
 
+@pytest.mark.parametrize(
+    ("failure_point", "caller_owned"),
+    [
+        pytest.param("second_optimize", False, id="second-optimize-owned"),
+        pytest.param("second_optimize", True, id="second-optimize-caller"),
+        pytest.param("commit", False, id="commit-after-optimizes"),
+    ],
+)
+def test_batch_forget_rolls_back_after_an_optimize_succeeds(
+    tmp_path, monkeypatch, failure_point, caller_owned
+):
+    from mnemosyne.batch_tool import apply_beam_batch
+
+    db_path = tmp_path / "batch_finalization_failure.db"
+    beam = BeamMemory(session_id="s-finalization", db_path=db_path)
+    conn = beam.conn
+    try:
+        working_id = beam.remember("Trip ledger north route")
+        episode_id = beam.consolidate_to_episodic(
+            "Compass check west route", source_wm_ids=[], importance=0.7
+        )
+        conn.execute("CREATE TABLE caller_changes (note TEXT)")
+        conn.commit()
+        if caller_owned:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT INTO caller_changes VALUES ('caller edit')")
+
+        tables = ["fts_working", "fts_episodes"]
+        attempted = []
+        optimized = []
+        commit_attempts = []
+        real_optimize = BeamMemory._run_fts_optimize
+
+        def run_optimize(cursor, table_name):
+            attempted.append(table_name)
+            if failure_point == "second_optimize" and table_name == "fts_episodes":
+                raise KeyboardInterrupt
+            real_optimize(cursor, table_name)
+            optimized.append(table_name)
+
+        def deny_commit(action, operation, *_):
+            if action == sqlite3.SQLITE_TRANSACTION and operation == "COMMIT":
+                commit_attempts.append(tuple(optimized))
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        operations = [
+            {"index": i, "action": "forget", "payload": {"memory_id": memory_id}}
+            for i, memory_id in enumerate((working_id, episode_id))
+        ]
+        with monkeypatch.context() as scoped:
+            scoped.setattr(BeamMemory, "_run_fts_optimize", staticmethod(run_optimize))
+            if failure_point == "commit":
+                conn.set_authorizer(deny_commit)
+                try:
+                    assert apply_beam_batch(beam, operations)["error"] == "batch_failed"
+                finally:
+                    # A callable also clears the denial behavior on Python 3.10.
+                    conn.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+                assert commit_attempts == [tuple(tables)]
+                assert optimized == tables
+            else:
+                with pytest.raises(KeyboardInterrupt):
+                    apply_beam_batch(beam, operations)
+                assert optimized == ["fts_working"]
+
+        assert attempted == tables
+        assert conn.in_transaction is caller_owned
+        assert conn._pending_fts_optimize == {}
+        assert not conn._defer_commit
+        caller_edits = ["caller edit"] if caller_owned else []
+        assert [row[0] for row in conn.execute("SELECT note FROM caller_changes")] == caller_edits
+        with closing(sqlite3.connect(db_path)) as reader:
+            assert reader.execute("SELECT note FROM caller_changes").fetchall() == []
+            conn.execute("INSERT INTO caller_changes VALUES ('later edit')")
+            conn.commit()
+            assert not conn.in_transaction
+            assert reader.execute(
+                "SELECT note FROM caller_changes ORDER BY rowid"
+            ).fetchall() == [(edit,) for edit in (*caller_edits, "later edit")]
+            assert reader.execute(
+                "SELECT id FROM working_memory WHERE id = ?", (working_id,)
+            ).fetchone() == (working_id,)
+            assert reader.execute(
+                "SELECT id FROM episodic_memory WHERE id = ?", (episode_id,)
+            ).fetchone() == (episode_id,)
+            assert reader.execute(
+                "SELECT count(*) FROM fts_working WHERE fts_working MATCH 'ledger'"
+            ).fetchone() == (1,)
+            assert reader.execute(
+                "SELECT count(*) FROM fts_episodes WHERE fts_episodes MATCH 'compass'"
+            ).fetchone() == (1,)
+    finally:
+        _close_bank(db_path, beam)
+
+
 def test_batch_forget_optimizes_facts_once(tmp_path):
     from mnemosyne.batch_tool import apply_beam_batch
 
@@ -598,6 +694,9 @@ def test_batch_forget_optimizes_facts_once(tmp_path):
                 (f"fact-{index}", session, "trip", "notes", "orchidvenue", memory_id),
             )
         beam.conn.commit()
+        assert b"orchidvenue" in Path(f"{db_path}-wal").read_bytes()
+        assert beam.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        assert b"orchidvenue" in db_path.read_bytes()
         match_facts = (
             "SELECT COUNT(*) FROM fts_facts WHERE fts_facts MATCH 'orchidvenue'"
         )
@@ -626,6 +725,7 @@ def test_batch_forget_optimizes_facts_once(tmp_path):
         )
         assert beam.conn.execute(match_facts).fetchone()[0] == 0
         assert not beam.conn.in_transaction
+        _assert_absent_on_disk(db_path, b"orchidvenue")
     finally:
         _close_bank(db_path, beam)
 
