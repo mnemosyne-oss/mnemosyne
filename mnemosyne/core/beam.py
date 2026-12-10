@@ -2436,29 +2436,52 @@ def _init_beam_locked(db_path: Path) -> BeamInitResult:
     )
 
 
-_LEADING_SQL_COMMENTS_RE = re.compile(
-    r"(?:[\s;]|--[^\r\n]*(?:\r\n|\r|\n|$)|/\*.*?\*/)*", re.DOTALL
+_SQL_TRIVIA = r"(?:[ \t\r\n\v\f\ufeff]|--[^\n]*|/\*(?s:.*?)(?:\*/|\Z))"
+_SQL_STATEMENT_START = re.compile(rf"(?:{_SQL_TRIVIA}|;)*")
+_SQL_TOKEN_START = re.compile(rf"{_SQL_TRIVIA}*")
+_SQL_IDENTIFIER_CHARS = r"A-Za-z0-9_$\x80-\U0010ffff"
+_SQL_TRANSACTION_VERB = re.compile(
+    rf"(BEGIN|COMMIT|END|SAVEPOINT|RELEASE|ROLLBACK)(?![{_SQL_IDENTIFIER_CHARS}])",
+    re.IGNORECASE | re.ASCII,
 )
+_SQL_SAVEPOINT_TOKEN = re.compile(
+    rf"""(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|`(?:[^`]|``)*`|\[[^\]]*\]|[{_SQL_IDENTIFIER_CHARS}]+)"""
+)
+_SQLITE_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
-def _strip_leading_sql_comments(sql):
-    """Return SQL after whitespace, empty statements and complete leading comments."""
+def _transaction_statement(sql: str) -> Tuple[str, Optional[str]]:
+    """Read the verb and SQLite savepoint name from a transaction statement."""
     if not isinstance(sql, str):
-        return sql
-    return _LEADING_SQL_COMMENTS_RE.sub("", sql, count=1)
+        return "", None
+    start = _SQL_STATEMENT_START.match(sql).end()
+    command = _SQL_TRANSACTION_VERB.match(sql, start)
+    if command is None:
+        return "", None
+    verb = command[0].upper()
+    if verb in {"BEGIN", "COMMIT", "END"}:
+        return verb, None
 
+    tokens = []
+    end = command.end()
+    while True:
+        start = _SQL_TOKEN_START.match(sql, end).end()
+        token = _SQL_SAVEPOINT_TOKEN.match(sql, start)
+        if token is None:
+            break
+        tokens.append(token[0])
+        end = token.end()
+    if not tokens or (verb == "ROLLBACK" and all(t.upper() != "TO" for t in tokens[:-1])):
+        return verb, None
 
-_SAVEPOINT_STMT_RE = re.compile(
-    r"""^\s*(?P<verb>COMMIT|END|SAVEPOINT|RELEASE|ROLLBACK)\s*"""
-    r"""(?:(?:TRANSACTION|TO|SAVEPOINT)(?:\s+|(?=\s*;|\s*$)))*"""
-    r"""(?:"(?P<dq>[^"]+)"|'(?P<sq>[^']+)'|\[(?P<br>[^\]]+)\]|"""
-    r"""`(?P<bt>[^`]+)`|(?P<bare>[^\s;]+))?""",
-    re.IGNORECASE,
-)
-
-
-def _savepoint_name(match):
-    return match["dq"] or match["sq"] or match["br"] or match["bt"] or match["bare"]
+    name = tokens[-1]
+    quote = name[0]
+    if quote in {"'", '"', "`"}:
+        name = name[1:-1].replace(quote * 2, quote)
+    elif quote == "[":
+        name = name[1:-1]
+    # SQLite's case-insensitive comparison only folds ASCII characters.
+    return verb, name.translate(_SQLITE_ASCII_LOWER)
 
 
 class _BeamCursor(sqlite3.Cursor):
@@ -2498,6 +2521,12 @@ class _BeamCursor(sqlite3.Cursor):
         if conn.in_transaction:
             conn._real_commit()
         return super().executescript(sql_script)
+
+    def executemany(self, sql, *args, **kwargs):
+        check_boundary = getattr(self.connection, "_check_deferred_commit_statement", None)
+        if check_boundary is not None:
+            check_boundary(sql, many=True)
+        return super().executemany(sql, *args, **kwargs)
 
 
 class _BeamConnection(sqlite3.Connection):
@@ -2658,38 +2687,26 @@ class _BeamConnection(sqlite3.Connection):
         if self._deferred_savepoint_depth is not None:
             raise sqlite3.ProgrammingError("Cannot commit inside a deferred batch")
 
-    def _check_deferred_commit_statement(self, sql) -> None:
+    def _check_deferred_commit_statement(self, sql, *, many: bool = False) -> None:
         """Protect the batch and caller savepoints while allowing inner scopes to release."""
         depth = self._deferred_savepoint_depth
-        if depth is None or not isinstance(sql, str):
+        if depth is None:
             return
-        match = _SAVEPOINT_STMT_RE.match(_strip_leading_sql_comments(sql))
-        if match is None:
-            return
-        verb = match["verb"].upper()
-        if verb in {"COMMIT", "END"}:
+        verb, name = _transaction_statement(sql)
+        if verb and many:
+            raise sqlite3.ProgrammingError("Cannot execute transaction control in a deferred batch")
+        if verb in {"COMMIT", "END"} or (
+            verb == "RELEASE"
+            and not any(mark == name for mark, _ in self._savepoint_hook_marks[depth:])
+        ):
             self._reject_commit_in_deferred_batch()
-        if verb == "RELEASE":
-            name = _savepoint_name(match)
-            if name is None:
-                return
-            key = name.casefold()
-            for idx in range(len(self._savepoint_hook_marks) - 1, -1, -1):
-                if self._savepoint_hook_marks[idx][0] == key:
-                    if idx < depth:
-                        self._reject_commit_in_deferred_batch()
-                    break
 
     def _release_may_commit(self, sql) -> bool:
         """True when this RELEASE could implicitly commit (see #963)."""
-        if self._defer_commit or not self.in_transaction or not isinstance(sql, str):
+        if self._defer_commit or not self.in_transaction:
             return False
-        match = _SAVEPOINT_STMT_RE.match(_strip_leading_sql_comments(sql))
-        return match is not None and match.group("verb").upper() in {
-            "COMMIT",
-            "END",
-            "RELEASE",
-        }
+        verb, _ = _transaction_statement(sql)
+        return verb in {"COMMIT", "END", "RELEASE"}
 
     def _track_savepoint_statement(self, sql) -> None:
         """Mirror one savepoint statement onto the hook-queue marks.
@@ -2700,21 +2717,9 @@ class _BeamConnection(sqlite3.Connection):
         guessed at (dropping outer hooks would silently lose real
         events). Duplicate names resolve innermost-first.
         """
-        sql = _strip_leading_sql_comments(sql)
-        if not isinstance(sql, str):
+        verb, name = _transaction_statement(sql)
+        if verb not in {"SAVEPOINT", "RELEASE", "ROLLBACK"}:
             return
-        head = sql.lstrip()[:9].upper()
-        if not (
-            head.startswith("SAVEPOINT")
-            or head.startswith("RELEASE")
-            or head.startswith("ROLLBACK")
-        ):
-            return
-        match = _SAVEPOINT_STMT_RE.match(sql)
-        if match is None:
-            return
-        verb = match.group("verb").upper()
-        name = _savepoint_name(match)
         if name is None:
             if verb == "ROLLBACK":
                 # Bare ROLLBACK via raw SQL ends the whole transaction:
@@ -2723,22 +2728,21 @@ class _BeamConnection(sqlite3.Connection):
                 self._savepoint_hook_marks.clear()
                 self._pending_fts_optimize.clear()
             return
-        key = name.casefold()
         marks = self._savepoint_hook_marks
         if verb == "SAVEPOINT":
-            marks.append((key, len(self._after_commit_hooks)))
+            marks.append((name, len(self._after_commit_hooks)))
         elif verb == "RELEASE":
             # Merges the savepoint (and anything nested in it) into the
             # outer scope: queued hooks survive, marks do not.
             for i in range(len(marks) - 1, -1, -1):
                 mark_name, _ = marks[i]
                 del marks[i]
-                if mark_name == key:
+                if mark_name == name:
                     break
         else:  # ROLLBACK TO — the savepoint itself stays active.
             for i in range(len(marks) - 1, -1, -1):
                 mark_name, mark_len = marks[i]
-                if mark_name == key:
+                if mark_name == name:
                     del self._after_commit_hooks[mark_len:]
                     del marks[i + 1 :]
                     break

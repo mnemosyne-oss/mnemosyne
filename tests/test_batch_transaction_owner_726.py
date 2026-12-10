@@ -36,6 +36,8 @@ def _connection_context(conn):
         pytest.param(_connection_context, id="connection-context"),
         pytest.param(lambda c: c.execute("COMMIT"), id="connection-sql"),
         pytest.param(lambda c: c.cursor().execute("; /* note */ END"), id="cursor-sql"),
+        pytest.param(lambda c: c.executemany("COMMIT", [()]), id="connection-many"),
+        pytest.param(lambda c: c.cursor().executemany("COMMIT", [()]), id="cursor-many"),
         pytest.param(lambda c: c.execute("SELECT 1").execute("COMMIT"), id="shortcut-cursor"),
         pytest.param(
             lambda c: c.executemany(
@@ -80,20 +82,46 @@ def test_deferred_batch_rejects_early_commit(tmp_path, attempt_commit, caller_ow
     assert conn.execute("SELECT value FROM markers").fetchone()[0] == "later"
 
 
-def test_deferred_batch_cannot_release_an_outer_savepoint(tmp_path):
+@pytest.mark.parametrize(
+    ("name", "inner_name", "release"),
+    [
+        ("caller", "inner", "RELEASE SAVEPOINT caller"),
+        ("caller", "inner", "RELEASE caller/* end */"),
+        ("caller", "inner", "RELEASE /* note */ SAVEPOINT caller"),
+        ("caller", "inner", "RELEASE -- note\ncaller"),
+        ('"straße"', "strasse", 'RELEASE "straße"'),
+        ('"double""quote"', '"double"', 'RELEASE "double""quote"'),
+    ],
+)
+def test_deferred_batch_cannot_release_an_outer_savepoint(
+    tmp_path, name, inner_name, release
+):
     conn = _beam(tmp_path).conn
     conn.execute("CREATE TABLE markers (value TEXT)")
-    conn.execute("SAVEPOINT caller")
+    conn.execute(f"SAVEPOINT {name}")
     conn.execute("INSERT INTO markers VALUES ('caller')")
 
     with pytest.raises(sqlite3.ProgrammingError, match="deferred batch"):
         with _deferred_commits(conn):
             conn.execute("INSERT INTO markers VALUES ('batch')")
-            conn.cursor().execute("RELEASE SAVEPOINT caller")
+            conn.execute(f"SAVEPOINT {inner_name}")
+            conn.cursor().execute(release)
 
     assert conn.in_transaction
     assert [row[0] for row in conn.execute("SELECT value FROM markers")] == ["caller"]
-    conn.execute("RELEASE SAVEPOINT caller")
+    conn.execute(f"RELEASE SAVEPOINT {name}")
+    assert not conn.in_transaction
+
+
+def test_deferred_batch_can_release_inner_savepoints_and_restore_nested_scope(tmp_path):
+    conn = _beam(tmp_path).conn
+    with _deferred_commits(conn):
+        conn.execute('SAVEPOINT "inner""note"')
+        with _deferred_commits(conn):
+            conn.execute("SAVEPOINT [child]")
+            conn.execute("rElEaSe /* note */ SaVePoInT [CHILD]")
+        assert conn.in_transaction
+        conn.cursor().execute('RELEASE SAVEPOINT "INNER""NOTE"')
     assert not conn.in_transaction
 
 
