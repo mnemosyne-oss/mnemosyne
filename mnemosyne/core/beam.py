@@ -2518,11 +2518,13 @@ class _BeamCursor(sqlite3.Cursor):
         tracked = begin_tracked is not None and begin_tracked(sql)
         try:
             cursor = super().execute(sql, *args, **kwargs)
+            # Track before the statement leaves flight: until the marks match
+            # SQLite again, a reentrant check would validate against stale marks.
+            if track is not None:
+                track(sql)
         finally:
             if tracked:
                 conn._end_tracked_transaction_statement()
-        if track is not None:
-            track(sql)
         if watching_commit and not conn.in_transaction:
             conn._savepoint_hook_marks.clear()
             conn._drain_after_commit_hooks()
@@ -2582,6 +2584,9 @@ class _BeamConnection(sqlite3.Connection):
         # Consumed by the first matching authorization (see
         # _deferred_batch_authorizer).
         self._authorized_savepoint: Optional[Tuple[str, str]] = None
+        # A tracked transaction statement is executing inside a batch; SQL
+        # that a callback runs meanwhile must not start another one.
+        self._transaction_statement_in_flight = False
         # Commit-control modes a batch could not restore without committing
         # the caller's open transaction; applied once it ends.
         self._pending_transaction_control: Dict[str, Any] = {}
@@ -2820,6 +2825,13 @@ class _BeamConnection(sqlite3.Connection):
         verb, name = _transaction_statement(sql)
         if not verb:
             return False
+        if self._transaction_statement_in_flight:
+            # E.g. a trace callback during another tracked statement: its
+            # marks check ran against state the outer statement is changing.
+            raise sqlite3.ProgrammingError(
+                "Cannot run transaction control reentrantly inside a deferred batch"
+            )
+        self._transaction_statement_in_flight = True
         operation = _SQLITE_SAVEPOINT_OPERATION.get(verb)
         if operation is not None and name is not None:
             self._authorized_savepoint = (operation, name)
@@ -2827,6 +2839,7 @@ class _BeamConnection(sqlite3.Connection):
 
     def _end_tracked_transaction_statement(self) -> None:
         self._authorized_savepoint = None
+        self._transaction_statement_in_flight = False
         # The statement just authorized is now cached by its SQL text; expire
         # it so a plain cursor cannot reuse the decision.
         self._install_batch_authorizer()

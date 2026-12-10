@@ -1166,3 +1166,48 @@ def test_explicit_setting_after_a_batch_replaces_its_pending_restore(tmp_path):
     assert conn.in_transaction
     conn.commit()
     conn.isolation_level = ""
+
+
+def test_trace_callback_cannot_run_reentrant_tracked_transaction_control(tmp_path):
+    beam = _beam(tmp_path)
+    target_id = beam.remember("greenhouse thermostat")
+    conn = beam.conn
+    conn.execute("CREATE TABLE markers (value TEXT)")
+    conn.commit()
+    conn.execute("SAVEPOINT x")  # Caller savepoint sharing the batch's name.
+    conn.execute("INSERT INTO markers VALUES ('caller')")
+    attempts = []
+
+    def reenter(statement):
+        if statement == "RELEASE x":
+            try:
+                conn.execute("RELEASE x")
+            except sqlite3.ProgrammingError as exc:
+                attempts.append(str(exc))
+            else:
+                attempts.append(None)
+
+    with pytest.raises(RuntimeError, match="forced"):
+        with _deferred_commits(conn):
+            assert beam.forget_working(target_id)
+            conn.execute("SAVEPOINT x")
+            conn.set_trace_callback(reenter)
+            try:
+                conn.execute("RELEASE x")  # Releases only the batch's `x`.
+            finally:
+                conn.set_trace_callback(None)
+            # Sequential savepoint control is still allowed afterwards.
+            conn.execute("SAVEPOINT child")
+            conn.execute("RELEASE child")
+            raise RuntimeError("forced")
+
+    assert attempts and all("reentrant" in (a or "") for a in attempts)
+    assert conn.in_transaction
+    assert beam.get(target_id) is not None
+    assert conn.execute(
+        "SELECT COUNT(*) FROM fts_working WHERE fts_working MATCH 'greenhouse'"
+    ).fetchone()[0] == 1
+    assert [row[0] for row in conn.execute("SELECT value FROM markers")] == ["caller"]
+    conn.execute("RELEASE x")
+    assert not conn.in_transaction
+    assert beam.get(target_id) is not None
