@@ -2495,7 +2495,7 @@ class _BeamCursor(sqlite3.Cursor):
 
     def execute(self, sql, *args, **kwargs):
         conn = self.connection
-        check_boundary = getattr(conn, "_check_deferred_commit_statement", None)
+        check_boundary = getattr(conn, "_check_deferred_transaction_statement", None)
         if check_boundary is not None:
             check_boundary(sql)
         track = getattr(conn, "_track_savepoint_statement", None)
@@ -2523,7 +2523,7 @@ class _BeamCursor(sqlite3.Cursor):
         return super().executescript(sql_script)
 
     def executemany(self, sql, *args, **kwargs):
-        check_boundary = getattr(self.connection, "_check_deferred_commit_statement", None)
+        check_boundary = getattr(self.connection, "_check_deferred_transaction_statement", None)
         if check_boundary is not None:
             check_boundary(sql, many=True)
         return super().executemany(sql, *args, **kwargs)
@@ -2599,6 +2599,10 @@ class _BeamConnection(sqlite3.Connection):
             self._drain_after_commit_hooks()
 
     def rollback(self) -> None:
+        # A live batch owns its cleanup. After SQLite has already aborted a
+        # transaction, allow callers to clear stale bookkeeping as before.
+        if self.in_transaction and self._deferred_savepoint_depth is not None:
+            raise sqlite3.ProgrammingError("Cannot roll back the transaction inside a deferred batch")
         # Pending hooks describe uncommitted state: a rollback must never
         # let them fire later, so discard before delegating. Clearing first
         # is deliberate — if the rollback itself fails the connection is
@@ -2687,19 +2691,21 @@ class _BeamConnection(sqlite3.Connection):
         if self._deferred_savepoint_depth is not None:
             raise sqlite3.ProgrammingError("Cannot commit inside a deferred batch")
 
-    def _check_deferred_commit_statement(self, sql, *, many: bool = False) -> None:
-        """Protect the batch and caller savepoints while allowing inner scopes to release."""
+    def _check_deferred_transaction_statement(self, sql, *, many: bool = False) -> None:
+        """Protect the batch boundary while allowing inner savepoints to finish."""
         depth = self._deferred_savepoint_depth
         if depth is None:
             return
         verb, name = _transaction_statement(sql)
         if verb and many:
             raise sqlite3.ProgrammingError("Cannot execute transaction control in a deferred batch")
-        if verb in {"COMMIT", "END"} or (
-            verb == "RELEASE"
+        if verb in {"COMMIT", "END"}:
+            self._reject_commit_in_deferred_batch()
+        if (
+            verb in {"RELEASE", "ROLLBACK"}
             and not any(mark == name for mark, _ in self._savepoint_hook_marks[depth:])
         ):
-            self._reject_commit_in_deferred_batch()
+            raise sqlite3.ProgrammingError("Cannot end an outer transaction or savepoint inside a deferred batch")
 
     def _release_may_commit(self, sql) -> bool:
         """True when this RELEASE could implicitly commit (see #963)."""

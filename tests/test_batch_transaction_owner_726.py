@@ -113,6 +113,55 @@ def test_deferred_batch_cannot_release_an_outer_savepoint(
     assert not conn.in_transaction
 
 
+@pytest.mark.parametrize(
+    "attempt_rollback",
+    [
+        pytest.param(lambda c: c.rollback(), id="connection-rollback"),
+        pytest.param(lambda c: c.execute("ROLLBACK"), id="connection-sql"),
+        pytest.param(lambda c: c.cursor().execute("ROLLBACK TRANSACTION"), id="cursor-sql"),
+        pytest.param(
+            lambda c: c.cursor().execute("ROLLBACK TO SAVEPOINT caller"),
+            id="outer-savepoint",
+        ),
+    ],
+)
+def test_deferred_batch_cannot_rollback_caller_writes(tmp_path, attempt_rollback):
+    conn = _beam(tmp_path).conn
+    conn.execute("CREATE TABLE markers (value TEXT)")
+    conn.execute("SAVEPOINT caller")
+    conn.execute("INSERT INTO markers VALUES ('caller')")
+
+    with pytest.raises(sqlite3.ProgrammingError, match="deferred batch"):
+        with _deferred_commits(conn):
+            conn.execute("INSERT INTO markers VALUES ('batch')")
+            attempt_rollback(conn)
+
+    assert conn.in_transaction
+    assert not conn._defer_commit
+    assert [row[0] for row in conn.execute("SELECT value FROM markers")] == ["caller"]
+    conn.execute("RELEASE SAVEPOINT caller")
+    assert not conn.in_transaction
+
+
+def test_deferred_batch_can_roll_back_an_inner_savepoint(tmp_path):
+    conn = _beam(tmp_path).conn
+    conn.execute("CREATE TABLE markers (value TEXT)")
+    conn.execute("SAVEPOINT caller")
+    conn.execute("INSERT INTO markers VALUES ('caller')")
+
+    with _deferred_commits(conn):
+        conn.execute("INSERT INTO markers VALUES ('batch')")
+        conn.execute('SAVEPOINT "inner"')
+        conn.execute("INSERT INTO markers VALUES ('discard')")
+        conn.cursor().execute('ROLLBACK /* nested */ TO SAVEPOINT "INNER"')
+        conn.execute('RELEASE SAVEPOINT "inner"')
+
+    assert conn.in_transaction
+    assert [row[0] for row in conn.execute("SELECT value FROM markers")] == ["caller", "batch"]
+    conn.rollback()
+    assert conn.execute("SELECT COUNT(*) FROM markers").fetchone()[0] == 0
+
+
 def test_deferred_batch_can_release_inner_savepoints_and_restore_nested_scope(tmp_path):
     conn = _beam(tmp_path).conn
     with _deferred_commits(conn):
