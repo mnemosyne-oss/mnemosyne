@@ -303,7 +303,21 @@ def run_diagnostics(
             log("db", "vec_working_rows", str(after.get("vec_working_rows", 0)))
             log("db", "vec_working_missing", str(after.get("missing_vec_working_rows", 0)))
             log("db", "vec_working_orphans", str(after.get("orphan_vec_working_rows", 0)))
+            log("db", "working_memory_rows", str(after.get("working_memory_rows", 0)))
             log("db", "working_embedding_rows", str(after.get("working_embedding_rows", 0)))
+            unembedded = after.get("working_memory_without_embedding")
+            if unembedded is None and "working_memory_rows" in after and "working_embedding_rows" in after:
+                unembedded = max(0, int(after["working_memory_rows"]) - int(after["working_embedding_rows"]))
+            unembedded_count = int(unembedded or 0)
+            if unembedded_count > 0:
+                log(
+                    "db",
+                    "working_memory_without_embedding",
+                    "ERROR",
+                    f"{unembedded_count} of {after.get('working_memory_rows', 0)} working_memory rows have no embedding vector",
+                )
+            else:
+                log("db", "working_memory_without_embedding", "0")
         except Exception as exc:
             if repair_vec_working:
                 log("db", "vec_working_repair_status", "ERROR", str(exc))
@@ -355,7 +369,11 @@ def run_diagnostics(
     vec_working_status = next((e for e in entries if e["check"] == "vec_working_status"), None)
     vec_working_missing = next((e for e in entries if e["check"] == "vec_working_missing"), None)
     vec_working_rows = next((e for e in entries if e["check"] == "vec_working_rows"), None)
+    working_memory_rows_entry = next((e for e in entries if e["check"] == "working_memory_rows"), None)
     working_embedding_rows = next((e for e in entries if e["check"] == "working_embedding_rows"), None)
+    working_memory_without_embedding = next(
+        (e for e in entries if e["check"] == "working_memory_without_embedding"), None
+    )
     vec_working_repair_status = next((e for e in entries if e["check"] == "vec_working_repair_status"), None)
     vec_working_repair_inserted = next((e for e in entries if e["check"] == "vec_working_repair_inserted"), None)
     sqlite_quick_check = next((e for e in entries if e["check"] == "sqlite_quick_check"), None)
@@ -427,17 +445,28 @@ def run_diagnostics(
         missing = int(vec_working_missing["status"]) if vec_working_missing else 0
         rows = vec_working_rows["status"] if vec_working_rows else "0"
         fallback_rows = working_embedding_rows["status"] if working_embedding_rows else "0"
-        if vec_working_status["status"] == "complete":
+        wm_rows = working_memory_rows_entry["status"] if working_memory_rows_entry else "0"
+        unembedded_detail = working_memory_without_embedding.get("detail", "") if working_memory_without_embedding else ""
+        has_unembedded = (
+            working_memory_without_embedding is not None
+            and str(working_memory_without_embedding.get("status", "")).upper() == "ERROR"
+        )
+        if has_unembedded:
+            summary["key_findings"].append(
+                unembedded_detail
+                or f"Some of {wm_rows} working-memory rows have no embedding vector (vec_working rows={rows}, fallback embeddings={fallback_rows})"
+            )
+        elif vec_working_status["status"] == "complete":
             summary["key_findings"].append(
                 f"Working-memory sqlite-vec coverage complete: vec_working rows={rows}, fallback embeddings={fallback_rows}"
-            )
-        elif missing > 0:
-            summary["key_findings"].append(
-                f"vec_working is missing {missing} backfillable working-memory vectors - run: mnemosyne diagnose --repair-vec-working"
             )
         elif vec_working_status["status"] == "fallback_only":
             summary["key_findings"].append(
                 "Working-memory vector recall is using memory_embeddings fallback; sqlite-vec vec_working is unavailable"
+            )
+        if missing > 0:
+            summary["key_findings"].append(
+                f"vec_working is missing {missing} backfillable working-memory vectors - run: mnemosyne diagnose --repair-vec-working"
             )
 
     return summary

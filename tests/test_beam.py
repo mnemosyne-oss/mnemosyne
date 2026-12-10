@@ -831,6 +831,60 @@ def test_vec_working_repair_requires_complete_available_postcheck(monkeypatch):
     assert "coverage unavailable" in result["error"]
 
 
+def test_vec_working_coverage_and_diagnose_report_unembedded_rows(tmp_path, monkeypatch):
+    """Rows without any embedding must be surfaced rather than reported as complete."""
+    import mnemosyne.diagnose as diagnose_module
+
+    db_path = tmp_path / "mnemosyne.db"
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_DB_PATH", str(db_path))
+    monkeypatch.setenv("MNEMOSYNE_EMBEDDING_VIA_API", "0")
+
+    beam = BeamMemory(session_id="unembedded-diag", db_path=str(db_path))
+    try:
+        now = datetime.now().isoformat()
+        for idx in range(3):
+            beam.conn.execute(
+                """
+                INSERT INTO working_memory
+                    (id, content, source, timestamp, session_id, scope, importance)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (f"wm-{idx}", f"content {idx}", "test", now, "unembedded-diag", "session", 0.5),
+            )
+        beam.conn.execute(
+            "INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)",
+            ("wm-0", beam_module._embeddings.serialize(_unit_embedding()), "test"),
+        )
+        beam.conn.commit()
+
+        coverage = beam_module.vec_working_coverage(beam.conn)
+        assert coverage["working_memory_rows"] == 3
+        assert coverage["working_embedding_rows"] == 1
+        assert coverage["working_memory_without_embedding"] == 2
+    finally:
+        beam.conn.close()
+
+    monkeypatch.setattr(
+        beam_module,
+        "vec_working_coverage",
+        lambda _conn: {
+            "vec_working_available": True,
+            "working_memory_rows": 3,
+            "working_embedding_rows": 1,
+            "working_memory_without_embedding": 2,
+            "vec_working_rows": 1,
+            "missing_vec_working_rows": 0,
+            "orphan_vec_working_rows": 0,
+            "status": "complete",
+        },
+    )
+    summary = diagnose_module.run_diagnostics()
+    assert summary["checks_failed"] >= 1
+    assert not any("coverage complete" in f for f in summary["key_findings"])
+    assert any("2 of 3 working_memory rows have no embedding vector" in f for f in summary["key_findings"])
+
+
 class TestFactAnnotationMatching:
     def test_strict_fact_match_ignores_stopword_only_matches(self, monkeypatch):
         monkeypatch.setenv("MNEMOSYNE_STRICT_FACT_MATCH", "1")
