@@ -878,6 +878,14 @@ RECALL_SCHEMA = {
                 "type": "string",
                 "description": "Optional exact match on the source tag given at write time, i.e. WHY it was stored (e.g. decision, preference, insight, fact, task). Not the content type.",
             },
+            "veracity": {
+                "type": "string",
+                "description": "Optional exact match on the confidence label recorded at write time: 'stated' | 'inferred' | 'tool' | 'imported' | 'unknown'.",
+            },
+            "memory_type": {
+                "type": "string",
+                "description": "Optional exact match on WHAT the content is classified as (e.g. fact, preference, decision, commitment, goal, event, instruction, relationship, context, learning, observation, error, artifact, unknown). Distinct from source (why it was stored).",
+            },
         },
         "required": ["query"],
     },
@@ -3567,7 +3575,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 recall_kwargs[weight_key] = args[weight_key]
         # Apply the same non-blank filters to both banks before ranking.
         filter_kwargs = {}
-        for filter_key in ("from_date", "to_date", "source"):
+        for filter_key in ("from_date", "to_date", "source", "veracity", "memory_type"):
             value = args.get(filter_key)
             if isinstance(value, str) and value.strip():
                 filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()

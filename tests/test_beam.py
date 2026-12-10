@@ -933,6 +933,78 @@ def test_episodic_fact_matches_obey_write_date_and_source(
     assert all(row["tier"] == "episodic" and row.get("fact_match") for row in filtered)
 
 
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        ({"veracity": "stated"}, {"eligible", "other-type"}),
+        ({"memory_type": "instruction"}, {"eligible", "other-veracity"}),
+        ({"veracity": "stated", "memory_type": "instruction"}, {"eligible"}),
+    ],
+    ids=["veracity", "memory-type", "combined"],
+)
+def test_episodic_fact_matches_obey_veracity_and_memory_type(
+    temp_db, monkeypatch, filters, expected,
+):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    cases = (
+        ("eligible", "The guide stored the paper ledger in the north cabinet.", "stated", "instruction"),
+        ("other-veracity", "The assistant placed the blue envelope on the desk.", "inferred", "instruction"),
+        ("other-type", "The supervisor checked the backup copy before breakfast.", "stated", "artifact"),
+    )
+    ids = {}
+    for label, content, veracity, memory_type in cases:
+        mid = memory.consolidate_to_episodic(content, [], source="decision", scope="global")
+        assert mid
+        memory.conn.execute(
+            "UPDATE episodic_memory SET veracity = ?, memory_type = ? WHERE id = ?",
+            (veracity, memory_type, mid),
+        )
+        assert memory.annotations.add(
+            memory_id=mid, kind="fact", value="The orchid collection was catalogued.",
+        )
+        ids[label] = mid
+    memory.conn.commit()
+
+    unfiltered = memory.recall("orchid", top_k=10, _track_recall=False)
+    assert {row["id"] for row in unfiltered} == set(ids.values())
+    assert all(row["tier"] == "episodic" and row.get("fact_match") for row in unfiltered)
+
+    filtered = memory.recall("orchid", top_k=10, _track_recall=False, **filters)
+    assert {row["id"] for row in filtered} == {ids[label] for label in expected}
+    assert all(row["tier"] == "episodic" and row.get("fact_match") for row in filtered)
+
+
+def test_linear_fts_filters_veracity_and_memory_type_before_pool_limit(temp_db, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    for idx in range(60):
+        mid = memory.remember(
+            f"orchid orchid orchid filler item {idx}",
+            source="decision",
+            scope="global",
+            veracity="inferred",
+            memory_type="artifact",
+        )
+        assert mid
+    target = memory.remember(
+        "Preserve the single orchid checklist item carefully.",
+        source="decision",
+        scope="global",
+        veracity="stated",
+        memory_type="instruction",
+    )
+    assert target
+
+    by_veracity = memory.recall("orchid", top_k=5, veracity="stated", _track_recall=False)
+    assert [row["id"] for row in by_veracity] == [target]
+
+    by_type = memory.recall("orchid", top_k=5, memory_type="instruction", _track_recall=False)
+    assert [row["id"] for row in by_type] == [target]
+
+
 class TestBeamSchema:
     def test_init_creates_tables(self, temp_db):
         init_beam(temp_db)

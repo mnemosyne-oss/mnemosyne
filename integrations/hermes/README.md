@@ -137,13 +137,15 @@ This is how Hermes builds memory from what it says *and* what it does.
 
 Explicit `mnemosyne_recall` is intentional — agents decide when to recall, what scope, and how many results. In addition, the provider performs **automatic pre-turn prefetch**: before an LLM call it injects relevant memories into the prompt as a `## Mnemosyne Context` block. Prefetch is deliberately conservative and is not "automatic retrieval dumping context into every prompt." For ordinary working/episodic memories, it applies a lexical gate — a memory must share multiple distinctive non-generic terms with the query and meet a minimum query-coverage fraction — before silent injection. Linear recall results must additionally clear per-signal signal and score floors, which favors distilled facts and preferences over raw transcripts. Under `MNEMOSYNE_POLYPHONIC_RECALL=1`, results ranked by the polyphonic engine (RRF over vector/graph/fact/temporal voices) pass the lexical gate without the linear score floors, so raw `[USER]` conversation transcripts surface in prefetch too.
 
-For explicit `mnemosyne_recall`, nonblank `from_date`, `to_date` and `source`
-filter ordinary memories in the private bank and in the shared bank when
-shared reads are enabled. Dates refer to when the memory was written.
-`to_date` includes the whole final day, and a nonblank `source` matches the
-stored tag verbatim. Structured MEMORIA supplements can still appear in
-filtered results. Standalone Hermes omits canonical enrichment on filtered
-calls. Use `mnemosyne_recall_canonical` to query canonical facts directly.
+For explicit `mnemosyne_recall`, nonblank `from_date`, `to_date`, `source`,
+`veracity` and `memory_type` filter ordinary memories in the private bank and
+in the shared bank when shared reads are enabled. Dates refer to when the
+memory was written. `to_date` includes the whole final day, a nonblank `source`
+matches the stored tag verbatim, and `veracity` / `memory_type` match the
+recorded confidence label and content classification. Structured MEMORIA
+supplements can still appear in filtered results. Standalone Hermes omits
+canonical enrichment on filtered calls. Use `mnemosyne_recall_canonical` to
+query canonical facts directly.
 
 Automatic **canonical prefetch** has a separate admission and ranking path. Its default generic-token set excludes a bounded German function-word vocabulary, including `für`, `muss`, and the forms `neue`, `neuen`, `neuer`, `neuem`, and `neues`, and a bounded English closed-class vocabulary such as `with`, `that`, `can`, `too`, `not` and contraction stems like `isn` (from `isn't`). These matches do not count as distinctive evidence. English words that double as names, nouns or dates in personal banks (`will`, `may`, `well`, `done`, `mine`, `don`) stay eligible. This is not universal language detection or compound matching: names made entirely of excluded words, such as `Oder` or `Die Neue`, can be omitted from automatic context. Explicit canonical recall/search remains available for those names under its existing defaults.
 

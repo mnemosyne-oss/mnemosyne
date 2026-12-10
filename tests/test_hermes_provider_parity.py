@@ -103,28 +103,55 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
         "An orchid from Borneo was recorded under a newly revised genus.",
         source=" decision ",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
     )
     matching_shared = shared.remember(
         "The orchid exhibition opens downtown on Tuesday with a brass quartet.",
         source=" decision ",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
     )
     wrong_source = shared.remember(
         "The carpenter carved an orchid into the cedar headboard as a wedding gift.",
         source="decision",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
+    )
+    wrong_veracity = shared.remember(
+        "A botanical orchid sketchbook sits behind the conservatory bench.",
+        source=" decision ",
+        scope="global",
+        veracity="inferred",
+        memory_type="artifact",
+    )
+    wrong_type = shared.remember(
+        "The orchid catalog error note was appended to the archival binder.",
+        source=" decision ",
+        scope="global",
+        veracity="stated",
+        memory_type="error",
     )
     too_late = shared.remember(
         "Dried orchid roots form the base of a traditional summer drink.",
         source=" decision ",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
     )
     too_early = shared.remember(
         "Our orchid label shows the location of the inventory binder.",
         source=" decision ",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
     )
-    assert all((matching_private, matching_shared, wrong_source, too_late, too_early))
+    assert all((
+        matching_private, matching_shared, wrong_source, wrong_veracity,
+        wrong_type, too_late, too_early,
+    ))
     private.conn.execute(
         "UPDATE working_memory SET timestamp = ? WHERE id = ?",
         ("2026-09-10T12:00:00+00:00", matching_private),
@@ -134,6 +161,8 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
         [
             ("2026-09-10T12:00:00+00:00", matching_shared),
             ("2026-09-10T12:00:00+00:00", wrong_source),
+            ("2026-09-10T12:00:00+00:00", wrong_veracity),
+            ("2026-09-10T12:00:00+00:00", wrong_type),
             ("2026-09-12T12:00:00+00:00", too_late),
             ("2026-09-09T12:00:00+00:00", too_early),
         ],
@@ -144,10 +173,11 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
     args = {"query": "orchid", "limit": 10}
     try:
         unfiltered = json.loads(provider.handle_tool_call(
-            "mnemosyne_recall", {**args, "from_date": "", "source": " "}
+            "mnemosyne_recall", {**args, "from_date": "", "source": " ", "veracity": "", "memory_type": " "}
         ))
         assert {row["id"] for row in unfiltered["results"]} == {
-            matching_private, matching_shared, wrong_source, too_late, too_early,
+            matching_private, matching_shared, wrong_source, wrong_veracity,
+            wrong_type, too_late, too_early,
         }
 
         filtered = json.loads(provider.handle_tool_call("mnemosyne_recall", {
@@ -155,6 +185,8 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
             "from_date": "2026-09-10",
             "to_date": "2026-09-11",
             "source": " decision ",
+            "veracity": " stated ",
+            "memory_type": " artifact ",
             "explain": True,
         }))
         assert {row["id"] for row in filtered["results"]} == {
@@ -169,6 +201,8 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
     {"source": "decision"},
     {"from_date": "2026-09-10"},
     {"to_date": "2026-09-11"},
+    {"veracity": "stated"},
+    {"memory_type": "artifact"},
 ])
 def test_filtered_standalone_recall_skips_canonical_enrichment(
     provider_modules, tmp_path, effective_filter,
@@ -188,6 +222,8 @@ def test_filtered_standalone_recall_skips_canonical_enrichment(
         "The orchid exhibition announced an evening tour with a brass quartet.",
         source="decision",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
     )
     assert private_id
     memory.conn.execute(
@@ -205,7 +241,7 @@ def test_filtered_standalone_recall_skips_canonical_enrichment(
     try:
         assert any(row["tier"] == "canonical" for row in recall({}))
         assert any(row["tier"] == "canonical" for row in recall(
-            {"source": " ", "from_date": "", "to_date": "\t"}
+            {"source": " ", "from_date": "", "to_date": "\t", "veracity": " ", "memory_type": ""}
         ))
         filtered = recall(effective_filter)
         assert any(row.get("id") == private_id for row in filtered)
