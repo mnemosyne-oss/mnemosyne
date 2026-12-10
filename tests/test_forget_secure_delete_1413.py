@@ -47,6 +47,17 @@ def _assert_absent_on_disk(db_path: Path, *needles: bytes) -> None:
             )
 
 
+def _assert_fts5_legacy_format(conn: sqlite3.Connection, table: str) -> None:
+    # SQLite 3.41.2 supports format 4. Enabling FTS5 secure-delete can upgrade it to 5.
+    config = dict(
+        conn.execute(
+            f"SELECT k, v FROM {table}_config WHERE k IN ('version', 'secure-delete')"
+        )
+    )
+    assert config["version"] == 4, f"{table} changed FTS5 format"
+    assert config.get("secure-delete", 0) in (0, "0"), f"{table} enabled FTS5 secure-delete"
+
+
 def _close_bank(db_path: Path, *beams: BeamMemory) -> None:
     for beam in beams:
         cache = getattr(beam, "_query_cache", None)
@@ -467,11 +478,8 @@ def test_batch_forget_optimizes_each_fts_table_once_and_purges_disk(
         # Erasure contract preserved on disk and WAL.
         _assert_absent_on_disk(db_path, MARKER, TOKEN, ENTITY)
 
-        # File format stays compatible with SQLite <= 3.41.2 (no FTS5 secure-delete upgrade).
-        cfg = beam.conn.execute(
-            "SELECT v FROM fts_working_config WHERE k = 'secure-delete'"
-        ).fetchone()
-        assert cfg is None or str(cfg[0]) != "1"
+        _assert_fts5_legacy_format(beam.conn, "fts_working")
+        _assert_fts5_legacy_format(beam.conn, "fts_episodes")
 
         assert beam.get(keeper_id) is not None
         assert any(r["id"] == keeper_id for r in beam.recall("orchid lantern"))
@@ -727,6 +735,7 @@ def test_batch_forget_optimizes_facts_once(tmp_path, monkeypatch):
         assert beam.conn.execute(match_facts).fetchone()[0] == 0
         assert not beam.conn.in_transaction
         _assert_absent_on_disk(db_path, b"orchidvenue")
+        _assert_fts5_legacy_format(beam.conn, "fts_facts")
     finally:
         _close_bank(db_path, beam)
 
