@@ -675,9 +675,10 @@ def test_batch_forget_rolls_back_after_an_optimize_succeeds(
         _close_bank(db_path, beam)
 
 
-def test_batch_forget_optimizes_facts_once(tmp_path):
+def test_batch_forget_optimizes_facts_once(tmp_path, monkeypatch):
     from mnemosyne.batch_tool import apply_beam_batch
 
+    monkeypatch.setenv("MNEMOSYNE_JOURNAL_MODE", "wal")
     db_path = tmp_path / "batch_facts.db"
     session = "s-batch-facts"
     beam = BeamMemory(session_id=session, db_path=db_path)
