@@ -138,39 +138,121 @@ def test_existing_consolidated_facts_keep_their_known_attribution(temp_db):
         } == {"known": (2, ["receipt"], True), "ambiguous": (3, ["receipt"], False)}
 
 
-def test_lifecycle_states_and_disjoint_windows_do_not_queue_contradictions(tmp_path: Path):
+def test_lifecycle_states_and_disjoint_windows_do_not_queue_contradictions(
+    tmp_path: Path, monkeypatch
+):
     """Ephemeral lifecycle sequences and disjoint validity windows are not contradictions (#1453)."""
-    from mnemosyne.core.veracity_consolidation import VeracityConsolidator
+    from datetime import datetime as real_datetime
+    import mnemosyne.core.veracity_consolidation as vc_mod
+    from mnemosyne.core.veracity_consolidation import (
+        VeracityConsolidator,
+        _is_non_contradicting_pair,
+    )
+
+    current_time = real_datetime(2026, 12, 1, 10, 0, 0)
+
+    class _FrozenDatetime:
+        @classmethod
+        def now(cls):
+            return current_time
+
+        @classmethod
+        def fromisoformat(cls, value: str):
+            return real_datetime.fromisoformat(value)
+
+    monkeypatch.setattr(vc_mod, "datetime", _FrozenDatetime)
 
     db_path = tmp_path / "contradictions.db"
     cons = VeracityConsolidator(db_path=db_path, federation_probe=False)
     try:
-        # 1. Overlapping lifecycle state sequences should not create conflicts.
-        cons.consolidate_fact("Hermes", "is", "restarting", veracity="confirmed")
+        # 1. Overlapping normalized lifecycle state sequences should not create conflicts,
+        #    while mixed lifecycle/non-lifecycle pairs still conflict.
+        cons.consolidate_fact("Hermes", "is", "  Restarting ", veracity="confirmed")
         cons.consolidate_fact("Hermes", "is", "back", veracity="confirmed")
         cons.consolidate_fact("Gateway", "is", "restarting", veracity="confirmed")
-        cons.consolidate_fact("Gateway", "is", "shutting", veracity="confirmed")
+        cons.consolidate_fact("Gateway", "is", "SHUTTING", veracity="confirmed")
 
-        # 2. Disjoint validity windows should not create conflicts even for non-state objects.
+        # 2. Disjoint validity windows (> 1 day gap) should not create conflicts on insert.
         cons.consolidate_fact("User", "lives_in", "Berlin", veracity="confirmed")
-        cons.conn.execute(
-            "UPDATE consolidated_facts SET first_seen='2026-01-01T00:00:00', "
-            "last_seen='2026-01-31T23:59:59' WHERE subject='User' AND object='Berlin'"
-        )
-        cons.conn.commit()
+        current_time = real_datetime(2026, 12, 5, 10, 0, 0)
         cons.consolidate_fact("User", "lives_in", "Paris", veracity="confirmed")
 
         has_pending_table = cons.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conflict_probe_pending'"
         ).fetchone()
-        assert has_pending_table is None
+        if has_pending_table is not None:
+            assert cons.conn.execute("SELECT COUNT(*) FROM conflict_probe_pending").fetchone()[0] == 0
         assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 0
 
-        # 3. Overlapping non-lifecycle facts still queue a contradiction.
+        # Boundary checks: exact 1-day gap still overlaps within tolerance; > 1 day is disjoint;
+        # missing/invalid timestamps do not suppress conflict detection.
+        assert not _is_non_contradicting_pair(
+            "Berlin", "2026-12-01T00:00:00", "2026-12-01T00:00:00",
+            "Paris", "2026-12-02T00:00:00", "2026-12-02T00:00:00",
+        )
+        assert _is_non_contradicting_pair(
+            "Berlin", "2026-12-01T00:00:00", "2026-12-01T00:00:00",
+            "Paris", "2026-12-02T00:00:01", "2026-12-02T00:00:01",
+        )
+        assert not _is_non_contradicting_pair(
+            "Berlin", None, "2026-12-01T00:00:00",
+            "Paris", "2026-12-05T00:00:00", "2026-12-05T00:00:00",
+        )
+        assert not _is_non_contradicting_pair(
+            "Berlin", "not-a-date", "2026-12-01T00:00:00",
+            "Paris", "2026-12-05T00:00:00", "2026-12-05T00:00:00",
+        )
+
+        # Mixed lifecycle + non-lifecycle pair still conflicts.
+        cons.consolidate_fact("Worker", "is", "restarting", veracity="confirmed")
+        cons.consolidate_fact("Worker", "is", "crashed", veracity="confirmed")
+        assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 1
+
+        # 3. Re-mentioning Berlin on Dec 5 extends its window to overlap Paris,
+        #    so the contradiction is detected and recorded once.
+        cons.consolidate_fact("User", "lives_in", "Berlin", veracity="confirmed")
+        assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 2
+        # Re-mentioning again does not duplicate the recorded conflict.
+        cons.consolidate_fact("User", "lives_in", "Berlin", veracity="confirmed")
+        assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 2
+
+        # 4. Background run_consolidation_pass() with unequal confidence and mention_count > 2
+        #    leaves lifecycle and disjoint facts unsuperseded, while resolving overlapping controls.
+        cons.consolidate_fact("Service", "status", "restarting", veracity="confirmed")
+        cons.consolidate_fact("Service", "status", "back", veracity="confirmed")
+        cons.consolidate_fact("City", "mayor", "Alice", veracity="confirmed")
+        current_time = real_datetime(2026, 12, 10, 10, 0, 0)
+        cons.consolidate_fact("City", "mayor", "Bob", veracity="confirmed")
         cons.consolidate_fact("Project", "uses", "PostgreSQL", veracity="confirmed")
         cons.consolidate_fact("Project", "uses", "MySQL", veracity="confirmed")
-        pending_count = cons.conn.execute("SELECT COUNT(*) FROM conflict_probe_pending").fetchone()[0]
-        conflicts_count = cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0]
-        assert pending_count + conflicts_count == 1
+
+        cons.conn.execute(
+            """
+            UPDATE consolidated_facts
+            SET mention_count = 4,
+                confidence = CASE
+                    WHEN object IN ('restarting', 'Alice', 'PostgreSQL') THEN 0.95
+                    ELSE 0.30
+                END
+            WHERE subject IN ('Service', 'City', 'Project')
+            """
+        )
+        cons.conn.commit()
+
+        cons.run_consolidation_pass()
+
+        superseded = {
+            (r[0], r[1]): r[2]
+            for r in cons.conn.execute(
+                "SELECT subject, object, superseded_by FROM consolidated_facts "
+                "WHERE subject IN ('Service', 'City', 'Project')"
+            ).fetchall()
+        }
+        assert superseded[("Service", "restarting")] is None
+        assert superseded[("Service", "back")] is None
+        assert superseded[("City", "Alice")] is None
+        assert superseded[("City", "Bob")] is None
+        assert superseded[("Project", "PostgreSQL")] is None
+        assert superseded[("Project", "MySQL")] is not None
     finally:
         cons.conn.close()

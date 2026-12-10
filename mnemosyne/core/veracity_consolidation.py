@@ -669,7 +669,39 @@ class VeracityConsolidator:
                 """, (new_confidence, new_count, now, json.dumps(sources),
                       json.dumps(counts or {}), veracity, now, row["id"]))
 
-                return ConsolidatedFact(
+                # If advancing last_seen extends this fact's window so it now
+                # overlaps a previously disjoint sibling, enqueue the newly
+                # overlapping contradiction without duplicating recorded pairs.
+                cursor.execute("""
+                    SELECT * FROM consolidated_facts
+                    WHERE subject = ? AND predicate = ? AND object != ?
+                """, (subject, predicate, object))
+                for conflict in cursor.fetchall():
+                    if _is_non_contradicting_pair(
+                        object,
+                        row["first_seen"],
+                        now,
+                        conflict["object"],
+                        conflict["first_seen"],
+                        conflict["last_seen"],
+                    ):
+                        continue
+                    already_recorded = cursor.execute(
+                        """
+                        SELECT 1 FROM conflicts
+                        WHERE (fact_a_id = ? AND fact_b_id = ?)
+                           OR (fact_a_id = ? AND fact_b_id = ?)
+                        LIMIT 1
+                        """,
+                        (row["id"], conflict["id"], conflict["id"], row["id"]),
+                    ).fetchone()
+                    if already_recorded is None:
+                        self._enqueue_conflict_pair(
+                            cursor, row["id"], conflict["id"], "contradiction",
+                        )
+                        queued_new_pair = True
+
+                result = ConsolidatedFact(
                     subject=subject,
                     predicate=predicate,
                     object=object,
