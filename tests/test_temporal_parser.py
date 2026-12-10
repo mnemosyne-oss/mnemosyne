@@ -5,6 +5,9 @@ import sys
 import os
 import unittest
 import tempfile
+from datetime import date, datetime
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("MNEMOSYNE_DATA_DIR", tempfile.mkdtemp())
@@ -79,6 +82,226 @@ class TestTemporalParser(unittest.TestCase):
         from mnemosyne.core.temporal_parser import extract_temporal
         result = extract_temporal("Deployed v2 on 2026-01-15 and v3 yesterday")
         self.assertIsNotNone(result)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("02.09.2026", date(2026, 9, 2)),
+    ("02.09.2026.", date(2026, 9, 2)),
+    ("fixed on 02.09.2026.", date(2026, 9, 2)),
+    ("fixed on 02.09.2026. Yesterday it broke", date(2026, 9, 2)),
+    ("2026-05-20 then September 2026", date(2026, 5, 20)),
+    ("2.9.2026", date(2026, 9, 2)),
+    ("2 September 2026", date(2026, 9, 2)),
+    ("2nd Sep 2026", date(2026, 9, 2)),
+    ("2026/09/02", date(2026, 9, 2)),
+    ("1st January 2026", date(2026, 1, 1)),
+    ("3rd OCT 2026", date(2026, 10, 3)),
+    ("4th Dec 2026", date(2026, 12, 4)),
+    ("29.02.2024", date(2024, 2, 29)),
+    ("29 February 2024", date(2024, 2, 29)),
+    ("2024/02/29", date(2024, 2, 29)),
+    ("30  November 2026", date(2026, 11, 30)),
+    ("30 \t November 2026", date(2026, 11, 30)),
+    ("30th  Nov 2026", date(2026, 11, 30)),
+])
+def test_parse_explicit_day_formats(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    assert result == (
+        expected,
+        "day",
+        [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
+         expected.strftime("%A").lower()],
+    )
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("September 2026", date(2026, 9, 1)),
+    ("Sep 2026", date(2026, 9, 1)),
+    ("MAY 2026", date(2026, 5, 1)),
+    ("31  November 2026 then September 2026", date(2026, 9, 1)),
+    ("31st \t November 2026 then Sep 2026", date(2026, 9, 1)),
+    ("31  November 2026 then 29th \t February 2026 then Sep 2026", date(2026, 9, 1)),
+    ("September 2026 then 31  November 2026", date(2026, 9, 1)),
+    ("Sep 2026 then 29th  February 2026", date(2026, 9, 1)),
+])
+def test_parse_explicit_month_formats(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(text, datetime(2027, 12, 3)) == (
+        expected, "month", [f"{expected.year}-{expected.month:02d}"],
+    )
+
+
+@pytest.mark.parametrize("text", [
+    "31.02.2026", "29.02.2026", "2026/13/40", "2026/02/29",
+    "02.09.0000", "2026/00/02", "2 September 0000", "September 0000",
+    "29 February 2026", "31 November 2026", "32 September 2026",
+    "31st November 2026", "32nd September 2026", "33rd September 2026",
+    "29th February 2026", "29. February 2026",
+    "29.  February 2026", "29.   February 2026", "29.\tFebruary 2026",
+    "29. \t February 2026",
+])
+def test_invalid_explicit_dates_fall_through(text):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    reference = datetime(2027, 12, 3)
+    assert parse_nl_date(text, reference) is None
+    assert parse_nl_date(f"{text}, today", reference) == parse_nl_date("today", reference)
+
+
+@pytest.mark.parametrize("text", [
+    "31  November 2026",
+    "31   November 2026",
+    "31\tNovember 2026",
+    "31 \t November 2026",
+    "31st  November 2026",
+    "32nd \t Sep 2026",
+    "33rd   September 2026",
+    "29th\t\tFebruary 2026",
+    "31  November 2026 then 29th \t February 2026",
+])
+def test_invalid_day_prefix_whitespace_falls_through(text):
+    from mnemosyne.core.temporal_parser import extract_temporal
+
+    reference = datetime(2027, 12, 3)
+    assert extract_temporal(f"{text}, today", reference) == {
+        "event_date": "2027-12-03",
+        "event_date_precision": "day",
+        "temporal_tags": ["2027-12-03", "friday"],
+        "primary_signal": "2027-12-03",
+    }
+    assert extract_temporal(text, reference) == {
+        "event_date": None,
+        "event_date_precision": "unknown",
+        "temporal_tags": [],
+        "primary_signal": None,
+    }
+
+
+@pytest.mark.parametrize("text", [
+    "v1.2.3.2026", "1.2.3.2026", "v1.2.2026-beta", "10.0.0.1",
+    "build 1.2.2026.4", "build 1.2.2026.x", "102.09.2026", "02.09.20260", "02.09.26",
+])
+def test_dotted_non_dates_are_not_extracted(text):
+    from mnemosyne.core.temporal_parser import extract_temporal
+
+    result = extract_temporal(text, datetime(2027, 12, 3))
+    assert result["event_date"] is None
+    assert result["event_date_precision"] == "unknown"
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("2026-05-20", date(2026, 5, 20)),
+    ("May 20, 2026", date(2026, 5, 20)),
+    ("May 20", date(2027, 5, 20)),
+])
+@pytest.mark.parametrize("prefix", [
+    "", "02.09.2026 then ", "2 September 2026 then ",
+    "2026/09/02 then ", "September 2026 then ",
+])
+def test_existing_absolute_dates_keep_precedence(text, expected, prefix):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(prefix + text, datetime(2027, 12, 3)) == (
+        expected,
+        "day",
+        [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
+         expected.strftime("%A").lower()],
+    )
+
+
+@pytest.mark.parametrize("text, tags", [
+    ("September 2026, today", ["2026-09"]),
+    ("September 2026, yesterday", ["2026-09"]),
+    ("Sep 2026, today", ["2026-09"]),
+    ("Sep 2026, yesterday", ["2026-09"]),
+    ("today morning, September 2026", ["2026-09", "morning"]),
+    ("yesterday morning, September 2026", ["2026-09", "morning"]),
+    ("today morning, Sep 2026", ["2026-09", "morning"]),
+    ("yesterday morning, Sep 2026", ["2026-09", "morning"]),
+])
+def test_explicit_month_keeps_precedence_over_relative_dates(text, tags):
+    from mnemosyne.core.temporal_parser import extract_temporal
+
+    assert extract_temporal(text, datetime(2027, 12, 3)) == {
+        "event_date": "2026-09-01",
+        "event_date_precision": "month",
+        "temporal_tags": tags,
+        "primary_signal": "2026-09",
+    }
+
+
+@pytest.mark.parametrize("text, expected_date, precision, tags", [
+    ("fixed on 02.09.2026", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("02.09.2026.", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("fixed on 02.09.2026.", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("fixed on 02.09.2026. Yesterday it broke", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("fixed on 2.9.2026", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("fixed on 2 September 2026", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("fixed on 2nd Sep 2026", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("fixed on 2026/09/02", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("fixed in September 2026", "2026-09-01", "month", ["2026-09"]),
+])
+def test_extract_explicit_date_formats(text, expected_date, precision, tags):
+    from mnemosyne.core.temporal_parser import extract_temporal
+
+    assert extract_temporal(text, datetime(2027, 12, 3)) == {
+        "event_date": expected_date,
+        "event_date_precision": precision,
+        "temporal_tags": tags,
+        "primary_signal": tags[0],
+    }
+
+
+@pytest.mark.parametrize("text, event_date, precision, tags", [
+    ("Release fixed on 02.09.2026", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("Release fixed on 2 September 2026", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("Release fixed on 2026/09/02", "2026-09-02", "day",
+     ["2026-09-02", "week-36-2026", "wednesday"]),
+    ("Release fixed in September 2026", "2026-09-01", "month", ["2026-09"]),
+])
+def test_remember_persists_explicit_date_formats(
+    tmp_path, monkeypatch, text, event_date, precision, tags
+):
+    """remember() stores the exact date, precision and tags (literal expectations)."""
+    import json
+    import sqlite3
+
+    import mnemosyne.core.beam as bm
+
+    monkeypatch.setattr(bm._embeddings, "available", lambda: False)
+    db_path = tmp_path / "memory.db"
+    memory = bm.BeamMemory(session_id="temporal-persist", db_path=db_path)
+    memory_id = memory.remember(text, source="user", extract_entities=False)
+    memory.conn.close()
+
+    # Reopen the database from disk to prove the values were committed.
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute(
+            "SELECT event_date, event_date_precision, temporal_tags "
+            "FROM working_memory WHERE id = ?",
+            (memory_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert row is not None
+    assert row[0] == event_date
+    assert row[1] == precision
+    assert json.loads(row[2]) == tags
 
 
 if __name__ == "__main__":

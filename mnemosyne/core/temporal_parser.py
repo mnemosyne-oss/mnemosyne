@@ -4,7 +4,9 @@ Natural Language Temporal Parser for Mnemosyne
 Extracts temporal references from natural language text and resolves
 them to concrete dates. Supports:
 
-- Absolute dates: "May 20, 2026", "2026-05-20", "20/05/2026"
+- Absolute dates: "May 20, 2026", "2026-05-20", "20/05/2026",
+  "02.09.2026" / "2.9.2026" (day-first), "2 September 2026" / "2nd Sep 2026",
+  "2026/09/02", "September 2026" (month precision)
 - Relative dates: "today", "yesterday", "tomorrow"
 - Day references: "last Monday", "this Monday", "next Monday"
 - Week/month/year: "this week", "last month", "next year"
@@ -182,6 +184,83 @@ def parse_nl_date(
         except ValueError:
             pass  # Invalid date like Feb 30, fall through
     
+    m = re.search(r'(?<![\w.])(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\w)(?!\.\w)', text)
+    if m:
+        try:
+            d = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            week_num = d.isocalendar()[1]
+            return (
+                d,
+                "day",
+                [d.strftime("%Y-%m-%d"), f"week-{week_num}-{d.year}", d.strftime("%A").lower()]
+            )
+        except ValueError:
+            pass
+
+    day_first_matches = list(re.finditer(
+        r'\b(\d{1,2})(?:st|nd|rd|th)?\s+'
+        r'(january|february|march|april|may|june|july|august|'
+        r'september|october|november|december|'
+        r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\b',
+        text_lower
+    ))
+    if day_first_matches:
+        m = day_first_matches[0]
+        try:
+            d = date(int(m.group(3)), MONTH_MAP[m.group(2)], int(m.group(1)))
+            week_num = d.isocalendar()[1]
+            return (
+                d,
+                "day",
+                [d.strftime("%Y-%m-%d"), f"week-{week_num}-{d.year}", d.strftime("%A").lower()]
+            )
+        except ValueError:
+            pass
+
+    m = re.search(r'\b(\d{4})/(\d{2})/(\d{2})\b', text)
+    if m:
+        try:
+            d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            week_num = d.isocalendar()[1]
+            return (
+                d,
+                "day",
+                [d.strftime("%Y-%m-%d"), f"week-{week_num}-{d.year}", d.strftime("%A").lower()]
+            )
+        except ValueError:
+            pass
+
+    # "29. February 2026" is a dotted day; lookbehinds cannot cover variable
+    # whitespace, so record where each digit-dot-whitespace run ends instead.
+    dotted_day_ends = {m.end() for m in re.finditer(r'\d\.\s+', text_lower)}
+    day_span_idx = 0
+    for m in re.finditer(
+        r'(?<!\d\s)(?<!\d(?:st|nd|rd|th)\s)'
+        r'\b(january|february|march|april|may|june|july|august|'
+        r'september|october|november|december|'
+        r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\b',
+        text_lower
+    ):
+        # Both match lists are ordered by start; advance past day spans that end
+        # at or before this month so the scan stays linear.
+        while (
+            day_span_idx < len(day_first_matches)
+            and day_first_matches[day_span_idx].end() <= m.start()
+        ):
+            day_span_idx += 1
+        if m.start() in dotted_day_ends:
+            continue
+        if (
+            day_span_idx < len(day_first_matches)
+            and day_first_matches[day_span_idx].start() <= m.start()
+        ):
+            continue
+        try:
+            d = date(int(m.group(2)), MONTH_MAP[m.group(1)], 1)
+            return (d, "month", [f"{d.year}-{d.month:02d}"])
+        except ValueError:
+            break
+
     # ---- Relative dates ----
     if re.search(r'\btoday\b', text_lower):
         d = reference.date()
