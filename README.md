@@ -250,6 +250,10 @@ When consolidation uses an OpenAI-compatible LLM endpoint (`MNEMOSYNE_LLM_BASE_U
 Markdown bullet facts in its summaries are preserved. Prompt/token cleanup and
 reasoning safeguards still apply; local GGUF bullet-echo cleanup is unchanged.
 
+Remote LLM requests omit `stop` by default. To send stop sequences, include
+`{"stop":["</s>","<|user|>"]}` in `MNEMOSYNE_LLM_EXTRA_BODY` for the primary
+endpoint or `MNEMOSYNE_LLM_FALLBACK_EXTRA_BODY` for the fallback endpoint.
+
 ```python
 from mnemosyne.core.beam import BeamMemory
 
