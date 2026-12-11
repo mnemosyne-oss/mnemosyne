@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime
 from pathlib import Path
 
@@ -334,6 +335,7 @@ class TestMigrateTripleStoreSplit(unittest.TestCase):
             backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
         )
 
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
     def test_backup_is_readable_by_the_owner_only(self):
         self._seed_legacy_triples(
             [("mem-1", "mentions", "Alice", "extraction", 0.9)]
@@ -347,6 +349,53 @@ class TestMigrateTripleStoreSplit(unittest.TestCase):
 
         backup_path = Path(str(self.db_path) + ".pre_e6_backup")
         self.assertEqual(backup_path.stat().st_mode & 0o777, 0o600)
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_backup_is_written_under_a_restrictive_umask(self):
+        self._seed_legacy_triples(
+            [("mem-1", "mentions", "Alice", "extraction", 0.9)]
+        )
+        old_umask = os.umask(0o222)
+        self.addCleanup(os.umask, old_umask)
+
+        migrate_module.migrate(
+            db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+        )
+
+        backup_path = Path(str(self.db_path) + ".pre_e6_backup")
+        backup = sqlite3.connect(str(backup_path))
+        self.addCleanup(backup.close)
+        self.assertEqual(
+            backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
+        )
+
+    def test_failed_backup_leaves_no_file_for_the_retry(self):
+        self._seed_legacy_triples(
+            [("mem-1", "mentions", "Alice", "extraction", 0.9)]
+        )
+        backup_path = Path(str(self.db_path) + ".pre_e6_backup")
+        connect = sqlite3.connect
+
+        def failing_connect(path, *args, **kwargs):
+            if str(path) == str(backup_path):
+                raise sqlite3.OperationalError("disk I/O error")
+            return connect(path, *args, **kwargs)
+
+        with mock.patch.object(migrate_module.sqlite3, "connect", failing_connect):
+            with self.assertRaises(sqlite3.OperationalError):
+                migrate_module.migrate(
+                    db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+                )
+        self.assertFalse(backup_path.exists())
+
+        migrate_module.migrate(
+            db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+        )
+        backup = sqlite3.connect(str(backup_path))
+        self.addCleanup(backup.close)
+        self.assertEqual(
+            backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
+        )
 
     def test_backup_does_not_overwrite_existing(self):
         """If a backup already exists (e.g., earlier failed migration),

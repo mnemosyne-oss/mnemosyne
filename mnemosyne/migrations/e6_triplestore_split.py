@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -177,6 +178,23 @@ def _kind_counts(rows: List[sqlite3.Row]) -> Dict[str, int]:
     return counts
 
 
+def _write_backup(db_path: Path, backup_path: Path) -> None:
+    """Snapshot ``db_path``, including committed WAL frames, into a new owner-only file."""
+    # Create the file owner-only before SQLite writes to it: the backup holds
+    # the whole database.
+    os.close(os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    try:
+        os.chmod(backup_path, 0o600)  # owner-writable whatever the umask
+        with closing(sqlite3.connect(str(db_path))) as source, closing(
+            sqlite3.connect(str(backup_path))
+        ) as destination:
+            source.backup(destination)
+    except BaseException:
+        # A retry would take an empty or partial file for a finished backup.
+        backup_path.unlink(missing_ok=True)
+        raise
+
+
 def migrate(
     db_path: Path,
     dry_run: bool = False,
@@ -226,18 +244,7 @@ def migrate(
                 f"Backup already exists at {backup_path}; leaving as-is."
             )
         else:
-            # Create the file owner-only before SQLite writes to it: the
-            # backup holds the whole database.
-            os.close(os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-            source = sqlite3.connect(str(db_path))
-            try:
-                destination = sqlite3.connect(str(backup_path))
-                try:
-                    source.backup(destination)
-                finally:
-                    destination.close()
-            finally:
-                source.close()
+            _write_backup(db_path, backup_path)
             log_fn(f"Backup written to {backup_path}")
 
     # Transactional write. busy_timeout matches BeamMemory's connection
