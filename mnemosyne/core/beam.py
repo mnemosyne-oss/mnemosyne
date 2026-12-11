@@ -12653,9 +12653,9 @@ class BeamMemory:
                 "embedding_query_prefix": os.environ.get("MNEMOSYNE_EMBEDDING_QUERY_PREFIX", ""),
                 "beam_optimizations": _BEAM_MODE,
                 # Invalidate cached polyphonic entries predating gated RRF
-                # MEMORIA fusion without disturbing linear-path cache keys.
+                # fusion and weighted diversity. Keep linear keys stable.
                 "polyphonic_recall": (
-                    "gated_memoria_rrf"
+                    "gated_memoria_weighted_rrf"
                     if os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1"
                     else False
                 ),
@@ -13284,6 +13284,73 @@ class BeamMemory:
         except Exception:
             logger.info("MEMORIA retrieval failed, skipping", exc_info=True)
 
+        # Map → recall's dict shape with filters + multipliers applied.
+        weight_map = {"stated": STATED_WEIGHT, "inferred": INFERRED_WEIGHT,
+                      "tool": TOOL_WEIGHT, "imported": IMPORTED_WEIGHT,
+                      "unknown": UNKNOWN_WEIGHT}
+        tier_weight_map = {1: TIER1_WEIGHT, 2: TIER2_WEIGHT, 3: TIER3_WEIGHT}
+
+        use_veracity_weight = not _env_disabled("MNEMOSYNE_VERACITY_MULTIPLIER")
+        cursor = self.conn.cursor()
+
+        to_date_exclusive = _recall_to_date_exclusive(to_date) if to_date else None
+
+        def make_recall_row(r):
+            memory_id = r.memory_id
+            if memory_id.startswith("cf_"):
+                return None
+            if (
+                memoria_entry_data is not None
+                and r.metadata.get("_memoria_supplement")
+                and memory_id == memoria_entry_data[0]
+            ):
+                row_dict = dict(memoria_entry_data[1])
+            else:
+                # Apply caller-supplied filters and the always-on
+                # isolation/validity contract to each tier the hit could be in.
+                row_dict = self._fetch_polyphonic_row(
+                    cursor, memory_id, tier=r.metadata.get("_self_echo_tier"),
+                    passes=lambda d: self._polyphonic_row_passes_filters(
+                        d, from_date=from_date, to_date_exclusive=to_date_exclusive,
+                        source=source, topic=topic, author_id=author_id,
+                        author_type=author_type, channel_id=channel_id,
+                        veracity=veracity, memory_type=memory_type, now_iso=now_iso,
+                        cross_session=cross_session,
+                    ),
+                )
+            if row_dict is None:
+                return None
+
+            # Compose RRF combined_score with post-E4 multipliers so
+            # flag=ON callers don't silently lose the veracity rank
+            # signal or tier degradation. Veracity multiplier applies
+            # to both tiers (matching the post-E4 linear behavior).
+            # A/B toggle: `MNEMOSYNE_VERACITY_MULTIPLIER=0` disables
+            # veracity scaling here too -- mirroring the linear path so
+            # both arms ablate identically.
+            score = r.combined_score
+            row_veracity = row_dict.get("veracity") or "unknown"
+            if use_veracity_weight:
+                score *= weight_map.get(row_veracity, UNKNOWN_WEIGHT)
+            if row_dict.get("tier") == "episodic":
+                ep_tier = row_dict.get("degradation_tier") or 1
+                score *= tier_weight_map.get(ep_tier, 1.0)
+
+            row_dict["score"] = score
+            row_dict["voice_scores"] = dict(r.voice_scores)
+            return row_dict
+
+        ranked_rows = {}
+
+        def diversity_score(result):
+            # Choose near-duplicates using the same filtered, weighted rows
+            # that Beam returns. Reuse those rows after the engine's cut.
+            row = make_recall_row(result)
+            if row is None:
+                return None
+            ranked_rows[result.memory_id] = row
+            return row["score"]
+
         try:
             polyphonic_results = engine.recall(
                 query=query,
@@ -13310,7 +13377,10 @@ class BeamMemory:
                     else {}
                 ),
                 **(
-                    {"extra_voices": (memoria_voice_results,)}
+                    {
+                        "extra_voices": (memoria_voice_results,),
+                        "diversity_score": diversity_score,
+                    }
                     if memoria_voice_results
                     else {}
                 ),
@@ -13329,65 +13399,13 @@ class BeamMemory:
             getattr(engine, "last_call_fallback", {"em": False, "wm": False})
         )
 
-        # Map → recall's dict shape with filters + multipliers applied.
-        weight_map = {"stated": STATED_WEIGHT, "inferred": INFERRED_WEIGHT,
-                      "tool": TOOL_WEIGHT, "imported": IMPORTED_WEIGHT,
-                      "unknown": UNKNOWN_WEIGHT}
-        tier_weight_map = {1: TIER1_WEIGHT, 2: TIER2_WEIGHT, 3: TIER3_WEIGHT}
-
         final = []
-        cursor = self.conn.cursor()
-
-        to_date_exclusive = _recall_to_date_exclusive(to_date) if to_date else None
-        for r in polyphonic_results:
-            memory_id = r.memory_id
-            if memory_id.startswith("cf_"):
-                continue
-            if (
-                memoria_entry_data is not None
-                and r.metadata.get("_memoria_supplement")
-                and memory_id == memoria_entry_data[0]
-            ):
-                row_dict = dict(memoria_entry_data[1])
-            else:
-                # Apply caller-supplied filters and the always-on
-                # isolation/validity contract to each tier the hit could be in.
-                row_dict = self._fetch_polyphonic_row(
-                    cursor, memory_id, tier=r.metadata.get("_self_echo_tier"),
-                    passes=lambda d: self._polyphonic_row_passes_filters(
-                        d, from_date=from_date, to_date_exclusive=to_date_exclusive,
-                        source=source, topic=topic, author_id=author_id,
-                        author_type=author_type, channel_id=channel_id,
-                        veracity=veracity, memory_type=memory_type, now_iso=now_iso,
-                        cross_session=cross_session,
-                    ),
-                )
-            if row_dict is None:
-                continue
-
-            # Compose RRF combined_score with post-E4 multipliers so
-            # flag=ON callers don't silently lose the veracity rank
-            # signal or tier degradation. Veracity multiplier applies
-            # to both tiers (matching the post-E4 linear behavior).
-            # A/B toggle: `MNEMOSYNE_VERACITY_MULTIPLIER=0` disables
-            # veracity scaling here too -- mirroring the linear path so
-            # both arms ablate identically.
-            score = r.combined_score
-            row_veracity = row_dict.get("veracity") or "unknown"
-            if not _env_disabled("MNEMOSYNE_VERACITY_MULTIPLIER"):
-                score *= weight_map.get(row_veracity, UNKNOWN_WEIGHT)
-            if row_dict.get("tier") == "episodic":
-                ep_tier = row_dict.get("degradation_tier") or 1
-                score *= tier_weight_map.get(ep_tier, 1.0)
-
-            row_dict["score"] = score
-            row_dict["voice_scores"] = dict(r.voice_scores)
-            final.append(row_dict)
-            # No early-break: dedup needs to see all candidates before
-            # truncation, otherwise a wm row dropped from top-K by an
-            # earlier-arriving ep summary can't be re-promoted when the
-            # ep summary itself gets deduped away. The engine already
-            # caps engine.recall(top_k=top_k * 2) above, bounding the loop.
+        for result in polyphonic_results:
+            row = ranked_rows.get(result.memory_id)
+            if row is None:
+                row = make_recall_row(result)
+            if row is not None:
+                final.append(row)
 
         # Re-sort post-multiplier composition so the final order reflects
         # both RRF and the veracity/tier weights.

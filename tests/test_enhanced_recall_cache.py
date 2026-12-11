@@ -357,14 +357,17 @@ def test_raw_fact_fallback_invalidates_only_opted_in_legacy_cache(enhanced, monk
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["linear", "polyphonic"])
-def test_polyphonic_memoria_rrf_invalidates_only_polyphonic_legacy_cache(enhanced, monkeypatch, enabled):
+@pytest.mark.parametrize("legacy_polyphonic_value", [True, "gated_memoria_rrf"])
+def test_polyphonic_memoria_rrf_invalidates_only_polyphonic_legacy_cache(
+    enhanced, monkeypatch, enabled, legacy_polyphonic_value,
+):
     memory, calls = enhanced
     monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1" if enabled else "0")
     query = "What is the response time of Zephyr?"
 
     def dump_legacy_key(payload, **options):
-        # Recreate the prior Boolean with every other part of the production key fixed.
-        payload["active"]["polyphonic_recall"] = enabled
+        # Recreate both the old Boolean and the pre-weighted diversity marker.
+        payload["active"]["polyphonic_recall"] = legacy_polyphonic_value if enabled else False
         return json.dumps(payload, **options)
 
     with monkeypatch.context() as legacy:

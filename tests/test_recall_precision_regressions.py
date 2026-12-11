@@ -228,16 +228,24 @@ class TestRecallPrecisionRegressions(unittest.TestCase):
 
         import mnemosyne.core.beam as bm
 
-        query_vec = np.ones(384, dtype=np.float32)
-        query_vec /= np.linalg.norm(query_vec)
+        def _embed_text(text: str) -> np.ndarray:
+            vec = np.zeros(384, dtype=np.float32)
+            low = text.lower()
+            if "orion" in low or "jar" in low or "bind" in low:
+                vec[:192] = 1.0
+            else:
+                vec[:64] = 0.5
+                vec[192:] = 1.0
+            return vec / np.linalg.norm(vec)
+
         with (
             patch.dict(os.environ, {"MNEMOSYNE_POLYPHONIC_RECALL": "1"}),
             patch.object(bm._embeddings, "available", lambda: True),
-            patch.object(bm._embeddings, "embed_query", lambda text: query_vec),
+            patch.object(bm._embeddings, "embed_query", _embed_text),
             patch.object(
                 bm._embeddings,
                 "embed",
-                lambda texts: np.stack([query_vec for _ in texts]),
+                lambda texts: np.stack([_embed_text(text) for text in texts]),
             ),
         ):
             beam = BeamMemory(session_id="precision-poly", db_path=Path(self.tmp.name) / "poly.db")
@@ -260,6 +268,7 @@ class TestRecallPrecisionRegressions(unittest.TestCase):
                 )
                 self.assertTrue(results)
                 self.assertLessEqual(len(results), 5)
+                self.assertIn("orion-runner-2026.4.jar", results[0]["content"])
                 self.assertNotIn("[MEMORIA", results[0]["content"])
                 self.assertTrue(all(r.get("tier") != "memoria" for r in results))
             finally:

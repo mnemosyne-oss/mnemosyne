@@ -73,6 +73,41 @@ def _recall_counts(beam: bm.BeamMemory) -> dict[str, int]:
     )
 
 
+def _episodic_recall_counts(beam: bm.BeamMemory) -> dict[str, int]:
+    return dict(
+        beam.conn.execute(
+            "SELECT id, recall_count FROM episodic_memory WHERE recall_count > 0"
+        ).fetchall()
+    )
+
+
+def _insert_episodic(
+    beam: bm.BeamMemory,
+    ep_id: str,
+    content: str,
+    *,
+    veracity: str = "imported",
+    tier: int = 1,
+) -> str:
+    cur = beam.conn.execute(
+        """
+        INSERT INTO episodic_memory
+            (id, content, source, timestamp, session_id, importance, scope, veracity, tier)
+        VALUES (?, ?, 'summary', datetime('now'), ?, 0.5, 'session', ?, ?)
+        """,
+        (ep_id, content, beam.session_id, veracity, tier),
+    )
+    emb = _vec_for_topic(content)
+    beam.conn.execute(
+        "INSERT OR REPLACE INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)",
+        (ep_id, bm._embeddings.serialize(emb), bm._embeddings._DEFAULT_MODEL),
+    )
+    if bm._vec_available(beam.conn):
+        bm._vec_insert(beam.conn, cur.lastrowid, emb.tolist(), commit=False)
+    beam.conn.commit()
+    return ep_id
+
+
 def test_repro_unrelated_stub_memoria_is_dropped_at_top_k_1(poly_beam, monkeypatch):
     """Exact #1299 repro: unrelated MEMORIA fact must not appear or exceed top_k."""
     park_id = poly_beam.remember(
@@ -202,6 +237,32 @@ def test_top_k_1_competition_relevant_memoria_beats_lower_scoring_memory_and_wit
     assert _recall_counts(poly_beam) == {zephyr_id: 1}
 
 
+@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize(
+    ("veracity", "multiplier", "winner"),
+    [("imported", "1", "memoria"), ("stated", "1", "working"), ("imported", "0", "working")],
+)
+def test_near_duplicate_keeps_higher_weighted_result(
+    poly_beam, monkeypatch, top_k, veracity, multiplier, winner,
+):
+    for voice in ("TEMPORAL", "GRAPH", "FACT"):
+        monkeypatch.setenv(f"MNEMOSYNE_VOICE_{voice}", "0")
+    monkeypatch.setenv("MNEMOSYNE_VERACITY_MULTIPLIER", multiplier)
+    content = (
+        "Zephyr release latency is 42 ms after cache tuning during the benchmark "
+        "while the team records each step on a single page for the next morning handover"
+    )
+    memory_id = poly_beam.remember(content, source="import", veracity=veracity, dedupe=False)
+    monkeypatch.setattr(poly_beam, "memoria_retrieve", lambda query, top_k: {
+        "source": "facts", "context": content + " today",
+    })
+
+    rows = poly_beam.recall("Zephyr release latency", top_k=top_k)
+
+    assert [row["id"] for row in rows] == ["memoria_facts" if winner == "memoria" else memory_id]
+    assert _recall_counts(poly_beam) == ({} if winner == "memoria" else {memory_id: 1})
+
+
 def test_relevant_memoria_ranks_mid_list_and_respects_top_k_and_credit(tmp_path, monkeypatch):
     """Across many unknown-veracity memories, inferred MEMORIA (0.7/61) ranks below
     ranks 1..9 (0.8/61..0.8/69) and above rank 10+ (<= 0.8/70), never exceeds top_k,
@@ -298,3 +359,114 @@ def test_relevant_memoria_survives_when_all_other_voices_are_disabled(poly_beam,
     assert results[0]["score"] == pytest.approx((1.0 / 61.0) * bm.INFERRED_WEIGHT)
     assert _recall_counts(poly_beam) == {}
 
+
+@pytest.mark.parametrize("polyphonic", ["0", "1"], ids=["linear", "polyphonic"])
+@pytest.mark.parametrize(
+    ("relevance", "admitted"),
+    [(0.3499, False), (0.35, True), (0.3501, True)],
+    ids=["below-threshold", "at-threshold", "above-threshold"],
+)
+def test_shared_memoria_relevance_threshold_boundary(
+    poly_beam, monkeypatch, polyphonic, relevance, admitted
+):
+    """Shared _MEMORIA_RELEVANCE_MIN (0.35) excludes < 0.35 and admits >= 0.35 on both paths."""
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", polyphonic)
+    zephyr_id = poly_beam.remember(
+        "Zephyr response time is 42ms after cache tuning.",
+        source="user",
+        veracity="stated",
+    )
+    stub_context = "zephyr boundary probe context"
+    monkeypatch.setattr(
+        poly_beam,
+        "memoria_retrieve",
+        lambda query, top_k: {"source": "facts", "context": stub_context},
+    )
+    real_lexical = bm._lexical_relevance_for_query
+    monkeypatch.setattr(
+        bm,
+        "_lexical_relevance_for_query",
+        lambda lexical_query, text: (
+            relevance if text == stub_context else real_lexical(lexical_query, text)
+        ),
+    )
+
+    results = poly_beam.recall("What is the response time of Zephyr?", top_k=5)
+
+    assert any(r["id"] == zephyr_id for r in results)
+    memoria_rows = [r for r in results if r["tier"] == "memoria"]
+    if admitted:
+        assert len(memoria_rows) == 1
+        assert memoria_rows[0]["keyword_score"] == pytest.approx(round(relevance, 4))
+    else:
+        assert memoria_rows == []
+
+
+@pytest.mark.parametrize("polyphonic", ["0", "1"], ids=["linear", "polyphonic"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["fallback", "empty-context", "retrieval-error"],
+)
+def test_shared_memoria_gate_skips_fallback_empty_and_errors(
+    poly_beam, monkeypatch, polyphonic, outcome
+):
+    """Fallback, empty-context, and retrieval-exception outcomes are skipped without breaking recall."""
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", polyphonic)
+    zephyr_id = poly_beam.remember(
+        "Zephyr response time is 42ms after cache tuning.",
+        source="user",
+        veracity="stated",
+    )
+
+    def _stub_memoria(query, top_k):
+        if outcome == "fallback":
+            return {"source": "fallback", "context": "Zephyr response time is 42ms"}
+        if outcome == "empty-context":
+            return {"source": "facts", "context": ""}
+        raise RuntimeError("memoria retrieval failed")
+
+    monkeypatch.setattr(poly_beam, "memoria_retrieve", _stub_memoria)
+
+    results = poly_beam.recall("What is the response time of Zephyr?", top_k=5)
+
+    assert results
+    assert results[0]["id"] == zephyr_id
+    assert all(r["tier"] != "memoria" for r in results)
+    assert _recall_counts(poly_beam) == {zephyr_id: 1}
+
+
+def test_episodic_recall_credit_tracks_returned_and_displaced_rows(
+    poly_beam, monkeypatch
+):
+    """Returned episodic rows receive recall credit; displaced episodic rows do not."""
+    for voice in ("TEMPORAL", "GRAPH", "FACT"):
+        monkeypatch.setenv(f"MNEMOSYNE_VOICE_{voice}", "0")
+    ep_id = _insert_episodic(
+        poly_beam,
+        "ep-zephyr-imported",
+        "Zephyr staging benchmark notes collected across the nightly regression suite.",
+        veracity="imported",
+        tier=1,
+    )
+    monkeypatch.setattr(
+        poly_beam,
+        "memoria_retrieve",
+        lambda query, top_k: {
+            "source": "facts",
+            "context": "Zephyr response time: 42ms",
+        },
+    )
+
+    # At top_k=1, inferred MEMORIA (0.7/61) beats imported episodic (0.6/61);
+    # the displaced episodic row must not receive recall credit.
+    top1 = poly_beam.recall("What is the response time of Zephyr?", top_k=1)
+    assert [r["tier"] for r in top1] == ["memoria"]
+    assert _episodic_recall_counts(poly_beam) == {}
+
+    # At top_k=2, both MEMORIA and the episodic row fit, so the episodic row is credited.
+    top2 = poly_beam.recall("What is the response time of Zephyr?", top_k=2)
+    assert [(r["tier"], r["id"]) for r in top2] == [
+        ("memoria", "memoria_facts"),
+        ("episodic", ep_id),
+    ]
+    assert _episodic_recall_counts(poly_beam) == {ep_id: 1}

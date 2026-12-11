@@ -31,7 +31,7 @@ import math
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -153,7 +153,9 @@ class PolyphonicRecallEngine:
                scope_where: Optional[str] = None,
                scope_params: Sequence[Any] = (),
                exclude_captures: Optional[ExclusionSnapshot] = None,
-               extra_voices: Sequence[Sequence[RecallResult]] = ()) -> List[PolyphonicResult]:
+               extra_voices: Sequence[Sequence[RecallResult]] = (),
+               diversity_score: Optional[Callable[[PolyphonicResult], Optional[float]]] = None,
+               ) -> List[PolyphonicResult]:
         """
         Polyphonic recall: all 4 voices in parallel, then combine.
 
@@ -198,9 +200,12 @@ class PolyphonicRecallEngine:
                 ``metadata["_memoria_supplement"]`` are retained across
                 ``_drop_out_of_scope`` and carry their content directly for
                 diversity reranking.
+            diversity_score: Optional caller-provided ordering score for
+                diversity selection. Returning None omits an ineligible
+                candidate. Raw RRF scores stay on the returned results.
 
         Returns:
-            List of PolyphonicResult, sorted by combined score
+            List of PolyphonicResult in diversity selection order
         """
         self._ensure_borrowed_schema()
         excluded = set()
@@ -258,7 +263,7 @@ class PolyphonicRecallEngine:
         self._hydrate_result_content(combined)
 
         # Diversity re-rank
-        return self._diversity_rerank(combined, top_k)
+        return self._diversity_rerank(combined, top_k, score=diversity_score)
 
     def _legacy_episodic_vector_voice(
         self,
@@ -1272,19 +1277,25 @@ class PolyphonicRecallEngine:
 
         return combined
     
-    def _diversity_rerank(self, results: Dict[str, PolyphonicResult],
-                         top_k: int) -> List[PolyphonicResult]:
+    def _diversity_rerank(
+        self, results: Dict[str, PolyphonicResult], top_k: int, *,
+        score: Optional[Callable[[PolyphonicResult], Optional[float]]] = None,
+    ) -> List[PolyphonicResult]:
         """
         Re-rank with diversity penalty.
         
         Penalize results that are too similar to already-selected ones.
         """
-        # Sort by combined score
-        sorted_results = sorted(
-            results.values(),
-            key=lambda x: x.combined_score,
-            reverse=True
-        )
+        if score is None:
+            sorted_results = sorted(results.values(), key=lambda row: row.combined_score, reverse=True)
+        else:
+            scored = []
+            for result in results.values():
+                weighted_score = score(result)
+                if weighted_score is not None:
+                    scored.append((weighted_score, result))
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            sorted_results = [result for _, result in scored]
         
         selected = []
         # Word sets are built once per selected result: rebuilding them for
