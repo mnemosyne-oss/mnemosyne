@@ -2557,6 +2557,33 @@ def test_provider_persona_path_precedence_matches(tmp_path, monkeypatch, provide
         assert "from MNEMOSYNE_PERSONA_FILE" in provider.system_prompt_block()
 
 
+@pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
+@pytest.mark.parametrize("override_level", ("instance", "subclass"))
+def test_provider_persona_file_attribute_precedes_environment(
+    tmp_path, monkeypatch, provider_modules, provider_name, override_level,
+):
+    provider_class = provider_modules[provider_name].MnemosyneMemoryProvider
+    attribute_file = _write_persona(tmp_path / "attribute.md", "Rule from the attribute file")
+    environment_file = _write_persona(tmp_path / "environment.md", "Rule from the environment file")
+    monkeypatch.setenv("MNEMOSYNE_PERSONA_FILE", str(environment_file))
+
+    if override_level == "subclass":
+        class OverrideProvider(provider_class):
+            PERSONA_FILE = attribute_file
+
+        provider = OverrideProvider()
+    else:
+        provider = provider_class()
+        provider.PERSONA_FILE = attribute_file
+    provider._beam = object()
+    provider.PERSONA_ENABLED = True
+
+    prompt = provider.system_prompt_block()
+
+    assert "Rule from the attribute file" in prompt
+    assert "Rule from the environment file" not in prompt
+
+
 def test_provider_persona_missing_override_does_not_leak_default_home(
     tmp_path, monkeypatch, provider_modules
 ):
