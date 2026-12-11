@@ -397,6 +397,42 @@ class TestMigrateTripleStoreSplit(unittest.TestCase):
             backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
         )
 
+    def test_locked_database_stops_the_migration_until_released(self):
+        self._seed_legacy_triples(
+            [("mem-1", "mentions", "Alice", "extraction", 0.9)]
+        )
+        backup_path = Path(str(self.db_path) + ".pre_e6_backup")
+        # A rollback-journal connection that takes an exclusive lock after
+        # the migration's preflight read blocks the backup's reads.
+        locker = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self.addCleanup(locker.close)
+        locker.execute("PRAGMA journal_mode=DELETE")
+        write_backup = migrate_module._write_backup
+
+        def lock_then_write_backup(db_path, path):
+            locker.execute("BEGIN EXCLUSIVE")
+            write_backup(db_path, path)
+
+        with mock.patch.object(migrate_module, "_write_backup", lock_then_write_backup), \
+                mock.patch.object(migrate_module, "_BACKUP_LOCK_TIMEOUT_S", 0.1):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                migrate_module.migrate(
+                    db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+                )
+        self.assertFalse(backup_path.exists())
+        locker.execute("ROLLBACK")
+        self.assertEqual(self._count_annotations(), 0)
+
+        migrate_module.migrate(
+            db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+        )
+        backup = sqlite3.connect(str(backup_path))
+        self.addCleanup(backup.close)
+        self.assertEqual(
+            backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
+        )
+        self.assertEqual(self._count_annotations(), 1)
+
     def test_backup_does_not_overwrite_existing(self):
         """If a backup already exists (e.g., earlier failed migration),
         don't overwrite it — the existing backup is likely closer to

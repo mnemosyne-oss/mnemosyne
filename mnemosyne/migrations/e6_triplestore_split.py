@@ -178,6 +178,11 @@ def _kind_counts(rows: List[sqlite3.Row]) -> Dict[str, int]:
     return counts
 
 
+# How long the backup waits for another connection's lock on the source, like
+# the busy_timeout of the migration's own connection.
+_BACKUP_LOCK_TIMEOUT_S = 5.0
+
+
 def _write_backup(db_path: Path, backup_path: Path) -> None:
     """Snapshot ``db_path``, including committed WAL frames, into a new owner-only file."""
     # Create the file owner-only before SQLite writes to it: the backup holds
@@ -185,9 +190,14 @@ def _write_backup(db_path: Path, backup_path: Path) -> None:
     os.close(os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     try:
         os.chmod(backup_path, 0o600)  # owner-writable whatever the umask
-        with closing(sqlite3.connect(str(db_path))) as source, closing(
-            sqlite3.connect(str(backup_path))
-        ) as destination:
+        with closing(
+            sqlite3.connect(str(db_path), timeout=_BACKUP_LOCK_TIMEOUT_S)
+        ) as source, closing(sqlite3.connect(str(backup_path))) as destination:
+            # Take the read lock before backup(), which would otherwise wait
+            # for a lock held elsewhere for as long as it is held: past the
+            # timeout this raises, and the migration stops before writing.
+            source.execute("BEGIN")
+            source.execute("SELECT count(*) FROM sqlite_master").fetchone()
             source.backup(destination)
     except BaseException:
         # A retry would take an empty or partial file for a finished backup.
