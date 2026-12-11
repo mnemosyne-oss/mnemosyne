@@ -343,6 +343,41 @@ def test_remote_summary_stop_sequences_are_opt_in(monkeypatch, transport, stop):
 
 
 @pytest.mark.parametrize("transport", ["httpx", "urllib"])
+@pytest.mark.parametrize(
+    ("primary_stop", "fallback_stop"),
+    [
+        (None, None),
+        (["<primary-end>"], None),
+        (["<primary-end>"], ["<fallback-end>", "<fallback-user>"]),
+    ],
+    ids=["default", "primary-only", "separate-stops"],
+)
+def test_remote_summary_fallback_stop_sequences_are_endpoint_specific(
+    monkeypatch, remote_chain, primary, fallback, transport, primary_stop, fallback_stop,
+):
+    if transport == "httpx":
+        pytest.importorskip("httpx")
+    _select_transport(monkeypatch, transport)
+    monkeypatch.setattr(primary, "status", 503)
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
+    monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", False)
+    monkeypatch.setattr(local_llm, "_llm_available", False)
+    monkeypatch.setattr(local_llm, "LLM_EXTRA_BODY", {} if primary_stop is None else {"stop": primary_stop})
+    monkeypatch.setattr(
+        local_llm, "LLM_FALLBACK_EXTRA_BODY", {} if fallback_stop is None else {"stop": fallback_stop},
+    )
+
+    assert local_llm.summarize_memories(["memory one"]) == "memory one, summarized"
+    assert [request["model"] for request in primary.requests] == ["thinking-model"]
+    assert [request["model"] for request in fallback.requests] == ["plain-model"]
+    for request, stop in ((primary.requests[0], primary_stop), (fallback.requests[0], fallback_stop)):
+        if stop is None:
+            assert "stop" not in request
+        else:
+            assert request["stop"] == stop
+
+
+@pytest.mark.parametrize("transport", ["httpx", "urllib"])
 @pytest.mark.parametrize("finish, accepted", [
     ("length", False), ("stop", True), (None, True),
 ])
