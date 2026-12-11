@@ -2639,18 +2639,29 @@ def test_provider_persona_cache_invalidates_when_path_changes_same_mtime(
         assert "alpha rule" not in block_b
 
 
-def test_provider_persona_read_failure_logs_warning(tmp_path, caplog, provider_modules):
+def test_provider_persona_read_failure_invalidates_cache(tmp_path, caplog, provider_modules):
     persona_file = tmp_path / "persona.md"
-    persona_file.write_bytes(b"# Persona\n\n- invalid \xff\n")
+    original_mtime = 1_700_000_123
 
     for module in provider_modules.values():
         caplog.clear()
         provider = _prompt_provider(module)
         provider.PERSONA_ENABLED = True
         provider.PERSONA_FILE = persona_file
+        _write_persona(persona_file, "Original persona", mtime=original_mtime)
+        assert provider.system_prompt_block().endswith("Original persona")
+
+        persona_file.write_bytes(b"Invalid persona \xff")
+        invalid_mtime = original_mtime + 2
+        os.utime(persona_file, (invalid_mtime, invalid_mtime))
         with caplog.at_level(logging.WARNING, logger="mnemosyne.integrations.hermes_persona_prompt"):
             assert "# L3 Persona" not in provider.system_prompt_block()
         assert any("persona_block read failed" in rec.getMessage() for rec in caplog.records)
+
+        _write_persona(persona_file, "Restored persona", mtime=original_mtime)
+        restored_block = provider.system_prompt_block()
+        assert restored_block.endswith("Restored persona")
+        assert "Original persona" not in restored_block
 
 
 def test_packaged_provider_multiplexed_binding_uses_turn_hermes_home_persona(
