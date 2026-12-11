@@ -11,6 +11,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
 ### Fixed
+- **Include committed WAL pages in the E6 pre-migration backup.** The backup is taken with SQLite's online backup API instead of copying the main database file, so rows that are still only in the `-wal` file are no longer missing from the recovery copy.
 - **Report working-memory rows without compatibility embeddings (Refs #1465).** Diagnose now counts rows without an entry in `memory_embeddings`, including when the sqlite-vec table is unavailable. Its complete-coverage finding applies to all working rows only when that count is zero. The existing `vec_working` backfill and embedding-disabled behavior are unchanged.
 - **Reject truncated Hermes host and llama.cpp responses (follow-up to #1450).** Consolidation discards partial responses with explicit `finish_reason=length` and uses its existing fallback.
 - **Restore a quiesced WAL bank after backup or verify (follow-up to #1304 and #1384).** `mnemosyne restore --offline` lets SQLite clean up leftover WAL sidecars before replacing the target. Stop all bank clients for the entire restore. The default and emergency restore still refuse existing WAL sidecars.

@@ -27,7 +27,6 @@ Behavior
 
 from __future__ import annotations
 
-import shutil
 import sqlite3
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -215,7 +214,7 @@ def migrate(
         log_fn("Dry run: no changes written.")
         return len(rows)
 
-    # Backup (file-level copy)
+    # Snapshot the database, including committed WAL frames.
     if backup:
         backup_path = db_path.with_suffix(db_path.suffix + ".pre_e6_backup")
         if backup_path.exists():
@@ -226,7 +225,15 @@ def migrate(
                 f"Backup already exists at {backup_path}; leaving as-is."
             )
         else:
-            shutil.copy2(db_path, backup_path)
+            source = sqlite3.connect(str(db_path))
+            try:
+                destination = sqlite3.connect(str(backup_path))
+                try:
+                    source.backup(destination)
+                finally:
+                    destination.close()
+            finally:
+                source.close()
             log_fn(f"Backup written to {backup_path}")
 
     # Transactional write. busy_timeout matches BeamMemory's connection

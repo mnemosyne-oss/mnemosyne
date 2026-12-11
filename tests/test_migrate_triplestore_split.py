@@ -48,7 +48,7 @@ class TestMigrateTripleStoreSplit(unittest.TestCase):
         self.logs: list[str] = []
 
     def tearDown(self):
-        for suffix in ("", ".pre_e6_backup"):
+        for suffix in ("", "-wal", "-shm", ".pre_e6_backup"):
             p = Path(str(self.tmp.name) + suffix)
             try:
                 os.unlink(p)
@@ -309,6 +309,30 @@ class TestMigrateTripleStoreSplit(unittest.TestCase):
         self.assertTrue(
             backup_path.exists(),
             "Backup file should be written with .pre_e6_backup suffix",
+        )
+
+    def test_backup_includes_rows_still_in_the_wal(self):
+        TripleStore(db_path=self.db_path).conn.close()
+        # Keep a writer open with checkpoints off so the committed row is
+        # still only in the -wal file when migrate() takes the backup.
+        writer = sqlite3.connect(self.db_path)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO triples (subject, predicate, object, valid_from, source, confidence) "
+            "VALUES ('mem-1', 'mentions', 'Alice', '2026-12-08', 'extraction', 0.9)"
+        )
+        writer.commit()
+
+        migrate_module.migrate(
+            db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+        )
+
+        backup = sqlite3.connect(str(self.db_path) + ".pre_e6_backup")
+        self.addCleanup(backup.close)
+        self.assertEqual(
+            backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
         )
 
     def test_backup_does_not_overwrite_existing(self):
