@@ -285,7 +285,8 @@ def test_disable_identity_capture_opt_out(tmp_path, monkeypatch, package, flag_v
 
 
 @pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
-def test_identity_capture_respects_write_admission_policy(tmp_path, monkeypatch, package):
+@pytest.mark.parametrize("long_turn", [False, True], ids=["short-turn", "past-storage-limit"])
+def test_identity_capture_respects_write_admission_policy(tmp_path, monkeypatch, package, long_turn):
     """#1452: _capture_identity_signals routes through normal write admission."""
     root = Path(__file__).resolve().parents[1]
     monkeypatch.syspath_prepend(str(root / "integrations" / "hermes" / "src"))
@@ -304,17 +305,21 @@ def test_identity_capture_respects_write_admission_policy(tmp_path, monkeypatch,
     )
     try:
         db = provider._beam.db_path
-        # Direct call with a secret must be rejected under strict write admission.
-        provider._capture_identity_signals(
-            "I'm proud of rotating key sk-1234567890abcdefghijklmnop today"
-        )
-        # Direct call matching ignore_patterns must be rejected.
-        provider._capture_identity_signals(
-            "I feel like a fraud around NO_IDENTITY_MARKER details"
-        )
+        padding = " while cataloguing the sample collection" * 12 if long_turn else ""
+        # Direct call with a secret must be rejected under strict write admission,
+        # including when the secret appears beyond the stored prefix.
+        secret_turn = f"I'm proud of rotating key{padding} sk-1234567890abcdefghijklmnop today"
+        if long_turn:
+            assert "sk-1234567890abcdefghijklmnop" not in secret_turn[:400]
+        provider._capture_identity_signals(secret_turn)
+        # Match ignore_patterns on the full turn, including text beyond the stored prefix.
+        blocked_turn = f"I feel like a fraud{padding} around NO_IDENTITY_MARKER details"
+        if long_turn:
+            assert "NO_IDENTITY_MARKER" not in blocked_turn[:400]
+        provider._capture_identity_signals(blocked_turn)
         # Clean genuine identity turn is still admitted.
         provider.sync_turn(
-            "I'm proud of the clean architecture we shipped today.",
+            f"I'm proud of the clean architecture we shipped today.{padding}",
             "Great architecture work!",
             session_id=session,
         )
