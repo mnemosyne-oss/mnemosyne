@@ -26,7 +26,6 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 # below so the CLI entry-point tests still exercise its argparse layer.
 from mnemosyne.migrations import e6_triplestore_split as migrate_module
 from mnemosyne.core.triples import TripleStore
-from mnemosyne.core.annotations import AnnotationStore
 
 _CLI_SCRIPT_PATH = (
     Path(__file__).parent.parent / "scripts" / "migrate_triplestore_split.py"
@@ -334,6 +333,20 @@ class TestMigrateTripleStoreSplit(unittest.TestCase):
         self.assertEqual(
             backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
         )
+
+    def test_backup_is_readable_by_the_owner_only(self):
+        self._seed_legacy_triples(
+            [("mem-1", "mentions", "Alice", "extraction", 0.9)]
+        )
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
+
+        migrate_module.migrate(
+            db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+        )
+
+        backup_path = Path(str(self.db_path) + ".pre_e6_backup")
+        self.assertEqual(backup_path.stat().st_mode & 0o777, 0o600)
 
     def test_backup_does_not_overwrite_existing(self):
         """If a backup already exists (e.g., earlier failed migration),

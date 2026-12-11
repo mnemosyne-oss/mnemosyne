@@ -27,6 +27,7 @@ Behavior
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -225,6 +226,9 @@ def migrate(
                 f"Backup already exists at {backup_path}; leaving as-is."
             )
         else:
+            # Create the file owner-only before SQLite writes to it: the
+            # backup holds the whole database.
+            os.close(os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             source = sqlite3.connect(str(db_path))
             try:
                 destination = sqlite3.connect(str(backup_path))
