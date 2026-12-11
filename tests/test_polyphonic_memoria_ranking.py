@@ -263,6 +263,34 @@ def test_near_duplicate_keeps_higher_weighted_result(
     assert _recall_counts(poly_beam) == ({} if winner == "memoria" else {memory_id: 1})
 
 
+@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize(
+    ("tier", "winner", "weight"),
+    [(1, "episodic", 1.0), (2, "memoria", 0.7), (3, "memoria", 0.7)],
+)
+def test_near_duplicate_uses_episodic_degradation_before_diversity(
+    poly_beam, monkeypatch, top_k, tier, winner, weight,
+):
+    for voice in ("TEMPORAL", "GRAPH", "FACT"):
+        monkeypatch.setenv(f"MNEMOSYNE_VOICE_{voice}", "0")
+    content = (
+        "Zephyr release latency is 42 ms after cache tuning during the benchmark "
+        "while the team records each step on a single page for the next morning handover"
+    )
+    ep_id = _insert_episodic(poly_beam, "ep-zephyr", content, veracity="stated", tier=tier)
+    monkeypatch.setattr(poly_beam, "memoria_retrieve", lambda query, top_k: {
+        "source": "facts", "context": content + " today",
+    })
+
+    rows = poly_beam.recall("Zephyr release latency", top_k=top_k)
+
+    assert [(row["tier"], row["id"]) for row in rows] == [
+        (winner, ep_id if winner == "episodic" else "memoria_facts"),
+    ]
+    assert rows[0]["score"] == pytest.approx(weight / 61)
+    assert _episodic_recall_counts(poly_beam) == ({ep_id: 1} if winner == "episodic" else {})
+
+
 def test_relevant_memoria_ranks_mid_list_and_respects_top_k_and_credit(tmp_path, monkeypatch):
     """Across many unknown-veracity memories, inferred MEMORIA (0.7/61) ranks below
     ranks 1..9 (0.8/61..0.8/69) and above rank 10+ (<= 0.8/70), never exceeds top_k,
