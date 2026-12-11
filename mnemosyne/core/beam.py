@@ -13679,7 +13679,7 @@ class BeamMemory:
             if row is None:
                 return None
             ranked_rows[result.memory_id] = row
-            result.content = row["content"]
+            result.content = _cap_recall_content(row["content"])
             return row["score"]
 
         try:

@@ -317,6 +317,26 @@ def test_diversity_uses_the_representation_returned_by_beam(poly_beam, monkeypat
     assert _recall_counts(poly_beam) == {}
 
 
+def test_diversity_compares_memory_and_memoria_at_the_same_content_cap(poly_beam, monkeypatch):
+    for voice in ("TEMPORAL", "GRAPH", "FACT"):
+        monkeypatch.setenv(f"MNEMOSYNE_VOICE_{voice}", "0")
+    monkeypatch.setattr(bm, "RECALL_CONTENT_CAP", 500)
+    context = "Zephyr cache plan lists these checkpoints: " + " ".join(
+        f"checkpoint_{index:03d}" for index in range(80)
+    )
+    content = f"[MEMORIA facts]\n{context}"
+    memory_id = poly_beam.remember(content, source="import", veracity="stated", dedupe=False)
+    monkeypatch.setattr(poly_beam, "memoria_retrieve", lambda query, top_k: {
+        "source": "facts", "context": context,
+    })
+
+    rows = poly_beam.recall("Zephyr cache plan", top_k=2)
+
+    assert [row["id"] for row in rows] == [memory_id]
+    assert rows[0]["content"] == content[:500]
+    assert _recall_counts(poly_beam) == {memory_id: 1}
+
+
 def test_relevant_memoria_ranks_mid_list_and_respects_top_k_and_credit(tmp_path, monkeypatch):
     """Across many unknown-veracity memories, inferred MEMORIA (0.7/61) ranks below
     ranks 1..9 (0.8/61..0.8/69) and above rank 10+ (<= 0.8/70), never exceeds top_k,
