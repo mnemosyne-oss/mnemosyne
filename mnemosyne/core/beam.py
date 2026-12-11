@@ -13673,11 +13673,13 @@ class BeamMemory:
 
         def diversity_score(result):
             # Choose near-duplicates using the same filtered, weighted rows
-            # that Beam returns. Reuse those rows after the engine's cut.
+            # that Beam returns. The engine may have hydrated a different
+            # tier's content for the same ID.
             row = make_recall_row(result)
             if row is None:
                 return None
             ranked_rows[result.memory_id] = row
+            result.content = row["content"]
             return row["score"]
 
         try:

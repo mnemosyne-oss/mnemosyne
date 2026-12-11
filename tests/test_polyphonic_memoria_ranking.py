@@ -291,6 +291,32 @@ def test_near_duplicate_uses_episodic_degradation_before_diversity(
     assert _episodic_recall_counts(poly_beam) == ({ep_id: 1} if winner == "episodic" else {})
 
 
+def test_diversity_uses_the_representation_returned_by_beam(poly_beam, monkeypatch):
+    for voice in ("TEMPORAL", "GRAPH", "FACT"):
+        monkeypatch.setenv(f"MNEMOSYNE_VOICE_{voice}", "0")
+    # Use the NumPy fallback for a vector hit with an ID shared by both tiers.
+    monkeypatch.setattr(bm, "_vec_available", lambda conn: False)
+    working_text = (
+        "Zephyr cache plan lists every small task with a clear owner "
+        "and lets each team track work and check every step before the next release"
+    )
+    episodic_text = "The Zephyr cache plan budget covers an additional three staging servers."
+    memory_id = poly_beam.remember(working_text, source="import", veracity="unknown", dedupe=False)
+    _insert_episodic(poly_beam, memory_id, episodic_text, veracity="unknown")
+    monkeypatch.setattr(poly_beam, "memoria_retrieve", lambda query, top_k: {
+        "source": "facts", "context": working_text + " today",
+    })
+
+    rows = poly_beam.recall("Zephyr cache plan", top_k=2)
+
+    assert [(row["tier"], row["id"]) for row in rows] == [
+        ("episodic", memory_id), ("memoria", "memoria_facts"),
+    ]
+    assert rows[0]["content"] == episodic_text
+    assert _episodic_recall_counts(poly_beam) == {memory_id: 1}
+    assert _recall_counts(poly_beam) == {}
+
+
 def test_relevant_memoria_ranks_mid_list_and_respects_top_k_and_credit(tmp_path, monkeypatch):
     """Across many unknown-veracity memories, inferred MEMORIA (0.7/61) ranks below
     ranks 1..9 (0.8/61..0.8/69) and above rank 10+ (<= 0.8/70), never exceeds top_k,
