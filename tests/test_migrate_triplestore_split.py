@@ -397,6 +397,44 @@ class TestMigrateTripleStoreSplit(unittest.TestCase):
             backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
         )
 
+    def test_partial_backup_is_removed_and_retry_is_readable(self):
+        self._seed_legacy_triples(
+            [("mem-1", "mentions", "Alice", "extraction", 0.9)]
+        )
+        backup_path = self.db_path.with_suffix(self.db_path.suffix + ".pre_e6_backup")
+        original_triples = self._triples_rows()
+        original_annotations = self._annotations_rows()
+        connect = sqlite3.connect
+
+        class PartialBackupConnection(sqlite3.Connection):
+            def backup(self, target):
+                target.execute("CREATE TABLE partial_snapshot (marker TEXT)")
+                target.execute("INSERT INTO partial_snapshot VALUES ('written')")
+                target.commit()
+                assert backup_path.stat().st_size > 0
+                raise sqlite3.OperationalError("injected snapshot write failure")
+
+        def connect_for_failed_backup(*args, **kwargs):
+            return connect(*args, factory=PartialBackupConnection, **kwargs)
+
+        with mock.patch.object(migrate_module.sqlite3, "connect", connect_for_failed_backup):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "injected snapshot write failure"):
+                migrate_module.migrate(self.db_path, log_fn=self._log)
+        self.assertFalse(backup_path.exists())
+        self.assertEqual(self._triples_rows(), original_triples)
+        self.assertEqual(self._annotations_rows(), original_annotations)
+
+        self.assertEqual(migrate_module.migrate(self.db_path, log_fn=self._log), 1)
+        backup = connect(backup_path)
+        try:
+            self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            backup.row_factory = sqlite3.Row
+            rows = backup.execute("SELECT * FROM triples ORDER BY id")
+            self.assertEqual([dict(row) for row in rows], original_triples)
+        finally:
+            backup.close()
+        self.assertEqual(self._count_annotations(), 1)
+
     def test_locked_database_stops_the_migration_until_released(self):
         self._seed_legacy_triples(
             [("mem-1", "mentions", "Alice", "extraction", 0.9)]
