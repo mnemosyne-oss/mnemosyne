@@ -296,3 +296,82 @@ def test_fact_recall_mix_carries_no_junk(temp_db):
     assert any("Alice is developer" in c or "Alice uses Rust" in c for c in alice), alice
     matrix = {h["content"] for h in beam.fact_recall("Matrix")}
     assert any("The Matrix" in c for c in matrix), matrix
+
+
+@pytest.mark.parametrize("subject", [
+    "Unfortunately there",
+    "Actually this",
+    "Clearly the system",
+    "Basically it",
+    "Whenever there",
+    "Nobody here",
+    "Alice and",
+    "Alice when Bob",
+    "Header\nAlice",
+    "Header\r\nAlice",
+])
+def test_subject_guard_rejects_sentence_start_and_trailing_lowercase_fragments(subject):
+    assert _is_low_quality_subject(subject)
+
+
+@pytest.mark.parametrize("subject", [
+    "Alice",
+    "Alice Smith",
+    "The Matrix",
+    "University of Oxford",
+    "Lord of the Rings",
+])
+def test_subject_guard_keeps_proper_names_with_internal_connectors(subject):
+    assert not _is_low_quality_subject(subject)
+
+
+def test_extract_facts_does_not_splice_across_newlines_or_discourse_openers(graph):
+    assert _triples(graph, "Summary\nAlice is a developer") == [("Alice", "is", "developer")]
+    assert _triples(graph, "Summary\nis a bug") == []
+    assert _triples(
+        graph,
+        "Unfortunately there is a bug. Actually this is a test. "
+        "Clearly the system uses memory. Whenever there has a failure.",
+    ) == []
+    assert _triples(graph, "University of Oxford is a college") == [
+        ("University of Oxford", "is", "college")
+    ]
+
+
+@pytest.mark.parametrize("flag_value", ["1", " true ", "YES", "on"])
+def test_disable_episodic_graph_facts_opt_out(temp_db, monkeypatch, flag_value):
+    beam = BeamMemory(session_id="graph-opt-out", db_path=temp_db)
+    # Seed an existing fact before opting out — it must stay intact.
+    seed_id = beam.remember("Atlas uses Copper telemetry.", source="test")
+    assert seed_id
+    existing_facts = _fact_rows(beam.conn)
+    assert ("Atlas", "uses", "Copper") in existing_facts
+
+    monkeypatch.setenv("MNEMOSYNE_DISABLE_EPISODIC_GRAPH_FACTS", flag_value)
+    new_id = beam.remember("Alice is a developer. Alice uses Rust.", source="test")
+    assert new_id
+    batch_ids = beam.remember_batch([{"content": "Carol works at Acme.", "source": "test"}])
+    assert len(batch_ids) == 1
+    ep_id = beam.consolidate_to_episodic("Dave is a designer.", [new_id])
+    assert ep_id
+
+    # Original rows persisted, existing facts kept, no new facts/edges/consolidated facts written.
+    assert _fact_rows(beam.conn) == existing_facts
+    assert beam.conn.execute(
+        "SELECT COUNT(*) FROM facts WHERE source_msg_id IN (?, ?, ?)",
+        (new_id, batch_ids[0], ep_id),
+    ).fetchone()[0] == 0
+    assert beam.conn.execute(
+        "SELECT COUNT(*) FROM graph_edges WHERE target LIKE ? OR target LIKE ? OR target LIKE ?",
+        (f"fact_{new_id}_%", f"fact_{batch_ids[0]}_%", f"fact_{ep_id}_%"),
+    ).fetchone()[0] == 0
+    assert not any(
+        subj in {"Alice", "Carol", "Dave"}
+        for subj, _, _ in _consolidated_rows(beam.conn)
+    )
+
+    # Disabling the opt-out restores extraction immediately on the next call.
+    monkeypatch.setenv("MNEMOSYNE_DISABLE_EPISODIC_GRAPH_FACTS", "0")
+    resumed_id = beam.remember("Eve uses Zig.", source="test")
+    assert resumed_id
+    assert ("Eve", "uses", "Zig") in _fact_rows(beam.conn)
