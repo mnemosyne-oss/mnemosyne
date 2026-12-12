@@ -256,3 +256,56 @@ def test_lifecycle_states_and_disjoint_windows_do_not_queue_contradictions(
         assert superseded[("Project", "MySQL")] is not None
     finally:
         cons.conn.close()
+
+
+@pytest.mark.parametrize("pair_budget", [None, 1], ids=["unbounded", "one-pair"])
+def test_background_pass_uses_only_active_winners(tmp_path, pair_budget):
+    from mnemosyne.core.veracity_consolidation import VeracityConsolidator, compute_fact_id
+
+    cons = VeracityConsolidator(db_path=tmp_path / "pass.db", federation_probe=False)
+    with closing(cons.conn) as conn:
+        for state, mentions, confidence in (
+            ("restarting", 5, 0.95),
+            ("crashed", 4, 0.75),
+            ("back", 3, 0.55),
+        ):
+            cons.consolidate_fact("Worker", "status", state, "stated")
+            conn.execute(
+                "UPDATE consolidated_facts SET mention_count = ?, confidence = ? WHERE object = ?",
+                (mentions, confidence, state),
+            )
+        conn.commit()
+
+        assert sum(cons.run_consolidation_pass(pair_budget=pair_budget) for _ in range(3)) == 1
+        assert dict(conn.execute("SELECT object, superseded_by FROM consolidated_facts")) == {
+            "restarting": None,
+            "crashed": compute_fact_id("Worker", "status", "restarting"),
+            "back": None,
+        }
+
+
+def test_remention_reuses_pending_pair_in_reverse_order(tmp_path, monkeypatch):
+    from mnemosyne.core.veracity_consolidation import VeracityConsolidator, compute_fact_id
+
+    cons = VeracityConsolidator(db_path=tmp_path / "pending.db", federation_probe=False)
+    berlin = compute_fact_id("Operator", "lives_in", "Berlin")
+    paris = compute_fact_id("Operator", "lives_in", "Paris")
+    with closing(cons.conn) as conn:
+        with monkeypatch.context() as deferred:
+            deferred.setattr(cons, "retry_pending_conflicts", lambda: 0)
+            cons.consolidate_fact("Operator", "lives_in", "Berlin", "stated")
+            cons.consolidate_fact("Operator", "lives_in", "Paris", "stated")
+            before = [tuple(row) for row in conn.execute(
+                "SELECT fact_a_id, fact_b_id, created_at FROM conflict_probe_pending"
+            )]
+            assert [(a, b) for a, b, _ in before] == [(paris, berlin)]
+
+            cons.consolidate_fact("Operator", "lives_in", "Berlin", "stated")
+
+            assert [tuple(row) for row in conn.execute(
+                "SELECT fact_a_id, fact_b_id, created_at FROM conflict_probe_pending"
+            )] == before
+
+        assert cons.retry_pending_conflicts() == 1
+        assert len(cons.get_conflicts()) == 1
+        assert conn.execute("SELECT COUNT(*) FROM conflict_probe_pending").fetchone()[0] == 0

@@ -975,15 +975,19 @@ class VeracityConsolidator:
 
         Runs on the caller's cursor, inside the caller's transaction: the
         queue row and the fact INSERT commit together, so the
-        contradiction is durable at the moment it is detected. ``INSERT
-        OR IGNORE`` on the pair PK keeps re-queuing idempotent.
+        contradiction is durable at the moment it is detected. The pair PK
+        handles identical inserts. Check the reverse orientation as well
+        so an in-flight probe can settle the original queue entry.
         """
         cursor.execute(self._PENDING_PAIR_TABLE_DDL)
         cursor.execute(
             "INSERT OR IGNORE INTO conflict_probe_pending "
             "(fact_a_id, fact_b_id, conflict_type, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (fact_a_id, fact_b_id, conflict_type, time.time()),
+            "SELECT ?, ?, ?, ? WHERE NOT EXISTS ("
+            "SELECT 1 FROM conflict_probe_pending "
+            "WHERE fact_a_id = ? AND fact_b_id = ? AND conflict_type = ?)",
+            (fact_a_id, fact_b_id, conflict_type, time.time(),
+             fact_b_id, fact_a_id, conflict_type),
         )
 
     def retry_pending_conflicts(self) -> int:
@@ -1336,14 +1340,19 @@ class VeracityConsolidator:
                 subject = row["subject"]
                 predicate = row["predicate"]
 
-                # Find conflicts
+                # The candidate list is a snapshot. A previous winner in
+                # this pass may already have superseded the current row.
                 cursor.execute(
                     """
                     SELECT * FROM consolidated_facts
                     WHERE subject = ? AND predicate = ? AND object != ?
                     AND superseded_by IS NULL
+                    AND EXISTS (
+                        SELECT 1 FROM consolidated_facts AS winner
+                        WHERE winner.id = ? AND winner.superseded_by IS NULL
+                    )
                     """,
-                    (subject, predicate, row["object"]),
+                    (subject, predicate, row["object"], row["id"]),
                 )
 
                 conflicts = cursor.fetchall()
