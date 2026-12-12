@@ -439,7 +439,14 @@ def test_malformed_mention_counts_do_not_establish_provenance(filtered_fact_memo
     assert not beam.fact_recall("orchid", source="decision")
 
 
-@pytest.mark.parametrize("filters", [{"source": "decision"}, {"author_id": "alice"}, {"channel_id": "test"}])
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {"source": "decision"}, {"author_id": "alice"}, {"channel_id": "test"},
+        {"veracity": "stated"}, {"memory_type": "instruction"},
+    ],
+    ids=["source", "author", "channel", "veracity", "memory-type"],
+)
 def test_enhanced_filtered_facts_are_rechecked_after_source_expires(filtered_fact_memory, monkeypatch, filters):
     from datetime import datetime, timezone
 
@@ -455,7 +462,10 @@ def test_enhanced_filtered_facts_are_rechecked_after_source_expires(filtered_fac
     beam = filtered_fact_memory
     monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
     monkeypatch.setattr(beam_module, "datetime", RecallClock)
-    parent = beam.remember("The signed copy is in the cabinet.", source="decision", author_id="alice")
+    parent = beam.remember(
+        "The signed copy is in the cabinet.", source="decision", author_id="alice",
+        veracity="stated", memory_type="instruction",
+    )
     assert parent
     beam.conn.execute(
         "UPDATE working_memory SET valid_until='2026-09-10T12:01:00Z' WHERE id=?", (parent,),
