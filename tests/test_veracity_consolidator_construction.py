@@ -136,3 +136,210 @@ def test_existing_consolidated_facts_keep_their_known_attribution(temp_db):
             fact.id: (fact.mention_count, fact.sources, fact.all_mentions_attributed)
             for fact in reopened.get_consolidated_facts()
         } == {"known": (2, ["receipt"], True), "ambiguous": (3, ["receipt"], False)}
+
+
+def test_lifecycle_states_and_disjoint_windows_do_not_queue_contradictions(
+    tmp_path: Path, monkeypatch
+):
+    """Ephemeral lifecycle sequences and disjoint validity windows are not contradictions (#1453)."""
+    from datetime import datetime as real_datetime
+    import mnemosyne.core.veracity_consolidation as vc_mod
+    from mnemosyne.core.veracity_consolidation import (
+        VeracityConsolidator,
+        _is_non_contradicting_pair,
+    )
+
+    current_time = real_datetime(2026, 12, 1, 10, 0, 0)
+
+    class _FrozenDatetime:
+        @classmethod
+        def now(cls):
+            return current_time
+
+        @classmethod
+        def fromisoformat(cls, value: str):
+            return real_datetime.fromisoformat(value)
+
+    monkeypatch.setattr(vc_mod, "datetime", _FrozenDatetime)
+
+    db_path = tmp_path / "contradictions.db"
+    cons = VeracityConsolidator(db_path=db_path, federation_probe=False)
+    try:
+        # 1. Overlapping normalized lifecycle state sequences should not create conflicts,
+        #    while mixed lifecycle/non-lifecycle pairs still conflict.
+        cons.consolidate_fact("Hermes", "is", "  Restarting ", veracity="confirmed")
+        cons.consolidate_fact("Hermes", "is", "back", veracity="confirmed")
+        cons.consolidate_fact("Gateway", "is", "restarting", veracity="confirmed")
+        cons.consolidate_fact("Gateway", "is", "SHUTTING", veracity="confirmed")
+
+        # 2. Disjoint validity windows (> 1 day gap) should not create conflicts on insert.
+        cons.consolidate_fact("User", "lives_in", "Berlin", veracity="confirmed")
+        current_time = real_datetime(2026, 12, 5, 10, 0, 0)
+        cons.consolidate_fact("User", "lives_in", "Paris", veracity="confirmed")
+
+        has_pending_table = cons.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conflict_probe_pending'"
+        ).fetchone()
+        if has_pending_table is not None:
+            assert cons.conn.execute("SELECT COUNT(*) FROM conflict_probe_pending").fetchone()[0] == 0
+        assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 0
+
+        # Boundary checks: exact 1-day gap still overlaps within tolerance; > 1 day is disjoint;
+        # missing/invalid timestamps do not suppress conflict detection.
+        assert not _is_non_contradicting_pair(
+            "Berlin", "2026-12-01T00:00:00", "2026-12-01T00:00:00",
+            "Paris", "2026-12-02T00:00:00", "2026-12-02T00:00:00",
+        )
+        assert _is_non_contradicting_pair(
+            "Berlin", "2026-12-01T00:00:00", "2026-12-01T00:00:00",
+            "Paris", "2026-12-02T00:00:01", "2026-12-02T00:00:01",
+        )
+        assert not _is_non_contradicting_pair(
+            "Berlin", None, "2026-12-01T00:00:00",
+            "Paris", "2026-12-05T00:00:00", "2026-12-05T00:00:00",
+        )
+        assert not _is_non_contradicting_pair(
+            "Berlin", "not-a-date", "2026-12-01T00:00:00",
+            "Paris", "2026-12-05T00:00:00", "2026-12-05T00:00:00",
+        )
+
+        # Mixed lifecycle + non-lifecycle pair still conflicts.
+        cons.consolidate_fact("Worker", "is", "restarting", veracity="confirmed")
+        cons.consolidate_fact("Worker", "is", "crashed", veracity="confirmed")
+        assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 1
+
+        # 3. Re-mentioning Berlin on Dec 5 extends its window to overlap Paris,
+        #    so the contradiction is detected and recorded once.
+        cons.consolidate_fact("User", "lives_in", "Berlin", veracity="confirmed")
+        assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 2
+        cons.consolidate_fact("User", "lives_in", "Paris", veracity="confirmed")
+        assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 2
+        # Re-mentioning again does not duplicate the recorded conflict.
+        cons.consolidate_fact("User", "lives_in", "Berlin", veracity="confirmed")
+        assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 2
+
+        # 4. Background run_consolidation_pass() with unequal confidence and mention_count > 2
+        #    leaves lifecycle and disjoint facts unsuperseded, while resolving overlapping controls.
+        cons.consolidate_fact("Service", "status", "restarting", veracity="confirmed")
+        cons.consolidate_fact("Service", "status", "back", veracity="confirmed")
+        cons.consolidate_fact("City", "mayor", "Alice", veracity="confirmed")
+        current_time = real_datetime(2026, 12, 10, 10, 0, 0)
+        cons.consolidate_fact("City", "mayor", "Bob", veracity="confirmed")
+        cons.consolidate_fact("Project", "uses", "PostgreSQL", veracity="confirmed")
+        cons.consolidate_fact("Project", "uses", "MySQL", veracity="confirmed")
+
+        cons.conn.execute(
+            """
+            UPDATE consolidated_facts
+            SET mention_count = 4,
+                confidence = CASE
+                    WHEN object IN ('restarting', 'Alice', 'PostgreSQL') THEN 0.95
+                    ELSE 0.30
+                END
+            WHERE subject IN ('Service', 'City', 'Project')
+            """
+        )
+        cons.conn.commit()
+
+        cons.run_consolidation_pass()
+
+        superseded = {
+            (r[0], r[1]): r[2]
+            for r in cons.conn.execute(
+                "SELECT subject, object, superseded_by FROM consolidated_facts "
+                "WHERE subject IN ('Service', 'City', 'Project')"
+            ).fetchall()
+        }
+        assert superseded[("Service", "restarting")] is None
+        assert superseded[("Service", "back")] is None
+        assert superseded[("City", "Alice")] is None
+        assert superseded[("City", "Bob")] is None
+        assert superseded[("Project", "PostgreSQL")] is None
+        assert superseded[("Project", "MySQL")] is not None
+    finally:
+        cons.conn.close()
+
+
+@pytest.mark.parametrize(
+    ("predicate", "first", "second", "second_day"),
+    [("status", "restarting", "back", 1), ("lives_in", "Berlin", "Paris", 5)],
+    ids=["lifecycle", "disjoint-windows"],
+)
+def test_remention_of_excluded_pair_stays_unqueued(tmp_path, monkeypatch, predicate, first, second, second_day):
+    from datetime import datetime
+
+    from mnemosyne.core import veracity_consolidation as vc
+
+    class FrozenDatetime(datetime):
+        now_at = datetime(2026, 12, 1, 10)
+
+        @classmethod
+        def now(cls):
+            return cls.now_at
+
+    monkeypatch.setattr(vc, "datetime", FrozenDatetime)
+    cons = vc.VeracityConsolidator(db_path=tmp_path / "remention.db", federation_probe=False)
+    with closing(cons.conn) as conn:
+        assert cons.retry_pending_conflicts() == 0
+        cons.consolidate_fact("Operator", predicate, first, veracity="confirmed")
+        FrozenDatetime.now_at = datetime(2026, 12, second_day, 10)
+        cons.consolidate_fact("Operator", predicate, second, veracity="confirmed")
+        FrozenDatetime.now_at = datetime(2026, 12, second_day, 11)
+        result = cons.consolidate_fact("Operator", predicate, second, veracity="confirmed")
+
+        assert result.mention_count == 2
+        assert conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM conflict_probe_pending").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("pair_budget", [None, 1], ids=["unbounded", "one-pair"])
+def test_background_pass_uses_only_active_winners(tmp_path, pair_budget):
+    from mnemosyne.core.veracity_consolidation import VeracityConsolidator, compute_fact_id
+
+    cons = VeracityConsolidator(db_path=tmp_path / "pass.db", federation_probe=False)
+    with closing(cons.conn) as conn:
+        for state, mentions, confidence in (
+            ("restarting", 5, 0.95),
+            ("crashed", 4, 0.75),
+            ("back", 3, 0.55),
+        ):
+            cons.consolidate_fact("Worker", "status", state, "stated")
+            conn.execute(
+                "UPDATE consolidated_facts SET mention_count = ?, confidence = ? WHERE object = ?",
+                (mentions, confidence, state),
+            )
+        conn.commit()
+
+        assert sum(cons.run_consolidation_pass(pair_budget=pair_budget) for _ in range(3)) == 1
+        assert dict(conn.execute("SELECT object, superseded_by FROM consolidated_facts")) == {
+            "restarting": None,
+            "crashed": compute_fact_id("Worker", "status", "restarting"),
+            "back": None,
+        }
+
+
+def test_remention_reuses_pending_pair_in_reverse_order(tmp_path, monkeypatch):
+    from mnemosyne.core.veracity_consolidation import VeracityConsolidator, compute_fact_id
+
+    cons = VeracityConsolidator(db_path=tmp_path / "pending.db", federation_probe=False)
+    berlin = compute_fact_id("Operator", "lives_in", "Berlin")
+    paris = compute_fact_id("Operator", "lives_in", "Paris")
+    with closing(cons.conn) as conn:
+        with monkeypatch.context() as deferred:
+            deferred.setattr(cons, "retry_pending_conflicts", lambda: 0)
+            cons.consolidate_fact("Operator", "lives_in", "Berlin", "stated")
+            cons.consolidate_fact("Operator", "lives_in", "Paris", "stated")
+            before = [tuple(row) for row in conn.execute(
+                "SELECT fact_a_id, fact_b_id, created_at FROM conflict_probe_pending"
+            )]
+            assert [(a, b) for a, b, _ in before] == [(paris, berlin)]
+
+            cons.consolidate_fact("Operator", "lives_in", "Berlin", "stated")
+
+            assert [tuple(row) for row in conn.execute(
+                "SELECT fact_a_id, fact_b_id, created_at FROM conflict_probe_pending"
+            )] == before
+
+        assert cons.retry_pending_conflicts() == 1
+        assert len(cons.get_conflicts()) == 1
+        assert conn.execute("SELECT COUNT(*) FROM conflict_probe_pending").fetchone()[0] == 0
