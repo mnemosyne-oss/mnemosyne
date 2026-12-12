@@ -2490,6 +2490,253 @@ def test_provider_persona_token_cap_invalid_env_falls_back(monkeypatch, bad_toke
     }
 
 
+def _write_persona(path: Path, body: str, *, mtime: int | None = None) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def test_provider_persona_path_precedence_matches(tmp_path, monkeypatch, provider_modules):
+    fake_home = tmp_path / "user-home"
+    default_persona = _write_persona(
+        fake_home / ".hermes" / "memory" / "persona.md",
+        "# Default persona\n- from user home",
+    )
+    host_home = tmp_path / "host-hermes"
+    _write_persona(host_home / "memory" / "persona.md", "# Host persona\n- from host getter")
+    env_home = tmp_path / "env-hermes"
+    _write_persona(env_home / "memory" / "persona.md", "# Env home persona\n- from HERMES_HOME")
+    provider_home = tmp_path / "provider-hermes"
+    _write_persona(provider_home / "memory" / "persona.md", "# Provider persona\n- from provider home")
+    explicit_file = _write_persona(tmp_path / "explicit-persona.md", "# Explicit persona\n- from MNEMOSYNE_PERSONA_FILE")
+
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
+    monkeypatch.delenv("MNEMOSYNE_PERSONA_FILE", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.delitem(sys.modules, "hermes_constants", raising=False)
+
+    # 1. Existing default ~/.hermes/memory/persona.md
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        assert "from user home" in provider.system_prompt_block()
+        assert provider._resolve_persona_file() == default_persona
+
+    # 2. Host hermes_constants.get_hermes_home() overrides ~/.hermes
+    stub = types.ModuleType("hermes_constants")
+    stub.get_hermes_home = lambda: host_home
+    monkeypatch.setitem(sys.modules, "hermes_constants", stub)
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        assert "from host getter" in provider.system_prompt_block()
+
+    # 3. HERMES_HOME env overrides host getter and ~/.hermes
+    monkeypatch.setenv("HERMES_HOME", str(env_home))
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        assert "from HERMES_HOME" in provider.system_prompt_block()
+
+    # 4. Provider's resolved Hermes home overrides HERMES_HOME
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        provider._hermes_home = str(provider_home)
+        assert "from provider home" in provider.system_prompt_block()
+
+    # 5. MNEMOSYNE_PERSONA_FILE overrides provider home and HERMES_HOME
+    monkeypatch.setenv("MNEMOSYNE_PERSONA_FILE", str(explicit_file))
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        provider._hermes_home = str(provider_home)
+        assert "from MNEMOSYNE_PERSONA_FILE" in provider.system_prompt_block()
+
+
+@pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
+@pytest.mark.parametrize("override_level", ("instance", "subclass"))
+def test_provider_persona_file_attribute_precedes_environment(
+    tmp_path, monkeypatch, provider_modules, provider_name, override_level,
+):
+    provider_class = provider_modules[provider_name].MnemosyneMemoryProvider
+    attribute_file = _write_persona(tmp_path / "attribute.md", "Rule from the attribute file")
+    environment_file = _write_persona(tmp_path / "environment.md", "Rule from the environment file")
+    monkeypatch.setenv("MNEMOSYNE_PERSONA_FILE", str(environment_file))
+
+    if override_level == "subclass":
+        class OverrideProvider(provider_class):
+            PERSONA_FILE = attribute_file
+
+        provider = OverrideProvider()
+    else:
+        provider = provider_class()
+        provider.PERSONA_FILE = attribute_file
+    provider._beam = object()
+    provider.PERSONA_ENABLED = True
+
+    prompt = provider.system_prompt_block()
+
+    assert "Rule from the attribute file" in prompt
+    assert "Rule from the environment file" not in prompt
+
+
+def test_provider_persona_missing_override_does_not_leak_default_home(
+    tmp_path, monkeypatch, provider_modules
+):
+    fake_home = tmp_path / "user-home"
+    _write_persona(
+        fake_home / ".hermes" / "memory" / "persona.md",
+        "# Default persona\n- private default rule",
+    )
+    empty_profile_home = tmp_path / "work-profile"
+    empty_profile_home.mkdir()
+    missing_explicit = tmp_path / "missing-explicit.md"
+
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
+    monkeypatch.delenv("MNEMOSYNE_PERSONA_FILE", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delitem(sys.modules, "hermes_constants", raising=False)
+
+    # Configured provider home without persona.md must not leak ~/.hermes/memory/persona.md
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        provider._hermes_home = str(empty_profile_home)
+        block = provider.system_prompt_block()
+        assert "# L3 Persona" not in block
+        assert "private default rule" not in block
+
+    # Explicit MNEMOSYNE_PERSONA_FILE pointing at missing file must not fall back
+    monkeypatch.setenv("MNEMOSYNE_PERSONA_FILE", str(missing_explicit))
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        block = provider.system_prompt_block()
+        assert "# L3 Persona" not in block
+        assert "private default rule" not in block
+
+
+def test_provider_persona_windows_localappdata_fallback(tmp_path, monkeypatch, provider_modules):
+    fake_home = tmp_path / "user-home"
+    local_app_data = tmp_path / "LocalAppData"
+    _write_persona(
+        local_app_data / "hermes" / "memory" / "persona.md",
+        "# Windows Persona\n- from LocalAppData",
+    )
+
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    monkeypatch.delenv("MNEMOSYNE_PERSONA_FILE", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delitem(sys.modules, "hermes_constants", raising=False)
+
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        assert "from LocalAppData" in provider.system_prompt_block()
+
+
+def test_provider_persona_cache_invalidates_when_path_changes_same_mtime(
+    tmp_path, monkeypatch, provider_modules
+):
+    fixed_mtime = 1_700_000_123
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    _write_persona(home_a / "memory" / "persona.md", "# Persona A\n- alpha rule", mtime=fixed_mtime)
+    _write_persona(home_b / "memory" / "persona.md", "# Persona B\n- beta rule", mtime=fixed_mtime)
+
+    monkeypatch.delenv("MNEMOSYNE_PERSONA_FILE", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delitem(sys.modules, "hermes_constants", raising=False)
+
+    for module in provider_modules.values():
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        provider._hermes_home = str(home_a)
+        assert "alpha rule" in provider.system_prompt_block()
+
+        provider._hermes_home = str(home_b)
+        block_b = provider.system_prompt_block()
+        assert "beta rule" in block_b
+        assert "alpha rule" not in block_b
+
+
+def test_provider_persona_read_failure_invalidates_cache(tmp_path, caplog, provider_modules):
+    persona_file = tmp_path / "persona.md"
+    original_mtime = 1_700_000_123
+
+    for module in provider_modules.values():
+        caplog.clear()
+        provider = _prompt_provider(module)
+        provider.PERSONA_ENABLED = True
+        provider.PERSONA_FILE = persona_file
+        _write_persona(persona_file, "Original persona", mtime=original_mtime)
+        assert provider.system_prompt_block().endswith("Original persona")
+
+        persona_file.write_bytes(b"Invalid persona \xff")
+        invalid_mtime = original_mtime + 2
+        os.utime(persona_file, (invalid_mtime, invalid_mtime))
+        with caplog.at_level(logging.WARNING, logger="mnemosyne.integrations.hermes_persona_prompt"):
+            assert "# L3 Persona" not in provider.system_prompt_block()
+        assert any("persona_block read failed" in rec.getMessage() for rec in caplog.records)
+
+        _write_persona(persona_file, "Restored persona", mtime=original_mtime)
+        restored_block = provider.system_prompt_block()
+        assert restored_block.endswith("Restored persona")
+        assert "Original persona" not in restored_block
+
+
+def test_packaged_provider_multiplexed_binding_uses_turn_hermes_home_persona(
+    tmp_path, monkeypatch, provider_modules
+):
+    fixed_mtime = 1_700_000_456
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    _write_persona(home_a / "memory" / "persona.md", "# Persona A\n- rule for A", mtime=fixed_mtime)
+    _write_persona(home_b / "memory" / "persona.md", "# Persona B\n- rule for B", mtime=fixed_mtime)
+
+    active = {"home": home_a}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: active["home"]
+    consts.hermes_home_key = lambda home=None: str(home if home is not None else active["home"])
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.delenv("MNEMOSYNE_PERSONA_FILE", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+
+    module = provider_modules["mnemosyne_hermes"]
+    provider = module.MnemosyneMemoryProvider.__new__(module.MnemosyneMemoryProvider)
+    provider._init_error = None
+    provider._retry_init_args = None
+    provider._persona_cache = {"mtime": None, "content": None}
+    provider.PERSONA_ENABLED = True
+    provider._hermes_home = str(home_b)
+    provider._bindings = {
+        str(home_a): {"beam": object(), "agent_identity": "", "session_id": "s-a", "hermes_home": str(home_a)},
+        str(home_b): {"beam": object(), "agent_identity": "", "session_id": "s-b", "hermes_home": str(home_b)},
+    }
+    provider._ambient_key = str(home_b)
+
+    active["home"] = home_a
+    block_a = provider.system_prompt_block()
+    assert "rule for A" in block_a
+    assert "rule for B" not in block_a
+
+    active["home"] = home_b
+    block_b = provider.system_prompt_block()
+    assert "rule for B" in block_b
+    assert "rule for A" not in block_b
+
+    active["home"] = home_a
+    block_a_again = provider.system_prompt_block()
+    assert "rule for A" in block_a_again
+    assert "rule for B" not in block_a_again
+
+
 def test_packaged_provider_import_survives_missing_core_helpers():
     """Installer/status diagnostics must import even with a broken core install."""
 
