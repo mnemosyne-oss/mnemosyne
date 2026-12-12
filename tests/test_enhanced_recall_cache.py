@@ -356,6 +356,33 @@ def test_raw_fact_fallback_invalidates_only_opted_in_legacy_cache(enhanced, monk
     assert len(calls) == (2 if enabled else 1)
 
 
+@pytest.mark.parametrize("enabled", [False, True], ids=["linear", "polyphonic"])
+@pytest.mark.parametrize("legacy_polyphonic_value", [True, "gated_memoria_rrf"])
+def test_polyphonic_memoria_rrf_invalidates_only_polyphonic_legacy_cache(
+    enhanced, monkeypatch, enabled, legacy_polyphonic_value,
+):
+    memory, calls = enhanced
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1" if enabled else "0")
+    query = "What is the response time of Zephyr?"
+
+    def dump_legacy_key(payload, **options):
+        # Recreate both the old Boolean and the pre-weighted diversity marker.
+        payload["active"]["polyphonic_recall"] = legacy_polyphonic_value if enabled else False
+        return json.dumps(payload, **options)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(beam_module, "json", SimpleNamespace(dumps=dump_legacy_key))
+        legacy_results = _call(memory, query)
+
+    current_results = _call(memory, query)
+    if enabled:
+        assert current_results != legacy_results
+    else:
+        assert current_results == legacy_results
+    assert _call(memory, query) == current_results
+    assert len(calls) == (2 if enabled else 1)
+
+
 def test_successful_invalidate_clears_persisted_enhanced_recall_cache(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
     monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
@@ -2350,3 +2377,27 @@ def test_warm_persistent_cache_does_not_serve_a_pre_clamp_score(monkeypatch, tmp
         f"({calls_after_first} after the first); the second request must be a cache hit, "
         "otherwise a cache that never reads would pass this test"
     )
+
+
+@pytest.mark.parametrize(("setting", "changed", "equivalent"), [
+    ("MNEMOSYNE_WM_CJK_BIGRAM", "1", " YeS "),
+    ("MNEMOSYNE_WM_VEC_WEIGHT", "0.7", "0.70"),
+    ("MNEMOSYNE_WM_SEM_GATE", "0.95", "0.950"),
+])
+def test_working_memory_recall_settings_partition_enhanced_cache(
+    enhanced, monkeypatch, setting, changed, equivalent,
+):
+    memory, calls = enhanced
+    monkeypatch.delenv(setting, raising=False)
+    initial = _call(memory, "耐火レンガの断熱")
+    assert _call(memory, "耐火レンガの断熱") == initial
+    assert len(calls) == 1
+
+    monkeypatch.setenv(setting, changed)
+    updated = _call(memory, "耐火レンガの断熱")
+    assert updated != initial
+    assert len(calls) == 2
+
+    monkeypatch.setenv(setting, equivalent)
+    assert _call(memory, "耐火レンガの断熱") == updated
+    assert len(calls) == 2

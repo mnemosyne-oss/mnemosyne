@@ -19,6 +19,7 @@ import contextlib
 import itertools
 import logging
 import sqlite3
+import sys
 import json
 import hashlib
 import threading
@@ -2436,25 +2437,58 @@ def _init_beam_locked(db_path: Path) -> BeamInitResult:
     )
 
 
-_LEADING_SQL_COMMENTS_RE = re.compile(
-    r"(?:\s|--[^\r\n]*(?:\r\n|\r|\n|$)|/\*.*?\*/)*", re.DOTALL
+_SQL_TRIVIA = r"(?:[ \t\r\n\v\f\ufeff]|--[^\n]*|/\*(?s:.*?)(?:\*/|\Z))"
+_SQL_STATEMENT_START = re.compile(rf"(?:{_SQL_TRIVIA}|;)*")
+_SQL_TOKEN_START = re.compile(rf"{_SQL_TRIVIA}*")
+_SQL_IDENTIFIER_CHARS = r"A-Za-z0-9_$\x80-\U0010ffff"
+_SQL_TRANSACTION_VERB = re.compile(
+    rf"(BEGIN|COMMIT|END|SAVEPOINT|RELEASE|ROLLBACK)(?![{_SQL_IDENTIFIER_CHARS}])",
+    re.IGNORECASE | re.ASCII,
 )
+_SQL_SAVEPOINT_TOKEN = re.compile(
+    rf"""(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|`(?:[^`]|``)*`|\[[^\]]*\]|[{_SQL_IDENTIFIER_CHARS}]+)"""
+)
+_SQLITE_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+# Authorizer action codes (sqlite3.h). SQLITE_SAVEPOINT is not exported by
+# every supported Python version, so fall back to the stable C value.
+_SQLITE_AUTH_TRANSACTION = getattr(sqlite3, "SQLITE_TRANSACTION", 22)
+_SQLITE_AUTH_SAVEPOINT = getattr(sqlite3, "SQLITE_SAVEPOINT", 32)
+# The operation name SQLite passes to the authorizer for each savepoint verb.
+_SQLITE_SAVEPOINT_OPERATION = {"SAVEPOINT": "BEGIN", "RELEASE": "RELEASE", "ROLLBACK": "ROLLBACK"}
 
 
-def _strip_leading_sql_comments(sql):
-    """Return SQL after whitespace and complete leading comments."""
+def _transaction_statement(sql: str) -> Tuple[str, Optional[str]]:
+    """Read the verb and SQLite savepoint name from a transaction statement."""
     if not isinstance(sql, str):
-        return sql
-    return _LEADING_SQL_COMMENTS_RE.sub("", sql, count=1)
+        return "", None
+    start = _SQL_STATEMENT_START.match(sql).end()
+    command = _SQL_TRANSACTION_VERB.match(sql, start)
+    if command is None:
+        return "", None
+    verb = command[0].upper()
+    if verb in {"BEGIN", "COMMIT", "END"}:
+        return verb, None
 
+    tokens = []
+    end = command.end()
+    while True:
+        start = _SQL_TOKEN_START.match(sql, end).end()
+        token = _SQL_SAVEPOINT_TOKEN.match(sql, start)
+        if token is None:
+            break
+        tokens.append(token[0])
+        end = token.end()
+    if not tokens or (verb == "ROLLBACK" and all(t.upper() != "TO" for t in tokens[:-1])):
+        return verb, None
 
-_SAVEPOINT_STMT_RE = re.compile(
-    r"""^\s*(?P<verb>COMMIT|END|SAVEPOINT|RELEASE|ROLLBACK)\s*"""
-    r"""(?:(?:TRANSACTION|TO|SAVEPOINT)(?:\s+|(?=\s*;|\s*$)))*"""
-    r"""(?:"(?P<dq>[^"]+)"|'(?P<sq>[^']+)'|\[(?P<br>[^\]]+)\]|"""
-    r"""`(?P<bt>[^`]+)`|(?P<bare>[^\s;]+))?""",
-    re.IGNORECASE,
-)
+    name = tokens[-1]
+    quote = name[0]
+    if quote in {"'", '"', "`"}:
+        name = name[1:-1].replace(quote * 2, quote)
+    elif quote == "[":
+        name = name[1:-1]
+    # SQLite's case-insensitive comparison only folds ASCII characters.
+    return verb, name.translate(_SQLITE_ASCII_LOWER)
 
 
 class _BeamCursor(sqlite3.Cursor):
@@ -2468,6 +2502,9 @@ class _BeamCursor(sqlite3.Cursor):
 
     def execute(self, sql, *args, **kwargs):
         conn = self.connection
+        check_boundary = getattr(conn, "_check_deferred_transaction_statement", None)
+        if check_boundary is not None:
+            check_boundary(sql)
         track = getattr(conn, "_track_savepoint_statement", None)
         release_check = getattr(conn, "_release_may_commit", None)
         # Pre-state must be read before execution: after a RELEASE that
@@ -2477,9 +2514,17 @@ class _BeamCursor(sqlite3.Cursor):
             and release_check is not None
             and release_check(sql)
         )
-        cursor = super().execute(sql, *args, **kwargs)
-        if track is not None:
-            track(sql)
+        begin_tracked = getattr(conn, "_begin_tracked_transaction_statement", None)
+        tracked = begin_tracked is not None and begin_tracked(sql)
+        try:
+            cursor = super().execute(sql, *args, **kwargs)
+            # Track before the statement leaves flight: until the marks match
+            # SQLite again, a reentrant check would validate against stale marks.
+            if track is not None:
+                track(sql)
+        finally:
+            if tracked:
+                conn._end_tracked_transaction_statement()
         if watching_commit and not conn.in_transaction:
             conn._savepoint_hook_marks.clear()
             conn._drain_after_commit_hooks()
@@ -2491,6 +2536,12 @@ class _BeamCursor(sqlite3.Cursor):
         if conn.in_transaction:
             conn._real_commit()
         return super().executescript(sql_script)
+
+    def executemany(self, sql, *args, **kwargs):
+        check_boundary = getattr(self.connection, "_check_deferred_transaction_statement", None)
+        if check_boundary is not None:
+            check_boundary(sql, many=True)
+        return super().executemany(sql, *args, **kwargs)
 
 
 class _BeamConnection(sqlite3.Connection):
@@ -2524,6 +2575,21 @@ class _BeamConnection(sqlite3.Connection):
             "mnemosyne_summary_has_source", 3, _structured_summary_has_source, deterministic=True,
         )
         self._defer_commit = False
+        self._deferred_savepoint_depth: Optional[int] = None
+        # Authorizer chaining for the deferred-batch boundary guard.
+        self._caller_authorizer: Optional[Callable[..., int]] = None
+        self._batch_authorizer_installed = False
+        # The one savepoint operation, as (SQLite op, folded name), that a
+        # hook-tracked path validated and may prepare next inside a batch.
+        # Consumed by the first matching authorization (see
+        # _deferred_batch_authorizer).
+        self._authorized_savepoint: Optional[Tuple[str, str]] = None
+        # A tracked transaction statement is executing inside a batch; SQL
+        # that a callback runs meanwhile must not start another one.
+        self._transaction_statement_in_flight = False
+        # Commit-control modes a batch could not restore without committing
+        # the caller's open transaction; applied once it ends.
+        self._pending_transaction_control: Dict[str, Any] = {}
         self._savepoint_counter = 0
         self._vec_working_count_cache: Optional[Tuple[int, int, int]] = None
         # After-commit hooks (see #963): callables fired once, after the
@@ -2539,6 +2605,10 @@ class _BeamConnection(sqlite3.Connection):
         # into the outer scope); full commit()/rollback() resets the
         # stack. Names are matched case-insensitively, innermost first.
         self._savepoint_hook_marks: List[Tuple[str, int]] = []
+        # FTS5 tables queued for a single merged `optimize` at the end of a
+        # `_deferred_commits` batch (see #1461). Preserves insertion order while
+        # deduplicating repeated deletes in the same batch.
+        self._pending_fts_optimize: Dict[str, None] = {}
 
     def _next_savepoint_name(self, purpose: str) -> str:
         """Return a connection-local, SQLite-safe savepoint identifier."""
@@ -2558,13 +2628,24 @@ class _BeamConnection(sqlite3.Connection):
             self._drain_after_commit_hooks()
 
     def rollback(self) -> None:
+        # A live batch owns its cleanup. After SQLite has already aborted a
+        # transaction, allow callers to clear stale bookkeeping as before.
+        if self.in_transaction and self._deferred_savepoint_depth is not None:
+            raise sqlite3.ProgrammingError("Cannot roll back the transaction inside a deferred batch")
         # Pending hooks describe uncommitted state: a rollback must never
         # let them fire later, so discard before delegating. Clearing first
         # is deliberate — if the rollback itself fails the connection is
         # untrustworthy and queued side effects must not survive it.
         self._after_commit_hooks.clear()
         self._savepoint_hook_marks.clear()
+        self._pending_fts_optimize.clear()
         super().rollback()
+        self._apply_pending_transaction_control()
+
+    def __enter__(self):
+        # sqlite3's connection context owns a commit or rollback in C.
+        self._reject_commit_in_deferred_batch()
+        return super().__enter__()
 
     def __exit__(self, exc_type, exc_value, traceback):
         # sqlite3 finishes the transaction in C when leaving `with conn:`.
@@ -2576,6 +2657,7 @@ class _BeamConnection(sqlite3.Connection):
             if had_transaction:
                 self._after_commit_hooks.clear()
                 self._savepoint_hook_marks.clear()
+                self._pending_fts_optimize.clear()
             raise
         if had_transaction and not self.in_transaction:
             self._savepoint_hook_marks.clear()
@@ -2583,6 +2665,8 @@ class _BeamConnection(sqlite3.Connection):
                 self._drain_after_commit_hooks()
             else:
                 self._after_commit_hooks.clear()
+                self._pending_fts_optimize.clear()
+                self._apply_pending_transaction_control()
         return result
 
     def cursor(self, factory=None):
@@ -2611,6 +2695,10 @@ class _BeamConnection(sqlite3.Connection):
         commit deferral is active, in which case the deferred
         finalization drains them.
         """
+        if self._deferred_savepoint_depth is not None:
+            # The shortcut normally returns a plain sqlite3 cursor. Keep
+            # subsequent calls on that cursor inside the same batch boundary.
+            return self.cursor().execute(sql, *args, **kwargs)
         release_may_commit = self._release_may_commit(sql)
         cursor = super().execute(sql, *args, **kwargs)
         self._track_savepoint_statement(sql)
@@ -2619,22 +2707,169 @@ class _BeamConnection(sqlite3.Connection):
             self._drain_after_commit_hooks()
         return cursor
 
+    def executemany(self, sql, *args, **kwargs):
+        if self._deferred_savepoint_depth is not None:
+            return self.cursor().executemany(sql, *args, **kwargs)
+        return super().executemany(sql, *args, **kwargs)
+
     def executescript(self, sql_script):
         """Drain hooks at SQLite's implicit pre-script commit (see #963)."""
         if self.in_transaction:
             self._real_commit()
         return super().executescript(sql_script)
 
+    # Assigning isolation_level (and, on 3.12+, autocommit) can commit an
+    # open transaction inside CPython's C setter, bypassing commit() and the
+    # statement guards. Reject the change while a batch owns the boundary.
+    @property
+    def isolation_level(self):
+        return sqlite3.Connection.isolation_level.__get__(self)
+
+    @isolation_level.setter
+    def isolation_level(self, value):
+        self._reject_config_change_in_deferred_batch("isolation_level")
+        sqlite3.Connection.isolation_level.__set__(self, value)
+        # An explicit choice made after a batch supersedes its pending restore.
+        self._pending_transaction_control.pop("isolation_level", None)
+
+    if hasattr(sqlite3.Connection, "autocommit"):
+
+        @property
+        def autocommit(self):
+            return sqlite3.Connection.autocommit.__get__(self)
+
+        @autocommit.setter
+        def autocommit(self, value):
+            self._reject_config_change_in_deferred_batch("autocommit")
+            sqlite3.Connection.autocommit.__set__(self, value)
+            self._pending_transaction_control.pop("autocommit", None)
+
+    def _reject_config_change_in_deferred_batch(self, attribute: str) -> None:
+        if self._deferred_savepoint_depth is not None:
+            raise sqlite3.ProgrammingError(f"Cannot change {attribute} inside a deferred batch")
+
+    def set_authorizer(self, authorizer_callback):
+        """Record the caller's authorizer so a batch can chain to it.
+
+        SQLite holds one authorizer per connection. While a deferred batch
+        has its boundary guard installed, the caller's callback is consulted
+        from inside that guard and is reinstalled when the batch ends.
+        Reinstalling the guard expires every cached statement, so statements
+        prepared before the swap are authorized again by the new callback.
+        """
+        self._caller_authorizer = authorizer_callback
+        if self._batch_authorizer_installed:
+            self._install_batch_authorizer()
+        else:
+            self._install_sqlite_authorizer(authorizer_callback)
+
+    def _install_sqlite_authorizer(self, authorizer_callback) -> None:
+        # Python 3.10 cannot clear an authorizer with None.
+        if authorizer_callback is None and sys.version_info < (3, 11):
+            authorizer_callback = _allow_all_authorizer
+        super().set_authorizer(authorizer_callback)
+
+    def _install_batch_authorizer(self) -> None:
+        # sqlite3_set_authorizer() expires all prepared statements, so a
+        # statement cached under an earlier decision is checked again.
+        self._install_sqlite_authorizer(self._deferred_batch_authorizer)
+        self._batch_authorizer_installed = True
+
+    def _remove_batch_authorizer(self) -> None:
+        self._batch_authorizer_installed = False
+        self._install_sqlite_authorizer(self._caller_authorizer)
+
+    def _deferred_batch_authorizer(self, action, arg1, arg2, database, trigger) -> int:
+        """SQLite-level backstop for the batch boundary.
+
+        The Python guards only see statements routed through this class or
+        _BeamCursor. A plain cursor (the C shortcut behind an execute() taken
+        before the batch, or ``cursor(factory=sqlite3.Cursor)``) and C-level
+        commits reach SQLite directly. The authorizer runs at prepare time for
+        every statement on the connection, whatever its origin, and SQLite
+        hands it the already parsed and dequoted savepoint name.
+
+        A savepoint statement is allowed only as the single operation a
+        hook-tracked path (connection execute() or _BeamCursor) has just
+        validated with _check_deferred_transaction_statement against the
+        tracked savepoint marks; the grant names the operation and savepoint
+        and is consumed by the first authorization. Savepoints a plain cursor creates are
+        invisible to those marks, so plain cursors cannot SAVEPOINT, RELEASE
+        or ROLLBACK TO at all while a batch is active. SQLite asks only when
+        a statement is prepared and CPython reuses prepared statements by SQL
+        text, so the guard is reinstalled (expiring every cached statement)
+        after each tracked statement and whenever the protected depth changes.
+        """
+        depth = self._deferred_savepoint_depth
+        if depth is not None:
+            if action == _SQLITE_AUTH_TRANSACTION and arg1 != "BEGIN":
+                # A nested BEGIN fails on its own; COMMIT/END/ROLLBACK would
+                # end the transaction the batch protects.
+                return sqlite3.SQLITE_DENY
+            if action == _SQLITE_AUTH_SAVEPOINT:
+                # Grant exactly the validated operation, once. Anything else,
+                # e.g. SQL a trace callback runs during that execute(), is
+                # refused.
+                granted = self._authorized_savepoint
+                self._authorized_savepoint = None
+                if granted != (arg1, (arg2 or "").translate(_SQLITE_ASCII_LOWER)):
+                    return sqlite3.SQLITE_DENY
+        if self._caller_authorizer is not None:
+            return self._caller_authorizer(action, arg1, arg2, database, trigger)
+        return sqlite3.SQLITE_OK
+
+    def _begin_tracked_transaction_statement(self, sql) -> bool:
+        """Grant the batch authorizer one validated savepoint operation."""
+        if not self._batch_authorizer_installed or self._deferred_savepoint_depth is None:
+            return False
+        verb, name = _transaction_statement(sql)
+        if not verb:
+            return False
+        if self._transaction_statement_in_flight:
+            # E.g. a trace callback during another tracked statement: its
+            # marks check ran against state the outer statement is changing.
+            raise sqlite3.ProgrammingError(
+                "Cannot run transaction control reentrantly inside a deferred batch"
+            )
+        self._transaction_statement_in_flight = True
+        operation = _SQLITE_SAVEPOINT_OPERATION.get(verb)
+        if operation is not None and name is not None:
+            self._authorized_savepoint = (operation, name)
+        return True
+
+    def _end_tracked_transaction_statement(self) -> None:
+        self._authorized_savepoint = None
+        self._transaction_statement_in_flight = False
+        # The statement just authorized is now cached by its SQL text; expire
+        # it so a plain cursor cannot reuse the decision.
+        self._install_batch_authorizer()
+
+    def _reject_commit_in_deferred_batch(self) -> None:
+        if self._deferred_savepoint_depth is not None:
+            raise sqlite3.ProgrammingError("Cannot commit inside a deferred batch")
+
+    def _check_deferred_transaction_statement(self, sql, *, many: bool = False) -> None:
+        """Protect the batch boundary while allowing inner savepoints to finish."""
+        depth = self._deferred_savepoint_depth
+        if depth is None:
+            return
+        verb, name = _transaction_statement(sql)
+        if verb and many:
+            raise sqlite3.ProgrammingError("Cannot execute transaction control in a deferred batch")
+        if verb in {"COMMIT", "END"}:
+            self._reject_commit_in_deferred_batch()
+        if (
+            verb in {"RELEASE", "ROLLBACK"}
+            and not any(mark == name for mark, _ in self._savepoint_hook_marks[depth:])
+        ):
+            raise sqlite3.ProgrammingError("Cannot end an outer transaction or savepoint inside a deferred batch")
+
     def _release_may_commit(self, sql) -> bool:
         """True when this RELEASE could implicitly commit (see #963)."""
-        if self._defer_commit or not self.in_transaction or not isinstance(sql, str):
+        if self._defer_commit or not self.in_transaction:
             return False
-        match = _SAVEPOINT_STMT_RE.match(_strip_leading_sql_comments(sql))
-        return match is not None and match.group("verb").upper() in {
-            "COMMIT",
-            "END",
-            "RELEASE",
-        }
+        verb, _ = _transaction_statement(sql)
+        return verb in {"COMMIT", "END", "RELEASE"}
 
     def _track_savepoint_statement(self, sql) -> None:
         """Mirror one savepoint statement onto the hook-queue marks.
@@ -2645,50 +2880,33 @@ class _BeamConnection(sqlite3.Connection):
         guessed at (dropping outer hooks would silently lose real
         events). Duplicate names resolve innermost-first.
         """
-        sql = _strip_leading_sql_comments(sql)
-        if not isinstance(sql, str):
+        verb, name = _transaction_statement(sql)
+        if verb not in {"SAVEPOINT", "RELEASE", "ROLLBACK"}:
             return
-        head = sql.lstrip()[:9].upper()
-        if not (
-            head.startswith("SAVEPOINT")
-            or head.startswith("RELEASE")
-            or head.startswith("ROLLBACK")
-        ):
-            return
-        match = _SAVEPOINT_STMT_RE.match(sql)
-        if match is None:
-            return
-        verb = match.group("verb").upper()
-        name = (
-            match.group("dq")
-            or match.group("sq")
-            or match.group("br")
-            or match.group("bt")
-            or match.group("bare")
-        )
         if name is None:
             if verb == "ROLLBACK":
                 # Bare ROLLBACK via raw SQL ends the whole transaction:
                 # same treatment as rollback().
                 self._after_commit_hooks.clear()
                 self._savepoint_hook_marks.clear()
+                self._pending_fts_optimize.clear()
+                self._apply_pending_transaction_control()
             return
-        key = name.casefold()
         marks = self._savepoint_hook_marks
         if verb == "SAVEPOINT":
-            marks.append((key, len(self._after_commit_hooks)))
+            marks.append((name, len(self._after_commit_hooks)))
         elif verb == "RELEASE":
             # Merges the savepoint (and anything nested in it) into the
             # outer scope: queued hooks survive, marks do not.
             for i in range(len(marks) - 1, -1, -1):
                 mark_name, _ = marks[i]
                 del marks[i]
-                if mark_name == key:
+                if mark_name == name:
                     break
         else:  # ROLLBACK TO — the savepoint itself stays active.
             for i in range(len(marks) - 1, -1, -1):
                 mark_name, mark_len = marks[i]
-                if mark_name == key:
+                if mark_name == name:
                     del self._after_commit_hooks[mark_len:]
                     del marks[i + 1 :]
                     break
@@ -2702,15 +2920,41 @@ class _BeamConnection(sqlite3.Connection):
         it to the *next* commit instead of recursing.
         """
         hooks, self._after_commit_hooks = self._after_commit_hooks, []
+        self._apply_pending_transaction_control()
         for hook in hooks:
             try:
                 hook()
             except Exception:
                 logger.exception("after-commit hook failed; skipping")
 
+    def _apply_pending_transaction_control(self) -> None:
+        """Apply mode restores a batch deferred until the caller's transaction ended."""
+        if (
+            not self._pending_transaction_control
+            or self.in_transaction
+            or self._deferred_savepoint_depth is not None
+        ):
+            return
+        pending, self._pending_transaction_control = self._pending_transaction_control, {}
+        for attribute, value in pending.items():
+            try:
+                getattr(sqlite3.Connection, attribute).__set__(self, value)
+            except (sqlite3.Error, SystemError) as exc:
+                logger.error("could not restore %s after a deferred batch: %s", attribute, exc)
+
+    def _flush_pending_fts_optimize(self) -> None:
+        """Run one FTS5 optimize per affected table queued during a batch."""
+        if not self._pending_fts_optimize:
+            return
+        tables = list(self._pending_fts_optimize)
+        self._pending_fts_optimize.clear()
+        for table_name in tables:
+            BeamMemory._run_fts_optimize(self, table_name)
+
     def _real_commit(self) -> None:
         """Force a real commit regardless of the defer flag.
         Used by `_deferred_commits` on successful exit."""
+        self._reject_commit_in_deferred_batch()
         had_transaction = self.in_transaction
         super().commit()
         if had_transaction:
@@ -2908,6 +3152,51 @@ def _write_locked_transaction(
             raise
 
 
+def _allow_all_authorizer(*_args) -> int:
+    return sqlite3.SQLITE_OK
+
+
+def _rollback_owned_batch(conn: "_BeamConnection", autocommit_mode) -> None:
+    """Roll back a batch-owned transaction even if commit control was changed.
+
+    ``Connection.rollback()`` is a no-op in autocommit mode (Python 3.12+),
+    which CPython's raw C setter can switch on even after the batch guard
+    refused its COMMIT. Restore the mode the batch started with first.
+    """
+    if autocommit_mode is not None and conn.autocommit != autocommit_mode:
+        sqlite3.Connection.autocommit.__set__(conn, autocommit_mode)
+    conn.rollback()
+
+
+def _restore_transaction_control(
+    conn: "_BeamConnection", isolation_level, autocommit_mode
+) -> None:
+    """Undo commit-control changes made through CPython's raw C setters.
+
+    The Python setters refuse changes inside a batch, but the raw descriptors
+    switch the mode before SQLite refuses their COMMIT. Left in place, later
+    work on this long-lived connection would autocommit statement by
+    statement. A restore that would itself commit (isolation_level None or
+    autocommit True) is kept pending on the connection and applied when the
+    caller's transaction ends, so it never ends that transaction itself.
+    """
+    restores = []
+    if autocommit_mode is not None and conn.autocommit != autocommit_mode:
+        restores.append(("autocommit", autocommit_mode, autocommit_mode is True))
+    if conn.isolation_level != isolation_level:
+        restores.append(("isolation_level", isolation_level, isolation_level is None))
+    for attribute, value, commits in restores:
+        if commits and conn.in_transaction:
+            # Restoring now would commit the caller's work; apply it once
+            # the caller's transaction ends (commit or rollback).
+            conn._pending_transaction_control[attribute] = value
+            continue
+        try:
+            getattr(sqlite3.Connection, attribute).__set__(conn, value)
+        except (sqlite3.Error, SystemError) as exc:
+            logger.error("_deferred_commits: could not restore %s: %s", attribute, exc)
+
+
 @contextlib.contextmanager
 def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
     """Defer nested commits without stealing a caller-owned transaction.
@@ -2926,20 +3215,34 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
     owns_transaction = not conn.in_transaction
     savepoint = conn._next_savepoint_name("deferred_commits")
     previously_deferred = conn._defer_commit
+    previous_savepoint_depth = conn._deferred_savepoint_depth
+    prior_pending_fts = dict(conn._pending_fts_optimize)
     if owns_transaction:
         conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     else:
         conn.execute(f"SAVEPOINT {savepoint}")
+    # The outermost batch installs the SQLite authorizer and removes it on
+    # exit. Every depth change reinstalls it, which expires statements whose
+    # authorization was decided under another depth.
+    installs_authorizer = previous_savepoint_depth is None
+    # A restore still pending from an earlier batch is the real baseline.
+    pending_modes = conn._pending_transaction_control
+    autocommit_mode = pending_modes.get("autocommit", getattr(conn, "autocommit", None))
+    isolation_level = pending_modes.get("isolation_level", conn.isolation_level)
     conn._defer_commit = True
+    conn._deferred_savepoint_depth = len(conn._savepoint_hook_marks)
     try:
+        conn._install_batch_authorizer()
         yield
     except BaseException:
         # BaseException: an interrupt must not leave the write lock held or
         # a queued after-commit hook behind for the next unrelated commit.
         conn._defer_commit = previously_deferred
+        conn._deferred_savepoint_depth = previous_savepoint_depth
+        conn._pending_fts_optimize = prior_pending_fts
         try:
             if owns_transaction:
-                conn.rollback()
+                _rollback_owned_batch(conn, autocommit_mode)
             else:
                 conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -2948,16 +3251,22 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
         raise
     else:
         conn._defer_commit = previously_deferred
+        conn._deferred_savepoint_depth = previous_savepoint_depth
         try:
+            if not previously_deferred:
+                conn._flush_pending_fts_optimize()
             if owns_transaction:
                 conn._real_commit()
             else:
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-        except sqlite3.Error as exc:
-            logger.error("_deferred_commits: finalization failed: %s", exc)
+        except BaseException as exc:
+            # Finalization can be interrupted while a deferred optimize runs.
+            if isinstance(exc, sqlite3.Error):
+                logger.error("_deferred_commits: finalization failed: %s", exc)
+            conn._pending_fts_optimize = prior_pending_fts
             try:
                 if owns_transaction:
-                    conn.rollback()
+                    _rollback_owned_batch(conn, autocommit_mode)
                 else:
                     conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                     conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -2967,6 +3276,12 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
     finally:
         # Preserve an enclosing deferral scope if this context was nested.
         conn._defer_commit = previously_deferred
+        conn._deferred_savepoint_depth = previous_savepoint_depth
+        _restore_transaction_control(conn, isolation_level, autocommit_mode)
+        if installs_authorizer:
+            conn._remove_batch_authorizer()
+        elif conn._batch_authorizer_installed:
+            conn._install_batch_authorizer()
 
 
 class _EnrichmentLockBusy(sqlite3.OperationalError):
@@ -4078,6 +4393,69 @@ def _contains_spaceless_cjk(text: str) -> bool:
     return any(_is_cjk_char(ch) for ch in text)
 
 
+def _env_bounded_float(name: str, default: float) -> float:
+    """Parse a bounded float env var in [0.0, 1.0], returning *default* on unset/invalid."""
+    env = os.environ.get(name)
+    if env is None:
+        return default
+    try:
+        value = float(env)
+    except ValueError:
+        return default
+    if not math.isfinite(value):
+        return default
+    return min(max(value, 0.0), 1.0)
+
+
+def _wm_vec_weight() -> float:
+    """Working-memory vector blend weight (``MNEMOSYNE_WM_VEC_WEIGHT``, default 0.20)."""
+    return _env_bounded_float("MNEMOSYNE_WM_VEC_WEIGHT", 0.20)
+
+
+def _wm_sem_gate() -> float:
+    """Working-memory semantic gate threshold (``MNEMOSYNE_WM_SEM_GATE``, default 0.0 = off)."""
+    return _env_bounded_float("MNEMOSYNE_WM_SEM_GATE", 0.0)
+
+
+def _wm_cjk_bigram_enabled() -> bool:
+    """Whether CJK lexical fallback uses character-bigram Jaccard (``MNEMOSYNE_WM_CJK_BIGRAM``)."""
+    return _env_truthy("MNEMOSYNE_WM_CJK_BIGRAM")
+
+
+def _cjk_bigram_score(
+    q_chars: FrozenSet[str], q_bigrams: FrozenSet[str], content_lower: str
+) -> float:
+    """Score ``content_lower`` against precomputed query CJK character and bigram sets."""
+    if not q_chars:
+        return 0.0
+    c_chars = [ch for ch in content_lower if _is_cjk_char(ch)]
+    if not c_chars:
+        return 0.0
+    if not q_bigrams or len(c_chars) < 2:
+        c_set = set(c_chars)
+        return len(q_chars & c_set) / len(q_chars | c_set)
+    c_bg = {c_chars[i] + c_chars[i + 1] for i in range(len(c_chars) - 1)}
+    return len(q_bigrams & c_bg) / len(q_bigrams | c_bg)
+
+
+def _cjk_bigram_relevance(query_lower: str, content_lower: str) -> float:
+    """Character-bigram Jaccard similarity over CJK characters in [0.0, 1.0].
+
+    Replaces the unigram character-set overlap fallback when
+    ``MNEMOSYNE_WM_CJK_BIGRAM`` is enabled, preventing common kana/particles
+    from saturating lexical relevance on unrelated Japanese/CJK text.
+    """
+    q_chars = [ch for ch in query_lower if _is_cjk_char(ch)]
+    if not q_chars:
+        return 0.0
+    q_bg = (
+        frozenset(q_chars[i] + q_chars[i + 1] for i in range(len(q_chars) - 1))
+        if len(q_chars) >= 2
+        else frozenset()
+    )
+    return _cjk_bigram_score(frozenset(q_chars), q_bg, content_lower)
+
+
 def _cjk_fts_terms(text: str) -> List[str]:
     """Generate FTS-safe terms for CJK text.
 
@@ -4119,6 +4497,8 @@ class _LexicalQuery:
     token_has_hangul: Tuple[bool, ...]
     lexical_unit_count: int
     query_cjk: FrozenSet[str]
+    cjk_bigram_chars: Optional[FrozenSet[str]]
+    cjk_bigrams: FrozenSet[str]
     short_han_terms: FrozenSet[str]
     short_stems: FrozenSet[str]
     has_hangul: bool
@@ -4180,7 +4560,12 @@ def _substring_overlap(query: "_LexicalQuery", token: str, content: "_LexicalCon
     )
 
 
-def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -> _LexicalQuery:
+def _prepare_lexical_query(
+    query_tokens: Sequence[str],
+    query_lower: str = "",
+    *,
+    cjk_bigram: bool = False,
+) -> _LexicalQuery:
     """Build the row-independent inputs of ``_lexical_relevance()``."""
     query_cjk = {ch for ch in query_lower if _is_cjk_char(ch)}
     query_tokens = list(query_tokens)
@@ -4230,6 +4615,24 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         token for token in query_tokens
         if len(token) < 3 and not _has_hangul(token)
     )
+    has_hangul = _has_hangul(query_lower)
+    cjk_bigram_chars: Optional[FrozenSet[str]] = None
+    cjk_bigrams: FrozenSet[str] = frozenset()
+    if query_cjk and cjk_bigram:
+        cjk_bigram_query = query_lower
+        if has_hangul:
+            # Use the same token boundaries and particle stripping as lexical recall.
+            # Keep raw Han and Kana, including short terms absent from recall tokens.
+            cjk_bigram_query = _RECALL_TOKEN_RE.sub(
+                lambda match: _strip_ko_josa(match[0]) if _has_hangul(match[0]) else match[0],
+                query_lower,
+            )
+        q_chars = [ch for ch in cjk_bigram_query if _is_cjk_char(ch)]
+        cjk_bigram_chars = frozenset(q_chars)
+        if len(q_chars) >= 2:
+            cjk_bigrams = frozenset(
+                q_chars[i] + q_chars[i + 1] for i in range(len(q_chars) - 1)
+            )
     return _LexicalQuery(
         query_lower=query_lower,
         tokens=tuple(query_tokens),
@@ -4238,9 +4641,11 @@ def _prepare_lexical_query(query_tokens: Sequence[str], query_lower: str = "") -
         token_has_hangul=tuple(_has_hangul(token) for token in query_tokens),
         lexical_unit_count=lexical_unit_count,
         query_cjk=frozenset(query_cjk),
+        cjk_bigram_chars=cjk_bigram_chars,
+        cjk_bigrams=cjk_bigrams,
         short_han_terms=short_han_terms,
         short_stems=short_stems,
-        has_hangul=_has_hangul(query_lower),
+        has_hangul=has_hangul,
         has_cyrillic=_has_cyrillic(query_lower),
     )
 
@@ -4299,7 +4704,10 @@ def _lexical_relevance(query_tokens: List[str], content: str, query_lower: str =
     return the same float.
     """
     return _lexical_relevance_for_query(
-        _prepare_lexical_query(query_tokens, query_lower), content
+        _prepare_lexical_query(
+            query_tokens, query_lower, cjk_bigram=_wm_cjk_bigram_enabled()
+        ),
+        content,
     )
 
 
@@ -4425,8 +4833,13 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
 
     if score == 0.0:
         if query_cjk:
-            content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
-            score = len(query_cjk & content_cjk) / len(query_cjk)
+            if query.cjk_bigram_chars is not None:
+                score = _cjk_bigram_score(
+                    query.cjk_bigram_chars, query.cjk_bigrams, content_lower
+                )
+            else:
+                content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
+                score = len(query_cjk & content_cjk) / len(query_cjk)
         elif query.has_cyrillic:
             # Cyrillic inflected forms (тёмная/тёмную, резервная/резервное)
             # defeat exact token matching. _cyrillic_score uses trigram
@@ -4826,27 +5239,35 @@ def vec_working_coverage(conn: sqlite3.Connection) -> Dict[str, Any]:
         "vec_type": "none",
         "working_memory_rows": 0,
         "working_embedding_rows": 0,
+        "working_memory_without_embedding": None,
         "vec_working_rows": 0,
         "missing_vec_working_rows": 0,
         "orphan_vec_working_rows": 0,
         "status": "unavailable",
     }
     try:
-        coverage["working_memory_rows"] = int(
-            conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0]
-        )
-    except Exception as exc:
-        coverage["status"] = "error"
-        coverage["error"] = f"working_memory count failed: {type(exc).__name__}: {exc}"
-        return coverage
-
-    try:
-        coverage["working_embedding_rows"] = int(conn.execute("""
-            SELECT COUNT(*)
+        # A single statement reads both counters from the same SQLite snapshot.
+        working_rows, embedded_rows = conn.execute("""
+            SELECT COUNT(*), COUNT(me.memory_id)
             FROM working_memory wm
-            JOIN memory_embeddings me ON me.memory_id = wm.id
-        """).fetchone()[0])
+            LEFT JOIN memory_embeddings me ON me.memory_id = wm.id
+        """).fetchone()
+        coverage["working_memory_rows"] = int(working_rows)
+        coverage["working_embedding_rows"] = int(embedded_rows)
+        coverage["working_memory_without_embedding"] = int(working_rows - embedded_rows)
     except Exception as exc:
+        # If embeddings are unavailable, the independent working total is
+        # still useful; keep the missing count unknown rather than guessing.
+        try:
+            coverage["working_memory_rows"] = int(
+                conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0]
+            )
+        except Exception as count_exc:
+            coverage["status"] = "error"
+            coverage["error"] = (
+                f"working_memory count failed: {type(count_exc).__name__}: {count_exc}"
+            )
+            return coverage
         coverage["memory_embeddings_error"] = f"{type(exc).__name__}: {exc}"
 
     try:
@@ -6574,7 +6995,8 @@ def _fts_search_working(
 
 def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
                    *, where_sql: Optional[str] = None,
-                   where_params: Tuple[Any, ...] = ()) -> List[Dict]:
+                   where_params: Tuple[Any, ...] = (),
+                   verify_gate_cosine: bool = False) -> List[Dict]:
     """Vector search against working_memory.
 
     Prefer the dedicated sqlite-vec ``vec_working`` table when available.
@@ -6590,7 +7012,8 @@ def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
 
     sqlite_results = _wm_vec_search_sqlite(conn, query_embedding, k=k,
                                            where_sql=where_sql,
-                                           where_params=where_params)
+                                           where_params=where_params,
+                                           verify_gate_cosine=verify_gate_cosine)
     if sqlite_results:
         return sqlite_results
     return _wm_vec_search_fallback(conn, query_embedding, k=k,
@@ -6600,7 +7023,8 @@ def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
 
 def _wm_vec_search_sqlite(conn: sqlite3.Connection, query_embedding, k: int = 20,
                           *, where_sql: str,
-                          where_params: Tuple[Any, ...] = ()) -> List[Dict]:
+                          where_params: Tuple[Any, ...] = (),
+                          verify_gate_cosine: bool = False) -> List[Dict]:
     """Search working-memory vectors via the dedicated sqlite-vec table."""
     if not _wm_vec_available(conn):
         return []
@@ -6727,7 +7151,41 @@ def _wm_vec_search_sqlite(conn: sqlite3.Connection, query_embedding, k: int = 20
     # exact cosine whose order can differ from the window's (legacy non-unit
     # rows), and the compatibility scan truncates by cosine too.
     results.sort(key=lambda item: item["sim"], reverse=True)
-    return results[:k]
+    results = results[:k]
+    if vec_type in ("bit", "int8") and verify_gate_cosine and results:
+        # Bit distances and the saturated int8 sign-based boost are ranking
+        # signals. Use full vectors to enforce the cosine threshold.
+        try:
+            full_rows = _select_recall_rows_by_ids(
+                conn,
+                "SELECT memory_id AS id, embedding_json FROM memory_embeddings "
+                "WHERE memory_id IN ({placeholders})",
+                [result["id"] for result in results],
+            )
+        except sqlite3.Error:
+            full_rows = []
+        gate_sims = {
+            row["id"]: _wm_full_embedding_cosine(row["embedding_json"], emb_arr)
+            for row in full_rows
+        }
+        for result in results:
+            result["gate_sim"] = gate_sims.get(result["id"])
+    return results
+
+
+def _wm_full_embedding_cosine(embedding_json: str, query_unit) -> Optional[float]:
+    """Score a stored full embedding against a normalized query."""
+    try:
+        vec = np.array(json.loads(embedding_json), dtype=np.float32)
+        if vec.shape != query_unit.shape:
+            return None
+        vec_norm = np.linalg.norm(vec)
+        if not np.isfinite(vec_norm) or vec_norm == 0:
+            return None
+        sim = float(np.dot(query_unit, vec / vec_norm))
+        return sim if np.isfinite(sim) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _wm_vec_search_fallback(conn: sqlite3.Connection, query_embedding, k: int = 20,
@@ -9073,8 +9531,8 @@ class BeamMemory:
             pass
 
     @staticmethod
-    def _optimize_fts_table(cursor, table_name: str) -> None:
-        """Merge FTS5 delete tombstones so deleted tokens leave shadow tables."""
+    def _run_fts_optimize(cursor, table_name: str) -> None:
+        """Execute FTS5 optimize for *table_name* if it exists."""
         if (
             cursor.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -9083,6 +9541,20 @@ class BeamMemory:
             is not None
         ):
             cursor.execute(f"INSERT INTO {table_name}({table_name}) VALUES('optimize')")
+
+    @staticmethod
+    def _optimize_fts_table(cursor, table_name: str) -> None:
+        """Merge FTS5 delete tombstones so deleted tokens leave shadow tables.
+
+        Inside a ``_deferred_commits`` batch on a ``_BeamConnection``, defers
+        optimization so each affected FTS5 index is optimized once at the end
+        of the batch instead of once per forgotten row (#1461).
+        """
+        conn = getattr(cursor, "connection", cursor)
+        if isinstance(conn, _BeamConnection) and conn._defer_commit:
+            conn._pending_fts_optimize[table_name] = None
+            return
+        BeamMemory._run_fts_optimize(cursor, table_name)
 
     @staticmethod
     def _delete_unambiguous_memory_children(cursor, memory_id: str) -> None:
@@ -10274,6 +10746,41 @@ class BeamMemory:
             ]
         return result
 
+    _MEMORIA_RELEVANCE_MIN = 0.35
+
+    def _retrieve_gated_memoria(
+        self,
+        query: str,
+        lexical_query: Optional[_LexicalQuery] = None,
+        *,
+        top_k: int = 3,
+    ) -> Optional[Tuple[Dict, str, float]]:
+        """Run ``memoria_retrieve`` and admit the supplement only when its
+        context clears the shared lexical relevance floor.
+
+        MEMORIA facts are regex-derived and can match on generic dates,
+        sequences, or unit hints alone, so both linear and polyphonic recall
+        gate them through the same lexical overlap check before ranking.
+        """
+        memoria_result = self.memoria_retrieve(query, top_k=top_k)
+        if not memoria_result:
+            return None
+        source = memoria_result.get("source")
+        if not source or source == "fallback":
+            return None
+        ctx = memoria_result.get("context", "")
+        if not ctx:
+            return None
+        if lexical_query is None:
+            query_lower = query.lower()
+            lexical_query = _prepare_lexical_query(
+                _recall_tokens(query_lower), query_lower
+            )
+        relevance = _lexical_relevance_for_query(lexical_query, ctx)
+        if relevance < self._MEMORIA_RELEVANCE_MIN:
+            return None
+        return memoria_result, ctx, relevance
+
     @staticmethod
     def _classify_ability(query: str) -> str:
         """Classify a question into BEAM ability based on keywords.
@@ -11163,6 +11670,8 @@ class BeamMemory:
 
         # ---- Working memory (vector search) ----
         wm_vec_sims = {}
+        wm_gate_sims = {}
+        sem_gate = _wm_sem_gate()
         if embeddings_available:
             try:
                 emb_result = _get_query_embedding()
@@ -11170,9 +11679,12 @@ class BeamMemory:
                     wm_vec = _wm_vec_search(self.conn, emb_result,
                                               k=max(top_k, 20) if _BEAM_MODE else max(top_k * 3, 50),
                                               where_sql=wm_vec_where,
-                                              where_params=tuple(wm_params))
+                                              where_params=tuple(wm_params),
+                                              verify_gate_cosine=sem_gate > 0.0)
                     for vr in wm_vec:
                         wm_vec_sims[vr["id"]] = vr["sim"]
+                        if sem_gate > 0.0:
+                            wm_gate_sims[vr["id"]] = vr.get("gate_sim", vr["sim"])
                         wm_ids.add(vr["id"])  # Merge vector results with FTS5 results
             except Exception:
                 logger.info("Regex extraction failed, skipping", exc_info=True)
@@ -11223,20 +11735,26 @@ class BeamMemory:
             rng = 1.0
 
         min_relevance = _minimum_recall_relevance(query_words)
+        wm_vec_weight = _wm_vec_weight()
         single_token_relevance = 1.0 / max(len(query_words), 1)
         matched_query_tokens: Set[str] = set()
         multi_hit_word_set = set(query_words) if len(query_words) >= 4 else None
         # One content preparation per row serves both the multi-hit pre-pass
         # and the score of that row below. An unmatchable query scores every
         # row 0.0 without tokenizing any content.
+        wm_lexical_query = (
+            _prepare_lexical_query(query_words, query_lower, cjk_bigram=True)
+            if lexical_query.query_cjk and _wm_cjk_bigram_enabled()
+            else lexical_query
+        )
         wm_lexical: List[float] = []
         for candidate_row in rows:
-            if not lexical_query.matchable:
+            if not wm_lexical_query.matchable:
                 wm_lexical.append(0.0)
                 continue
             candidate_content = _prepare_lexical_content(candidate_row["content"])
             wm_lexical.append(
-                _prepared_lexical_relevance(lexical_query, candidate_content)
+                _prepared_lexical_relevance(wm_lexical_query, candidate_content)
             )
             if multi_hit_word_set is not None:
                 matched_query_tokens.update(
@@ -11259,8 +11777,11 @@ class BeamMemory:
                 relevance = row_lexical
                 row_min_relevance = single_token_relevance if broad_multi_hit_query else min_relevance
             vec_sim = wm_vec_sims.get(row["id"], 0.0)
+            gate_sim = wm_gate_sims.get(row["id"])
+            sem_pass = gate_sim is not None and gate_sim >= sem_gate
             if (
                 relevance >= row_min_relevance
+                or sem_pass
                 or (wm_ranks and len(query_words) <= 1 and relevance > 0)
             ):
                 decay = _recency_decay(row["timestamp"])
@@ -11270,9 +11791,8 @@ class BeamMemory:
                 rc_share = (1.0 - iw) * 0.4
                 base_score = relevance * kw_share + row["importance"] * iw + (relevance ** 2) * 0.08
                 # Blend vector similarity into working memory score (weighted toward keyword precision)
-                vec_sim = wm_vec_sims.get(row["id"], 0.0)
-                if vec_sim > 0:
-                    base_score = base_score * 0.80 + vec_sim * 0.20
+                if vec_sim > 0 and wm_vec_weight > 0.0:
+                    base_score = base_score * (1.0 - wm_vec_weight) + vec_sim * wm_vec_weight
                 score = base_score * (rc_share + (1.0 - rc_share) * decay)
                 score += _current_state_recency_bonus(query_words, row["content"])
                 # A literal leading-hyphen flag match ("--force") must not be
@@ -12075,55 +12595,55 @@ class BeamMemory:
         # (dates/sequences); they must show meaningful lexical overlap before
         # entering the result set.
         try:
-            _memoria_result = self.memoria_retrieve(query, top_k=3)
-            if _memoria_result and _memoria_result.get("source") != "fallback":
-                _ctx = _memoria_result.get("context", "")
-                _memoria_relevance = _lexical_relevance_for_query(lexical_query, _ctx)
-                if _ctx and _memoria_relevance >= 0.35:
-                    results.append({
-                        "id": f"memoria_{_memoria_result['source']}",
-                        "content": f"[MEMORIA {_memoria_result['source']}]\n{_ctx}",
-                        "source": f"memoria_{_memoria_result['source']}",
-                        "score": round(min(0.6, _memoria_relevance * 0.6), 4),
-                        "tier": "memoria",
-                        "fts_score": 0.0,
-                        "dense_score": 0.0,
-                        "keyword_score": round(_memoria_relevance, 4),
-                        "importance": 0.5,
-                        "timestamp": "",
-                        "session_id": self.session_id,
-                    })
-                    _source_ids = [
-                        sid for sid in _memoria_result.get("source_memory_ids", [])
-                        if sid
-                    ]
-                    if _source_ids:
-                        _src_rows = _select_recall_rows_by_ids(
-                            self.conn, "SELECT id, content, source, timestamp, importance, scope, veracity "
-                            "FROM working_memory WHERE id IN ({placeholders}) AND " + wm_where,
-                            _source_ids, wm_params,
+            _gated_memoria = self._retrieve_gated_memoria(
+                query, lexical_query=lexical_query, top_k=3
+            )
+            if _gated_memoria is not None:
+                _memoria_result, _ctx, _memoria_relevance = _gated_memoria
+                results.append({
+                    "id": f"memoria_{_memoria_result['source']}",
+                    "content": f"[MEMORIA {_memoria_result['source']}]\n{_ctx}",
+                    "source": f"memoria_{_memoria_result['source']}",
+                    "score": round(min(0.6, _memoria_relevance * 0.6), 4),
+                    "tier": "memoria",
+                    "fts_score": 0.0,
+                    "dense_score": 0.0,
+                    "keyword_score": round(_memoria_relevance, 4),
+                    "importance": 0.5,
+                    "timestamp": "",
+                    "session_id": self.session_id,
+                })
+                _source_ids = [
+                    sid for sid in _memoria_result.get("source_memory_ids", [])
+                    if sid
+                ]
+                if _source_ids:
+                    _src_rows = _select_recall_rows_by_ids(
+                        self.conn, "SELECT id, content, source, timestamp, importance, scope, veracity "
+                        "FROM working_memory WHERE id IN ({placeholders}) AND " + wm_where,
+                        _source_ids, wm_params,
+                    )
+                    for _row in _src_rows:
+                        memoria_source_id = f"memoria_source_{_row['id']}"
+                        _track_literal_content(
+                            "memoria_source", memoria_source_id, _row["content"]
                         )
-                        for _row in _src_rows:
-                            memoria_source_id = f"memoria_source_{_row['id']}"
-                            _track_literal_content(
-                                "memoria_source", memoria_source_id, _row["content"]
-                            )
-                            results.append({
-                                "id": memoria_source_id,
-                                "content": _row["content"][:RECALL_CONTENT_CAP],
-                                "source": _row["source"],
-                                "timestamp": _row["timestamp"],
-                                "tier": "memoria_source",
-                                "score": round(min(0.59, 0.2 + _memoria_relevance * 0.8), 4),
-                                "fts_score": 0.0,
-                                "dense_score": 0.0,
-                                "keyword_score": round(_memoria_relevance, 4),
-                                "importance": _row["importance"],
-                                "scope": _row["scope"] if "scope" in _row.keys() else "session",
-                                "veracity": _row["veracity"] if "veracity" in _row.keys() else "unknown",
-                                "source_memory_id": _row["id"],
-                            })
-                    results.sort(key=lambda x: x["score"], reverse=True)
+                        results.append({
+                            "id": memoria_source_id,
+                            "content": _row["content"][:RECALL_CONTENT_CAP],
+                            "source": _row["source"],
+                            "timestamp": _row["timestamp"],
+                            "tier": "memoria_source",
+                            "score": round(min(0.59, 0.2 + _memoria_relevance * 0.8), 4),
+                            "fts_score": 0.0,
+                            "dense_score": 0.0,
+                            "keyword_score": round(_memoria_relevance, 4),
+                            "importance": _row["importance"],
+                            "scope": _row["scope"] if "scope" in _row.keys() else "session",
+                            "veracity": _row["veracity"] if "veracity" in _row.keys() else "unknown",
+                            "source_memory_id": _row["id"],
+                        })
+                results.sort(key=lambda x: x["score"], reverse=True)
         except Exception:
             pass  # MEMORIA retrieval is best-effort
 
@@ -12453,12 +12973,21 @@ class BeamMemory:
                 "associative_graph": self.episodic_graph is not None,
                 "embeddings_available": _embeddings.available(),
                 "em_vec_admit": EM_VEC_ADMIT,
+                "wm_cjk_bigram": _wm_cjk_bigram_enabled(),
+                "wm_vec_weight": _wm_vec_weight(),
+                "wm_sem_gate": _wm_sem_gate(),
                 "recall_content_cap": RECALL_CONTENT_CAP,
                 "embedding_model": getattr(_embeddings, "_DEFAULT_MODEL", None),
                 "embedding_dimension": getattr(_embeddings, "EMBEDDING_DIM", None),
                 "embedding_query_prefix": os.environ.get("MNEMOSYNE_EMBEDDING_QUERY_PREFIX", ""),
                 "beam_optimizations": _BEAM_MODE,
-                "polyphonic_recall": os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1",
+                # Invalidate cached polyphonic entries predating gated RRF
+                # fusion and weighted diversity. Keep linear keys stable.
+                "polyphonic_recall": (
+                    "gated_memoria_weighted_rrf"
+                    if os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1"
+                    else False
+                ),
                 "query_intent": os.environ.get("MNEMOSYNE_QUERY_INTENT", "0") == "1",
                 # Invalidate the old permissive fallback only for cached
                 # recall with the optional fact arm enabled.
@@ -13036,6 +13565,123 @@ class BeamMemory:
             veracity=veracity, memory_type=memory_type,
             from_date=from_date, to_date=to_date, source=source, topic=topic,
         )
+        # --- MEMORIA structured fact supplement (gated voice for RRF) ---
+        # Apply the same lexical relevance gate as the linear path before
+        # handing the supplement to PolyphonicRecallEngine._combine_voices so
+        # it participates in RRF (1 / (60 + rank)) rather than forcing slot 0
+        # at a hardcoded 0.95 above the RRF scale (#1299).
+        memoria_voice_results = []
+        memoria_entry_data = None
+        try:
+            _gated_memoria = self._retrieve_gated_memoria(query, top_k=3)
+            if _gated_memoria is not None:
+                from mnemosyne.core.polyphonic_recall import RecallResult as _PolyRecallResult
+
+                _memoria_result, _ctx, _memoria_relevance = _gated_memoria
+                _memoria_source = _memoria_result["source"]
+                _memoria_public_id = f"memoria_{_memoria_source}"
+                _memoria_internal_id = f"\x00memoria:{_memoria_source}"
+                _memoria_content = f"[MEMORIA {_memoria_source}]\n{_ctx}"
+                memoria_voice_results = [
+                    _PolyRecallResult(
+                        memory_id=_memoria_internal_id,
+                        score=_memoria_relevance,
+                        voice="memoria",
+                        metadata={
+                            "_memoria_supplement": True,
+                            "content": _memoria_content,
+                            "keyword_score": round(_memoria_relevance, 4),
+                        },
+                    )
+                ]
+                memoria_entry_data = (
+                    _memoria_internal_id,
+                    {
+                        "id": _memoria_public_id,
+                        "content": _memoria_content,
+                        "source": _memoria_public_id,
+                        "tier": "memoria",
+                        "fts_score": 0.0,
+                        "dense_score": 0.0,
+                        "keyword_score": round(_memoria_relevance, 4),
+                        "importance": 0.5,
+                        "veracity": "inferred",
+                        "timestamp": "",
+                        "session_id": self.session_id,
+                    },
+                )
+        except Exception:
+            logger.info("MEMORIA retrieval failed, skipping", exc_info=True)
+
+        # Map → recall's dict shape with filters + multipliers applied.
+        weight_map = {"stated": STATED_WEIGHT, "inferred": INFERRED_WEIGHT,
+                      "tool": TOOL_WEIGHT, "imported": IMPORTED_WEIGHT,
+                      "unknown": UNKNOWN_WEIGHT}
+        tier_weight_map = {1: TIER1_WEIGHT, 2: TIER2_WEIGHT, 3: TIER3_WEIGHT}
+
+        use_veracity_weight = not _env_disabled("MNEMOSYNE_VERACITY_MULTIPLIER")
+        cursor = self.conn.cursor()
+
+        to_date_exclusive = _recall_to_date_exclusive(to_date) if to_date else None
+
+        def make_recall_row(r):
+            memory_id = r.memory_id
+            if memory_id.startswith("cf_"):
+                return None
+            if (
+                memoria_entry_data is not None
+                and r.metadata.get("_memoria_supplement")
+                and memory_id == memoria_entry_data[0]
+            ):
+                row_dict = dict(memoria_entry_data[1])
+            else:
+                # Apply caller-supplied filters and the always-on
+                # isolation/validity contract to each tier the hit could be in.
+                row_dict = self._fetch_polyphonic_row(
+                    cursor, memory_id, tier=r.metadata.get("_self_echo_tier"),
+                    passes=lambda d: self._polyphonic_row_passes_filters(
+                        d, from_date=from_date, to_date_exclusive=to_date_exclusive,
+                        source=source, topic=topic, author_id=author_id,
+                        author_type=author_type, channel_id=channel_id,
+                        veracity=veracity, memory_type=memory_type, now_iso=now_iso,
+                        cross_session=cross_session,
+                    ),
+                )
+            if row_dict is None:
+                return None
+
+            # Compose RRF combined_score with post-E4 multipliers so
+            # flag=ON callers don't silently lose the veracity rank
+            # signal or tier degradation. Veracity multiplier applies
+            # to both tiers (matching the post-E4 linear behavior).
+            # A/B toggle: `MNEMOSYNE_VERACITY_MULTIPLIER=0` disables
+            # veracity scaling here too -- mirroring the linear path so
+            # both arms ablate identically.
+            score = r.combined_score
+            row_veracity = row_dict.get("veracity") or "unknown"
+            if use_veracity_weight:
+                score *= weight_map.get(row_veracity, UNKNOWN_WEIGHT)
+            if row_dict.get("tier") == "episodic":
+                ep_tier = row_dict.get("degradation_tier") or 1
+                score *= tier_weight_map.get(ep_tier, 1.0)
+
+            row_dict["score"] = score
+            row_dict["voice_scores"] = dict(r.voice_scores)
+            return row_dict
+
+        ranked_rows = {}
+
+        def diversity_score(result):
+            # Choose near-duplicates using the same filtered, weighted rows
+            # that Beam returns. The engine may have hydrated a different
+            # tier's content for the same ID.
+            row = make_recall_row(result)
+            if row is None:
+                return None
+            ranked_rows[result.memory_id] = row
+            result.content = _cap_recall_content(row["content"])
+            return row["score"]
+
         try:
             polyphonic_results = engine.recall(
                 query=query,
@@ -13061,6 +13707,14 @@ class BeamMemory:
                     if exclude_captures
                     else {}
                 ),
+                **(
+                    {
+                        "extra_voices": (memoria_voice_results,),
+                        "diversity_score": diversity_score,
+                    }
+                    if memoria_voice_results
+                    else {}
+                ),
             )
         except Exception as exc:
             logger.exception("polyphonic recall engine failed: %s", exc)
@@ -13076,58 +13730,13 @@ class BeamMemory:
             getattr(engine, "last_call_fallback", {"em": False, "wm": False})
         )
 
-        # Map → recall's dict shape with filters + multipliers applied.
-        weight_map = {"stated": STATED_WEIGHT, "inferred": INFERRED_WEIGHT,
-                      "tool": TOOL_WEIGHT, "imported": IMPORTED_WEIGHT,
-                      "unknown": UNKNOWN_WEIGHT}
-        tier_weight_map = {1: TIER1_WEIGHT, 2: TIER2_WEIGHT, 3: TIER3_WEIGHT}
-
         final = []
-        cursor = self.conn.cursor()
-
-        to_date_exclusive = _recall_to_date_exclusive(to_date) if to_date else None
-        for r in polyphonic_results:
-            memory_id = r.memory_id
-            if memory_id.startswith("cf_"):
-                continue
-            # Apply caller-supplied filters and the always-on
-            # isolation/validity contract to each tier the hit could be in.
-            row_dict = self._fetch_polyphonic_row(
-                cursor, memory_id, tier=r.metadata.get("_self_echo_tier"),
-                passes=lambda d: self._polyphonic_row_passes_filters(
-                    d, from_date=from_date, to_date_exclusive=to_date_exclusive,
-                    source=source, topic=topic, author_id=author_id,
-                    author_type=author_type, channel_id=channel_id,
-                    veracity=veracity, memory_type=memory_type, now_iso=now_iso,
-                    cross_session=cross_session,
-                ),
-            )
-            if row_dict is None:
-                continue
-
-            # Compose RRF combined_score with post-E4 multipliers so
-            # flag=ON callers don't silently lose the veracity rank
-            # signal or tier degradation. Veracity multiplier applies
-            # to both tiers (matching the post-E4 linear behavior).
-            # A/B toggle: `MNEMOSYNE_VERACITY_MULTIPLIER=0` disables
-            # veracity scaling here too -- mirroring the linear path so
-            # both arms ablate identically.
-            score = r.combined_score
-            row_veracity = row_dict.get("veracity") or "unknown"
-            if not _env_disabled("MNEMOSYNE_VERACITY_MULTIPLIER"):
-                score *= weight_map.get(row_veracity, UNKNOWN_WEIGHT)
-            if row_dict.get("tier") == "episodic":
-                ep_tier = row_dict.get("degradation_tier") or 1
-                score *= tier_weight_map.get(ep_tier, 1.0)
-
-            row_dict["score"] = score
-            row_dict["voice_scores"] = dict(r.voice_scores)
-            final.append(row_dict)
-            # No early-break: dedup needs to see all candidates before
-            # truncation, otherwise a wm row dropped from top-K by an
-            # earlier-arriving ep summary can't be re-promoted when the
-            # ep summary itself gets deduped away. The engine already
-            # caps engine.recall(top_k=top_k * 2) above, bounding the loop.
+        for result in polyphonic_results:
+            row = ranked_rows.get(result.memory_id)
+            if row is None:
+                row = make_recall_row(result)
+            if row is not None:
+                final.append(row)
 
         # Re-sort post-multiplier composition so the final order reflects
         # both RRF and the veracity/tier weights.
@@ -13176,27 +13785,6 @@ class BeamMemory:
                             f"last_recalled = ? WHERE id IN ({placeholders}) AND {rec_scope}",
                             (now_iso, *chunk, *rec_scope_params),
                         )
-
-        # --- MEMORIA structured fact supplement (polyphonic path) ---
-        try:
-            _memoria_result = self.memoria_retrieve(query, top_k=3)
-            if _memoria_result and _memoria_result.get("source") != "fallback":
-                _ctx = _memoria_result.get("context", "")
-                if _ctx:
-                    final.insert(0, {
-                        "id": f"memoria_{_memoria_result['source']}",
-                        "content": f"[MEMORIA {_memoria_result['source']}]\n{_ctx}",
-                        "source": f"memoria_{_memoria_result['source']}",
-                        "score": 0.95,
-                        "tier": "memoria",
-                        "fts_score": 0.0,
-                        "dense_score": 0.0,
-                        "importance": 0.9,
-                        "timestamp": "",
-                        "session_id": self.session_id,
-                    })
-        except Exception:
-            logger.info("Regex extraction failed, skipping", exc_info=True)
 
         return final
 

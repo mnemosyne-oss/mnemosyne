@@ -27,8 +27,9 @@ Behavior
 
 from __future__ import annotations
 
-import shutil
+import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -177,6 +178,33 @@ def _kind_counts(rows: List[sqlite3.Row]) -> Dict[str, int]:
     return counts
 
 
+# How long the backup waits for another connection's lock on the source, like
+# the busy_timeout of the migration's own connection.
+_BACKUP_LOCK_TIMEOUT_S = 5.0
+
+
+def _write_backup(db_path: Path, backup_path: Path) -> None:
+    """Snapshot ``db_path``, including committed WAL frames, into a new owner-only file."""
+    # Create the file owner-only before SQLite writes to it: the backup holds
+    # the whole database.
+    os.close(os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    try:
+        os.chmod(backup_path, 0o600)  # owner-writable whatever the umask
+        with closing(
+            sqlite3.connect(str(db_path), timeout=_BACKUP_LOCK_TIMEOUT_S)
+        ) as source, closing(sqlite3.connect(str(backup_path))) as destination:
+            # Take the read lock before backup(), which would otherwise wait
+            # for a lock held elsewhere for as long as it is held: past the
+            # timeout this raises, and the migration stops before writing.
+            source.execute("BEGIN")
+            source.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            source.backup(destination)
+    except BaseException:
+        # A retry would take an empty or partial file for a finished backup.
+        backup_path.unlink(missing_ok=True)
+        raise
+
+
 def migrate(
     db_path: Path,
     dry_run: bool = False,
@@ -215,7 +243,7 @@ def migrate(
         log_fn("Dry run: no changes written.")
         return len(rows)
 
-    # Backup (file-level copy)
+    # Snapshot the database, including committed WAL frames.
     if backup:
         backup_path = db_path.with_suffix(db_path.suffix + ".pre_e6_backup")
         if backup_path.exists():
@@ -226,7 +254,7 @@ def migrate(
                 f"Backup already exists at {backup_path}; leaving as-is."
             )
         else:
-            shutil.copy2(db_path, backup_path)
+            _write_backup(db_path, backup_path)
             log_fn(f"Backup written to {backup_path}")
 
     # Transactional write. busy_timeout matches BeamMemory's connection

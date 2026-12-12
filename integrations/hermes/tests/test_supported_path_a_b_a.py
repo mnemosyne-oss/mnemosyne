@@ -107,6 +107,35 @@ def _write_canonical(provider, name, body):
     return resp
 
 
+def test_a_b_a_persona_uses_the_home_recorded_at_initialization(
+    tmp_path, fake_host, monkeypatch
+):
+    homes = {name: _seed_home(tmp_path, f"persona-home-{name}") for name in ("a", "b")}
+    for name, home in homes.items():
+        persona_file = home / "memory" / "persona.md"
+        persona_file.parent.mkdir()
+        persona_file.write_text(f"Persona rule for home {name}", encoding="utf-8")
+    monkeypatch.delenv("MNEMOSYNE_PERSONA_FILE", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+
+    provider = register_memory_provider(_RegisteringCtx())
+    provider.PERSONA_ENABLED = True
+
+    for name, home in homes.items():
+        fake_host["home"] = str(home)
+        fake_host["profile"] = f"profile_{name}"
+        provider.initialize(f"sess-{name}", hermes_home=str(home), agent_context="primary")
+        assert provider._beam is not None, provider._init_error
+
+    for name in ("a", "b", "a"):
+        fake_host["home"] = str(homes[name])
+        fake_host["profile"] = f"profile_{name}"
+        block = provider.system_prompt_block()
+        other = "b" if name == "a" else "a"
+        assert f"Persona rule for home {name}" in block
+        assert f"Persona rule for home {other}" not in block
+
+
 def test_a_b_a_turns_route_every_write_to_the_turn_home(tmp_path, fake_host):
     home_a = _seed_home(tmp_path, "turn-home-a")
     home_b = _seed_home(tmp_path, "turn-home-b")
