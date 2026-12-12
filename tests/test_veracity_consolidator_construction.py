@@ -212,6 +212,8 @@ def test_lifecycle_states_and_disjoint_windows_do_not_queue_contradictions(
         #    so the contradiction is detected and recorded once.
         cons.consolidate_fact("User", "lives_in", "Berlin", veracity="confirmed")
         assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 2
+        cons.consolidate_fact("User", "lives_in", "Paris", veracity="confirmed")
+        assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 2
         # Re-mentioning again does not duplicate the recorded conflict.
         cons.consolidate_fact("User", "lives_in", "Berlin", veracity="confirmed")
         assert cons.conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 2
@@ -256,6 +258,38 @@ def test_lifecycle_states_and_disjoint_windows_do_not_queue_contradictions(
         assert superseded[("Project", "MySQL")] is not None
     finally:
         cons.conn.close()
+
+
+@pytest.mark.parametrize(
+    ("predicate", "first", "second", "second_day"),
+    [("status", "restarting", "back", 1), ("lives_in", "Berlin", "Paris", 5)],
+    ids=["lifecycle", "disjoint-windows"],
+)
+def test_remention_of_excluded_pair_stays_unqueued(tmp_path, monkeypatch, predicate, first, second, second_day):
+    from datetime import datetime
+
+    from mnemosyne.core import veracity_consolidation as vc
+
+    class FrozenDatetime(datetime):
+        now_at = datetime(2026, 12, 1, 10)
+
+        @classmethod
+        def now(cls):
+            return cls.now_at
+
+    monkeypatch.setattr(vc, "datetime", FrozenDatetime)
+    cons = vc.VeracityConsolidator(db_path=tmp_path / "remention.db", federation_probe=False)
+    with closing(cons.conn) as conn:
+        assert cons.retry_pending_conflicts() == 0
+        cons.consolidate_fact("Operator", predicate, first, veracity="confirmed")
+        FrozenDatetime.now_at = datetime(2026, 12, second_day, 10)
+        cons.consolidate_fact("Operator", predicate, second, veracity="confirmed")
+        FrozenDatetime.now_at = datetime(2026, 12, second_day, 11)
+        result = cons.consolidate_fact("Operator", predicate, second, veracity="confirmed")
+
+        assert result.mention_count == 2
+        assert conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM conflict_probe_pending").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("pair_budget", [None, 1], ids=["unbounded", "one-pair"])

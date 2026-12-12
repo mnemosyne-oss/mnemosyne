@@ -689,11 +689,11 @@ class VeracityConsolidator:
                     already_recorded = cursor.execute(
                         """
                         SELECT 1 FROM conflicts
-                        WHERE (fact_a_id = ? AND fact_b_id = ?)
-                           OR (fact_a_id = ? AND fact_b_id = ?)
+                        WHERE min(fact_a_id, fact_b_id) = min(?, ?)
+                          AND max(fact_a_id, fact_b_id) = max(?, ?)
                         LIMIT 1
                         """,
-                        (row["id"], conflict["id"], conflict["id"], row["id"]),
+                        (row["id"], conflict["id"], row["id"], conflict["id"]),
                     ).fetchone()
                     if already_recorded is None:
                         self._enqueue_conflict_pair(
