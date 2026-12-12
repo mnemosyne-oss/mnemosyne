@@ -221,6 +221,59 @@ class TestRecallPrecisionRegressions(unittest.TestCase):
         self.assertTrue(results)
         self.assertNotIn("[MEMORIA", results[0]["content"])
 
+    def test_memoria_date_or_sequence_fact_does_not_force_top_slot_polyphonic(self):
+        from unittest.mock import patch
+
+        import numpy as np
+
+        import mnemosyne.core.beam as bm
+
+        def _embed_text(text: str) -> np.ndarray:
+            vec = np.zeros(384, dtype=np.float32)
+            low = text.lower()
+            if "orion" in low or "jar" in low or "bind" in low:
+                vec[:192] = 1.0
+            else:
+                vec[:64] = 0.5
+                vec[192:] = 1.0
+            return vec / np.linalg.norm(vec)
+
+        with (
+            patch.dict(os.environ, {"MNEMOSYNE_POLYPHONIC_RECALL": "1"}),
+            patch.object(bm._embeddings, "available", lambda: True),
+            patch.object(bm._embeddings, "embed_query", _embed_text),
+            patch.object(
+                bm._embeddings,
+                "embed",
+                lambda texts: np.stack([_embed_text(text) for text in texts]),
+            ),
+        ):
+            beam = BeamMemory(session_id="precision-poly", db_path=Path(self.tmp.name) / "poly.db")
+            try:
+                for content in self.memories.values():
+                    beam.remember(
+                        content,
+                        source="imported_fixture",
+                        importance=0.6,
+                        scope="global",
+                        veracity="imported",
+                    )
+                beam.memoria_retrieve = lambda query, top_k: {
+                    "source": "timelines",
+                    "context": "[Date] checkpoint_review: June 5, 2026",
+                }
+                results = beam.recall(
+                    "Where is the Orion runner jar and how should it bind?",
+                    top_k=5,
+                )
+                self.assertTrue(results)
+                self.assertLessEqual(len(results), 5)
+                self.assertIn("orion-runner-2026.4.jar", results[0]["content"])
+                self.assertNotIn("[MEMORIA", results[0]["content"])
+                self.assertTrue(all(r.get("tier") != "memoria" for r in results))
+            finally:
+                beam.conn.close()
+
     def test_multi_fact_query_keeps_separate_aspects_in_top_results(self):
         self.beam.remember(
             "Ava profile URL is https://example.test/ava for her professional page.",
