@@ -364,6 +364,11 @@ When client-side encryption is enabled, the remote sync server sees **only metad
 
 Full reference: [docs/configuration.md](docs/configuration.md)
 
+The optional `MNEMOSYNE_LLM_PROVIDER=minimax` preset defaults to
+`MiniMax-M3.1-Flash`, with `MiniMax-M4` and `MiniMax-M3` also available. Explicit model and endpoint
+settings remain authoritative; see [provider presets](docs/configuration.md#provider-presets)
+for regional endpoints and thinking options.
+
 ### Language Support
 
 The Russian lexical fallback folds case and `ё`/`е` spelling when selecting
