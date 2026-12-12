@@ -53,6 +53,41 @@ report covers less than the deployment. `MNEMOSYNE_FLEET_CENSUS=0` disables the
 sleep-time census and therefore also disables that measurement. Neither
 setting repairs delayed consolidation work or proves a fleet-wide bound.
 
+## What the bound measures, and a fleet with no shared surface
+
+`bound` names the accepted-scope statement the census measures: home-to-home
+normalized conflict twins held by two or more non-shared banks. `bound_holds`
+is true only when no such twin exists and no discovered candidate was
+unreadable.
+
+The federation handshake probes in R3 §(e) order — shared surface first, root
+bank second, every other non-shared bank third — so a pair held by two home
+banks is accepted scope, and it is not by itself proof that the handshake is
+too narrow. It is a signal that the accepted scope needs an explanation: a
+genuinely shared fact that belongs on a surface, or a pair that should never
+have been recorded as a conflict.
+
+The handshake checks the configured shared-surface path first and skips
+paths without a regular file. The census reads the candidates returned
+by `discover_banks(root)`. Library callers can pass `banks` to replace that
+walk with an explicit list. The census uses the configured path to classify
+a bank as shared, so the file must be discovered or explicitly listed to
+count. For example, a shared database outside the fleet root is absent from
+the normal sleep-time census unless a discovered file symlink points to it.
+The bound describes the observed home banks. An empty `surface_home_twins`
+can mean there is no shared bank in the census or there are no observed
+pairs shared with a home bank.
+
+Set a common absolute `MNEMOSYNE_SHARED_DB_PATH` to select the same file for
+both resolvers. Without that override, a shared absolute `MNEMOSYNE_HOME` can
+align both paths. With neither override, the census resolves under
+the selected fleet root and the MCP tools resolve under their Hermes home.
+Those defaults agree when the roots agree. They can diverge in a profile
+session whose fleet root is above the profile home, or when
+`MNEMOSYNE_FLEET_ROOT` selects a different root. To align the paths in that
+case, set the same explicit shared database path or Mnemosyne home for both
+processes and make sure the census includes the shared database.
+
 These are source guarantees. Existing installed releases must contain the
 short-timeout correction to provide them. The regression suite
 `tests/test_fleet_conflict_census.py` exercises real foreign and real-bank
