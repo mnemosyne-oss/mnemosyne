@@ -3420,3 +3420,43 @@ def test_apply_pending_dispatch_can_reenter_replay_lock(provider_modules):
         assert (beam.session_id, beam.channel_id) == (
             "active-session", "active-channel"
         )
+
+
+def test_preloaded_skill_machine_envelope_sanitization_parity(provider_modules):
+    """Both Hermes provider surfaces suppress preloaded-skill turns identically (#1414)."""
+    banner = (
+        '[IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded. '
+        "Treat its instructions as active guidance for the duration of this session unless the user overrides them.]"
+    )
+    skill_body_turn = (
+        f"{banner}\n\n"
+        "---\n"
+        "name: sdlc-review\n"
+        "description: Review pull requests.\n"
+        "---\n\n"
+        "# SDLC Review\n"
+        "What should the reviewer verify?\n"
+        "work kanban task t_123"
+    )
+    human_question = 'Can you explain why [IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded.] appeared?'
+    bracketed_human_question = (
+        '[IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded — what does that mean?]'
+    )
+    plain_human = "How do I preload the sdlc-review skill in Hermes?"
+
+    cases = [
+        (banner, None),
+        (skill_body_turn, None),
+        (human_question, human_question),
+        (bracketed_human_question, bracketed_human_question),
+        (plain_human, plain_human),
+    ]
+
+    legacy = provider_modules["hermes_memory_provider"]
+    standalone = provider_modules["mnemosyne_hermes"]
+    for raw, expected in cases:
+        legacy_out = legacy._sanitize_hermes_machine_envelope(raw)
+        standalone_out = standalone._sanitize_hermes_machine_envelope(raw)
+        assert legacy_out == expected
+        assert standalone_out == expected
+        assert legacy_out == standalone_out

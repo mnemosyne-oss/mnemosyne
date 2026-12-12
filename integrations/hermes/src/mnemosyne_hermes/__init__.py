@@ -1493,6 +1493,10 @@ _HERMES_MULTI_PROCESS_PATTERN: re.Pattern = re.compile(
     r"^\[IMPORTANT:\s+\d+\s+background\s+processes?\s+completed\b.*?\]\s*$",
     re.IGNORECASE | re.DOTALL,
 )
+_HERMES_SKILL_PRELOADED_PATTERN: re.Pattern = re.compile(
+    r'^\[IMPORTANT:\s+The\s+user\s+launched\s+this\s+(?:CLI\s+)?session\s+with\s+the\s+(?:"[^"\r\n\]]+"|\'[^\'\r\n\]]+\')\s+skill\s+preloaded(?:\.[^\]?\r\n]*|\s*)\]\s*',
+    re.IGNORECASE,
+)
 
 _HERMES_AUTHENTIC_MACHINE_PATTERNS: Tuple[re.Pattern, ...] = (
     *_HERMES_AUTHENTIC_SYSTEM_NOTES,
@@ -1501,6 +1505,7 @@ _HERMES_AUTHENTIC_MACHINE_PATTERNS: Tuple[re.Pattern, ...] = (
     _HERMES_MCP_RELOAD_PATTERN,
     _HERMES_WATCH_STATUS_PATTERN,
     _HERMES_MULTI_PROCESS_PATTERN,
+    _HERMES_SKILL_PRELOADED_PATTERN,
 )
 
 
@@ -1529,7 +1534,8 @@ def _sanitize_hermes_machine_envelope_core(user_content: str) -> Optional[str]:
     """Best-effort text-only sanitization of Hermes machine-generated envelopes.
 
     Filters synthetic execution notices (background processes, cron preambles,
-    delegation completions, compaction handoffs) from autosave in sync_turn().
+    delegation completions, compaction handoffs, preloaded CLI skills) from
+    autosave in sync_turn().
     Filtering is explicitly best-effort rather than an origin guarantee;
     ambiguous input and genuine human questions quoting notice terms are
     preserved conservatively.
@@ -1697,6 +1703,10 @@ def _sanitize_hermes_machine_envelope_core(user_content: str) -> Optional[str]:
     if _HERMES_MULTI_PROCESS_PATTERN.match(text):
         return None
 
+    # 5. Preloaded CLI skill envelope (banner + full skill body without an explicit end delimiter)
+    if _HERMES_SKILL_PRELOADED_PATTERN.match(text):
+        return None
+
     return text
 
 
@@ -1717,6 +1727,8 @@ def _is_human_inquiry_envelope(text: str) -> bool:
     if any(pat.match(text) for pat in _HERMES_AUTHENTIC_MACHINE_PATTERNS):
         return False
     header, rest = m.group(1), m.group(2).strip()
+    if rest and any(pat.match(rest) for pat in _HERMES_AUTHENTIC_MACHINE_PATTERNS):
+        return False
     return _is_conversational_inquiry(header) or (bool(rest) and _is_conversational_inquiry(rest))
 
 
