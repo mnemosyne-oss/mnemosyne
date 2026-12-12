@@ -206,7 +206,7 @@ SELECT scope, session_id, COUNT(*) FROM working_memory GROUP BY scope, session_i
 
 Use `scope="global"` for durable facts that must be recallable everywhere.
 
-### MEMORIA regex extraction
+### Automatic regex extraction and identity capture
 
 These environment variables are off by default. Values of `1`, `true`, `yes`, and `on` enable each switch.
 
@@ -215,8 +215,10 @@ These environment variables are off by default. Values of `1`, `true`, `yes`, an
 | `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` | Skips automatic MEMORIA instruction and preference extraction. |
 | `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION` | Skips all automatic MEMORIA regex extraction, including metrics, dates, timelines, versions, sequences, instructions, preferences, and legacy regex KG. This switch overrides `MNEMOSYNE_REGEX_KG`. |
 | `MNEMOSYNE_REGEX_KG` | Enables the legacy MEMORIA regex rules for negations, decisions, and entity-action pairs. |
+| `MNEMOSYNE_DISABLE_EPISODIC_GRAPH_FACTS` | Skips automatic pattern-based `EpisodicGraph.extract_facts()` triple extraction into `facts`, `graph_edges`, and `consolidated_facts`. |
+| `MNEMOSYNE_DISABLE_IDENTITY_CAPTURE` | Skips automatic Hermes `[IDENTITY]` turn capture (`_capture_identity_signals`). |
 
-Both opt-outs affect future extraction. Original working-memory writes still succeed, and existing derived rows remain available under the ordinary recall rules. These switches apply to the MEMORIA regex writer. Episodic Graph, LLM extraction, and Hermes identity capture use separate paths.
+All opt-outs affect future extraction only. Original working-memory writes still succeed, and existing derived rows remain available under the ordinary recall rules. Each switch controls its own writer independently; LLM extraction uses a separate path. When Hermes identity capture is enabled, it routes through normal write admission (`ignore_patterns` and `write_classifier`).
 
 ## Vector Compression & Embedding Model
 

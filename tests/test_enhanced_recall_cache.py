@@ -356,6 +356,33 @@ def test_raw_fact_fallback_invalidates_only_opted_in_legacy_cache(enhanced, monk
     assert len(calls) == (2 if enabled else 1)
 
 
+@pytest.mark.parametrize("enabled", [False, True], ids=["linear", "polyphonic"])
+@pytest.mark.parametrize("legacy_polyphonic_value", [True, "gated_memoria_rrf"])
+def test_polyphonic_memoria_rrf_invalidates_only_polyphonic_legacy_cache(
+    enhanced, monkeypatch, enabled, legacy_polyphonic_value,
+):
+    memory, calls = enhanced
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1" if enabled else "0")
+    query = "What is the response time of Zephyr?"
+
+    def dump_legacy_key(payload, **options):
+        # Recreate both the old Boolean and the pre-weighted diversity marker.
+        payload["active"]["polyphonic_recall"] = legacy_polyphonic_value if enabled else False
+        return json.dumps(payload, **options)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(beam_module, "json", SimpleNamespace(dumps=dump_legacy_key))
+        legacy_results = _call(memory, query)
+
+    current_results = _call(memory, query)
+    if enabled:
+        assert current_results != legacy_results
+    else:
+        assert current_results == legacy_results
+    assert _call(memory, query) == current_results
+    assert len(calls) == (2 if enabled else 1)
+
+
 def test_successful_invalidate_clears_persisted_enhanced_recall_cache(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
     monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")

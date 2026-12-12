@@ -320,6 +320,9 @@ except Exception as _persona_import_exc:  # pragma: no cover - graceful import f
         PERSONA_FILE = Path.home() / ".hermes" / "memory" / "persona.md"
         PERSONA_TOKEN_CAP = 1500
 
+        def _persona_hermes_home(self) -> Optional[Path]:
+            return None
+
         def _persona_block(self) -> str:
             return ""
 
@@ -2885,6 +2888,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _session_id(self, value):
         self._write_slot()["session_id"] = value
 
+    def _persona_hermes_home(self):
+        slot = self._binding_slot()
+        if "hermes_home" in slot:
+            return slot["hermes_home"] or None
+        parent = getattr(super(), "_persona_hermes_home", None)
+        return parent() if callable(parent) else (getattr(self, "_hermes_home", None) or None)
+
     def initialize(self, session_id: str, **kwargs) -> None:
         """Initialize Mnemosyne beam for this session."""
         _announce_embedding_engine_unavailable()
@@ -2989,6 +2999,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # half-built slot reads as beam=None, which every entry point already
         # handles — no silent reroute either way.
         self.__dict__["_ambient_key"] = init_key
+        self._write_slot()["hermes_home"] = self._hermes_home
         self._beam = None
         self._init_error = None
         self._unavailable_reason_code = "never_initialized"
@@ -3680,21 +3691,31 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     ]
 
     def _capture_identity_signals(self, user_content: str) -> None:
+        if os.environ.get("MNEMOSYNE_DISABLE_IDENTITY_CAPTURE", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        ):
+            return
         content_lower = user_content.lower()
         for signal in self._IDENTITY_SIGNALS:
             if re.search(r'\b' + re.escape(signal) + r'\b', content_lower):
-                # Save identity memory with high importance for durable recall
-                from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
+                # Save identity memory through normal write admission using the
+                # active operation's policy snapshot so ignore_patterns and
+                # write_classifier still govern raw user turns (#1452).
+                from mnemosyne.core.filters import admit_memory_write
 
+                policy = self._current_operation_write_policy()
+                stored_identity = f"[IDENTITY] {user_content[:400]}"
+                if not admit_memory_write(stored_identity, policy=policy)[0]:
+                    return
                 self._beam.remember(
-                    content=f"[IDENTITY] {user_content[:400]}",
+                    content=stored_identity,
                     source="identity",
                     importance=0.85,
                     scope="global",
                     veracity="stated",
                     **self._write_identity_kwargs(),
-                    _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
-                    _write_policy=self._current_operation_write_policy(),
+                    _write_policy=policy,
+                    _write_policy_content=user_content,
                 )
                 break  # One identity memory per turn
 
