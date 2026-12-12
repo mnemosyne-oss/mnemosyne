@@ -439,7 +439,7 @@ def _handle_recall(arguments: Dict[str, Any]) -> Dict[str, Any]:
     # Optional filters Mnemosyne.recall() already accepts; a blank string is
     # "omitted" (same convention as query_time above), never a filter on "".
     filter_kwargs = {}
-    for filter_key in ("from_date", "to_date", "source"):
+    for filter_key in ("from_date", "to_date", "source", "veracity", "memory_type"):
         value = arguments.get(filter_key)
         if isinstance(value, str) and value.strip():
             filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()

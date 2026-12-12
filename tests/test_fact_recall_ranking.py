@@ -439,7 +439,14 @@ def test_malformed_mention_counts_do_not_establish_provenance(filtered_fact_memo
     assert not beam.fact_recall("orchid", source="decision")
 
 
-@pytest.mark.parametrize("filters", [{"source": "decision"}, {"author_id": "alice"}, {"channel_id": "test"}])
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {"source": "decision"}, {"author_id": "alice"}, {"channel_id": "test"},
+        {"veracity": "stated"}, {"memory_type": "instruction"},
+    ],
+    ids=["source", "author", "channel", "veracity", "memory-type"],
+)
 def test_enhanced_filtered_facts_are_rechecked_after_source_expires(filtered_fact_memory, monkeypatch, filters):
     from datetime import datetime, timezone
 
@@ -455,7 +462,10 @@ def test_enhanced_filtered_facts_are_rechecked_after_source_expires(filtered_fac
     beam = filtered_fact_memory
     monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
     monkeypatch.setattr(beam_module, "datetime", RecallClock)
-    parent = beam.remember("The signed copy is in the cabinet.", source="decision", author_id="alice")
+    parent = beam.remember(
+        "The signed copy is in the cabinet.", source="decision", author_id="alice",
+        veracity="stated", memory_type="instruction",
+    )
     assert parent
     beam.conn.execute(
         "UPDATE working_memory SET valid_until='2026-09-10T12:01:00Z' WHERE id=?", (parent,),
@@ -569,6 +579,73 @@ def test_filtered_fact_reads_share_a_snapshot(filtered_fact_memory, caller_trans
     if caller_transaction:
         beam.conn.rollback()
         assert beam.conn.execute("SELECT source FROM working_memory WHERE id=?", (parent,)).fetchone()[0] == "decision"
+
+
+def test_filtered_fact_recall_respects_veracity_and_memory_type(filtered_fact_memory, monkeypatch):
+    from mnemosyne.core.veracity_consolidation import VeracityConsolidator
+
+    beam = filtered_fact_memory
+    kept = beam.remember(
+        "The signed orchid instruction is stored in the vault.",
+        source="decision",
+        scope="global",
+        veracity="stated",
+        memory_type="instruction",
+    )
+    wrong_veracity = beam.remember(
+        "The inferred orchid instruction is in the annex.",
+        source="decision",
+        scope="global",
+        veracity="inferred",
+        memory_type="instruction",
+    )
+    wrong_type = beam.remember(
+        "The stated orchid artifact sits on the shelf.",
+        source="decision",
+        scope="global",
+        veracity="stated",
+        memory_type="artifact",
+    )
+    assert all((kept, wrong_veracity, wrong_type))
+
+    _insert_fact(beam, "f-kept", "orchid", "lives_in", "vault", 0.9, source_msg_id=kept)
+    _insert_fact(beam, "f-wrong-ver", "orchid", "lives_in", "annex", 0.9, source_msg_id=wrong_veracity)
+    _insert_fact(beam, "f-wrong-type", "orchid", "lives_in", "shelf", 0.9, source_msg_id=wrong_type)
+
+    consolidator = VeracityConsolidator(conn=beam.conn, db_path=beam.db_path)
+    consolidator.consolidate_fact("Orchid", "has_vault", "north", "stated", kept)
+    consolidator.consolidate_fact("Orchid", "has_annex", "south", "inferred", wrong_veracity)
+    consolidator.consolidate_fact("Orchid", "has_shelf", "west", "stated", wrong_type)
+
+    by_veracity = beam.fact_recall("orchid", veracity="stated")
+    assert {row["content"] for row in by_veracity} == {
+        "orchid lives_in vault",
+        "orchid lives_in shelf",
+        "Orchid has_vault north",
+        "Orchid has_shelf west",
+    }
+
+    by_type = beam.fact_recall("orchid", memory_type="instruction")
+    assert {row["content"] for row in by_type} == {
+        "orchid lives_in vault",
+        "orchid lives_in annex",
+        "Orchid has_vault north",
+        "Orchid has_annex south",
+    }
+
+    combined = beam.fact_recall("orchid", veracity="stated", memory_type="instruction")
+    assert {row["content"] for row in combined} == {
+        "orchid lives_in vault",
+        "Orchid has_vault north",
+    }
+
+    monkeypatch.setenv("MNEMOSYNE_FACT_RECALL_ENABLED", "1")
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    merged = beam.recall(
+        "orchid", top_k=10, veracity="stated", memory_type="instruction", _track_recall=False,
+    )
+    fact_contents = {row["content"] for row in merged if row.get("tier") == "fact"}
+    assert fact_contents == {"orchid lives_in vault", "Orchid has_vault north"}
 
 
 if __name__ == "__main__":  # allow direct execution without pytest

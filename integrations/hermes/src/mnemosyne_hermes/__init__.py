@@ -4265,7 +4265,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 recall_kwargs[weight_key] = args[weight_key]
         # Apply the same non-blank filters to both banks before ranking.
         filter_kwargs = {}
-        for filter_key in ("from_date", "to_date", "source"):
+        for filter_key in ("from_date", "to_date", "source", "veracity", "memory_type"):
             value = args.get(filter_key)
             if isinstance(value, str) and value.strip():
                 filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
