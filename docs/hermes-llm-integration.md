@@ -17,12 +17,19 @@ running inside Hermes — without dragging Hermes' auth into Mnemosyne core.
 
 ## Behavior
 
-The host backend is **disabled by default** to preserve existing standalone
-behavior after upgrading. To opt in:
+The host backend is **disabled by default**. To enable it in the active
+Hermes profile's `config.yaml`:
 
-```bash
-export MNEMOSYNE_HOST_LLM_ENABLED=true
+```yaml
+memory:
+  mnemosyne:
+    host_llm_enabled: true
 ```
+
+Mnemosyne checks the Hermes profile, then Core's `config.yaml`, then
+`MNEMOSYNE_HOST_LLM_ENABLED`, and defaults to `false`. A consolidation run
+uses the value resolved at the start of that run for all sessions. Settings
+changed on disk take effect on the next run without restarting Hermes.
 
 When enabled and a host backend is registered (which happens automatically
 when Mnemosyne is loaded as a Hermes memory provider):
@@ -142,11 +149,6 @@ summaries used an LLM. With no usable LLM the command can still succeed using
 AAAK and logs a fallback warning. A `--dry-run` previews eligible work
 without invoking an LLM. Its method and usage counts do not predict the actual
 backend.
-
-For consolidation inside Hermes, set `host_llm_enabled: true` in
-Mnemosyne's `config.yaml` or export `MNEMOSYNE_HOST_LLM_ENABLED=true` before
-starting Hermes. Mnemosyne reads this setting at startup. When both are
-present, the YAML value takes precedence.
 
 ## For other agents
 

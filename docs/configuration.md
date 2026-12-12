@@ -411,6 +411,8 @@ Set `MNEMOSYNE_LLM_MODEL=MiniMax-M2.7` to select the non-default model.
 
 Route consolidation and fact extraction through a host-provided LLM (e.g., Hermes' authenticated `agent.auxiliary_client.call_llm`). Useful for OAuth-backed providers like `openai-codex` that don't fit the URL+API-key remote shape.
 
+For `host_llm_enabled`, the active Hermes profile's `memory.mnemosyne` entry takes precedence over Core's `config.yaml`, then the environment variable, then the default. Changes apply at the start of the next consolidation run.
+
 | Variable | Default | Description |
 |---|---|---|
 | `MNEMOSYNE_HOST_LLM_ENABLED` | `false` | Opt in to host-adapter routing |
@@ -425,7 +427,7 @@ When the host call fails, the adapter falls back to the local GGUF model rather 
 With `MNEMOSYNE_LLM_ENABLED=true`:
 
 ```text
-0. Host LLM adapter (if MNEMOSYNE_HOST_LLM_ENABLED=true AND a backend is registered)
+0. Host LLM adapter (if host_llm_enabled resolves to true AND a backend is registered)
    ↓ (on failure: skip remote, go to local)
 1. Remote LLM (if no host call was attempted, an explicit or provider-preset-resolved remote base URL is available, AND MNEMOSYNE_FORCE_LOCAL is not enabled)
    ↓ (on a retryable failure; an empty answer is not retried)

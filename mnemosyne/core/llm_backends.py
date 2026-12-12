@@ -6,7 +6,7 @@ through a host-provided completion endpoint (e.g., Hermes' authenticated
 auxiliary client).
 
 Standalone Mnemosyne ignores this registry. When a host registers a backend
-and the user opts in via MNEMOSYNE_HOST_LLM_ENABLED=true, both consolidation
+and the user opts in via host_llm_enabled, both consolidation
 (summarize_memories) and structured fact extraction (extract_facts) consult
 the backend before falling through to the existing remote/local chain.
 
@@ -17,6 +17,8 @@ backend just routes to whichever provider/model the host has authenticated.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Callable, Optional, Protocol
 
@@ -75,6 +77,9 @@ class CallableLLMBackend:
 
 
 _backend: Optional[LLMBackend] = None
+_host_llm_opt_in: ContextVar[Optional[tuple[Optional[str], bool]]] = ContextVar(
+    "host_llm_opt_in", default=None,
+)
 
 
 def set_host_llm_backend(backend: Optional[LLMBackend]) -> None:
@@ -90,6 +95,47 @@ def set_host_llm_backend(backend: Optional[LLMBackend]) -> None:
 def get_host_llm_backend() -> Optional[LLMBackend]:
     """Return the registered host LLM backend, or None."""
     return _backend
+
+
+def _resolve_host_llm_enabled(hermes_home: Optional[str] = None) -> bool:
+    from mnemosyne.core.config import _default_config_path, peek_bool
+    from mnemosyne.hermes_config import read_hermes_config_key
+
+    if not hermes_home:
+        try:
+            from hermes_constants import get_hermes_home
+
+            home = get_hermes_home()
+            hermes_home = str(home) if home else None
+        except Exception:
+            # Standalone Core or a host without a resolved turn home.
+            pass
+    value = read_hermes_config_key(hermes_home, "host_llm_enabled")
+    if value is not None:
+        return str(value).strip().lower() in ("1", "true", "yes", "on")
+    config_path = _default_config_path(hermes_home) if hermes_home else None
+    return peek_bool("host_llm_enabled", config_path=config_path)
+
+
+def host_llm_enabled() -> bool:
+    """Use the operation's opt-in, or resolve it at call time outside Beam."""
+    snapshot = _host_llm_opt_in.get()
+    return _resolve_host_llm_enabled() if snapshot is None else snapshot[1]
+
+
+@contextmanager
+def beam_host_llm_config(hermes_home: Optional[str] = None):
+    """Snapshot opt-in for one Beam operation and its nested calls."""
+    snapshot = _host_llm_opt_in.get()
+    if snapshot is not None and (not hermes_home or hermes_home == snapshot[0]):
+        yield
+        return
+    enabled = get_host_llm_backend() is not None and _resolve_host_llm_enabled(hermes_home)
+    token = _host_llm_opt_in.set((hermes_home, enabled))
+    try:
+        yield
+    finally:
+        _host_llm_opt_in.reset(token)
 
 
 def call_host_llm(

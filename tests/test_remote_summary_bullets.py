@@ -12,7 +12,7 @@ from mnemosyne.core import local_llm
 def remote_answer(monkeypatch):
     """Stub only HTTP transport, retaining remote parsing and summary cleanup."""
     monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-    monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", False)
+    monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: False)
     monkeypatch.setattr(local_llm, "LLM_BASE_URL", "http://summary.invalid/v1")
     monkeypatch.setattr(local_llm, "LLM_API_KEY", "")
     monkeypatch.setattr(local_llm, "LLM_EXTRA_BODY", {})
@@ -83,7 +83,7 @@ def test_local_summary_still_removes_bullet_echoes(monkeypatch, remote_answer, p
     elif path == "remote-fallback":
         post.return_value = httpx.Response(400, request=httpx.Request("POST", "http://summary.invalid"))
     else:
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: True)
         from mnemosyne.core.llm_backends import CallableLLMBackend, set_host_llm_backend
 
         set_host_llm_backend(CallableLLMBackend("empty", lambda prompt, **kwargs: ""))

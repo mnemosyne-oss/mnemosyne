@@ -47,7 +47,6 @@ REQUIRES_RESTART: Set[str] = {
     "vec_type",
     "llm_repo",
     "llm_file",
-    "host_llm_enabled",
     "author_id",
     "author_type",
     "channel_id",
@@ -355,12 +354,12 @@ DEFAULTS: Dict[str, Any] = {
 }
 
 
-def _default_config_path() -> Path:
+def _default_config_path(hermes_home: Optional[str] = None) -> Path:
     """Resolve the config.yaml path."""
     data_dir = os.environ.get("MNEMOSYNE_DATA_DIR")
     if data_dir:
         return Path(data_dir) / "config.yaml"
-    hermes_home = os.environ.get("HERMES_HOME")
+    hermes_home = hermes_home or os.environ.get("HERMES_HOME")
     if hermes_home:
         return Path(hermes_home) / "mnemosyne" / "config.yaml"
     return Path.home() / ".hermes" / "mnemosyne" / "config.yaml"
@@ -836,14 +835,14 @@ def get(key: str, default: Any = None) -> Any:
     return get_config().get(key, default)
 
 
-def peek(key: str, default: Any = None) -> Any:
+def peek(key: str, default: Any = None, *, config_path: Optional[Path] = None) -> Any:
     """Read one config value without creating or seeding config.yaml.
 
     Uses the same YAML key resolution and ``config.yaml > env > default``
     precedence as :func:`get`. Suitable for import-time lookups because it
     reads the file directly without initializing the shared config instance.
     """
-    path = _default_config_path()
+    path = config_path or _default_config_path()
     try:
         # Path.exists() still propagates EACCES for an unreadable parent;
         # read-only callers must not fail on a config they cannot reach.
@@ -868,9 +867,9 @@ def peek(key: str, default: Any = None) -> Any:
     return default
 
 
-def peek_bool(key: str, default: bool = False) -> bool:
+def peek_bool(key: str, default: bool = False, *, config_path: Optional[Path] = None) -> bool:
     """Boolean variant of :func:`peek`; never seeds config.yaml."""
-    val = peek(key)
+    val = peek(key, config_path=config_path)
     if val is None:
         return default
     if isinstance(val, bool):

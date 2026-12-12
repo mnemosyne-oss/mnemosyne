@@ -17,7 +17,8 @@ import re
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from mnemosyne.core.config import peek, peek_bool, resolve_llm_enabled
+from mnemosyne.core.config import peek, resolve_llm_enabled
+from mnemosyne.core.llm_backends import host_llm_enabled
 from mnemosyne.core.user_agent import application_user_agent
 
 # --- Config ------------------------------------------------------------------
@@ -139,7 +140,6 @@ LLM_FALLBACK_EXTRA_BODY = _parse_extra_body("MNEMOSYNE_LLM_FALLBACK_EXTRA_BODY")
 # is registered via mnemosyne.core.llm_backends.set_host_llm_backend(),
 # the host backend is consulted before the existing remote/local chain.
 # See docs/hermes-llm-integration.md for the full behavior model.
-HOST_LLM_ENABLED = peek_bool("host_llm_enabled", False)
 HOST_LLM_PROVIDER = os.environ.get("MNEMOSYNE_HOST_LLM_PROVIDER", "").strip() or None
 HOST_LLM_MODEL = os.environ.get("MNEMOSYNE_HOST_LLM_MODEL", "").strip() or None
 HOST_LLM_TIMEOUT = float(os.environ.get("MNEMOSYNE_HOST_LLM_TIMEOUT", "15"))  # Configurable via env
@@ -527,11 +527,11 @@ def _host_backend_will_handle_call() -> bool:
     Used to pick the right context budget at chunk time (HOST_LLM_N_CTX vs
     LLM_N_CTX) and to short-circuit llm_available() for Hermes-only users.
     """
-    if not LLM_ENABLED or not HOST_LLM_ENABLED:
+    if not LLM_ENABLED:
         return False
     try:
         from mnemosyne.core.llm_backends import get_host_llm_backend
-        return get_host_llm_backend() is not None
+        return get_host_llm_backend() is not None and host_llm_enabled()
     except Exception:
         return False
 
@@ -556,13 +556,13 @@ def _try_host_llm(
 
     See ``docs/hermes-llm-integration.md`` for the full behavior model.
     """
-    if not LLM_ENABLED or not HOST_LLM_ENABLED:
+    if not LLM_ENABLED:
         return (False, None)
     try:
         from mnemosyne.core.llm_backends import call_host_llm, get_host_llm_backend
     except Exception:
         return (False, None)
-    if get_host_llm_backend() is None:
+    if get_host_llm_backend() is None or not host_llm_enabled():
         return (False, None)
     raw = call_host_llm(
         prompt,

@@ -136,6 +136,97 @@ def test_a_b_a_persona_uses_the_home_recorded_at_initialization(
         assert f"Persona rule for home {other}" not in block
 
 
+@pytest.fixture
+def auxiliary_calls(monkeypatch):
+    from mnemosyne.core import local_llm
+
+    calls = []
+
+    def complete(**kwargs):
+        calls.append(kwargs["task"])
+        return {"choices": [{"message": {"content": "The team checks the backup."},
+                              "finish_reason": "stop"}]}
+
+    auxiliary = types.ModuleType("agent.auxiliary_client")
+    auxiliary.call_llm = complete
+    agent = types.ModuleType("agent")
+    agent.auxiliary_client = auxiliary
+    monkeypatch.setitem(sys.modules, "agent", agent)
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", auxiliary)
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
+    monkeypatch.setattr(local_llm, "LLM_BASE_URL", "")
+    monkeypatch.setattr(local_llm, "_llm_available", False)
+    monkeypatch.setattr(local_llm, "_load_llm", lambda: None)
+    return calls
+
+
+def _set_host_llm_profile(home, enabled):
+    (home / "config.yaml").write_text(
+        f"memory:\n  mnemosyne:\n    host_llm_enabled: {str(enabled).lower()}\n",
+        encoding="utf-8",
+    )
+
+
+def test_initialization_in_another_turn_does_not_change_host_llm_opt_in(
+    tmp_path, fake_host, auxiliary_calls,
+):
+    home_a = _seed_home(tmp_path, "opt-out")
+    home_b = _seed_home(tmp_path, "opt-in")
+    _set_host_llm_profile(home_a, False)
+    _set_host_llm_profile(home_b, True)
+    provider = register_memory_provider(_RegisteringCtx())
+    fake_host["home"] = str(home_a)
+    try:
+        provider.initialize("session-a", hermes_home=str(home_a), agent_context="primary")
+        beam_a = provider._beam
+        assert beam_a is not None, provider._init_error
+        # B initializes while the host's read context still belongs to A.
+        provider.initialize("session-b", hermes_home=str(home_b), agent_context="primary")
+        assert provider._beam is beam_a
+        assert beam_a.remember("Atlas will check its blue backup.", source="conversation")
+        assert beam_a.sleep(force=True)["llm_used"] == 0
+        assert auxiliary_calls == []
+
+        fake_host["home"] = str(home_b)
+        beam_b = provider._beam
+        assert beam_b is not beam_a
+        assert beam_b.remember("Beacon will check its green backup.", source="conversation")
+        assert beam_b.sleep(force=True)["llm_used"] == 1
+        assert auxiliary_calls
+    finally:
+        fake_host["home"] = None
+        provider.shutdown()
+
+
+def test_explicit_extraction_uses_the_bound_home_outside_a_turn(
+    tmp_path, fake_host, auxiliary_calls, monkeypatch,
+):
+    home = _seed_home(tmp_path, "bound-opt-out")
+    ambient = _seed_home(tmp_path, "ambient-opt-in")
+    _set_host_llm_profile(home, False)
+    _set_host_llm_profile(ambient, True)
+    monkeypatch.setenv("HERMES_HOME", str(ambient))
+    provider = register_memory_provider(_RegisteringCtx())
+    assert fake_host["home"] is None
+    provider.initialize("session-a", hermes_home=str(home), agent_context="primary")
+    try:
+        assert provider._beam is not None, provider._init_error
+        result = json.loads(provider.handle_tool_call("mnemosyne_remember", {
+            "content": "Atlas keeps the blue ledger in the north cabinet.", "extract": True,
+        }))
+        assert result["status"] == "stored", result
+        assert auxiliary_calls == []
+
+        _set_host_llm_profile(home, True)
+        result = json.loads(provider.handle_tool_call("mnemosyne_remember", {
+            "content": "Beacon keeps the green ledger on the top shelf.", "extract": True,
+        }))
+        assert result["status"] == "stored", result
+        assert auxiliary_calls
+    finally:
+        provider.shutdown()
+
+
 def test_a_b_a_turns_route_every_write_to_the_turn_home(tmp_path, fake_host):
     home_a = _seed_home(tmp_path, "turn-home-a")
     home_b = _seed_home(tmp_path, "turn-home-b")

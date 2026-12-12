@@ -214,7 +214,7 @@ def test_sleep_does_not_store_truncated_host_or_local_summary(
         pytest.fail("Consolidation must skip the remote tier after trying Hermes")
 
     monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-    monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", backend != "llamacpp")
+    monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: backend != "llamacpp")
     monkeypatch.setattr(local_llm, "LLM_BASE_URL", "")
     if backend == "llamacpp" or uses_fallback:
         monkeypatch.setattr(local_llm, "_llm_backend", "llamacpp")
