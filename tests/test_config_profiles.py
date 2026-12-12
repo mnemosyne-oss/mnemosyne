@@ -437,7 +437,7 @@ class TestConfigReader:
         assert any("requires restart" in r.message.lower() for r in caplog.records)
 
     @pytest.mark.parametrize("operation", ["set", "reload"])
-    def test_host_llm_opt_out_warns_that_restart_is_required(self, temp_config, caplog, operation):
+    def test_host_llm_opt_out_does_not_require_restart(self, temp_config, caplog, operation):
         temp_config.set("host_llm_enabled", True)
         caplog.clear()
 
@@ -448,7 +448,7 @@ class TestConfigReader:
             assert "host_llm_enabled" in temp_config.reload()
 
         assert temp_config.get_bool("host_llm_enabled") is False
-        assert "Config key 'host_llm_enabled' requires restart" in caplog.text
+        assert "requires restart" not in caplog.text
 
     def test_no_yaml_no_crash(self, temp_config, monkeypatch):
         """Config works without a config.yaml file."""

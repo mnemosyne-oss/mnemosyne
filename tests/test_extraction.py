@@ -660,7 +660,7 @@ from mnemosyne.core.llm_backends import (  # noqa: E402
 
 def _enable_host(monkeypatch):
     monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-    monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+    monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: True)
     monkeypatch.setattr(local_llm, "HOST_LLM_PROVIDER", None)
     monkeypatch.setattr(local_llm, "HOST_LLM_MODEL", None)
 
@@ -708,7 +708,7 @@ def test_host_extract_facts_skips_remote_on_host_miss(monkeypatch):
 def test_host_extract_facts_unchanged_when_HOST_LLM_ENABLED_false(monkeypatch):
     """REGRESSION: existing behavior preserved when host is off."""
     monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-    monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", False)
+    monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: False)
     monkeypatch.setattr(local_llm, "LLM_BASE_URL", "http://remote/v1")
     set_host_llm_backend(CallableLLMBackend("test", lambda *a, **k: "Host fact.\nAnother host fact."))
     with patch.object(local_llm, "_call_remote_llm", return_value="Remote fact one.\nRemote fact two."):
@@ -756,7 +756,7 @@ def test_remote_extract_facts_rejects_token_truncated_reasoning(monkeypatch):
     """Malformed remote output records its tier and returns no facts."""
     reset_extraction_stats()
     monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-    monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", False)
+    monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: False)
     monkeypatch.setattr(local_llm, "LLM_BASE_URL", "http://remote/v1")
     remote = MagicMock(return_value="<think>truncated")
     local = MagicMock()
@@ -777,7 +777,7 @@ def test_local_extract_facts_rejects_token_truncated_reasoning(monkeypatch):
     """Malformed local output records its tier and returns no facts."""
     reset_extraction_stats()
     monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-    monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", False)
+    monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: False)
     monkeypatch.setattr(local_llm, "LLM_BASE_URL", "")
     monkeypatch.setattr(local_llm, "llm_available", lambda: True)
     local = MagicMock(return_value="<think>truncated")
@@ -796,7 +796,7 @@ def test_host_extract_facts_remote_path_uses_temperature_zero(monkeypatch):
     """REGRESSION (codex finding 2): extract_facts must pass temperature=0.0
     even on the standalone remote path, not just the host path."""
     monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-    monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", False)  # force remote path
+    monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: False)  # force remote path
     monkeypatch.setattr(local_llm, "LLM_BASE_URL", "http://remote/v1")
 
     captured = {}

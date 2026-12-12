@@ -88,7 +88,7 @@ def fake_host_llm(monkeypatch):
     ])
     set_host_llm_backend(backend)
     monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-    monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+    monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: True)
     yield backend
     set_host_llm_backend(None)
 
@@ -343,7 +343,7 @@ class TestLlmTripleWiring:
 
         set_host_llm_backend(_B())
         monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: True)
         try:
             res = beam.remember("Stack note: we standardize on sqlite here.",
                                 source="t", extract=True)
@@ -401,7 +401,7 @@ class TestLlmTripleWiring:
 
         set_host_llm_backend(_B())
         monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: True)
         try:
             beam.remember("We standardize on postgresql.", source="t", extract=True)
             PREF["current"] = "mysql"

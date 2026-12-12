@@ -343,7 +343,7 @@ def test_sleep_does_not_store_partial_remote_summary(
     try:
         _select_transport(monkeypatch, transport)
         monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", False)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda: False)
         monkeypatch.setattr(local_llm, "_llm_available", False)
         monkeypatch.setattr(local_llm, "LLM_BASE_URL", stub.base_url)
         monkeypatch.setattr(local_llm, "LLM_API_KEY", "")

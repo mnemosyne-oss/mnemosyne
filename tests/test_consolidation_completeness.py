@@ -7,7 +7,7 @@ from mnemosyne.core.llm_backends import CallableLLMBackend, set_host_llm_backend
 @pytest.fixture
 def host(monkeypatch):
     monkeypatch.setattr(llm,"LLM_ENABLED",True)
-    monkeypatch.setattr(llm,"HOST_LLM_ENABLED",True)
+    monkeypatch.setattr(llm, "host_llm_enabled", lambda: True)
     monkeypatch.setattr(llm,"HOST_LLM_N_CTX",512)
     monkeypatch.setattr(llm,"LLM_MAX_TOKENS",128)
     monkeypatch.setattr(llm,"SLEEP_PROMPT","")
@@ -112,7 +112,7 @@ def test_summary_sanitization_uses_actual_backend_paths(monkeypatch, backend, ca
     raw={"header":"1. Memories: Alex paid $14.99.","instruction":echo+"\nAlex paid $14.99.","fact":fact,"empty":"Memories:"}[case]
     expected={"header":"Alex paid $14.99.","instruction":"Alex paid $14.99.","fact":fact,"empty":None}[case]
     monkeypatch.setattr(llm,"LLM_ENABLED",True)
-    monkeypatch.setattr(llm,"HOST_LLM_ENABLED",False)
+    monkeypatch.setattr(llm, "host_llm_enabled", lambda: False)
     monkeypatch.setattr(llm,"LLM_API_KEY","")
     monkeypatch.setattr(llm,"LLM_EXTRA_BODY",{})
     monkeypatch.setattr(llm,"LLM_FALLBACK_MODELS",[])

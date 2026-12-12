@@ -3186,6 +3186,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             # contexts can suppress model-refresh mutation.
             self._beam.canonical_owner_id = self._canonical_owner()
             self._beam.agent_context = self._agent_context
+            self._beam._host_llm_hermes_home = init_home
             self._activate_in_module()
             self._acquire_host_llm_backend_ownership()
             self._init_audit_log()
@@ -3770,6 +3771,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         try:
             with self._ensure_beam_access_lock():
                 snapshot = self._auto_sleep_snapshot_locked(expected_session_id)
+                hermes_home = getattr(self._beam, "_host_llm_hermes_home", None)
             if snapshot is not None:
                 (
                     working,
@@ -3795,6 +3797,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                             )
                             sleep_beam.canonical_owner_id = canonical_owner_id
                             sleep_beam.agent_context = agent_context
+                            sleep_beam._host_llm_hermes_home = hermes_home
                             # Session-scoped only (#771): the worker beam is
                             # bound to the triggering session_id above, so
                             # sleep() consolidates just that session. Selecting
@@ -5865,6 +5868,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     "agent_context",
                     getattr(self, "_agent_context", "primary"),
                 )
+                hermes_home = getattr(beam, "_host_llm_hermes_home", None)
                 beam_lock = self._ensure_beam_access_lock()
 
             def _sleep_with_logging():
@@ -5875,6 +5879,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         sleep_beam = BeamClass(**sleep_args)
                         sleep_beam.canonical_owner_id = canonical_owner_id
                         sleep_beam.agent_context = agent_context
+                        sleep_beam._host_llm_hermes_home = hermes_home
                         result = sleep_beam.sleep()
                 except Exception as inner:
                     _log_sleep_outcome("session-end", started, error=inner)

@@ -27,11 +27,13 @@ import time
 import math
 import operator
 from dataclasses import dataclass, field
+from functools import wraps
 
 from mnemosyne.core._connection_gc import collect_connection_cycles
 from mnemosyne.core.config import resolve_beam_runtime, peek
 from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
 from mnemosyne.core.journal import journal_mode
+from mnemosyne.core.llm_backends import consolidation_host_llm_config
 from mnemosyne.core.recall_provenance import append_recall_provenance
 from mnemosyne.core.sqlite_config import configure_busy_timeout
 
@@ -41,6 +43,16 @@ _EPISODIC_EMBEDDING_UNSET = object()
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet, Collection
 from pathlib import Path
+
+
+def _snapshot_consolidation_host_llm(method):
+    @wraps(method)
+    def run(beam, *args, **kwargs):
+        # A provider may bind the bank to a different home than the process.
+        with consolidation_host_llm_config(getattr(beam, "_host_llm_hermes_home", None)):
+            return method(beam, *args, **kwargs)
+
+    return run
 
 
 def _recall_id_batches(conn, ids, reserved=0):
@@ -14876,6 +14888,7 @@ class BeamMemory:
             "degradation": self.degrade_episodic(dry_run=dry_run),
         }
 
+    @_snapshot_consolidation_host_llm
     def sleep(self, dry_run: bool = False, force: bool = False,
               _fleet_census: bool = True) -> Dict:
         """
@@ -15559,6 +15572,7 @@ class BeamMemory:
         }
         return self._attach_fleet_conflict_census(result, _fleet_census)
 
+    @_snapshot_consolidation_host_llm
     def sleep_all_sessions(self, dry_run: bool = False, force: bool = False) -> Dict:
         """
         Consolidate eligible old working memories across all sessions.
