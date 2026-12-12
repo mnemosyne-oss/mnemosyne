@@ -77,8 +77,8 @@ class CallableLLMBackend:
 
 
 _backend: Optional[LLMBackend] = None
-_consolidation_opt_in: ContextVar[Optional[bool]] = ContextVar(
-    "consolidation_host_llm_opt_in", default=None,
+_host_llm_opt_in: ContextVar[Optional[tuple[Optional[str], bool]]] = ContextVar(
+    "host_llm_opt_in", default=None,
 )
 
 
@@ -118,23 +118,24 @@ def _resolve_host_llm_enabled(hermes_home: Optional[str] = None) -> bool:
 
 
 def host_llm_enabled() -> bool:
-    """Use the run's opt-in, or resolve it at call time outside consolidation."""
-    enabled = _consolidation_opt_in.get()
-    return _resolve_host_llm_enabled() if enabled is None else enabled
+    """Use the operation's opt-in, or resolve it at call time outside Beam."""
+    snapshot = _host_llm_opt_in.get()
+    return _resolve_host_llm_enabled() if snapshot is None else snapshot[1]
 
 
 @contextmanager
-def consolidation_host_llm_config(hermes_home: Optional[str] = None):
-    """Snapshot opt-in once, including nested sleep calls in an all-sessions run."""
-    if _consolidation_opt_in.get() is not None:
+def beam_host_llm_config(hermes_home: Optional[str] = None):
+    """Snapshot opt-in for one Beam operation and its nested calls."""
+    snapshot = _host_llm_opt_in.get()
+    if snapshot is not None and (not hermes_home or hermes_home == snapshot[0]):
         yield
         return
     enabled = get_host_llm_backend() is not None and _resolve_host_llm_enabled(hermes_home)
-    token = _consolidation_opt_in.set(enabled)
+    token = _host_llm_opt_in.set((hermes_home, enabled))
     try:
         yield
     finally:
-        _consolidation_opt_in.reset(token)
+        _host_llm_opt_in.reset(token)
 
 
 def call_host_llm(

@@ -3141,6 +3141,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     self._session_id, db_path or "default",
                 )
 
+            # Initialization writes to its own slot even during another home's turn.
+            initialized_beam = self._write_slot()["beam"]
+            if initialized_beam is not None:
+                initialized_beam._host_llm_hermes_home = init_home
+
         except Exception as e:
             # C27: capture the exception so system_prompt_block() can render a
             # visible "UNAVAILABLE" banner every turn and handle_tool_call()
@@ -3186,7 +3191,6 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             # contexts can suppress model-refresh mutation.
             self._beam.canonical_owner_id = self._canonical_owner()
             self._beam.agent_context = self._agent_context
-            self._beam._host_llm_hermes_home = init_home
             self._activate_in_module()
             self._acquire_host_llm_backend_ownership()
             self._init_audit_log()

@@ -74,6 +74,8 @@ def run_scenario(case, hermes_home):
     from mnemosyne_hermes import MnemosyneMemoryProvider
 
     assert not local_llm.LLM_BASE_URL
+    local_llm._llm_available = False
+    local_llm._load_llm = lambda: None
     if case == "late-core":
         core_yaml.write_text("host_llm_enabled: true\n", encoding="utf-8")
 
