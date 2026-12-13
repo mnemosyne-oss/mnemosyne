@@ -731,9 +731,11 @@ def hygiene_status(
 # ---------------------------------------------------------------------------
 
 def validate_delete_override(candidates: List[NoiseCandidate], action: str, force: bool) -> Optional[str]:
-    """Validate the explicit delete override before opening or mutating a bank."""
+    """Validate cleanup overrides before opening or mutating a bank."""
     if type(force) is not bool:
         return "force must be a boolean"
+    if not isinstance(action, str) or action not in _ALLOWED_HYGIENE_ACTIONS:
+        return f"action must be one of {sorted(_ALLOWED_HYGIENE_ACTIONS)}"
     if action == "delete" and not force and any(
         c.suggested_action != "delete" for c in candidates
     ):

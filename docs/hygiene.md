@@ -88,10 +88,13 @@ is not suggested for deletion, including during a dry run. Review the audit firs
 Omitting `--action` (or using `--action keep`) applies each candidate's suggestion.
 Archive and flag overrides retain their existing behavior.
 
-Two sharp edges worth knowing:
+Cleanup accepts only `delete`, `archive`, `flag`, or `keep`. An unknown action
+(such as `--action archve`) returns an error and a nonzero CLI exit status,
+including during a dry run or with an empty candidate file. Core and MCP also
+reject invalid overrides before opening or initializing a bank; `--force` does
+not bypass action validation.
 
-- `--confirm --dry-run` in that order stays a dry run, because `--dry-run` is applied second.
-- `--action` is read positionally without validation, so a typo becomes an unrecognized action and every candidate silently falls through to `kept`. Check the printed counts.
+`--confirm --dry-run` in that order stays a dry run, because `--dry-run` is applied second.
 
 A typical session:
 
