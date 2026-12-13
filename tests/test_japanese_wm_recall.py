@@ -103,6 +103,44 @@ def test_wm_recall_cjk_bigram_rejects_unrelated_japanese_query(tmp_path, monkeyp
         memory.conn.close()
 
 
+def test_wm_bigram_recall_keeps_relevant_japanese_paraphrase_in_a_long_note(tmp_path, monkeypatch):
+    """A query about preventing overlapping runs still finds the longer operations note (#1491)."""
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: False)
+    memory = BeamMemory(session_id="jp-length", db_path=tmp_path / "jp-length.db")
+    try:
+        _insert_wm(
+            memory,
+            "batch-locking",
+            "cronジョブの重複実行対策として、ジョブ開始時にファイルロックを使い排他制御を行う。"
+            "ロック取得に失敗した場合は前回の実行が残っているとみなし、そのまま終了してログに警告を出力する。"
+            "実行時間が長引くケースに備え、タイムアウトは三十分に設定する。"
+            "定義は毎日二時に起動し、同一ホストで複数台が動く場合は対象ホストを限定すること。",
+        )
+        query = "定時実行のバッチが前回の処理と重なって二重に動かないようにするには、どんな方法がありますか？"
+        hits = memory.recall(query, top_k=16, _track_recall=False)
+        assert [hit["id"] for hit in hits] == ["batch-locking"]
+    finally:
+        memory.conn.close()
+
+
+def test_wm_bigram_query_coverage_uses_complete_katakana_words_and_adjacent_han():
+    query = "白鳥とオートミールの関連を記録したい"
+    note_detail = "現地の気温や標高、測定器の仕様、担当者の連絡先などは別の資料に整理する。"
+    relevant = "オートミールを使った白鳥の観察について記録をまとめる。" + note_detail
+    unrelated = "白鳥の群れを見かけた。オートメーションの設定は記・録の順に並べる。" + note_detail
+
+    assert _cjk_bigram_relevance(query, relevant) >= 0.15
+    assert _cjk_bigram_relevance(query, unrelated) < 0.15
+
+
+def test_wm_bigram_query_coverage_does_not_promote_a_short_note_with_generic_overlap():
+    query = "来週の作業で使うツールを確認したい"
+    other_note = "来週の作業は水曜に開始。担当は未定。"
+
+    assert _cjk_bigram_relevance(query, other_note) < 0.15
+
+
 
 @pytest.mark.parametrize(
     ("content", "expected_ids"),
