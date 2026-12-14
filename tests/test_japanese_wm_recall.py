@@ -11,6 +11,9 @@ from mnemosyne.core.beam import (
     BeamMemory,
     _cjk_bigram_relevance,
     _lexical_relevance,
+    _prepare_lexical_content,
+    _prepare_lexical_query,
+    _prepared_lexical_relevance,
     _recall_tokens,
     _wm_cjk_bigram_enabled,
     _wm_full_embedding_cosine,
@@ -124,14 +127,31 @@ def test_wm_bigram_recall_keeps_relevant_japanese_paraphrase_in_a_long_note(tmp_
         memory.conn.close()
 
 
-def test_wm_bigram_query_coverage_uses_complete_katakana_words_and_adjacent_han():
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
+@pytest.mark.parametrize(
+    ("katakana", "admitted"),
+    [
+        pytest.param("オートミール", True, id="complete-term"),
+        pytest.param("オートミールバー", False, id="compound"),
+    ],
+)
+def test_wm_bigram_query_coverage_requires_a_complete_katakana_term(prepared, katakana, admitted):
     query = "白鳥とオートミールの関連を記録したい"
-    note_detail = "現地の気温や標高、測定器の仕様、担当者の連絡先などは別の資料に整理する。"
-    relevant = "オートミールを使った白鳥の観察について記録をまとめる。" + note_detail
-    unrelated = "白鳥の群れを見かけた。オートメーションの設定は記・録の順に並べる。" + note_detail
+    # 白鳥 is the only adjacent Han match. The punctuated 記・録 cannot
+    # corroborate it, so coverage requires the complete Katakana term.
+    note = (
+        f"{katakana}を使った白鳥の観察について記・録をまとめる。"
+        "現地の気温や標高、測定器の仕様、担当者の連絡先などは別の資料に整理する。"
+        "集合場所までの交通手段と調査終了後の片付けについては事前に共有する。"
+    )
 
-    assert _cjk_bigram_relevance(query, relevant) >= 0.15
-    assert _cjk_bigram_relevance(query, unrelated) < 0.15
+    if prepared:
+        prepared_query = _prepare_lexical_query(_recall_tokens(query), query, cjk_bigram=True)
+        score = _prepared_lexical_relevance(prepared_query, _prepare_lexical_content(note))
+    else:
+        score = _cjk_bigram_relevance(query, note)
+
+    assert (score >= 0.15) is admitted
 
 
 def test_wm_bigram_query_coverage_does_not_promote_a_short_note_with_generic_overlap():
