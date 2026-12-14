@@ -1732,15 +1732,22 @@ def _parse_env_optional_int(key: str, default: Optional[int]) -> Optional[int]:
     return _coerce_optional_int(os.environ.get(key), default)
 
 
-def _forget_builtin_mirror(beam, source: str, content: str) -> None:
-    """Forget the mirror rows of a built-in memory entry that Hermes removed or replaced."""
+def _builtin_mirror_ids(beam, source: str, content: str, *, sanitized: bool = False) -> List[str]:
+    """Ids of one target's mirror rows of a built-in entry; ``sanitized`` also matches the sanitizer's stub."""
+    stored = {content}
+    if sanitized:
+        # Off for new content: sanitizing stores blobs, which remember() defers until write admission.
+        from mnemosyne.core.content_sanitizer import sanitize_content
+
+        stored.add(sanitize_content(content)[0])
+    stored = sorted(stored)
+    placeholders = ", ".join("?" for _ in stored)
     rows = beam.conn.execute(
-        "SELECT id FROM working_memory WHERE source = ? AND content = ? "
+        f"SELECT id FROM working_memory WHERE source = ? AND content IN ({placeholders}) "
         "AND (session_id = ? OR scope = 'global')",
-        (source, content, beam.session_id),
+        (source, *stored, beam.session_id),
     ).fetchall()
-    for row in rows:
-        beam.forget_working(row[0])
+    return [row[0] for row in rows]
 
 
 class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
@@ -5108,8 +5115,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     return
                 source = f"builtin_memory_{target}"
                 if previous:
-                    _forget_builtin_mirror(beam, source, previous)
+                    for memory_id in _builtin_mirror_ids(beam, source, previous, sanitized=True):
+                        beam.forget_working(memory_id)
                 if action == "remove":
+                    return
+                # Each target keeps its own row, so removing one never drops the other's mirror.
+                if _builtin_mirror_ids(beam, source, content):
                     return
                 scope = "global" if target == "user" else "session"
                 beam.remember(
@@ -5117,6 +5128,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     source=source,
                     importance=0.7 if target == "user" else 0.5,
                     scope=scope,
+                    dedupe=False,
                     _write_policy=self._current_operation_write_policy(),
                     **self._write_identity_kwargs(),
                 )

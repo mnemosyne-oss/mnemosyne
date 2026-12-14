@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import sys
 import threading
 import types
@@ -644,7 +645,6 @@ def test_session_switch_callback_can_replace_configured_gateway_scope(
         provider._beam.conn.close()
 
 
-
 def _builtin_mirror_rows(provider, target):
     return sorted(
         row[0]
@@ -699,6 +699,88 @@ def test_builtin_memory_remove_and_replace_drop_the_old_mirror(
         provider.on_memory_write("remove", target, "lives in Porto")
         assert _builtin_mirror_rows(provider, target) == ["lives in Porto"]
         provider._beam.conn.close()
+
+
+def _mirror_provider(module, tmp_path, monkeypatch, name):
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_BLOB_DIR", str(tmp_path / "blobs"))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    provider = module.MnemosyneMemoryProvider()
+    provider.initialize(
+        f"mirror-{name}",
+        hermes_home=str(tmp_path / name),
+        profile_isolation=False,
+        agent_context="primary",
+    )
+    assert provider._beam is not None
+    return provider
+
+
+@pytest.mark.parametrize("removed, kept", [("memory", "user"), ("user", "memory")])
+def test_builtin_memory_remove_keeps_the_other_targets_mirror_of_identical_text(
+    tmp_path, monkeypatch, provider_modules, removed, kept
+):
+    """The same text under both targets has one mirror per target; removing one keeps the other."""
+    for name, module in provider_modules.items():
+        provider = _mirror_provider(module, tmp_path, monkeypatch, f"{name}-{removed}")
+        provider.on_memory_write("add", "memory", "prefers tea over coffee")
+        provider.on_memory_write("add", "user", "prefers tea over coffee")
+        assert _builtin_mirror_rows(provider, "memory") == ["prefers tea over coffee"]
+        assert _builtin_mirror_rows(provider, "user") == ["prefers tea over coffee"]
+
+        provider.on_memory_write(
+            "remove", removed, "", metadata={"previous_content": "prefers tea over coffee"}
+        )
+        assert _builtin_mirror_rows(provider, removed) == []
+        assert _builtin_mirror_rows(provider, kept) == ["prefers tea over coffee"]
+        provider._beam.conn.close()
+
+
+@pytest.mark.parametrize("target", ["memory", "user"])
+def test_builtin_memory_remove_and_replace_match_a_sanitized_entry(
+    tmp_path, monkeypatch, provider_modules, target
+):
+    """An entry the content sanitizer stored as a blob stub is found by its original text."""
+    entry = "data:text/plain;base64,aGVsbG8gd29ybGQ="
+    for name, module in provider_modules.items():
+        provider = _mirror_provider(module, tmp_path, monkeypatch, f"{name}-{target}")
+        provider.on_memory_write("add", target, entry)
+        (stored,) = _builtin_mirror_rows(provider, target)
+        assert stored != entry
+
+        provider.on_memory_write(
+            "replace", target, "greets the world", metadata={"previous_content": entry}
+        )
+        assert _builtin_mirror_rows(provider, target) == ["greets the world"]
+
+        provider.on_memory_write("add", target, entry)
+        provider.on_memory_write("remove", target, "", metadata={"previous_content": entry})
+        assert _builtin_mirror_rows(provider, target) == ["greets the world"]
+        provider._beam.conn.close()
+
+
+@pytest.mark.parametrize("target", ["memory", "user"])
+def test_builtin_memory_remove_drops_the_mirror_from_warm_recall(
+    tmp_path, monkeypatch, provider_modules, target
+):
+    """Recall run before a remove does not keep serving the removed entry afterwards."""
+    entry = "the staging orchid database listens on port 6543"
+    for name, module in provider_modules.items():
+        provider = _mirror_provider(module, tmp_path, monkeypatch, f"{name}-{target}")
+
+        def recalled():
+            payload = json.loads(provider.handle_tool_call(
+                "mnemosyne_recall", {"query": "staging orchid database port"},
+            ))
+            return [row.get("content") for row in payload["results"]]
+
+        provider.on_memory_write("add", target, entry)
+        assert entry in recalled()
+
+        provider.on_memory_write("remove", target, "", metadata={"previous_content": entry})
+        assert entry not in recalled()
+        provider.shutdown()
+
 
 def test_provider_tool_sets_match(provider_modules):
     tool_sets = {name: set(_tool_schemas(module)) for name, module in provider_modules.items()}
@@ -3015,6 +3097,11 @@ class _ScopeRecordingBeam:
         self.author_id = "active-author"
         self.author_type = "human"
         self.calls = []
+        # on_memory_write looks up existing built-in mirror rows before it writes.
+        self.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self.conn.execute(
+            "CREATE TABLE working_memory (id TEXT, content TEXT, source TEXT, session_id TEXT, scope TEXT)"
+        )
 
     def get_working_stats(self):
         return {"total": 1}
