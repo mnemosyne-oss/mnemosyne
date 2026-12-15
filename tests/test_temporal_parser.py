@@ -251,6 +251,8 @@ def test_explicit_month_keeps_precedence_over_relative_dates(text, tags):
     ("fixed on 2026/09/02", "2026-09-02", "day",
      ["2026-09-02", "week-36-2026", "wednesday"]),
     ("fixed in September 2026", "2026-09-01", "month", ["2026-09"]),
+    ("Maintenance 31.2.2026, 11.6.2026, September 2026", "2026-09-01", "month",
+     ["2026-09"]),
 ])
 def test_extract_explicit_date_formats(text, expected_date, precision, tags):
     from mnemosyne.core.temporal_parser import extract_temporal
@@ -302,6 +304,76 @@ def test_remember_persists_explicit_date_formats(
     assert row[0] == event_date
     assert row[1] == precision
     assert json.loads(row[2]) == tags
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Installed pkg-10.5.2026-1 on the staging server", None),
+    ("Installed pkg-10.5.2026-1 on 11.6.2026", date(2026, 6, 11)),
+    ("Installed 10.5.2026 on the staging server", date(2026, 5, 10)),
+    ("Installed pkg-10.5.2026 on staging", None),
+    ("Installed 10.5.2026-rc1 on staging", None),
+    ("Installed my-pkg-10.5.2026 on staging", None),
+    ("Maintenance 10.5.2026-11.6.2026", date(2026, 5, 10)),
+    ("Maintenance 10.5.2026-11 June 2026", date(2026, 5, 10)),
+    ("Maintenance 10.5.2026-2026-06-11", date(2026, 5, 10)),
+    ("Maintenance 10.5.2026-11/6/2026", date(2026, 5, 10)),
+    ("Installed 10.5.2026-11.6.2026rc1 on 12.7.2026", date(2026, 7, 12)),
+])
+def test_dotted_date_embedded_in_package_token_is_skipped(text, expected):
+    from mnemosyne.core.temporal_parser import extract_temporal, parse_nl_date
+
+    reference = datetime(2027, 12, 3)
+    result = parse_nl_date(text, reference)
+    if expected is None:
+        assert result is None
+        assert extract_temporal(text, reference) == {
+            "event_date": None,
+            "event_date_precision": "unknown",
+            "temporal_tags": [],
+            "primary_signal": None,
+        }
+    else:
+        assert result == (
+            expected,
+            "day",
+            [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
+             expected.strftime("%A").lower()],
+        )
+
+
+@pytest.mark.parametrize("text, event_date, precision", [
+    ("Installed pkg-10.5.2026-1 on the staging server", None, "unknown"),
+    ("Installed pkg-10.5.2026-1 on 11.6.2026", "2026-06-11", "day"),
+    ("Installed 10.5.2026 on the staging server", "2026-05-10", "day"),
+])
+def test_remember_skips_dotted_date_embedded_in_package_token(
+    tmp_path, monkeypatch, text, event_date, precision
+):
+    """remember() persists only the standalone dotted date, if any."""
+    import sqlite3
+
+    import mnemosyne.core.beam as bm
+
+    monkeypatch.setattr(bm._embeddings, "available", lambda: False)
+    db_path = tmp_path / "memory.db"
+    memory = bm.BeamMemory(session_id="temporal-pkg-token", db_path=db_path)
+    memory_id = memory.remember(text, source="user", extract_entities=False)
+    memory.conn.close()
+
+    # Reopen the database from disk to prove the values were committed.
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute(
+            "SELECT event_date, event_date_precision "
+            "FROM working_memory WHERE id = ?",
+            (memory_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert row is not None
+    assert row[0] == event_date
+    assert row[1] == precision
 
 
 if __name__ == "__main__":
