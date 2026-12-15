@@ -419,6 +419,10 @@ def test_dotted_range_keeps_first_date(text, expected):
     # The same text with a valid second date keeps the range's first date.
     ("Draft 10.5.2026-2026-03-01; confirmed 2026-06-11", date(2026, 5, 10)),
     ("Draft 10.5.2026-3/1/2026; confirmed 6/11/2026", date(2026, 5, 10)),
+    # The dotted branch stops at the invalid 31.2.2026, so the YYYY/MM/DD
+    # branch must look past the invalid range end to the later valid date.
+    ("31.2.2026 and 10.5.2026-2026/02/29; confirmed 2026/06/11", date(2026, 6, 11)),
+    ("31.2.2026 and 10.5.2026-2026/03/01; confirmed 2026/06/11", date(2026, 5, 10)),
 ])
 def test_invalid_range_end_does_not_hide_later_date(text, expected):
     from mnemosyne.core.temporal_parser import parse_nl_date
@@ -616,3 +620,41 @@ def test_range_helper_case_and_compound_handling(text, expected):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("digits", [63, 64, 65, 200])
+@pytest.mark.parametrize("suffix", ["", "-2026-06-11", "-2026/06/11", "-11 June 2026"])
+def test_long_compound_token_is_not_a_date(digits, suffix):
+    """A letter at the start of a long hyphenated token still marks a compound.
+
+    The backward scan is bounded; a token that runs past the bound is treated
+    as a compound rather than as letter-free, so its dotted fragment never
+    becomes a date or a range's first date.
+    """
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    text = "pkg" + "0" * digits + "-10.5.2026" + suffix
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    if suffix:
+        # The continuation is a date of its own, not a range end.
+        assert result is not None and result[0] == date(2026, 6, 11)
+    else:
+        assert result is None
+
+
+@pytest.mark.parametrize("text, expected", [
+    # A letter-free token of exactly the scan bound, after whitespace, is no
+    # compound: the dotted date counts, also as a range's first date.
+    ("v " + "1" * 64 + "-10.5.2026", date(2026, 5, 10)),
+    ("v " + "1" * 64 + "-10.5.2026-2026-06-11", date(2026, 5, 10)),
+    # A longer one is treated as a compound.
+    ("v " + "1" * 65 + "-10.5.2026", None),
+])
+def test_scan_bound_for_letter_free_token(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    if expected is None:
+        assert result is None
+    else:
+        assert result is not None and result[0] == expected
