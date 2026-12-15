@@ -250,6 +250,74 @@ def test_filtered_standalone_recall_skips_canonical_enrichment(
         provider.shutdown()
 
 
+@pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
+def test_recall_label_filters_enforce_episodic_facts_and_guard_older_core(
+    provider_modules, provider_name, tmp_path, monkeypatch,
+):
+    from mnemosyne.core.beam import BeamMemory
+
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    provider = provider_modules[provider_name].MnemosyneMemoryProvider()
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "episodic_facts.db")
+    provider._beam = memory
+    cases = (
+        ("eligible", "The guide stored the paper ledger in the north cabinet.", "stated", "instruction"),
+        ("wrong_veracity", "The assistant placed the blue envelope on the desk.", "inferred", "instruction"),
+        ("wrong_type", "The supervisor checked the backup copy before breakfast.", "stated", "artifact"),
+    )
+    ids = {}
+    for label, content, veracity, memory_type in cases:
+        mid = memory.consolidate_to_episodic(content, [], source="decision", scope="global")
+        assert mid
+        memory.conn.execute(
+            "UPDATE episodic_memory SET veracity = ?, memory_type = ? WHERE id = ?",
+            (veracity, memory_type, mid),
+        )
+        assert memory.annotations.add(
+            memory_id=mid, kind="fact", value="The orchid collection was catalogued.",
+        )
+        ids[label] = mid
+    memory.conn.commit()
+
+    try:
+        filtered = json.loads(provider.handle_tool_call("mnemosyne_recall", {
+            "query": "orchid",
+            "limit": 10,
+            "veracity": "stated",
+            "memory_type": "instruction",
+        }))
+        assert "error" not in filtered
+        assert {row["id"] for row in filtered["results"]} == {ids["eligible"]}
+        assert all(row["tier"] == "episodic" and row.get("fact_match") for row in filtered["results"])
+
+        # Simulate Core 4.0.0 (ee74fb1), where fact_recall lacked veracity/memory_type
+        # and episodic fact matches bypassed both label predicates.
+        def legacy_fact_recall(query: str, top_k: int = 30):
+            return []
+
+        monkeypatch.setattr(memory, "fact_recall", legacy_fact_recall)
+        blocked = json.loads(provider.handle_tool_call("mnemosyne_recall", {
+            "query": "orchid",
+            "limit": 10,
+            "veracity": "stated",
+            "memory_type": "instruction",
+        }))
+        assert "error" in blocked
+        assert "mnemosyne-memory" in blocked["error"]
+        assert "results" not in blocked
+
+        # Unfiltered calls continue working against the older Core signature.
+        unfiltered = json.loads(provider.handle_tool_call("mnemosyne_recall", {
+            "query": "orchid",
+            "limit": 10,
+        }))
+        assert "error" not in unfiltered
+        assert {row["id"] for row in unfiltered["results"]} == set(ids.values())
+    finally:
+        provider.shutdown()
+
+
 def test_import_module_restores_prior_package_identity():
     """_import_module must not leave an unrelated caller bound to a stale module.
 

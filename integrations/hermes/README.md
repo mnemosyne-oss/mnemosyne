@@ -142,10 +142,14 @@ For explicit `mnemosyne_recall`, nonblank `from_date`, `to_date`, `source`,
 in the shared bank when shared reads are enabled. Dates refer to when the
 memory was written. `to_date` includes the whole final day, a nonblank `source`
 matches the stored tag verbatim, and `veracity` / `memory_type` match the
-recorded confidence label and content classification. Structured MEMORIA
-supplements can still appear in filtered results. Standalone Hermes omits
-canonical enrichment on filtered calls. Use `mnemosyne_recall_canonical` to
-query canonical facts directly.
+recorded confidence label and content classification. Filtering by `veracity`
+or `memory_type` requires a Core release that enforces both labels across
+episodic fact matches, linear FTS pools and opt-in fact recall; against an
+older Core (`4.0.0`–`4.2.5`), the provider fails closed with an upgrade error
+instead of returning unfiltered matches. Structured MEMORIA supplements can
+still appear in filtered results. Standalone Hermes omits canonical enrichment
+on filtered calls. Use `mnemosyne_recall_canonical` to query canonical facts
+directly.
 
 Automatic **canonical prefetch** has a separate admission and ranking path. Its default generic-token set excludes a bounded German function-word vocabulary, including `für`, `muss`, and the forms `neue`, `neuen`, `neuer`, `neuem`, and `neues`, and a bounded English closed-class vocabulary such as `with`, `that`, `can`, `too`, `not` and contraction stems like `isn` (from `isn't`). These matches do not count as distinctive evidence. English words that double as names, nouns or dates in personal banks (`will`, `may`, `well`, `done`, `mine`, `don`) stay eligible. This is not universal language detection or compound matching: names made entirely of excluded words, such as `Oder` or `Die Neue`, can be omitted from automatic context. Explicit canonical recall/search remains available for those names under its existing defaults.
 
