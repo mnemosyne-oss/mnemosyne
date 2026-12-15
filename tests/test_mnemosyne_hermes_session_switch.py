@@ -46,7 +46,8 @@ class _RecordingBeam:
         # on_memory_write looks up existing built-in mirror rows before it writes.
         self.conn = sqlite3.connect(":memory:", check_same_thread=False)
         self.conn.execute(
-            "CREATE TABLE working_memory (id TEXT, content TEXT, source TEXT, session_id TEXT, scope TEXT)"
+            "CREATE TABLE working_memory (id TEXT, content TEXT, source TEXT, session_id TEXT, scope TEXT, "
+            "valid_until TEXT, superseded_by TEXT)"
         )
 
     def recall(self, **_kwargs: Any) -> list[dict[str, Any]]:

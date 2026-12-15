@@ -1732,21 +1732,41 @@ def _parse_env_optional_int(key: str, default: Optional[int]) -> Optional[int]:
     return _coerce_optional_int(os.environ.get(key), default)
 
 
-def _builtin_mirror_ids(beam, source: str, content: str, *, sanitized: bool = False) -> List[str]:
-    """Ids of one target's mirror rows of a built-in entry; ``sanitized`` also matches the sanitizer's stub."""
+def _builtin_mirror_ids(
+    beam, source: str, content: str, *, sanitized: bool = False, active_only: bool = False
+) -> List[str]:
+    """Ids of one target's mirror rows of a built-in entry; ``sanitized`` also matches the sanitizer's stub.
+
+    ``active_only`` restricts to live rows (not superseded or expired) for the
+    add on-check; cleanup lookups keep finding historical rows.
+    """
     stored = {content}
     if sanitized:
-        # Off for new content: sanitizing stores blobs, which remember() defers until write admission.
-        from mnemosyne.core.content_sanitizer import sanitize_content
-
-        stored.add(sanitize_content(content)[0])
+        # Pure stub lookup: computing the stored form must not write a blob
+        # for content that was never admitted (remember() stores on write).
+        # An older core (the hermes package allows mnemosyne-memory>=4.0.0
+        # with no upper bound) may lack stored_content_form; degrade to raw
+        # matching only instead of aborting the whole remove/replace.
+        try:
+            from mnemosyne.core.content_sanitizer import stored_content_form
+        except ImportError:
+            stored_content_form = None  # type: ignore[assignment]
+        if stored_content_form is not None:
+            stored.add(stored_content_form(content))
     stored = sorted(stored)
     placeholders = ", ".join("?" for _ in stored)
-    rows = beam.conn.execute(
+    sql = (
         f"SELECT id FROM working_memory WHERE source = ? AND content IN ({placeholders}) "
-        "AND (session_id = ? OR scope = 'global')",
-        (source, *stored, beam.session_id),
-    ).fetchall()
+        "AND (session_id = ? OR scope = 'global')"
+    )
+    params: List[Any] = [source, *stored, beam.session_id]
+    if active_only:
+        sql += (
+            " AND superseded_by IS NULL"
+            " AND (valid_until IS NULL OR julianday(valid_until) > julianday(?))"
+        )
+        params.append(datetime.now(timezone.utc).isoformat())
+    rows = beam.conn.execute(sql, params).fetchall()
     return [row[0] for row in rows]
 
 
@@ -5120,7 +5140,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 if action == "remove":
                     return
                 # Each target keeps its own row, so removing one never drops the other's mirror.
-                if _builtin_mirror_ids(beam, source, content):
+                # Only a live mirror counts: a stale (invalidated, superseded, or
+                # expired) row must not suppress recreating a usable mirror.
+                if _builtin_mirror_ids(beam, source, content, sanitized=True, active_only=True):
                     return
                 scope = "global" if target == "user" else "session"
                 beam.remember(

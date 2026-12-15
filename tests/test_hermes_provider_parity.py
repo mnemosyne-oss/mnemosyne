@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib
 import importlib.abc
 import json
@@ -780,6 +781,243 @@ def test_builtin_memory_remove_drops_the_mirror_from_warm_recall(
         provider.on_memory_write("remove", target, "", metadata={"previous_content": entry})
         assert entry not in recalled()
         provider.shutdown()
+
+
+def _active_rows_with_content(provider, content):
+    return provider._beam.conn.execute(
+        "SELECT id, source FROM working_memory WHERE content = ? "
+        "AND superseded_by IS NULL "
+        "AND (valid_until IS NULL OR julianday(valid_until) > julianday('now')) "
+        "ORDER BY source",
+        (content,),
+    ).fetchall()
+
+
+@pytest.mark.parametrize("target", ["memory", "user"])
+def test_builtin_remove_of_never_added_data_uri_writes_no_blob(
+    tmp_path, monkeypatch, provider_modules, target
+):
+    """A remove lookup must not store a blob for content that was never added."""
+    blob_dir = tmp_path / "blobs"
+
+    def blob_files():
+        if not blob_dir.exists():
+            return set()
+        return {str(p.relative_to(blob_dir)) for p in blob_dir.rglob("*") if p.is_file()}
+
+    for name, module in provider_modules.items():
+        provider = _mirror_provider(module, tmp_path, monkeypatch, f"{name}-{target}-blob")
+        payload = base64.b64encode(f"never added {name} {target}".encode()).decode()
+        entry = f"data:text/plain;base64,{payload}"
+        before = blob_files()
+        provider.on_memory_write(
+            "remove", target, "", metadata={"previous_content": entry}
+        )
+        assert blob_files() == before
+        assert _builtin_mirror_rows(provider, target) == []
+        provider._beam.conn.close()
+
+
+def test_pure_stored_content_form_matches_sanitizer_without_writing(tmp_path, monkeypatch):
+    """The side-effect-free stub helper agrees with sanitize_content but writes nothing."""
+    from mnemosyne.core.content_sanitizer import (
+        sanitize_content,
+        stored_content_form,
+    )
+
+    blob_dir = tmp_path / "blobs"
+    monkeypatch.setenv("MNEMOSYNE_BLOB_DIR", str(blob_dir))
+    entry = "data:text/plain;base64," + base64.b64encode(b"hello world").decode()
+    pure = stored_content_form(entry)
+    assert not blob_dir.exists() or not any(p.is_file() for p in blob_dir.rglob("*"))
+    sanitized, meta = sanitize_content(entry)
+    assert pure == sanitized
+    assert meta["blob_ref"] in pure
+    assert any(p.is_file() for p in blob_dir.rglob("*"))
+
+
+@pytest.mark.parametrize("target", ["memory", "user"])
+@pytest.mark.parametrize("stale_mode", ["invalidate", "superseded", "expired"])
+def test_builtin_readd_after_stale_mirror_creates_active_mirror(
+    tmp_path, monkeypatch, provider_modules, target, stale_mode
+):
+    """Re-adding text whose only mirror is stale must create a new usable mirror."""
+    text = "prefers tea over coffee"
+    for name, module in provider_modules.items():
+        provider = _mirror_provider(
+            module, tmp_path, monkeypatch, f"{name}-{target}-{stale_mode}"
+        )
+        provider.on_memory_write("add", target, text)
+        (mirror_id,) = provider._beam.conn.execute(
+            "SELECT id FROM working_memory WHERE source = ? AND content = ?",
+            (f"builtin_memory_{target}", text),
+        ).fetchone()
+        if stale_mode == "invalidate":
+            assert provider._beam.invalidate(mirror_id)
+        elif stale_mode == "superseded":
+            provider._beam.conn.execute(
+                "UPDATE working_memory SET superseded_by = 'stale-test' WHERE id = ?",
+                (mirror_id,),
+            )
+            provider._beam.conn.commit()
+        else:
+            provider._beam.conn.execute(
+                "UPDATE working_memory SET valid_until = '2000-01-01T00:00:00+00:00' WHERE id = ?",
+                (mirror_id,),
+            )
+            provider._beam.conn.commit()
+        assert _active_rows_with_content(provider, text) == []
+
+        provider.on_memory_write("add", target, text)
+        active = _active_rows_with_content(provider, text)
+        assert len(active) == 1
+        assert active[0][1] == f"builtin_memory_{target}"
+        assert active[0][0] != mirror_id
+        payload = json.loads(provider.handle_tool_call(
+            "mnemosyne_recall", {"query": "prefers tea coffee"},
+        ))
+        assert text in [row.get("content") for row in payload["results"]]
+        provider._beam.conn.close()
+
+
+@pytest.mark.parametrize("first, second", [("memory", "user"), ("user", "memory")])
+@pytest.mark.parametrize("removed", ["memory", "user"])
+def test_builtin_identical_text_both_write_orders_keep_independent_mirrors(
+    tmp_path, monkeypatch, provider_modules, first, second, removed
+):
+    """Both add orders give one mirror per target; removing either keeps the other."""
+    text = "prefers tea over coffee"
+    kept = "user" if removed == "memory" else "memory"
+    for name, module in provider_modules.items():
+        provider = _mirror_provider(
+            module, tmp_path, monkeypatch, f"{name}-{first}-{second}-{removed}"
+        )
+        provider.on_memory_write("add", first, text)
+        provider.on_memory_write("add", second, text)
+        assert _builtin_mirror_rows(provider, "memory") == [text]
+        assert _builtin_mirror_rows(provider, "user") == [text]
+        provider.on_memory_write(
+            "remove", removed, "", metadata={"previous_content": text}
+        )
+        assert _builtin_mirror_rows(provider, removed) == []
+        assert _builtin_mirror_rows(provider, kept) == [text]
+        # Final-owner cleanup: removing the surviving target drops the last mirror.
+        provider.on_memory_write(
+            "remove", kept, "", metadata={"previous_content": text}
+        )
+        assert _builtin_mirror_rows(provider, kept) == []
+        assert _active_rows_with_content(provider, text) == []
+        provider._beam.conn.close()
+
+
+@pytest.mark.parametrize("target", ["memory", "user"])
+@pytest.mark.parametrize("order", ["ordinary_first", "builtin_first"])
+def test_ordinary_remember_is_independent_of_builtin_mirror(
+    tmp_path, monkeypatch, provider_modules, order, target
+):
+    """An ordinary mnemosyne_remember row survives the builtin mirror's removal.
+
+    In the ``builtin_first`` order the ordinary remember may merge into the
+    existing mirror row (known dedupe boundary), so survival is asserted via
+    the ordinary id staying alive and the text remaining recallable, not via
+    an exact row count.
+    """
+    text = "the staging orchid database listens on port 6543"
+    for name, module in provider_modules.items():
+        provider = _mirror_provider(
+            module, tmp_path, monkeypatch, f"{name}-{order}-{target}"
+        )
+
+        def ordinary_remember():
+            payload = json.loads(provider.handle_tool_call(
+                "mnemosyne_remember", {"content": text, "source": "user"},
+            ))
+            assert payload["status"] == "stored"
+            return payload["memory_id"]
+
+        if order == "ordinary_first":
+            ordinary_id = ordinary_remember()
+            provider.on_memory_write("add", target, text)
+        else:
+            provider.on_memory_write("add", target, text)
+            ordinary_id = ordinary_remember()
+
+        provider.on_memory_write(
+            "remove", target, "", metadata={"previous_content": text}
+        )
+        assert _builtin_mirror_rows(provider, target) == []
+        remaining = _active_rows_with_content(provider, text)
+        assert ordinary_id in [row[0] for row in remaining]
+        payload = json.loads(provider.handle_tool_call(
+            "mnemosyne_recall", {"query": "staging orchid database port"},
+        ))
+        assert text in [row.get("content") for row in payload["results"]]
+
+        # Final-owner cleanup: forgetting the ordinary row leaves nothing active.
+        assert provider._beam.forget_working(ordinary_id)
+        assert _active_rows_with_content(provider, text) == []
+        provider._beam.conn.close()
+
+
+@pytest.mark.parametrize("target", ["memory", "user"])
+def test_builtin_add_same_data_uri_twice_creates_single_active_mirror(
+    tmp_path, monkeypatch, provider_modules, target
+):
+    """Re-adding the same data URI (stored as a sanitizer stub) keeps one mirror."""
+    entry = "data:text/plain;base64,aGVsbG8gd29ybGQ="
+    text = "prefers tea over coffee"
+    for name, module in provider_modules.items():
+        provider = _mirror_provider(module, tmp_path, monkeypatch, f"{name}-{target}-dup")
+        provider.on_memory_write("add", target, entry)
+        provider.on_memory_write("add", target, entry)
+        (stored,) = _builtin_mirror_rows(provider, target)
+        active = _active_rows_with_content(provider, stored)
+        assert len(active) == 1
+        assert active[0][1] == f"builtin_memory_{target}"
+
+        provider.on_memory_write("add", target, text)
+        provider.on_memory_write("add", target, text)
+        assert _builtin_mirror_rows(provider, target).count(text) == 1
+        assert len(_active_rows_with_content(provider, text)) == 1
+        provider._beam.conn.close()
+
+
+@pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
+@pytest.mark.parametrize("target", ["memory", "user"])
+def test_builtin_replace_and_remove_without_stored_content_form(
+    tmp_path, monkeypatch, provider_modules, provider_name, target
+):
+    """An older core without stored_content_form degrades to raw matching only.
+
+    integrations/hermes/pyproject.toml allows mnemosyne-memory>=4.0.0 with no
+    upper bound, and on_memory_write swallows exceptions, so a missing symbol
+    must not silently drop a replace's new entry or a remove.
+    """
+    import mnemosyne.core.content_sanitizer as sanitizer_module
+
+    module = provider_modules[provider_name]
+    provider = _mirror_provider(
+        module, tmp_path, monkeypatch, f"{provider_name}-{target}-oldcore"
+    )
+    entry = "data:text/plain;base64,aGVsbG8gd29ybGQ="
+    provider.on_memory_write("add", target, entry)
+    (stored,) = _builtin_mirror_rows(provider, target)
+    assert stored != entry
+
+    monkeypatch.delattr(sanitizer_module, "stored_content_form")
+    provider.on_memory_write(
+        "replace", target, "greets the world", metadata={"previous_content": entry}
+    )
+    assert "greets the world" in _builtin_mirror_rows(provider, target)
+
+    # Raw-content matching still removes a plain-text mirror without raising.
+    provider.on_memory_write(
+        "remove", target, "", metadata={"previous_content": "greets the world"}
+    )
+    assert "greets the world" not in _builtin_mirror_rows(provider, target)
+    # Removing by the unmatchable (stubbed) original text must not raise either.
+    provider.on_memory_write("remove", target, "", metadata={"previous_content": entry})
+    provider._beam.conn.close()
 
 
 def test_provider_tool_sets_match(provider_modules):
@@ -3100,7 +3338,8 @@ class _ScopeRecordingBeam:
         # on_memory_write looks up existing built-in mirror rows before it writes.
         self.conn = sqlite3.connect(":memory:", check_same_thread=False)
         self.conn.execute(
-            "CREATE TABLE working_memory (id TEXT, content TEXT, source TEXT, session_id TEXT, scope TEXT)"
+            "CREATE TABLE working_memory (id TEXT, content TEXT, source TEXT, session_id TEXT, scope TEXT, "
+            "valid_until TEXT, superseded_by TEXT)"
         )
 
     def get_working_stats(self):
