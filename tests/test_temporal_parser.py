@@ -470,5 +470,38 @@ def test_dotted_date_in_multi_piece_compound_is_skipped(text, expected):
         assert result is not None and result[0] == expected and result[1] == "day"
 
 
+@pytest.mark.parametrize("text, expected", [
+    # Compound exclusion through the range helper, not only the dotted loop.
+    ("Installed pkg-2-10.5.2026-2026-06-11", (date(2026, 6, 11), "day")),
+    ("2-10.5.2026-2026-06-11", (date(2026, 5, 10), "day")),
+    # Lowercase may/mar is no range end; capitalised or unambiguous is.
+    ("Installed 10.5.2026-may 2026 differ on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-mar 2026 build on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Maintenance 10.5.2026-May 2026", (date(2026, 5, 10), "day")),
+    ("Maintenance 10.5.2026-Mar 2026", (date(2026, 5, 10), "day")),
+    ("Maintenance 10.5.2026-june 2026", (date(2026, 5, 10), "day")),
+    # Unicode case expansion must not switch the capital check off.
+    ("\u0130 results may 2026 differ", None),
+    ("\u0130 costs mar 1500 EUR", None),
+    ("\u0130 fixed in May 2026", (date(2026, 5, 1), "month")),
+    ("\u0130 fixed in Mar 2026", (date(2026, 3, 1), "month")),
+    # A non-ASCII letter in the compound prefix behaves like an ASCII one.
+    ("Installed pkg\u0130-2-10.5.2026-June 2026", (date(2026, 6, 1), "month")),
+    ("Installed pkgi-2-10.5.2026-June 2026", (date(2026, 6, 1), "month")),
+    ("Installed pkg\u0130-2-10.5.2026-11 June 2026", (date(2026, 6, 11), "day")),
+    ("Installed pkgi-2-10.5.2026-11 June 2026", (date(2026, 6, 11), "day")),
+    # A Unicode case-folding look-alike of "sep" is no month.
+    ("\u017fep 2026", None),
+])
+def test_range_helper_case_and_compound_handling(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    if expected is None:
+        assert result is None
+    else:
+        assert result is not None and (result[0], result[1]) == expected
+
+
 if __name__ == "__main__":
     unittest.main()

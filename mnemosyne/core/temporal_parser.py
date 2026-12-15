@@ -111,6 +111,15 @@ _MONTH_NAMES_RE = (
     r"jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)"
 )
 
+# Month names for the month-only form ("June 2026"). The ambiguous words
+# "may" and "mar" count only with a capital M, as in the month-only branch of
+# parse_nl_date; "march" is unambiguous and listed before "Mar".
+_MONTH_ONLY_NAMES_RE = (
+    r"(?:january|february|march|(?-i:M)(?:ay|ar)|april|june|july|august|"
+    r"september|october|november|december|"
+    r"jan|feb|apr|jun|jul|aug|sep|oct|nov|dec)"
+)
+
 # What may follow the '-' after a dotted date for the pair to count as a
 # date range (so the range's first date is kept): every absolute form the
 # parser accepts as a range's second date. That is a full dotted date, an
@@ -126,7 +135,7 @@ _RANGE_CONTINUATION_RE = re.compile(
     r"|\d{4}/\d{2}/\d{2}\b"
     r"|\d{1,2}/\d{1,2}/\d{2,4}\b"
     r"|\d{1,2}(?:(?:st|nd|rd|th)?\s+|\.\s*)" + _MONTH_NAMES_RE + r"\b"
-    r"|" + _MONTH_NAMES_RE + r"\s+\d{4}\b)",
+    r"|" + _MONTH_ONLY_NAMES_RE + r"\s+\d{4}\b)",
     re.IGNORECASE,
 )
 
@@ -321,6 +330,13 @@ def parse_nl_date(
             [d.strftime("%Y-%m-%d"), f"week-{week_num}-{d.year}", d.strftime("%A").lower()]
         )
 
+    # The month-name branches below match the original text case-insensitively
+    # rather than text_lower: lowercasing can change the length ("İ" becomes
+    # "i" plus a combining dot), so positions in text_lower would not line up
+    # with the original. Range and compound checks and the "May" capital
+    # check therefore all see the original characters.
+    text_stripped = text.strip()
+
     # Day-first month name: "2 September 2026", "2nd Sep 2026", and the
     # German-style dotted day "2. September 2026" / "2.September 2026".
     day_first_matches = list(re.finditer(
@@ -328,14 +344,19 @@ def parse_nl_date(
         r'(january|february|march|april|may|june|july|august|'
         r'september|october|november|december|'
         r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\b',
-        text_lower
+        text_stripped,
+        re.IGNORECASE,
     ))
     for m in day_first_matches:
-        range_start = _dotted_range_start(text_lower, m.start())
+        range_start = _dotted_range_start(text_stripped, m.start())
         if range_start is not None:
             return _day_result(range_start)
+        # Unicode case folding can match a look-alike ("ſep"): skip it.
+        month = MONTH_MAP.get(m.group(2).lower())
+        if month is None:
+            continue
         try:
-            d = date(int(m.group(3)), MONTH_MAP[m.group(2)], int(m.group(1)))
+            d = date(int(m.group(3)), month, int(m.group(1)))
         except ValueError:
             continue  # Impossible day like "31 November": try the next one
         return _day_result(d)
@@ -354,20 +375,15 @@ def parse_nl_date(
 
     # "29. February 2026" is a dotted day; lookbehinds cannot cover variable
     # whitespace, so record where each digit-dot-whitespace run ends instead.
-    dotted_day_ends = {m.end() for m in re.finditer(r'\d\.\s+', text_lower)}
-    # "may" and "mar" are also ordinary words ("results may 2000 ..."): as a
-    # bare month they need a capital letter in the original text. Positions
-    # line up with text_lower unless lowercasing changed the length.
-    case_text = text.strip()
-    if len(case_text) != len(text_lower):
-        case_text = None
+    dotted_day_ends = {m.end() for m in re.finditer(r'\d\.\s+', text_stripped)}
     day_span_idx = 0
     for m in re.finditer(
         r'(?<!\d\s)(?<!\d(?:st|nd|rd|th)\s)'
         r'\b(january|february|march|april|may|june|july|august|'
         r'september|october|november|december|'
         r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\b',
-        text_lower
+        text_stripped,
+        re.IGNORECASE,
     ):
         # Both match lists are ordered by start; advance past day spans that end
         # at or before this month so the scan stays linear.
@@ -383,17 +399,19 @@ def parse_nl_date(
             and day_first_matches[day_span_idx].start() <= m.start()
         ):
             continue
-        if (
-            m.group(1) in _AMBIGUOUS_MONTH_WORDS
-            and case_text is not None
-            and not case_text[m.start()].isupper()
-        ):
+        month_name = m.group(1).lower()
+        # "may" and "mar" are also ordinary words ("results may 2000 ..."):
+        # as a bare month they need a capital letter.
+        if month_name in _AMBIGUOUS_MONTH_WORDS and not m.group(1)[0].isupper():
             continue
-        range_start = _dotted_range_start(text_lower, m.start())
+        month = MONTH_MAP.get(month_name)
+        if month is None:
+            continue  # Unicode case-folding look-alike such as "ſep"
+        range_start = _dotted_range_start(text_stripped, m.start())
         if range_start is not None:
             return _day_result(range_start)
         try:
-            d = date(int(m.group(2)), MONTH_MAP[m.group(1)], 1)
+            d = date(int(m.group(2)), month, 1)
             return (d, "month", [f"{d.year}-{d.month:02d}"])
         except ValueError:
             break
