@@ -492,6 +492,19 @@ def test_dotted_date_in_multi_piece_compound_is_skipped(text, expected):
     ("Installed pkgi-2-10.5.2026-11 June 2026", (date(2026, 6, 11), "day")),
     # A Unicode case-folding look-alike of "sep" is no month.
     ("\u017fep 2026", None),
+    # Look-alikes ("\u017fep" with long s, "Apr\u0131l" with dotless i) are no
+    # range end and no date; the ASCII spellings are.
+    ("31.2.2026 and 10.5.2026-11 \u017fep 2026", None),
+    ("31.2.2026 and 10.5.2026-11 Sep 2026", (date(2026, 5, 10), "day")),
+    ("31.2.2026 and 10.5.2026-11 Apr\u0131l 2026", None),
+    ("31.2.2026 and 10.5.2026-11 April 2026", (date(2026, 5, 10), "day")),
+    ("Installed 10.5.2026-\u017fep 2026 on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-Sep 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
+    ("Installed 10.5.2026-Apr\u0131l 2026 on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-April 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
+    ("Apr\u0131l 2026", None),
+    ("2 Apr\u0131l 2026", None),
+    ("2 April 2026", (date(2026, 4, 2), "day")),
 ])
 def test_range_helper_case_and_compound_handling(text, expected):
     from mnemosyne.core.temporal_parser import parse_nl_date

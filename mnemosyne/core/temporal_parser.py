@@ -105,8 +105,11 @@ def _resolve_relative_day(
     return reference.date()
 
 
+# Month names are matched with ASCII-only case folding ("(?a:...)"): under
+# re.IGNORECASE, Unicode folding would also accept look-alikes such as "ſep"
+# (long s) or "Aprıl" (dotless i), which are no month names.
 _MONTH_NAMES_RE = (
-    r"(?:january|february|march|april|may|june|july|august|"
+    r"(?a:january|february|march|april|may|june|july|august|"
     r"september|october|november|december|"
     r"jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)"
 )
@@ -115,7 +118,7 @@ _MONTH_NAMES_RE = (
 # "may" and "mar" count only with a capital M, as in the month-only branch of
 # parse_nl_date; "march" is unambiguous and listed before "Mar".
 _MONTH_ONLY_NAMES_RE = (
-    r"(?:january|february|march|(?-i:M)(?:ay|ar)|april|june|july|august|"
+    r"(?a:january|february|march|(?-i:M)(?:ay|ar)|april|june|july|august|"
     r"september|october|november|december|"
     r"jan|feb|apr|jun|jul|aug|sep|oct|nov|dec)"
 )
@@ -331,7 +334,7 @@ def parse_nl_date(
         )
 
     # The month-name branches below match the original text case-insensitively
-    # rather than text_lower: lowercasing can change the length ("İ" becomes
+    # (ASCII folding only, see _MONTH_NAMES_RE) rather than text_lower: lowercasing can change the length ("İ" becomes
     # "i" plus a combining dot), so positions in text_lower would not line up
     # with the original. Range and compound checks and the "May" capital
     # check therefore all see the original characters.
@@ -341,20 +344,21 @@ def parse_nl_date(
     # German-style dotted day "2. September 2026" / "2.September 2026".
     day_first_matches = list(re.finditer(
         r'\b(\d{1,2})(?:(?:st|nd|rd|th)?\s+|\.\s*)'
-        r'(january|february|march|april|may|june|july|august|'
+        r'((?a:january|february|march|april|may|june|july|august|'
         r'september|october|november|december|'
-        r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\b',
+        r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec))\s+(\d{4})\b',
         text_stripped,
         re.IGNORECASE,
     ))
     for m in day_first_matches:
-        range_start = _dotted_range_start(text_stripped, m.start())
-        if range_start is not None:
-            return _day_result(range_start)
-        # Unicode case folding can match a look-alike ("ſep"): skip it.
+        # Validate the month name before anything is returned, including a
+        # range start (the regex is ASCII-folded, so this is a safety net).
         month = MONTH_MAP.get(m.group(2).lower())
         if month is None:
             continue
+        range_start = _dotted_range_start(text_stripped, m.start())
+        if range_start is not None:
+            return _day_result(range_start)
         try:
             d = date(int(m.group(3)), month, int(m.group(1)))
         except ValueError:
@@ -379,9 +383,9 @@ def parse_nl_date(
     day_span_idx = 0
     for m in re.finditer(
         r'(?<!\d\s)(?<!\d(?:st|nd|rd|th)\s)'
-        r'\b(january|february|march|april|may|june|july|august|'
+        r'\b((?a:january|february|march|april|may|june|july|august|'
         r'september|october|november|december|'
-        r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{4})\b',
+        r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec))\s+(\d{4})\b',
         text_stripped,
         re.IGNORECASE,
     ):
@@ -406,7 +410,7 @@ def parse_nl_date(
             continue
         month = MONTH_MAP.get(month_name)
         if month is None:
-            continue  # Unicode case-folding look-alike such as "ſep"
+            continue  # Not a known month name (safety net)
         range_start = _dotted_range_start(text_stripped, m.start())
         if range_start is not None:
             return _day_result(range_start)
