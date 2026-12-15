@@ -369,18 +369,20 @@ def parse_nl_date(
             return _day_result(range_start)
         return _day_result(d)
 
-    m = re.search(r'\b(\d{4})/(\d{2})/(\d{2})\b', text)
-    if m:
+    for m in re.finditer(r'\b(\d{4})/(\d{2})/(\d{2})\b', text):
+        range_start = _dotted_range_start(text, m.start())
         try:
             d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         except ValueError:
-            pass  # Invalid date (also as a range's second date): fall through
-        else:
-            # Only a valid second date makes a range; return its first date.
-            range_start = _dotted_range_start(text, m.start())
             if range_start is not None:
-                return _day_result(range_start)
-            return _day_result(d)
+                # Invalid second date of a dotted range ("10.5.2026-2026/02/29"):
+                # skip it so a later valid date still counts.
+                continue
+            break  # Invalid date: fall through
+        # Only a valid second date makes a range; return its first date.
+        if range_start is not None:
+            return _day_result(range_start)
+        return _day_result(d)
 
     # "29. February 2026" is a dotted day; lookbehinds cannot cover variable
     # whitespace, so record where each digit-dot-whitespace run ends instead.

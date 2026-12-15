@@ -419,6 +419,10 @@ def test_dotted_range_keeps_first_date(text, expected):
     # The same text with a valid second date keeps the range's first date.
     ("Draft 10.5.2026-2026-03-01; confirmed 2026-06-11", date(2026, 5, 10)),
     ("Draft 10.5.2026-3/1/2026; confirmed 6/11/2026", date(2026, 5, 10)),
+    # The dotted branch stops at the invalid 31.2.2026, so the YYYY/MM/DD
+    # branch must look past the invalid range end to the later valid date.
+    ("31.2.2026 and 10.5.2026-2026/02/29; confirmed 2026/06/11", date(2026, 6, 11)),
+    ("31.2.2026 and 10.5.2026-2026/03/01; confirmed 2026/06/11", date(2026, 5, 10)),
 ])
 def test_invalid_range_end_does_not_hide_later_date(text, expected):
     from mnemosyne.core.temporal_parser import parse_nl_date
