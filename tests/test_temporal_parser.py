@@ -577,8 +577,16 @@ def test_long_compound_token_is_not_a_date(digits, suffix):
     # compound: the dotted date counts, also as a range's first date.
     ("v " + "1" * 64 + "-10.5.2026", date(2026, 5, 10)),
     ("v " + "1" * 64 + "-10.5.2026-2026-06-11", date(2026, 5, 10)),
-    # A longer one is treated as a compound.
+    # A longer one is treated as a compound; a continuation is then a date
+    # of its own.
     ("v " + "1" * 65 + "-10.5.2026", None),
+    ("v " + "1" * 65 + "-10.5.2026-2026-06-11", date(2026, 6, 11)),
+    # The same at the start of the text, where the scan ends at the text's
+    # start (64 digits) or at the bound on its first character (65 digits).
+    ("1" * 64 + "-10.5.2026", date(2026, 5, 10)),
+    ("1" * 64 + "-10.5.2026-2026-06-11", date(2026, 5, 10)),
+    ("1" * 65 + "-10.5.2026", None),
+    ("1" * 65 + "-10.5.2026-2026-06-11", date(2026, 6, 11)),
 ])
 def test_scan_bound_for_letter_free_token(text, expected):
     from mnemosyne.core.temporal_parser import parse_nl_date
