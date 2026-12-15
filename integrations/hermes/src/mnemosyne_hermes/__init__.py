@@ -1847,6 +1847,31 @@ def _builtin_mirror_ids(
     return [row[0] for row in rows]
 
 
+_BUILTIN_MIRROR_OWNER_KEY = "_builtin_mirror_owner"
+
+
+def _builtin_mirror_owned_by(beam, memory_id: str, target: str) -> bool:
+    """True only for a mirror row the per-target path wrote for ``target``.
+
+    Rows seeded before that path carry no owner marker: the old deduping
+    write folded every target's (and any ordinary write's) identical text
+    into one shared row whose source names only the last writer, so no
+    single owner can be established for it. Such rows must survive a
+    built-in remove (see _builtin_mirror_ids callers) rather than lose
+    the only copy on upgrade.
+    """
+    row = beam.conn.execute(
+        "SELECT metadata_json FROM working_memory WHERE id = ?", (memory_id,)
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        metadata = json.loads(row[0] or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(metadata, dict) and metadata.get(_BUILTIN_MIRROR_OWNER_KEY) == target
+
+
 class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     """Mnemosyne native memory — local SQLite with vector + FTS5 hybrid search."""
 
@@ -5971,13 +5996,27 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 source = f"builtin_memory_{target}"
                 if previous:
                     for memory_id in _builtin_mirror_ids(beam, source, previous, sanitized=True):
-                        beam.forget_working(memory_id)
+                        # Only drop mirrors whose owning target is established;
+                        # a pre-existing shared row may be the other target's
+                        # or an ordinary write's only copy.
+                        if _builtin_mirror_owned_by(beam, memory_id, target):
+                            beam.forget_working(memory_id)
                 if action == "remove":
                     return
                 # Each target keeps its own row, so removing one never drops the other's mirror.
                 # Only a live mirror counts: a stale (invalidated, superseded, or
                 # expired) row must not suppress recreating a usable mirror.
-                if _builtin_mirror_ids(beam, source, content, sanitized=True, active_only=True):
+                # And only a mirror owned by this target suppresses the write:
+                # an unmarked legacy shared row may be an ordinary write's (or the
+                # other target's) only copy, so this target must still get its own
+                # marked row (written with dedupe=False below) even when such a
+                # shared row happens to carry this target's source.
+                if any(
+                    _builtin_mirror_owned_by(beam, memory_id, target)
+                    for memory_id in _builtin_mirror_ids(
+                        beam, source, content, sanitized=True, active_only=True
+                    )
+                ):
                     return
                 scope = "global" if target == "user" else "session"
                 beam.remember(
@@ -5985,6 +6024,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     source=source,
                     importance=0.7 if target == "user" else 0.5,
                     scope=scope,
+                    metadata={_BUILTIN_MIRROR_OWNER_KEY: target},
                     dedupe=False,
                     _write_policy=self._current_operation_write_policy(),
                 )

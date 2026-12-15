@@ -959,6 +959,170 @@ def test_ordinary_remember_is_independent_of_builtin_mirror(
         provider._beam.conn.close()
 
 
+def _seed_legacy_builtin_mirror(provider, target, text):
+    """Reproduce the pre-#1490 mirror write: dedupe left at its default.
+
+    The old on_memory_write called beam.remember without ``dedupe=False``,
+    so a second write of the same text folded into the first writer's row
+    (overwriting its source) instead of creating its own row.
+    """
+    provider._beam.remember(
+        content=text,
+        source=f"builtin_memory_{target}",
+        importance=0.7 if target == "user" else 0.5,
+        scope="global" if target == "user" else "session",
+    )
+
+
+@pytest.mark.parametrize(
+    "scenario,removed",
+    [
+        ("memory_then_user", "user"),
+        ("user_then_memory", "memory"),
+        ("ordinary_then_memory_mirror", "memory"),
+        ("ordinary_then_user_mirror", "user"),
+    ],
+)
+def test_legacy_shared_mirror_row_survives_builtin_remove_after_upgrade(
+    tmp_path, monkeypatch, provider_modules, scenario, removed
+):
+    """Upgrade regression: a pre-existing shared row keeps its surviving owner.
+
+    Seeded with the old (deduping) mirror behavior there is exactly one
+    working row whose source names only the last writer, so ownership by
+    the other target / the ordinary write cannot be established from the
+    row. Reopening on the new code and removing the last writer's
+    built-in entry must not delete that only copy: recall still finds the
+    entry via the surviving target or ordinary write.
+    """
+    import traceback
+
+    text = "the staging orchid database listens on port 6543"
+    # subTest-equivalent per provider: collect each provider's failure and
+    # assert together at the end, so a failure in the first provider does not
+    # stop the second from running (a plain TestCase().subTest outside a
+    # TestCase run re-raises on the first failure). RED thus shows both
+    # providers failing independently.
+    failures: list[str] = []
+    for name, module in provider_modules.items():
+        try:
+            tag = f"{name}-{scenario}-legacy"
+            seeded = _mirror_provider(module, tmp_path, monkeypatch, tag)
+            if scenario == "memory_then_user":
+                _seed_legacy_builtin_mirror(seeded, "memory", text)
+                _seed_legacy_builtin_mirror(seeded, "user", text)
+            elif scenario == "user_then_memory":
+                _seed_legacy_builtin_mirror(seeded, "user", text)
+                _seed_legacy_builtin_mirror(seeded, "memory", text)
+            else:
+                payload = json.loads(seeded.handle_tool_call(
+                    "mnemosyne_remember", {"content": text, "source": "user"},
+                ))
+                assert payload["status"] == "stored"
+                _seed_legacy_builtin_mirror(seeded, removed, text)
+            rows = seeded._beam.conn.execute(
+                "SELECT source FROM working_memory WHERE content = ?", (text,)
+            ).fetchall()
+            # Old dedupe: one shared row, sourced by the last writer (the target
+            # removed below), although the other owner wrote the same text too.
+            assert [row[0] for row in rows] == [f"builtin_memory_{removed}"]
+            seeded._beam.conn.close()
+
+            provider = _mirror_provider(module, tmp_path, monkeypatch, tag)
+
+            def recalled():
+                payload = json.loads(provider.handle_tool_call(
+                    "mnemosyne_recall", {"query": "staging orchid database port"},
+                ))
+                return [row.get("content") for row in payload["results"]]
+
+            assert text in recalled()
+            provider.on_memory_write(
+                "remove", removed, "", metadata={"previous_content": text}
+            )
+            assert _active_rows_with_content(provider, text)
+            assert text in recalled()
+            provider._beam.conn.close()
+        except Exception:
+            failures.append(f"{name}:\n{traceback.format_exc()}")
+    assert not failures, "\n\n".join(failures)
+
+
+@pytest.mark.parametrize("target", ["memory", "user"])
+def test_readded_builtin_mirror_survives_ordinary_delete_after_legacy_remove(
+    tmp_path, monkeypatch, provider_modules, target
+):
+    """remove -> re-add -> ordinary-delete chain on a legacy shared row.
+
+    An ordinary write and a built-in mirror of the same text share one
+    unmarked legacy row (old deduping write, source = the built-in target).
+    The built-in remove must spare that row, but re-adding the same text to
+    the same target must still create the target's own marked mirror: the
+    add pre-check must not treat the surviving shared row as a live owned
+    mirror. Deleting the ordinary/shared row by id afterwards must leave
+    the re-added mirror, so recall still finds the entry.
+    """
+    import traceback
+
+    text = "the staging orchid database listens on port 6543"
+    # subTest-equivalent per provider (see the legacy-remove test above) so
+    # RED reports both providers independently.
+    failures: list[str] = []
+    for name, module in provider_modules.items():
+        try:
+            tag = f"{name}-{target}-readd-after-legacy-remove"
+            seeded = _mirror_provider(module, tmp_path, monkeypatch, tag)
+            payload = json.loads(seeded.handle_tool_call(
+                "mnemosyne_remember", {"content": text, "source": "user"},
+            ))
+            assert payload["status"] == "stored"
+            _seed_legacy_builtin_mirror(seeded, target, text)
+            rows = seeded._beam.conn.execute(
+                "SELECT id, source FROM working_memory WHERE content = ?", (text,)
+            ).fetchall()
+            # Old dedupe folded the built-in write into the ordinary row: one
+            # shared, unmarked row whose source names the built-in target.
+            assert [(row[1]) for row in rows] == [f"builtin_memory_{target}"]
+            (shared_id,) = [row[0] for row in rows]
+            seeded._beam.conn.close()
+
+            provider = _mirror_provider(module, tmp_path, monkeypatch, tag)
+
+            def recalled():
+                payload = json.loads(provider.handle_tool_call(
+                    "mnemosyne_recall", {"query": "staging orchid database port"},
+                ))
+                return [row.get("content") for row in payload["results"]]
+
+            assert text in recalled()
+            provider.on_memory_write(
+                "remove", target, "", metadata={"previous_content": text}
+            )
+            # Unowned legacy row survives the built-in remove.
+            assert [tuple(row) for row in _active_rows_with_content(provider, text)] == [
+                (shared_id, f"builtin_memory_{target}")
+            ]
+            # Re-adding the same text to the same target creates its own
+            # mirror (twice: still exactly one owned mirror).
+            provider.on_memory_write("add", target, text)
+            provider.on_memory_write("add", target, text)
+            # Deleting the ordinary/shared row by id leaves that mirror.
+            assert provider._beam.forget_working(shared_id)
+            active = _active_rows_with_content(provider, text)
+            assert len(active) == 1
+            assert active[0][1] == f"builtin_memory_{target}"
+            assert active[0][0] != shared_id
+            owner_row = provider._beam.conn.execute(
+                "SELECT metadata_json FROM working_memory WHERE id = ?", (active[0][0],)
+            ).fetchone()
+            assert json.loads(owner_row[0] or "{}").get("_builtin_mirror_owner") == target
+            assert text in recalled()
+            provider._beam.conn.close()
+        except Exception:
+            failures.append(f"{name}:\n{traceback.format_exc()}")
+    assert not failures, "\n\n".join(failures)
+
+
 @pytest.mark.parametrize("target", ["memory", "user"])
 def test_builtin_add_same_data_uri_twice_creates_single_active_mirror(
     tmp_path, monkeypatch, provider_modules, target
