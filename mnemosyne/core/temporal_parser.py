@@ -168,7 +168,9 @@ def _hyphen_token_has_letter(text: str, dash_index: int) -> bool:
     piece of a compound such as "pkg-2-" is seen, stopping at '.' or
     whitespace. A date range's second date ("10.5.2026-11.6.2026") meets the
     first date's '.' after only digits, so it does not count as a compound.
-    The scan covers at most _HYPHEN_TOKEN_SCAN_LIMIT characters.
+    The scan covers at most _HYPHEN_TOKEN_SCAN_LIMIT characters. A token
+    that runs past that bound counts as having a letter: its start was not
+    seen, and no date range has that long a letter-free piece before a date.
     """
     i = dash_index - 1
     stop = max(-1, dash_index - 1 - _HYPHEN_TOKEN_SCAN_LIMIT)
@@ -176,7 +178,8 @@ def _hyphen_token_has_letter(text: str, dash_index: int) -> bool:
         if text[i].isalpha():
             return True
         i -= 1
-    return False
+    # Bound reached inside the token: treat it as a compound.
+    return i == stop and stop >= 0 and (text[i] in "_-" or text[i].isalnum())
 
 
 def _dotted_range_start(text: str, start: int) -> Optional[date]:
