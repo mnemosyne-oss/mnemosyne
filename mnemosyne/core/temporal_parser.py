@@ -141,15 +141,26 @@ def _day_result(d: date) -> Tuple[date, str, List[str]]:
     )
 
 
-def _immediate_word_piece_has_letter(text: str, dash_index: int) -> bool:
-    """Whether the word piece right before text[dash_index] (a '-') has a letter.
+# Month names that are also common English words; see the month-only branch.
+_AMBIGUOUS_MONTH_WORDS = frozenset({"may", "mar"})
 
-    Scans back over word characters only (letter/digit/'_'), stopping at
-    '-' , '.' or whitespace, so the cost stays proportional to that one
-    piece instead of the whole preceding token.
+# How far back _hyphen_token_has_letter looks: enough for any realistic
+# package or build name, while keeping each check bounded on long input.
+_HYPHEN_TOKEN_SCAN_LIMIT = 64
+
+
+def _hyphen_token_has_letter(text: str, dash_index: int) -> bool:
+    """Whether the hyphen-joined token before text[dash_index] (a '-') has a letter.
+
+    Scans back over word characters (letter/digit/'_') and '-', so every
+    piece of a compound such as "pkg-2-" is seen, stopping at '.' or
+    whitespace. A date range's second date ("10.5.2026-11.6.2026") meets the
+    first date's '.' after only digits, so it does not count as a compound.
+    The scan covers at most _HYPHEN_TOKEN_SCAN_LIMIT characters.
     """
     i = dash_index - 1
-    while i >= 0 and (text[i] == "_" or text[i].isalnum()):
+    stop = max(-1, dash_index - 1 - _HYPHEN_TOKEN_SCAN_LIMIT)
+    while i > stop and (text[i] in "_-" or text[i].isalnum()):
         if text[i].isalpha():
             return True
         i -= 1
@@ -183,12 +194,12 @@ def _dotted_range_start(text: str, start: int) -> Optional[date]:
     except ValueError:
         return None  # Invalid dotted date: not a range start
     dotted_start = window_start + m.start()
-    # An embedded dotted fragment (letter in the word piece before its
-    # own preceding '-') is part of a compound token, not a range start.
+    # An embedded dotted fragment (letter in the hyphen-joined token before
+    # its own preceding '-') is part of a compound token, not a range start.
     if (
         dotted_start > 0
         and text[dotted_start - 1] == "-"
-        and _immediate_word_piece_has_letter(text, dotted_start - 1)
+        and _hyphen_token_has_letter(text, dotted_start - 1)
     ):
         return None
     return first
@@ -279,14 +290,14 @@ def parse_nl_date(
         # Skip a dotted fragment embedded in a hyphenated compound token
         # (e.g. the version in "pkg-10.5.2026-1"): it is part of that token,
         # not a standalone date. A trailing sentence period is fine.
-        # Left: '-' immediately before, with a letter in the word piece
-        # immediately before that '-' (e.g. "pkg" in "pkg-10.5.2026").
-        # The scan stops at the first non-word character ('-', '.',
-        # whitespace), keeping it proportional to that piece. A date
-        # range's second date ("10.5.2026-11.6.2026") has only digits in
-        # that piece, so it is kept.
+        # Left: '-' immediately before, with a letter anywhere in the
+        # hyphen-joined token before that '-' (e.g. "pkg" in
+        # "pkg-10.5.2026" or "pkg-2-10.5.2026"). The scan stops at '.' or
+        # whitespace and is bounded. A date range's second date
+        # ("10.5.2026-11.6.2026") reaches the first date's '.' after only
+        # digits, so it is kept.
         if m.start() > 0 and text[m.start() - 1] == "-":
-            if _immediate_word_piece_has_letter(text, m.start() - 1):
+            if _hyphen_token_has_letter(text, m.start() - 1):
                 continue
         # Right: '-' + word/digit immediately after, unless what follows
         # the '-' starts another date (any supported form: a range's
@@ -344,6 +355,12 @@ def parse_nl_date(
     # "29. February 2026" is a dotted day; lookbehinds cannot cover variable
     # whitespace, so record where each digit-dot-whitespace run ends instead.
     dotted_day_ends = {m.end() for m in re.finditer(r'\d\.\s+', text_lower)}
+    # "may" and "mar" are also ordinary words ("results may 2000 ..."): as a
+    # bare month they need a capital letter in the original text. Positions
+    # line up with text_lower unless lowercasing changed the length.
+    case_text = text.strip()
+    if len(case_text) != len(text_lower):
+        case_text = None
     day_span_idx = 0
     for m in re.finditer(
         r'(?<!\d\s)(?<!\d(?:st|nd|rd|th)\s)'
@@ -364,6 +381,12 @@ def parse_nl_date(
         if (
             day_span_idx < len(day_first_matches)
             and day_first_matches[day_span_idx].start() <= m.start()
+        ):
+            continue
+        if (
+            m.group(1) in _AMBIGUOUS_MONTH_WORDS
+            and case_text is not None
+            and not case_text[m.start()].isupper()
         ):
             continue
         range_start = _dotted_range_start(text_lower, m.start())

@@ -435,5 +435,40 @@ def test_invalid_dotted_day_without_space_falls_through(text):
     assert parse_nl_date(text, datetime(2027, 12, 3)) is None
 
 
+@pytest.mark.parametrize("text, expected", [
+    ("this may 2000 times", None),
+    ("results may 2026 differ", None),
+    ("costs mar 1500 EUR", None),
+    ("May 2026", date(2026, 5, 1)),
+    ("fixed in Mar 2026", date(2026, 3, 1)),
+    ("this may 2000 times, Sep 2026", date(2026, 9, 1)),
+])
+def test_ambiguous_month_words_need_capital(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    if expected is None:
+        assert result is None
+    else:
+        assert result == (expected, "month", [f"{expected.year}-{expected.month:02d}"])
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Installed pkg-2-10.5.2026 on staging", None),
+    ("Installed my_pkg-1-2-10.5.2026 on staging", None),
+    ("Installed pkg-2-10.5.2026 on 11.6.2026", date(2026, 6, 11)),
+    ("Maintenance 9.4.2026-10.5.2026", date(2026, 4, 9)),
+    ("Build 2-10.5.2026", date(2026, 5, 10)),
+])
+def test_dotted_date_in_multi_piece_compound_is_skipped(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    if expected is None:
+        assert result is None
+    else:
+        assert result is not None and result[0] == expected and result[1] == "day"
+
+
 if __name__ == "__main__":
     unittest.main()
