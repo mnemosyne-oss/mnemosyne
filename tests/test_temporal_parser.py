@@ -479,6 +479,27 @@ def test_dotted_range_with_invalid_end_yields_to_later_date(text, expected):
 
 
 @pytest.mark.parametrize("text, expected", [
+    # An invalid range end of the same form as the later valid date: the
+    # YYYY/MM/DD and month-year scans go past it.
+    ("10.5.2026-2026/02/29; confirmed 2026/06/11",
+     (date(2026, 6, 11), "day")),
+    ("10.5.2026-June 0000; confirmed July 2026", (date(2026, 7, 1), "month")),
+    # Valid range ends keep the first date.
+    ("10.5.2026-2026/03/01; confirmed 2026/06/11",
+     (date(2026, 5, 10), "day")),
+    ("10.5.2026-June 2026; confirmed July 2026", (date(2026, 5, 10), "day")),
+    # Without another date, the first date is still the fallback.
+    ("10.5.2026-June 0000", (date(2026, 5, 10), "day")),
+])
+def test_invalid_range_end_scan_continues_in_same_form(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    assert result is not None
+    assert (result[0], result[1]) == expected
+
+
+@pytest.mark.parametrize("text, expected", [
     ("2.September 2026", date(2026, 9, 2)),
     ("2. September 2026", date(2026, 9, 2)),
     ("am 2.Sep 2026 behoben", date(2026, 9, 2)),
