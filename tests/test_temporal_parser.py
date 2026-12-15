@@ -376,5 +376,54 @@ def test_remember_skips_dotted_date_embedded_in_package_token(
     assert row[1] == precision
 
 
+@pytest.mark.parametrize("text, expected", [
+    # A range anchored by a later ISO/slash date keeps its dotted first date,
+    # even when an invalid dotted date comes earlier in the text.
+    ("31.2.2026 and 10.5.2026-2026-06-11", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-11/6/2026", date(2026, 5, 10)),
+    # Ranges whose second half uses the newer formats keep the first date.
+    ("Maintenance 10.5.2026-2026/06/11", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-2026/06/11", date(2026, 5, 10)),
+    ("Maintenance 10.5.2026-June 2026", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-June 2026", date(2026, 5, 10)),
+    # A compound token stays a compound token.
+    ("Installed pkg-10.5.2026-2026-06-11", date(2026, 6, 11)),
+])
+def test_dotted_range_keeps_first_date(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(text, datetime(2027, 12, 3)) == (
+        expected,
+        "day",
+        [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
+         expected.strftime("%A").lower()],
+    )
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("2.September 2026", date(2026, 9, 2)),
+    ("2. September 2026", date(2026, 9, 2)),
+    ("am 2.Sep 2026 behoben", date(2026, 9, 2)),
+    ("31 November 2026 then 2 September 2026", date(2026, 9, 2)),
+    ("31st Nov 2026, 2nd Sep 2026", date(2026, 9, 2)),
+])
+def test_day_first_month_name_variants(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(text, datetime(2027, 12, 3)) == (
+        expected,
+        "day",
+        [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
+         expected.strftime("%A").lower()],
+    )
+
+
+@pytest.mark.parametrize("text", ["31.November 2026", "29.Feb 2026"])
+def test_invalid_dotted_day_without_space_falls_through(text):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(text, datetime(2027, 12, 3)) is None
+
+
 if __name__ == "__main__":
     unittest.main()
