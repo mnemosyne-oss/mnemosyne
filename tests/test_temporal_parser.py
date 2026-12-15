@@ -502,6 +502,15 @@ def test_dotted_date_in_multi_piece_compound_is_skipped(text, expected):
     ("Installed 10.5.2026-Sep 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
     ("Installed 10.5.2026-Apr\u0131l 2026 on 12.7.2026", (date(2026, 7, 12), "day")),
     ("Installed 10.5.2026-April 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
+    # Day-first continuations without an invalid dotted prefix: the dotted
+    # scan reaches the continuation check, guarding _MONTH_NAMES_RE's ASCII
+    # scope independently of the invalid-prefix cases above.
+    ("Installed 10.5.2026-11 \u017fep 2026 on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-11.\u017fep 2026 on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-11 Apr\u0131l 2026 on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-11 Sep 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
+    ("Installed 10.5.2026-11.Sep 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
+    ("Installed 10.5.2026-11 April 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
     ("Apr\u0131l 2026", None),
     ("2 Apr\u0131l 2026", None),
     ("2 April 2026", (date(2026, 4, 2), "day")),
