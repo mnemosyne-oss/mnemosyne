@@ -131,16 +131,57 @@ _MONTH_ONLY_NAMES_RE = (
 # ("June 2026"). The dotted form carries the same trailing guards as the
 # dotted-date search itself, and the other numeric forms the same trailing
 # word boundary as their own parsers, so "11.6.2026rc1" or "2026/06/11rc1"
-# does not count as a range continuation.
+# does not count as a range continuation. The named groups let
+# _range_continuation_is_valid check the date itself; a day-first month
+# name may carry a year ("11 June 2026") or not ("11 June").
 _RANGE_CONTINUATION_RE = re.compile(
-    r"(?:\d{1,2}\.\d{1,2}\.\d{4}(?!\w)(?!\.\w)"
-    r"|\d{4}-\d{2}-\d{2}\b"
-    r"|\d{4}/\d{2}/\d{2}\b"
-    r"|\d{1,2}/\d{1,2}/\d{2,4}\b"
-    r"|\d{1,2}(?:(?:st|nd|rd|th)?\s+|\.\s*)" + _MONTH_NAMES_RE + r"\b"
-    r"|" + _MONTH_ONLY_NAMES_RE + r"\s+\d{4}\b)",
+    r"(?:(?P<dot_d>\d{1,2})\.(?P<dot_m>\d{1,2})\.(?P<dot_y>\d{4})(?!\w)(?!\.\w)"
+    r"|(?P<iso_y>\d{4})-(?P<iso_m>\d{2})-(?P<iso_d>\d{2})\b"
+    r"|(?P<ymd_y>\d{4})/(?P<ymd_m>\d{2})/(?P<ymd_d>\d{2})\b"
+    r"|(?P<sl_a>\d{1,2})/(?P<sl_b>\d{1,2})/(?P<sl_y>\d{2,4})\b"
+    r"|(?P<dm_d>\d{1,2})(?:(?:st|nd|rd|th)?\s+|\.\s*)"
+    r"(?P<dm_m>" + _MONTH_NAMES_RE + r")\b(?:\s+(?P<dm_y>\d{4})\b)?"
+    r"|(?P<my_m>" + _MONTH_ONLY_NAMES_RE + r")\s+(?P<my_y>\d{4})\b)",
     re.IGNORECASE,
 )
+
+
+def _range_continuation_is_valid(m: "re.Match[str]", first_year: int) -> bool:
+    """Whether a _RANGE_CONTINUATION_RE match is a valid calendar date.
+
+    Each form is read as its own branch of parse_nl_date reads it (the slash
+    form with the same day-first heuristic). A day-first month name without
+    a year ("31 Feb") takes the year of the range's first date.
+    """
+    try:
+        if m.group("dot_d"):
+            date(int(m.group("dot_y")), int(m.group("dot_m")), int(m.group("dot_d")))
+        elif m.group("iso_y"):
+            date(int(m.group("iso_y")), int(m.group("iso_m")), int(m.group("iso_d")))
+        elif m.group("ymd_y"):
+            date(int(m.group("ymd_y")), int(m.group("ymd_m")), int(m.group("ymd_d")))
+        elif m.group("sl_a"):
+            a, b, y = int(m.group("sl_a")), int(m.group("sl_b")), int(m.group("sl_y"))
+            if y < 100:
+                y += 2000
+            if a > 12:
+                date(y, b, a)
+            else:
+                date(y, a, b)
+        elif m.group("dm_d"):
+            month = MONTH_MAP.get(m.group("dm_m").lower())
+            if month is None:
+                return False
+            year = int(m.group("dm_y")) if m.group("dm_y") else first_year
+            date(year, month, int(m.group("dm_d")))
+        else:
+            month = MONTH_MAP.get(m.group("my_m").lower())
+            if month is None:
+                return False
+            date(int(m.group("my_y")), month, 1)
+    except ValueError:
+        return False
+    return True
 
 
 def _day_result(d: date) -> Tuple[date, str, List[str]]:
@@ -301,7 +342,14 @@ def parse_nl_date(
         except ValueError:
             pass  # Invalid date like Feb 30, fall through
     
+    # A dotted range whose second date is invalid ("10.5.2026-2026-02-29")
+    # is kept only as a last resort: any later valid absolute date wins, and
+    # without one the range's first date is returned as before.
+    invalid_range_first: Optional[date] = None
+    invalid_range_end_at = -1
     for m in re.finditer(r'(?<![\w.])(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\w)(?!\.\w)', text):
+        if m.start() == invalid_range_end_at:
+            continue  # The invalid dotted second date of the range just seen
         # Skip a dotted fragment embedded in a hyphenated compound token
         # (e.g. the version in "pkg-10.5.2026-1"): it is part of that token,
         # not a standalone date. A trailing sentence period is fine.
@@ -318,17 +366,28 @@ def parse_nl_date(
         # the '-' starts another date (any supported form: a range's
         # first date is kept). The dotted form requires the usual
         # trailing guards, so "11.6.2026rc1" is a version token, kept out.
+        continuation = None
         if (
             m.end() + 1 < len(text)
             and text[m.end()] == "-"
             and (text[m.end() + 1].isalnum() or text[m.end() + 1] == "_")
-            and not _RANGE_CONTINUATION_RE.match(text, m.end() + 1)
         ):
-            continue
+            continuation = _RANGE_CONTINUATION_RE.match(text, m.end() + 1)
+            if continuation is None:
+                continue
         try:
             d = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
         except ValueError:
             break  # Invalid first candidate: stop, fall through to later branches
+        if continuation is not None and not _range_continuation_is_valid(
+            continuation, d.year
+        ):
+            # Invalid second date: no range. Look on for a valid date and
+            # fall back to this first date only if none follows.
+            if invalid_range_first is None:
+                invalid_range_first = d
+            invalid_range_end_at = continuation.start()
+            continue
         week_num = d.isocalendar()[1]
         return (
             d,
@@ -425,6 +484,11 @@ def parse_nl_date(
         if range_start is not None:
             return _day_result(range_start)
         return (d, "month", [f"{d.year}-{d.month:02d}"])
+
+    # No other absolute date: a dotted range with an invalid second date
+    # still yields its first date.
+    if invalid_range_first is not None:
+        return _day_result(invalid_range_first)
 
     # ---- Relative dates ----
     if re.search(r'\btoday\b', text_lower):

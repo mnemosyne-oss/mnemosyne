@@ -430,6 +430,55 @@ def test_invalid_range_end_does_not_hide_later_date(text, expected):
 
 
 @pytest.mark.parametrize("text, expected", [
+    # An invalid range end in any form the dotted branch accepts as a
+    # continuation does not hide a later valid date of another form.
+    ("10.5.2026-2026-02-29; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-2026/02/29; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-2/30/2026; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-30/2/2026; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-31 February 2026; confirmed 2026/06/11", date(2026, 6, 11)),
+    ("10.5.2026-31. February 2026; confirmed 2026/06/11", date(2026, 6, 11)),
+    ("10.5.2026-31 Feb; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-29.2.2026; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-2026-02-29; confirmed 11.6.2026", date(2026, 6, 11)),
+    ("10.5.2026-31.2.2026; confirmed 11.6.2026", date(2026, 6, 11)),
+    ("10.5.2026-2/30/2026; confirmed 2026/06/11", date(2026, 6, 11)),
+    # The same texts with a valid range end keep the range's first date.
+    ("10.5.2026-2026-03-01; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-2026/03/01; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-3/1/2026; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-30/3/2026; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-31 March 2026; confirmed 2026/06/11", date(2026, 5, 10)),
+    ("10.5.2026-31. March 2026; confirmed 2026/06/11", date(2026, 5, 10)),
+    ("10.5.2026-31 Mar; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-1.3.2026; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-June 2026; confirmed 2026/07/11", date(2026, 5, 10)),
+    ("10.5.2026-2026-03-01; confirmed 11.6.2026", date(2026, 5, 10)),
+    # Without any other valid date, a range with an invalid end still yields
+    # its first date, as before.
+    ("10.5.2026-2026-02-29", date(2026, 5, 10)),
+    ("10.5.2026-2026/02/29", date(2026, 5, 10)),
+    ("10.5.2026-2/30/2026", date(2026, 5, 10)),
+    ("10.5.2026-31 February 2026", date(2026, 5, 10)),
+    ("10.5.2026-29.2.2026", date(2026, 5, 10)),
+    ("10.5.2026-31 Feb and nothing else", date(2026, 5, 10)),
+    # A relative date is no reason to drop the first date.
+    ("10.5.2026-2026-02-29, noted today", date(2026, 5, 10)),
+    # The fallback ranks below every absolute date, also an earlier one.
+    ("11 June 2026, then 10.5.2026-2026-02-29", date(2026, 6, 11)),
+])
+def test_dotted_range_with_invalid_end_yields_to_later_date(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(text, datetime(2027, 12, 3)) == (
+        expected,
+        "day",
+        [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
+         expected.strftime("%A").lower()],
+    )
+
+
+@pytest.mark.parametrize("text, expected", [
     ("2.September 2026", date(2026, 9, 2)),
     ("2. September 2026", date(2026, 9, 2)),
     ("am 2.Sep 2026 behoben", date(2026, 9, 2)),
