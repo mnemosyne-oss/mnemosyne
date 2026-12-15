@@ -411,6 +411,25 @@ def test_dotted_range_keeps_first_date(text, expected):
 
 
 @pytest.mark.parametrize("text, expected", [
+    # An invalid second date ends no range, so it does not take precedence
+    # over a later valid date of the same form.
+    ("Draft 10.5.2026-2026-02-29; confirmed 2026-06-11", date(2026, 6, 11)),
+    ("Draft 10.5.2026-2/30/2026; confirmed 6/11/2026", date(2026, 6, 11)),
+    ("Draft 10.5.2026-13/13/2026; confirmed 6/11/2026", date(2026, 6, 11)),
+    # The same text with a valid second date keeps the range's first date.
+    ("Draft 10.5.2026-2026-03-01; confirmed 2026-06-11", date(2026, 5, 10)),
+    ("Draft 10.5.2026-3/1/2026; confirmed 6/11/2026", date(2026, 5, 10)),
+])
+def test_invalid_range_end_does_not_hide_later_date(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    assert result is not None
+    assert result[0] == expected
+    assert result[1] == "day"
+
+
+@pytest.mark.parametrize("text, expected", [
     ("2.September 2026", date(2026, 9, 2)),
     ("2. September 2026", date(2026, 9, 2)),
     ("am 2.Sep 2026 behoben", date(2026, 9, 2)),

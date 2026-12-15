@@ -239,24 +239,24 @@ def parse_nl_date(
     # ---- Absolute dates ----
     # ISO format: 2026-05-20
     for m in re.finditer(r'\b(\d{4})-(\d{2})-(\d{2})\b', text):
-        # A range's second date following a dotted first date
-        # ("10.5.2026-2026-06-11"): return the range's first date instead.
         range_start = _dotted_range_start(text, m.start())
-        if range_start is not None:
-            return _day_result(range_start)
         try:
             d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         except ValueError:
+            if range_start is not None:
+                # Invalid second date of a dotted range ("10.5.2026-2026-02-29"):
+                # skip it so a later valid date still counts.
+                continue
             break  # Invalid date like 2026-02-29: fall through
+        # A valid range's second date following a dotted first date
+        # ("10.5.2026-2026-06-11"): return the range's first date instead.
+        if range_start is not None:
+            return _day_result(range_start)
         return _day_result(d)
     
     # US/EU format: 05/20/2026 or 20/05/2026
     for m in re.finditer(r'\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b', text):
-        # Range continuation of a dotted first date ("10.5.2026-11/6/2026"):
-        # return the range's first date instead.
         range_start = _dotted_range_start(text, m.start())
-        if range_start is not None:
-            return _day_result(range_start)
         try:
             a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
             if y < 100:
@@ -266,14 +266,17 @@ def parse_nl_date(
                 d = date(y, b, a)
             else:
                 d = date(y, a, b)
-            week_num = d.isocalendar()[1]
-            return (
-                d,
-                "day",
-                [d.strftime("%Y-%m-%d"), f"week-{week_num}-{d.year}", d.strftime("%A").lower()]
-            )
         except ValueError:
+            if range_start is not None:
+                # Invalid second date of a dotted range ("10.5.2026-2/30/2026"):
+                # skip it so a later valid date still counts.
+                continue
             break  # Invalid date: fall through
+        # Valid range continuation of a dotted first date
+        # ("10.5.2026-11/6/2026"): return the range's first date instead.
+        if range_start is not None:
+            return _day_result(range_start)
+        return _day_result(d)
     
     # Named month + day: "May 20, 2026" or "May 20"
     m = re.search(
@@ -356,26 +359,28 @@ def parse_nl_date(
         month = MONTH_MAP.get(m.group(2).lower())
         if month is None:
             continue
-        range_start = _dotted_range_start(text_stripped, m.start())
-        if range_start is not None:
-            return _day_result(range_start)
         try:
             d = date(int(m.group(3)), month, int(m.group(1)))
         except ValueError:
             continue  # Impossible day like "31 November": try the next one
+        # Only a valid second date makes a range; return its first date.
+        range_start = _dotted_range_start(text_stripped, m.start())
+        if range_start is not None:
+            return _day_result(range_start)
         return _day_result(d)
 
     m = re.search(r'\b(\d{4})/(\d{2})/(\d{2})\b', text)
     if m:
-        range_start = _dotted_range_start(text, m.start())
-        if range_start is not None:
-            return _day_result(range_start)
         try:
-            return _day_result(
-                date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            )
+            d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         except ValueError:
-            pass
+            pass  # Invalid date (also as a range's second date): fall through
+        else:
+            # Only a valid second date makes a range; return its first date.
+            range_start = _dotted_range_start(text, m.start())
+            if range_start is not None:
+                return _day_result(range_start)
+            return _day_result(d)
 
     # "29. February 2026" is a dotted day; lookbehinds cannot cover variable
     # whitespace, so record where each digit-dot-whitespace run ends instead.
@@ -411,14 +416,15 @@ def parse_nl_date(
         month = MONTH_MAP.get(month_name)
         if month is None:
             continue  # Not a known month name (safety net)
+        try:
+            d = date(int(m.group(2)), month, 1)
+        except ValueError:
+            break
+        # Only a valid second date makes a range; return its first date.
         range_start = _dotted_range_start(text_stripped, m.start())
         if range_start is not None:
             return _day_result(range_start)
-        try:
-            d = date(int(m.group(2)), month, 1)
-            return (d, "month", [f"{d.year}-{d.month:02d}"])
-        except ValueError:
-            break
+        return (d, "month", [f"{d.year}-{d.month:02d}"])
 
     # ---- Relative dates ----
     if re.search(r'\btoday\b', text_lower):
