@@ -386,8 +386,18 @@ def test_remember_skips_dotted_date_embedded_in_package_token(
     ("31.2.2026 and 10.5.2026-2026/06/11", date(2026, 5, 10)),
     ("Maintenance 10.5.2026-June 2026", date(2026, 5, 10)),
     ("31.2.2026 and 10.5.2026-June 2026", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-11 June 2026", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-11.June 2026", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-11th Jun 2026", date(2026, 5, 10)),
+    # An ISO-anchored range wins over an earlier standalone dotted date,
+    # as ISO dates win over dotted ones.
+    ("9.4.2026 then 10.5.2026-2026-06-11", date(2026, 5, 10)),
     # A compound token stays a compound token.
     ("Installed pkg-10.5.2026-2026-06-11", date(2026, 6, 11)),
+    # A suffixed fragment is no range end, so the standalone date wins.
+    ("Installed 10.5.2026-2026/06/11rc1 on 12.7.2026", date(2026, 7, 12)),
+    ("Installed 10.5.2026-2026-06-11rc1 on 12.7.2026", date(2026, 7, 12)),
+    ("Installed 10.5.2026-11/6/2026rc1 on 12.7.2026", date(2026, 7, 12)),
 ])
 def test_dotted_range_keeps_first_date(text, expected):
     from mnemosyne.core.temporal_parser import parse_nl_date

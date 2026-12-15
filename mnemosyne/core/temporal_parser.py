@@ -117,13 +117,14 @@ _MONTH_NAMES_RE = (
 # ISO date, a slash date, a YYYY/MM/DD date, a day-first month-name date
 # ("11 June", "11. June", "11.June") or a month-precision date
 # ("June 2026"). The dotted form carries the same trailing guards as the
-# dotted-date search itself, so "11.6.2026rc1" does not count as a range
-# continuation.
+# dotted-date search itself, and the other numeric forms the same trailing
+# word boundary as their own parsers, so "11.6.2026rc1" or "2026/06/11rc1"
+# does not count as a range continuation.
 _RANGE_CONTINUATION_RE = re.compile(
     r"(?:\d{1,2}\.\d{1,2}\.\d{4}(?!\w)(?!\.\w)"
-    r"|\d{4}-\d{2}-\d{2}"
-    r"|\d{4}/\d{2}/\d{2}"
-    r"|\d{1,2}/\d{1,2}/\d{2,4}"
+    r"|\d{4}-\d{2}-\d{2}\b"
+    r"|\d{4}/\d{2}/\d{2}\b"
+    r"|\d{1,2}/\d{1,2}/\d{2,4}\b"
     r"|\d{1,2}(?:(?:st|nd|rd|th)?\s+|\.\s*)" + _MONTH_NAMES_RE + r"\b"
     r"|" + _MONTH_NAMES_RE + r"\s+\d{4}\b)",
     re.IGNORECASE,
