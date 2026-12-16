@@ -32,8 +32,6 @@ from test_prefetch_hardening import (  # noqa: E402
     _provider,
 )
 
-from mnemosyne_hermes import MnemosyneMemoryProvider  # noqa: E402
-
 GATE = "MNEMOSYNE_RECALL_CANONICAL_GATE"
 
 
@@ -112,10 +110,14 @@ def test_gate_selects_before_the_producer_shortlist_cap(monkeypatch):
         for i, filler in enumerate(fillers)
     ]
     # Equal producer score to the distractors (same overlap count and
-    # coverage) but listed last, so the stable ranking keeps it at position
-    # 6 - beyond the ungated top-5 cap.
+    # coverage) but LONGER than every distractor body, so main's #1474
+    # compactness tie-break keeps it at position 6 - beyond the ungated
+    # top-5 cap. (Iteration order is no longer observable; compactness is.)
     rows.append(
-        {"name": "target", "body": "D91SE DAC in balanced mode.", "category": "model:user"}
+        {"name": "target",
+         "body": "The D91SE DAC observations in the shared engineering handbook "
+                 "are listed in the balanced appendix.",
+         "category": "model:user"}
     )
     query = "Topping D91SE DAC measurements preferences recommendations"
     p = _provider([])
@@ -175,3 +177,47 @@ def test_gate_on_surface_arm_and_beam_rows_untouched(monkeypatch):
     response = _recall(p2, "Topping D91SE THD measurement")
     surface_ids = [r["id"] for r in response["results"] if r.get("shared_surface")]
     assert surface_ids == ["surf1", "surf3"]
+
+
+class _TopKSurfaceBeam(FakeBeam):
+    """A recall fixture that actually honors the caller top_k.
+
+    FakeBeam returns every row regardless of top_k, which hid the surface
+    window semantics the README now documents: the gate never widens the
+    surface window, it only filters what the surface recall already
+    returned. This fixture truncates by score like a real beam does.
+    """
+
+    def recall(self, *args, **kwargs):
+        rows = sorted(
+            self.results, key=lambda r: r.get("score") or 0.0, reverse=True
+        )
+        top_k = kwargs.get("top_k")
+        return rows[:top_k] if top_k else list(rows)
+
+
+def test_surface_window_respects_top_k(monkeypatch):
+    monkeypatch.setenv(GATE, "1")
+    rows = [
+        {"id": "noise", "content": "weekend weather hike trail snow", "score": 0.9},
+        {"id": "surf-dac", "content": "Topping D91SE DAC THD measurement log", "score": 0.8},
+    ]
+    p = _provider([{"id": "wm1", "content": "the DAC was calibrated in may", "score": 0.016}])
+    p._beam.canonical = FakeCanonicalStore([])
+    p._shared_surface_read = True
+    p._surface_beam = _TopKSurfaceBeam(rows)
+    p._shared_surface_bank = "surface"
+    monkeypatch.setattr(p, "_ensure_surface_beam", lambda: None)
+
+    # Caller limit 1 truncates the surface window BEFORE the gate: only the
+    # non-qualifying top row is visible, so the surface arm contributes zero
+    # rows even though a qualifying row exists in the bank.
+    one = json.loads(p.handle_tool_call(
+        "mnemosyne_recall", {"query": "Topping D91SE THD measurement", "limit": 1}
+    ))
+    assert [r["id"] for r in one["results"] if r.get("shared_surface")] == []
+    # Limit 2 admits the qualifying row into the window and the gate passes it.
+    two = json.loads(p.handle_tool_call(
+        "mnemosyne_recall", {"query": "Topping D91SE THD measurement", "limit": 2}
+    ))
+    assert [r["id"] for r in two["results"] if r.get("shared_surface")] == ["surf-dac"]

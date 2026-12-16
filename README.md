@@ -175,6 +175,11 @@ mnemosyne import backup.json
 mnemosyne sync --db-path /path/to/mnemosyne.db --remote https://my-vps:8765
 ```
 
+`mnemosyne diagnose` reports working-memory rows without a stored compatibility
+embedding separately from `vec_working` index coverage. `--repair-vec-working`
+copies existing embeddings into the index; it does not create embeddings for
+vectorless rows.
+
 Human-readable `recall` output reads the current full content of selected
 working-memory, episodic-memory and MEMORIA hits. Ranking and scores stay the
 same; public `recall()` results, JSON output and cached payloads retain their
@@ -290,6 +295,7 @@ results = beam.recall("editor preferences", top_k=5)
 - **TripleStore** -- Temporal knowledge graph with version chains
 
 **Hybrid scoring:** 50% vector similarity + 30% FTS5 rank + 20% importance, all inside SQLite.
+With a write-date or source filter, linear recall applies the filter before filling the primary FTS candidate pool.
 
 **Binary vectors:** Information-theoretic binarization (MIB) compresses 384-dim float32 embeddings into 48 bytes -- 32x reduction. Hamming distance entirely within SQLite. No ANN indices, no external vector DB.
 
@@ -385,7 +391,7 @@ See [docs/configuration.md#custom-embedding-models](docs/configuration.md#custom
 
 ## Hermes Plugin
 
-When used with Hermes Agent, Mnemosyne exposes provider tools for the memory lifecycle, lifecycle hooks for automatic context injection, and MCP support.
+When used with Hermes Agent, Mnemosyne exposes provider tools for the memory lifecycle, lifecycle hooks for automatic context injection, and MCP support. Automatic prefetch retains an answer-bearing conversation fact when an earlier question contains only a subset of its content, even if a separate follow-up question ends the fact row; exact and near duplicates are still removed. Explicit recall uses its existing duplicate rules.
 
 The packaged `hermes mnemosyne` CLI uses the provider's database under `HERMES_HOME/mnemosyne/data`, even when `MNEMOSYNE_DATA_DIR` points elsewhere. Profile-isolated commands select the active profile bank below that root; `doctor` reports its selected database. Standalone Core commands still honor `MNEMOSYNE_DATA_DIR`, and the packaged CLI uses the Core resolver when `HERMES_HOME` is unset. Existing stores are not moved or merged.
 
