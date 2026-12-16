@@ -120,6 +120,22 @@ def test_wm_bigram_recall_keeps_relevant_japanese_paraphrase_in_a_long_note(tmp_
             "実行時間が長引くケースに備え、タイムアウトは三十分に設定する。"
             "定義は毎日二時に起動し、同一ホストで複数台が動く場合は対象ホストを限定すること。",
         )
+        _insert_wm(
+            memory,
+            "observatory",
+            "天文台の屋上では望遠鏡を南へ向け、月の満ち欠けを観察する。"
+            "雲が増えた場合は天候の変化を観測日誌に記し、器材を乾いた棚へ戻す。"
+            "訪問者には暗闇に目が慣れるまで足元の照明を弱めてもらう。",
+            importance=0.9,
+        )
+        _insert_wm(
+            memory,
+            "pottery",
+            "陶芸教室では粘土を練り、均一な厚さになるまで手のひらで形を整える。"
+            "乾燥した器に釉薬を塗り、窯の温度が十分に下がってから取り出す。"
+            "焼き上がった作品は参加者の札を添えて展示棚に並べる。",
+            importance=0.9,
+        )
         query = "定時実行のバッチが前回の処理と重なって二重に動かないようにするには、どんな方法がありますか？"
         hits = memory.recall(query, top_k=16, _track_recall=False)
         assert [hit["id"] for hit in hits] == ["batch-locking"]
