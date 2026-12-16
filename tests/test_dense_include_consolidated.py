@@ -244,3 +244,202 @@ def test_polyphonic_dense_voice_follows_the_switch(tmp_path, monkeypatch, opt_in
     results = beam.recall("zulu yankee", top_k=5)
     ids = {r.get("id") for r in results}
     assert ("archived" in ids) is opt_in
+
+
+# --- single-instance toggle sequences (CodeRabbit thread on #1387, dplush
+# review): each state runs a REAL recall through ONE live BeamMemory, so the
+# sequence also proves no predicate or cache state sticks to the instance and
+# that un-setting restores the default pool.
+
+def _seed_dense_pair(beam: BeamMemory, query_vec: np.ndarray) -> None:
+    """One consolidated row with lexical overlap + one fresh control row.
+
+    The consolidated row ("archived-lexical") is the opt-in target: it can
+    surface lexically, so the dense_score is the observable. The fresh row
+    ("fresh") is inside the default pool at every step and guards against a
+    change that simply breaks the whole dense arm.
+    """
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    for mid, content, consolidated in (
+        ("archived-lexical", "zulu yankee archiving notes", True),
+        ("fresh", "zulu yankee current note", False),
+    ):
+        beam.conn.execute(
+            "INSERT INTO working_memory "
+            "(id, content, source, timestamp, importance, session_id, scope) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (mid, content, "fact", now, 0.7, "s-979", "session"),
+        )
+        if consolidated:
+            beam.conn.execute(
+                "UPDATE working_memory SET consolidated_at = ? WHERE id = ?", (now, mid)
+            )
+        beam.conn.execute(
+            "INSERT INTO memory_embeddings (memory_id, embedding_json, model) "
+            "VALUES (?, ?, ?)",
+            (mid, json.dumps(query_vec.astype(np.float32).tolist()), "test-model"),
+        )
+    beam.conn.commit()
+
+
+def test_linear_toggle_sequence_on_one_instance(tmp_path, monkeypatch):
+    beam = BeamMemory(session_id="s-979", db_path=tmp_path / "seq-linear.db")
+    query_vec = _unit(11)
+    _seed_dense_pair(beam, query_vec)
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _q: query_vec)
+
+    def dense_of(mid: str) -> float | None:
+        for r in beam.recall("zulu yankee", top_k=5):
+            if r.get("id") == mid:
+                return float(r.get("dense_score") or 0.0)
+        return None
+
+    monkeypatch.delenv(ENV, raising=False)
+    assert dense_of("archived-lexical") in (0.0, None)
+    fresh = dense_of("fresh")
+    assert fresh is not None and fresh > 0.0
+
+    monkeypatch.setenv(ENV, "1")
+    archived = dense_of("archived-lexical")
+    assert archived is not None and archived > 0.0
+    fresh = dense_of("fresh")
+    assert fresh is not None and fresh > 0.0
+
+    monkeypatch.delenv(ENV, raising=False)
+    assert dense_of("archived-lexical") in (0.0, None), (
+        "un-setting must restore the default pool on the SAME instance"
+    )
+    fresh = dense_of("fresh")
+    assert fresh is not None and fresh > 0.0
+
+
+def test_native_toggle_sequence_on_one_instance(tmp_path, monkeypatch):
+    pytest.importorskip("sqlite_vec")
+    beam = BeamMemory(session_id="s-979", db_path=tmp_path / "seq-native.db")
+    if not beam_module._wm_vec_available(beam.conn):
+        pytest.skip("sqlite-vec vec_working table unavailable")
+    query_vec = _unit(11)
+    _seed_dense_pair(beam, query_vec)
+    report = beam_module.repair_vec_working(beam.conn)
+    assert report.get("inserted", 0) >= 2, "both rows must land in vec_working"
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _q: query_vec)
+    fallback_calls: list = []
+    real_fallback = beam_module._wm_vec_search_fallback
+
+    def spy(*args, **kwargs):
+        fallback_calls.append(args)
+        return real_fallback(*args, **kwargs)
+
+    monkeypatch.setattr(beam_module, "_wm_vec_search_fallback", spy)
+
+    def dense_of(mid: str) -> float | None:
+        for r in beam.recall("zulu yankee", top_k=5):
+            if r.get("id") == mid:
+                return float(r.get("dense_score") or 0.0)
+        return None
+
+    monkeypatch.delenv(ENV, raising=False)
+    assert dense_of("archived-lexical") in (0.0, None)
+    monkeypatch.setenv(ENV, "1")
+    got = dense_of("archived-lexical")
+    assert got is not None and got > 0.0, (
+        "native vec_working must score the row once opted in"
+    )
+    monkeypatch.delenv(ENV, raising=False)
+    assert dense_of("archived-lexical") in (0.0, None)
+    assert not fallback_calls, (
+        "the sequence must stay on the native path, not drift to the JSON fallback"
+    )
+
+
+def test_polyphonic_toggle_sequence_on_one_instance(tmp_path, monkeypatch):
+    beam = BeamMemory(session_id="s-979", db_path=tmp_path / "seq-poly.db")
+    query_vec = _unit(11)
+    # "archived" here has NO lexical overlap: presence in the voice-fused
+    # result set is the observable, not a dense_score blend.
+    _seed_consolidated_row(beam, query_vec)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    beam.conn.execute(
+        "INSERT INTO working_memory "
+        "(id, content, source, timestamp, importance, session_id, scope) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("fresh", "zulu yankee current note", "fact", now, 0.7, "s-979", "session"),
+    )
+    beam.conn.execute(
+        "INSERT INTO memory_embeddings (memory_id, embedding_json, model) "
+        "VALUES (?, ?, ?)",
+        ("fresh", json.dumps(query_vec.astype(np.float32).tolist()), "test-model"),
+    )
+    beam.conn.commit()
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _q: query_vec)
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1")
+
+    def recalled(mid: str) -> bool:
+        return mid in {r.get("id") for r in beam.recall("zulu yankee", top_k=10)}
+
+    monkeypatch.delenv(ENV, raising=False)
+    assert not recalled("archived")
+    assert recalled("fresh")
+    monkeypatch.setenv(ENV, "1")
+    assert recalled("archived"), "the dense voice must reach the consolidated original"
+    assert recalled("fresh")
+    monkeypatch.delenv(ENV, raising=False)
+    assert not recalled("archived"), (
+        "un-setting must close the archive again on the SAME instance"
+    )
+
+
+def test_same_id_twin_does_not_shadow_working_dense_content(tmp_path, monkeypatch):
+    """A working-row dense hit must hydrate the working row, not its twin.
+
+    dplush #1387 repro: the same id can exist in both tiers with different
+    content. Once the opt-in admits consolidated working rows to the dense
+    pool, the working row is usually the ONLY dense evidence for such an id,
+    yet the untyped hydration order checked episodic first and returned the
+    sibling's text - content the score was never computed from. With the
+    vector hit pinned to its producing tier, the result must carry the
+    working row's content and tier label.
+    """
+    beam = BeamMemory(session_id="s-979", db_path=tmp_path / "twin.db")
+    query_vec = _unit(11)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    # Consolidated working row: dense-only match (no shared query tokens).
+    beam.conn.execute(
+        "INSERT INTO working_memory "
+        "(id, content, source, timestamp, importance, session_id, scope) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("twin-row", "wug qlorf mboseo", "fact", now, 0.7, "s-979", "session"),
+    )
+    beam.conn.execute(
+        "UPDATE working_memory SET consolidated_at = ? WHERE id = 'twin-row'", (now,)
+    )
+    beam.conn.execute(
+        "INSERT INTO memory_embeddings (memory_id, embedding_json, model) "
+        "VALUES (?, ?, ?)",
+        ("twin-row", json.dumps(query_vec.astype(np.float32).tolist()), "test-model"),
+    )
+    # Visible episodic twin with DIFFERENT content and no lexical overlap
+    # with the query, so it cannot be the source of the dense evidence.
+    beam.conn.execute(
+        "INSERT INTO episodic_memory "
+        "(id, content, source, timestamp, session_id, importance, scope) "
+        "VALUES (?, ?, 'user', ?, 0.5, 's-979', 'session')",
+        ("twin-row", "episodic decoy note", now),
+    )
+    beam.conn.commit()
+
+    monkeypatch.setenv(ENV, "1")
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1")
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _q: query_vec)
+
+    results = beam.recall("zulu yankee", top_k=5)
+    hits = [r for r in results if r.get("id") == "twin-row"]
+    assert len(hits) == 1, "the two tiers must fuse into one result for a shared id"
+    assert hits[0]["content"] == "wug qlorf mboseo", (
+        "a working-row dense score must not return the episodic twin's text"
+    )
+    assert hits[0]["tier"] == "working"

@@ -4,7 +4,10 @@ import builtins
 from dataclasses import fields
 import hashlib
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -409,18 +412,7 @@ def test_api_route_is_distinct_and_not_probed(tmp_path):
     assert status["activity_evidence"] is None
 
 
-def test_runtime_missing_dependency_and_import_error_are_non_throwing(
-    tmp_path, monkeypatch
-):
-    from mnemosyne.core import embeddings
-
-    monkeypatch.setattr(embeddings, "TextEmbedding", None)
-    monkeypatch.setattr(embeddings, "_is_fastembed_available", lambda: False)
-    missing = doctor._embedding_runtime_status()
-    assert missing["backend"] == "fastembed_local"
-    assert missing["backend_available"] is False
-    assert missing["fastembed_installed"] is False
-
+def test_runtime_import_error_is_non_throwing(tmp_path, monkeypatch):
     real_import = builtins.__import__
 
     def reject_embeddings_import(name, *args, **kwargs):
@@ -856,3 +848,60 @@ def test_build_report_is_read_only_and_does_not_construct_or_call_embedding_rout
     assert sorted(item.name for item in tmp_path.iterdir()) == before_files
     assert not Path(f"{path}-wal").exists()
     assert not Path(f"{path}-shm").exists()
+
+
+@pytest.mark.parametrize("mode", ["missing", "broken", "preloaded"])
+def test_fastembed_runtime_status_in_isolated_process(tmp_path, monkeypatch, mode):
+    """Distinguish package discovery from a usable backend without loading a model."""
+    marker = tmp_path / "import-attempted"
+    if mode != "missing":
+        package = tmp_path / "fastembed"
+        package.mkdir()
+        (package / "__init__.py").write_text(
+            f"from pathlib import Path; Path({str(marker)!r}).touch()\n"
+            "raise ImportError('broken native dependency')\n",
+            encoding="utf-8",
+        )
+    # The availability probe imports NumPy but uses none of its API.
+    (tmp_path / "numpy.py").touch()
+    monkeypatch.setenv("MNEMOSYNE_EMBEDDINGS_VIA_API", "1")
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("MNEMOSYNE_EMBEDDING")
+    }
+    code = '''
+import importlib.util
+import sys
+import types
+
+mode = sys.argv[1]
+sys.path[:0] = sys.argv[2:]
+assert "fastembed" not in sys.modules
+if mode == "preloaded":
+    class TextEmbedding:
+        def __init__(self):
+            raise AssertionError("Doctor must not construct an embedding model")
+
+    preloaded = types.ModuleType("fastembed")
+    assert preloaded.__spec__ is None
+    preloaded.TextEmbedding = TextEmbedding
+    sys.modules["fastembed"] = preloaded
+else:
+    assert (importlib.util.find_spec("fastembed") is not None) is (mode == "broken")
+
+from mnemosyne import doctor
+
+result = doctor._embedding_runtime_status()
+assert result["backend"] == "fastembed_local", result
+assert result["fastembed_installed"] is (mode != "missing"), result
+assert result["backend_available"] is (mode == "preloaded"), result
+assert result["configured_model"], result
+assert result["configured_dimension"] > 0, result
+'''
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", code, mode, str(tmp_path),
+         str(Path(__file__).resolve().parents[1])],
+        capture_output=True, text=True, timeout=30, env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert marker.exists() is (mode == "broken")

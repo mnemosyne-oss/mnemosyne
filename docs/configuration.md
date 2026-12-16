@@ -65,7 +65,7 @@ Consolidated rows (those stamped `consolidated_at` by `sleep()`) are exempt from
 
 By default, consolidated working-memory rows are **excluded** from hot prompt-injection context (`get_context()`), so they do not compete with unconsolidated memories. Set `MNEMOSYNE_CONTEXT_INCLUDE_CONSOLIDATED=1` to restore legacy behavior where consolidated rows appear in `get_context()`. This override does not affect `recall()`.
 
-`recall()` has a separate, denser question: its default working-memory **dense candidate predicate** also excludes consolidated rows (#979), so on a long-lived additive store - where nearly every older row carries `consolidated_at` - the vector voice converges to "rows written since the last sleep". The rows stay reachable through the lexical (FTS5) voice, which is why nothing errors while this happens. Set `MNEMOSYNE_DENSE_INCLUDE_CONSOLIDATED=1` to admit consolidated rows into the dense pool of both the `beam.recall()` and polyphonic arms; the default is unchanged.
+`recall()` has a separate, denser question: its default working-memory **dense candidate predicate** also excludes consolidated rows (#979), so on a long-lived additive store - where nearly every older row carries `consolidated_at` - the vector voice converges to "rows written since the last sleep". The rows stay reachable through the lexical path - FTS5 is the linear engine's lexical recall, and the polyphonic `fts`/`keyword` voices fuse from the same index - which is why nothing errors while this happens. Set `MNEMOSYNE_DENSE_INCLUDE_CONSOLIDATED=1` to admit consolidated rows into the dense pool of both the `beam.recall()` and polyphonic arms; the default is unchanged.
 
 If you see `working.total: 673` and wonder why it's above `WM_MAX_ITEMS`, run `mnemosyne_stats` to check the consolidated vs unconsolidated breakdown (available in v3.5.0+).
 
@@ -207,6 +207,20 @@ SELECT scope, session_id, COUNT(*) FROM working_memory GROUP BY scope, session_i
 ```
 
 Use `scope="global"` for durable facts that must be recallable everywhere.
+
+### Automatic regex extraction and identity capture
+
+These environment variables are off by default. Values of `1`, `true`, `yes`, and `on` enable each switch.
+
+| Variable | Effect |
+| --- | --- |
+| `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` | Skips automatic MEMORIA instruction and preference extraction. |
+| `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION` | Skips all automatic MEMORIA regex extraction, including metrics, dates, timelines, versions, sequences, instructions, preferences, and legacy regex KG. This switch overrides `MNEMOSYNE_REGEX_KG`. |
+| `MNEMOSYNE_REGEX_KG` | Enables the legacy MEMORIA regex rules for negations, decisions, and entity-action pairs. |
+| `MNEMOSYNE_DISABLE_EPISODIC_GRAPH_FACTS` | Skips automatic pattern-based `EpisodicGraph.extract_facts()` triple extraction into `facts`, `graph_edges`, and `consolidated_facts`. |
+| `MNEMOSYNE_DISABLE_IDENTITY_CAPTURE` | Skips automatic Hermes `[IDENTITY]` turn capture (`_capture_identity_signals`). |
+
+All opt-outs affect future extraction only. Original working-memory writes still succeed, and existing derived rows remain available under the ordinary recall rules. Each switch controls its own writer independently; LLM extraction uses a separate path. When Hermes identity capture is enabled, it routes through normal write admission (`ignore_patterns` and `write_classifier`).
 
 ## Vector Compression & Embedding Model
 

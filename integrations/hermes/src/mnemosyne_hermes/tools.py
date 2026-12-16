@@ -96,6 +96,18 @@ RECALL_SCHEMA = {
                 "description": "If true, return a structured per-query recall explain trace. Default false.",
                 "default": False,
             },
+            "from_date": {
+                "type": "string",
+                "description": "Optional YYYY-MM-DD lower bound (inclusive) on when the memory was WRITTEN (its timestamp), not on the date its content talks about.",
+            },
+            "to_date": {
+                "type": "string",
+                "description": "Optional YYYY-MM-DD upper bound (inclusive) on when the memory was WRITTEN (its timestamp).",
+            },
+            "source": {
+                "type": "string",
+                "description": "Optional exact match on the source tag given at write time, i.e. WHY it was stored (e.g. decision, preference, insight, fact, task). Not the content type.",
+            },
         },
         "required": ["query"],
     },
