@@ -7,8 +7,14 @@ tier and must not keep the cascade from running (#1131, #1035, #1126).
 """
 from __future__ import annotations
 
+import json
+
+import pytest
+
 import mnemosyne.core.beam as beam
 from mnemosyne.core.beam import BeamMemory
+from mnemosyne.core.memory import Mnemosyne
+from mnemosyne.core.veracity_consolidation import VeracityConsolidator
 
 
 DERIVED_TABLES = (
@@ -91,6 +97,113 @@ def _count(memory: BeamMemory, sql: str, memory_id: str) -> int:
     return memory.conn.execute(sql, (memory_id,)).fetchone()[0]
 
 
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+def test_forget_updates_consolidated_fact_provenance(tmp_path, tier):
+    memory = _make_beam(tmp_path)
+    conn = memory.conn
+    try:
+        if tier == "working":
+            target = memory.remember("Library winter schedule")
+            forget = memory.forget_working
+        else:
+            target = memory.consolidate_to_episodic("Library winter schedule", [])
+            forget = memory.forget_episodic
+        survivor = memory.remember("Library spring schedule")
+        assert target is not None and survivor is not None
+        conn.executemany(
+            "INSERT INTO consolidated_facts (id, subject, predicate, object, sources_json, mention_count) "
+            "VALUES (?, 'library', 'posts', ?, ?, ?)",
+            [
+                ("single", "winter hours", json.dumps([target]), 1),
+                ("shared", "holiday hours", json.dumps([target, survivor]), 2),
+                ("other", "spring hours", json.dumps([survivor]), 1),
+                ("legacy", "archived hours", json.dumps({"source": target}), 1),
+                ("unattributed", "weekend hours", json.dumps([target]), 2),
+                ("partial", "weekday hours", json.dumps([target, None]), 2),
+            ],
+        )
+        conn.execute("UPDATE consolidated_facts SET superseded_by = 'single' WHERE id = 'other'")
+        conn.execute(memory.veracity_consolidator._PENDING_PAIR_TABLE_DDL)
+        for table in ("conflicts", "conflict_probe_pending"):
+            conn.executemany(
+                f"INSERT INTO {table} (fact_a_id, fact_b_id, conflict_type, created_at) "
+                "VALUES (?, ?, 'fixture', 0)",
+                [("single", "shared"), ("other", "shared")],
+            )
+        conn.commit()
+
+        assert forget(target) is True
+        assert {row[0]: (json.loads(row[1]), row[2]) for row in conn.execute(
+            "SELECT id, sources_json, mention_count FROM consolidated_facts",
+        )} == {
+            "shared": ([survivor], 1), "other": ([survivor], 1),
+            "legacy": ({"source": target}, 1), "unattributed": ([], 2),
+            "partial": ([None], 2),
+        }
+        assert conn.execute("SELECT superseded_by FROM consolidated_facts WHERE id = 'other'").fetchone()[0] == "single"
+        for table in ("conflicts", "conflict_probe_pending"):
+            assert [tuple(row) for row in conn.execute(
+                f"SELECT fact_a_id, fact_b_id FROM {table}",
+            )] == [("other", "shared")]
+        assert memory.forget_working(survivor) is True
+        assert {row[0] for row in conn.execute("SELECT id FROM consolidated_facts")} == {
+            "legacy", "unattributed", "partial",
+        }
+    finally:
+        conn.close()
+
+
+def test_legacy_only_forget_clears_a_consolidated_fact_source(tmp_path):
+    memory = Mnemosyne(session_id="s", db_path=tmp_path / "legacy.db")
+    conn = memory.conn
+    try:
+        conn.execute("INSERT INTO memories (id, content, session_id) VALUES ('old', 'library schedule', 's')")
+        conn.execute(
+            "INSERT INTO consolidated_facts (id, subject, predicate, object, sources_json) "
+            "VALUES ('legacy-fact', 'library', 'posts', 'winter hours', ?)",
+            (json.dumps(["old"]),),
+        )
+        conn.commit()
+        memory.forget("old")
+        assert conn.execute("SELECT id FROM memories WHERE id = 'old'").fetchone() is None
+        assert conn.execute("SELECT id FROM consolidated_facts WHERE id = 'legacy-fact'").fetchone() is None
+    finally:
+        conn.close()
+
+
+def test_stale_probe_result_does_not_settle_a_replaced_queue_entry(tmp_path, monkeypatch):
+    store = VeracityConsolidator(db_path=tmp_path / "facts.db")
+    conn = store.conn
+    try:
+        conn.executemany(
+            "INSERT INTO consolidated_facts (id, subject, predicate, object) "
+            "VALUES (?, 'library', 'posts', ?)",
+            [("weekday", "weekday hours"), ("weekend", "weekend hours")],
+        )
+        conn.execute(store._PENDING_PAIR_TABLE_DDL)
+        conn.execute(
+            "INSERT INTO conflict_probe_pending VALUES ('weekday', 'weekend', 'fixture', 1)",
+        )
+        conn.commit()
+
+        def refresh_queue(*_):
+            conn.execute("UPDATE conflict_probe_pending SET created_at = 2")
+            conn.commit()
+            return None
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_federation_gate", refresh_queue)
+            assert store.retry_pending_conflicts() == 0
+            assert conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 0
+            assert conn.execute("SELECT created_at FROM conflict_probe_pending").fetchone()[0] == 2
+
+        store._federation_probe = False
+        assert store.retry_pending_conflicts() == 1
+        assert conn.execute("SELECT COUNT(*) FROM conflicts").fetchone()[0] == 1
+    finally:
+        store.close()
+
+
 def test_forget_working_deletes_derived_rows(tmp_path):
     memory = _make_beam(tmp_path)
     memory_id = memory.remember("zeolite contract", scope="global")
@@ -153,6 +266,11 @@ def test_forget_working_keeps_children_for_a_same_id_episodic_parent(tmp_path):
         "VALUES (?, 'mentions', 'thing', 'test', 0.8)",
         (memory_id,),
     )
+    conn.execute(
+        "INSERT INTO consolidated_facts (id, subject, predicate, object, sources_json) "
+        "VALUES ('shared-fact', 'library', 'posts', 'hours', ?)",
+        (json.dumps([memory_id]),),
+    )
     conn.commit()
     _seed_derived(memory, memory_id)
     annotations_before = _count(
@@ -169,6 +287,7 @@ def test_forget_working_keeps_children_for_a_same_id_episodic_parent(tmp_path):
     )
     assert _count_derived(memory, memory_id) == derived_before
     assert _count(memory, "SELECT COUNT(*) FROM memories WHERE id = ?", memory_id) == 1
+    assert _count(memory, "SELECT COUNT(*) FROM consolidated_facts WHERE id = ?", "shared-fact") == 1
 
 
 def test_forget_episodic_deletes_derived_rows(tmp_path):

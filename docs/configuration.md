@@ -148,7 +148,7 @@ dropped:
 |---|---|---|
 | `MNEMOSYNE_POLYPHONIC_RECALL` | `0` (off) | Routes recall through `PolyphonicRecallEngine` (RRF fusion over vector / graph / fact / temporal voices). Vector evidence can admit a row on its own, so semantically-matching rows survive. |
 | `MNEMOSYNE_VOICE_RETENTION` | `20` | Retention floor for the vector and temporal voice candidates feeding RRF fusion. A target ranked deeper than a voice's retained top-N can never surface, so the floor is itself a recall ceiling for voices with long candidate tails. Graph and fact voice results are not capped by this setting. Values `<= 0` or invalid values fall back to 20; the requested `top_k` always beats a lower floor. |
-| `MNEMOSYNE_VOICE_WEIGHING` | `0` (off) | Multiplies each RRF contribution by the engine's declared `voice_weights` (vector 0.35 / graph 0.25 / fact 0.25 / temporal 0.15; graph-traversal hits carry separate attribution but read the `graph` weight). Off, fusion stays flat equal-weight RRF, as before this option existed. |
+| `MNEMOSYNE_VOICE_WEIGHING` | `0` (off) | Multiplies each RRF contribution by the engine's declared `voice_weights` (vector 0.35 / graph 0.25 / fact 0.25 / temporal 0.15; graph-traversal hits carry separate attribution but read the `graph` weight). Off, fusion stays flat equal-weight RRF, as before this option existed. Because every contribution is scaled, fused scores reaching downstream consumers shift too: a rank-one vector hit that normalizes to 1.0 under flat fusion normalizes to 0.35 (its declared weight) once weighing is on, so prefetch `min_score` profiles and any absolute thresholds tuned under flat fusion must be rechecked before enabling. |
 | `MNEMOSYNE_ENHANCED_RECALL` | `0` (off) | Enhanced pipeline: fact + graph + episodic fusion. |
 | `MNEMOSYNE_QUERY_INTENT` | `0` (off) | Classifies query intent and adjusts weights. |
 | `MNEMOSYNE_FACT_RECALL_ENABLED` | `0` (off) | Structured fact matching during recall. |
@@ -207,6 +207,20 @@ SELECT scope, session_id, COUNT(*) FROM working_memory GROUP BY scope, session_i
 ```
 
 Use `scope="global"` for durable facts that must be recallable everywhere.
+
+### Automatic regex extraction and identity capture
+
+These environment variables are off by default. Values of `1`, `true`, `yes`, and `on` enable each switch.
+
+| Variable | Effect |
+| --- | --- |
+| `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` | Skips automatic MEMORIA instruction and preference extraction. |
+| `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION` | Skips all automatic MEMORIA regex extraction, including metrics, dates, timelines, versions, sequences, instructions, preferences, and legacy regex KG. This switch overrides `MNEMOSYNE_REGEX_KG`. |
+| `MNEMOSYNE_REGEX_KG` | Enables the legacy MEMORIA regex rules for negations, decisions, and entity-action pairs. |
+| `MNEMOSYNE_DISABLE_EPISODIC_GRAPH_FACTS` | Skips automatic pattern-based `EpisodicGraph.extract_facts()` triple extraction into `facts`, `graph_edges`, and `consolidated_facts`. |
+| `MNEMOSYNE_DISABLE_IDENTITY_CAPTURE` | Skips automatic Hermes `[IDENTITY]` turn capture (`_capture_identity_signals`). |
+
+All opt-outs affect future extraction only. Original working-memory writes still succeed, and existing derived rows remain available under the ordinary recall rules. Each switch controls its own writer independently; LLM extraction uses a separate path. When Hermes identity capture is enabled, it routes through normal write admission (`ignore_patterns` and `write_classifier`).
 
 ## Vector Compression & Embedding Model
 
