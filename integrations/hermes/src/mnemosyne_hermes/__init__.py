@@ -5579,6 +5579,17 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                                     configure_busy_timeout(repair_conn)
                                 except Exception:
                                     pass
+                                # Main's CJK FTS writers (#1471) call the
+                                # cjk_bigram UDF from table triggers, so every
+                                # connection that can write must register it,
+                                # same as the core thread-local opener.
+                                try:
+                                    from mnemosyne.core.beam import (
+                                        _register_cjk_bigram,
+                                    )
+                                    _register_cjk_bigram(repair_conn)
+                                except Exception:
+                                    pass
                                 try:
                                     import sqlite_vec
                                     repair_conn.enable_load_extension(True)
