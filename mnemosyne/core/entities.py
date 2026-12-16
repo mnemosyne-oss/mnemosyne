@@ -239,16 +239,55 @@ _ENTITY_PATTERNS = [
 # 1. PURE PYTHON LEVENSHTEIN
 # =============================================================================
 
+def _bit_vector_edit_distance(text: str, pattern: str) -> int:
+    """Compute exact Levenshtein distance with Myers' bit-vector algorithm."""
+    char_masks: dict[str, int] = {}
+    for index, character in enumerate(pattern):
+        char_masks[character] = char_masks.get(character, 0) | (1 << index)
+
+    last_bit = 1 << (len(pattern) - 1)
+    distance = len(pattern)
+    # Each bit records a +1 or -1 difference between adjacent edit-distance cells.
+    # Discard bits above the pattern after each row so the state cannot grow
+    # with the length of the query.
+    mask = (last_bit << 1) - 1
+    positive = mask
+    negative = 0
+
+    for character in text:
+        matches = char_masks.get(character, 0)
+        vertical = matches | negative
+        horizontal = (((matches & positive) + positive) ^ positive) | matches
+        positive_horizontal = negative | ~(horizontal | positive)
+        negative_horizontal = positive & horizontal
+        if positive_horizontal & last_bit:
+            distance += 1
+        if negative_horizontal & last_bit:
+            distance -= 1
+
+        # Shift the horizontal differences to build the next row.
+        positive_horizontal = (positive_horizontal << 1) | 1
+        negative_horizontal <<= 1
+        positive = (negative_horizontal | ~(vertical | positive_horizontal)) & mask
+        negative = positive_horizontal & vertical
+
+    return distance
+
+
 def levenshtein_distance(s1: str, s2: str) -> int:
     """
     Compute the Levenshtein edit distance between two strings.
-    Pure Python, zero dependencies.  O(len(s1) * len(s2)) time, O(min) space.
+    Uses bounded bit vectors for short patterns and two rows for long ones.
     """
     if len(s1) < len(s2):
         s1, s2 = s2, s1  # ensure s2 is the shorter one
 
     if not s2:
         return len(s1)
+
+    # Limit the mask size and keep linear space for arbitrary longer strings.
+    if len(s2) <= 128:
+        return _bit_vector_edit_distance(s1, s2)
 
     # Use two rows (current and previous) to keep space O(min(len1, len2))
     previous_row = list(range(len(s2) + 1))
@@ -423,7 +462,7 @@ def find_similar_entities(entity: str, known_entities: List[str], threshold: flo
         if known == entity:
             matches.append((known, 1.0))
             continue
-        # Cheap upper bound before the O(n*m) levenshtein in similarity():
+        # Cheap upper bound before computing edit distance in similarity():
         # the edit-distance score is capped at min_len/max_len and the
         # prefix/substring bonuses at 0.7 + ratio*0.3, so when the length
         # ratio alone puts every branch below the threshold the pair can

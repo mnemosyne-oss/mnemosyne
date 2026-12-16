@@ -29,6 +29,7 @@ if sys.platform in {"android", "emscripten"} or (
     )
 
 from contextlib import contextmanager, nullcontext
+import importlib
 import json
 import logging
 import math
@@ -189,20 +190,17 @@ except Exception as _tool_schema_import_exc:  # pragma: no cover - broken instal
     )
     ALL_TOOL_SCHEMAS = []
 
-try:
-    from mnemosyne.batch_tool import (
-        BatchValidationError,
-        apply_beam_batch,
-        batch_validation_error_payload,
-        dry_run_batch,
-        validate_batch_operations,
-    )
-except Exception as _batch_tool_import_exc:  # pragma: no cover - broken install diagnostic path
-    logging.getLogger(__name__).warning(
-        "mnemosyne_batch helpers unavailable (%s); batch tool calls will return an error until mnemosyne-memory is upgraded.",
-        _batch_tool_import_exc,
-    )
+_batch_tool = None
+_BATCH_EXPORTS = (
+    "BatchValidationError",
+    "validate_batch_operations",
+    "batch_validation_error_payload",
+    "dry_run_batch",
+    "apply_beam_batch",
+)
 
+
+def _fallback_batch_tool():
     class BatchValidationError(ValueError):
         """Fallback validation error used when mnemosyne.batch_tool is unavailable."""
 
@@ -227,6 +225,73 @@ except Exception as _batch_tool_import_exc:  # pragma: no cover - broken install
             "failed_index": None,
             "action": None,
         }
+
+    return (
+        BatchValidationError,
+        validate_batch_operations,
+        batch_validation_error_payload,
+        dry_run_batch,
+        apply_beam_batch,
+    )
+
+
+def _bind_batch_tool(values):
+    global _batch_tool
+    _batch_tool = values
+    globals().update(zip(_BATCH_EXPORTS, values))
+    return values
+
+
+def _disable_batch_tools(exc: BaseException):
+    logging.getLogger(__name__).warning(
+        "mnemosyne_batch helpers unavailable (%s); batch tool calls will return an error until mnemosyne-memory is upgraded.",
+        exc,
+    )
+    return _bind_batch_tool(_fallback_batch_tool())
+
+
+def _load_batch_tool():
+    """Import batch helpers on first use, not when the plugin module loads.
+
+    ``mnemosyne.batch_tool`` imports the beam. Doing that at module scope makes
+    every Hermes process that loads this plugin pay for that stack before any
+    batch tool is called. Callers that read the names as module attributes go
+    through ``__getattr__``.
+    """
+    if _batch_tool is not None:
+        return _batch_tool
+    try:
+        from mnemosyne.batch_tool import (
+            BatchValidationError,
+            apply_beam_batch,
+            batch_validation_error_payload,
+            dry_run_batch,
+            validate_batch_operations,
+        )
+    except Exception as exc:  # pragma: no cover - broken install diagnostic path
+        return _disable_batch_tools(exc)
+    return _bind_batch_tool((
+        BatchValidationError,
+        validate_batch_operations,
+        batch_validation_error_payload,
+        dry_run_batch,
+        apply_beam_batch,
+    ))
+
+
+def __getattr__(name):
+    if name in _BATCH_EXPORTS:
+        return dict(zip(_BATCH_EXPORTS, _load_batch_tool()))[name]
+    # A package __getattr__ runs before implicit submodule import. Delegate
+    # so mnemosyne_hermes.cli still loads; only a missing submodule is an
+    # attribute error.
+    fullname = f"{__name__}.{name}"
+    try:
+        return importlib.import_module(fullname)
+    except ModuleNotFoundError as exc:
+        if exc.name != fullname:
+            raise
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
 
 try:
     from mnemosyne.hermes_config import read_hermes_config_key
@@ -255,6 +320,9 @@ except Exception as _persona_import_exc:  # pragma: no cover - graceful import f
         PERSONA_FILE = Path.home() / ".hermes" / "memory" / "persona.md"
         PERSONA_TOKEN_CAP = 1500
 
+        def _persona_hermes_home(self) -> Optional[Path]:
+            return None
+
         def _persona_block(self) -> str:
             return ""
 
@@ -264,6 +332,42 @@ except Exception as _persona_import_exc:  # pragma: no cover - graceful import f
 __version__ = "0.7.8"
 
 logger = logging.getLogger(__name__)
+
+
+def _log_sleep_outcome(
+    hook: str, started: float, result: Any = None, *, error: Optional[Exception] = None
+) -> None:
+    """Report a background sleep outcome without logging result or exception text."""
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    if error is not None:
+        logger.warning(
+            "Mnemosyne %s worker finished: outcome=failed elapsed_ms=%.0f error_type=%s",
+            hook, elapsed_ms, type(error).__name__,
+        )
+        return
+
+    if not isinstance(result, dict):
+        result = {}
+    outcome = result.get("status")
+    # Core's no-op response can omit both counts.
+    default_count = 0 if outcome == "no_op" else None
+    items = result.get("items_consolidated", default_count)
+    summaries = result.get("summaries_created", default_count)
+    if (
+        outcome not in ("consolidated", "no_op")
+        or type(items) is not int
+        or type(summaries) is not int
+        or min(items, summaries) < 0
+    ):
+        logger.info("Mnemosyne %s worker finished: outcome=unknown elapsed_ms=%.0f", hook, elapsed_ms)
+        return
+
+    logger.info(
+        "Mnemosyne %s worker finished: outcome=%s elapsed_ms=%.0f "
+        "items_consolidated=%d summaries_created=%d",
+        hook, outcome, elapsed_ms, items, summaries,
+    )
+
 
 # Fail-loud contract for the silent-degradation defect measured in production
 # (2026-10-13): when fastembed is missing, every embedding write is skipped by
@@ -577,6 +681,29 @@ _PREFETCH_CANONICAL_GENERIC_TOKEN_DEFAULTS = _PREFETCH_LEXICAL_GENERIC_TOKENS | 
     "mich", "muss", "müssen", "nach", "neue", "neuem", "neuen", "neuer",
     "neues", "nicht", "noch", "nur", "oder", "sich", "sind", "soll", "und",
     "vom", "von", "vor", "was", "wenn", "werden", "wie", "wird", "zum", "zur",
+} | {
+    # English closed-class words (#1263 follow-up, #1137 short-checkpoint
+    # control). Tokens of two characters or fewer and the shared prefetch
+    # stopwords (``the``, ``and``, ``from``, ``would`` ...) never reach this
+    # set because tokenization drops them. Words that are also common nouns,
+    # names or dates in personal banks (``will``, ``may``, ``well``,
+    # ``done``, ``mine``, ``don``) and spatial prepositions that carry topic
+    # (``over``, ``off``, ``out``) are deliberately absent. Contraction stems
+    # are the left-hand side that tokenization leaves behind for ``isn't``,
+    # ``didn't`` and similar forms.
+    "all", "also", "any", "been", "being", "both", "can", "cannot", "did",
+    "does", "doing", "each", "either", "else", "even", "ever", "every",
+    "few", "had", "has", "having", "her", "here", "hers", "herself", "him",
+    "himself", "his", "its", "itself", "just", "let", "many", "might",
+    "most", "much", "must", "myself", "neither", "nor", "not", "now",
+    "only", "other", "others", "our", "ours", "ourselves", "own", "quite",
+    "rather", "really", "same", "she", "should", "some", "such", "that",
+    "their", "theirs", "themselves", "then", "there", "these", "this",
+    "those", "though", "too", "very", "was", "were", "whether", "who",
+    "whom", "whose", "with", "within", "without", "yet", "your", "yours",
+    "yourselves", "yeah", "okay", "maybe", "please",
+    "doesn", "didn", "isn", "aren", "wasn", "weren", "hasn", "haven",
+    "hadn", "couldn", "shouldn", "wouldn",
 }
 
 # Explicit recall keeps the pre-hardening default generic-token contract while
@@ -870,6 +997,41 @@ def _canonical_whole_body_unit(
     return normalized in query_tokens
 
 
+def _canonical_rank_key(
+    row: Dict[str, Any],
+    *,
+    prefetch: bool = False,
+) -> tuple[Any, ...]:
+    """Deterministic ranking key for canonical recall and prefetch candidates.
+
+    Orders by lexical/provider relevance signals first (descending). On exact
+    score ties, applies a deliberate compactness tie-break (shorter body first;
+    this prefers compact facts over multi-KB cards on equal evidence without
+    claiming length establishes semantic relevance), followed by a deterministic
+    content-based final key for equal-length ties so results do not depend on
+    store iteration order or ``(category, name)`` ordering.
+    """
+    score = float(row.get("score") or 0.0)
+    keyword_score = float(row.get("keyword_score") or 0.0)
+    content = str(row.get("content") or "")
+    compactness = len(content)
+    if prefetch:
+        return (
+            not bool(row.get("_prefetch_canonical_priority")),
+            -_prefetch_adjusted_score(row),
+            -score,
+            -keyword_score,
+            compactness,
+            content,
+        )
+    return (
+        -score,
+        -keyword_score,
+        compactness,
+        content,
+    )
+
+
 def _canonical_recall_rows(store: Any, owner_id: str, query: str, *, limit: int = 3) -> List[Dict[str, Any]]:
     """Return canonical facts using the established explicit-recall contract."""
     cjk_ngram_size = _canonical_cjk_ngram_size(query)
@@ -915,10 +1077,7 @@ def _canonical_recall_rows(store: Any, owner_id: str, query: str, *, limit: int 
             "canonical_name": row.get("name"),
             "canonical_owner": row.get("owner_id"),
         })
-    candidates.sort(
-        key=lambda r: (float(r.get("score") or 0.0), float(r.get("keyword_score") or 0.0)),
-        reverse=True,
-    )
+    candidates.sort(key=_canonical_rank_key)
     return candidates[:limit]
 
 
@@ -1092,10 +1251,7 @@ def _canonical_prefetch_rows(store: Any, owner_id: str, query: str, *, limit: in
         ]
     # Apply the same priority boundary before limiting as the provider does
     # before merging; otherwise stronger-priority rows can never reach it.
-    candidates.sort(
-        key=lambda r: (r["_prefetch_canonical_priority"], _prefetch_adjusted_score(r)),
-        reverse=True,
-    )
+    candidates.sort(key=lambda r: _canonical_rank_key(r, prefetch=True))
     for candidate in candidates:
         candidate.pop("_prefetch_overlap_count", None)
     # Near duplicates must not consume the candidate budget before provider
@@ -1186,6 +1342,24 @@ def _sanitize_prefetch_query(query: str) -> str:
     return sanitize_prefetch_query(query)
 
 
+def _has_prefetch_sentence_separator(content: str) -> bool:
+    """Recognize a bounded separator before a final question, not sentence grammar."""
+    for index, mark in enumerate(content[:-1]):
+        if mark not in {".", "。", "！"}:
+            continue
+        before = content[:index].strip()
+        if not before:
+            continue
+        if mark == ".":
+            if not content[index + 1].isspace():
+                continue
+            # Common titles before a name do not establish a prior sentence.
+            if before.rsplit(maxsplit=1)[-1].lower() in {"dr", "mr", "mrs", "ms", "prof"}:
+                continue
+        if content[index + 1:].strip():
+            return True
+    return False
+
 def _semantic_dedup_prefetch(
     rows: List[Dict[str, Any]], threshold: float = 0.72, *, preserve_canonical_extensions: bool = False,
     limit: Optional[int] = None,
@@ -1196,10 +1370,11 @@ def _semantic_dedup_prefetch(
     ``threshold`` against an earlier row, or whose smaller token set is at
     least 86% contained in the larger set. Automatic prefetch opts into
     ``preserve_canonical_extensions``:
-    after a kept canonical row, containment covers the incoming ordinary row
-    instead, so a longer instruction can retain additional content. Jaccard
-    still removes near duplicates. The default retains explicit-recall and
-    ordinary-to-ordinary containment behavior. Input rows are not modified.
+    after a kept canonical row or an ordinary question, containment covers the
+    incoming ordinary row instead, so a longer fact can retain its answer,
+    including a fact followed by a separate question.
+    Jaccard still removes near duplicates. The default retains explicit-recall
+    and ordinary-to-ordinary containment behavior. Input rows are not modified.
 
     A positive ``limit`` stops scanning once that many distinct rows are kept;
     zero returns no rows. ``None`` scans all rows, and negative limits retain
@@ -1222,11 +1397,20 @@ def _semantic_dedup_prefetch(
             containment = overlap / max(min(len(tokens), len(existing)), 1)
             if (
                 preserve_canonical_extensions
-                and kept_row.get("trust_tier") == "CANONICAL"
                 and row.get("trust_tier") != "CANONICAL"
+                and (
+                    kept_row.get("trust_tier") == "CANONICAL"
+                    or (
+                        _strip_prefetch_prefix(kept_row.get("content", "")).endswith(("?", "？", "؟"))
+                        and (
+                            not _strip_prefetch_prefix(row.get("content", "")).endswith(("?", "？", "؟"))
+                            or _has_prefetch_sentence_separator(_strip_prefetch_prefix(row.get("content", "")))
+                        )
+                    )
+                )
             ):
-                # A short canonical fact does not make a longer ordinary
-                # instruction redundant. Require coverage of the incoming
+                # A canonical fact or earlier question does not make a longer
+                # ordinary answer redundant. Require coverage of the incoming
                 # row; exact/near duplicates and shorter subsets still drop.
                 containment = overlap / max(len(tokens), 1)
             if jaccard >= threshold or containment >= 0.86:
@@ -1309,6 +1493,10 @@ _HERMES_MULTI_PROCESS_PATTERN: re.Pattern = re.compile(
     r"^\[IMPORTANT:\s+\d+\s+background\s+processes?\s+completed\b.*?\]\s*$",
     re.IGNORECASE | re.DOTALL,
 )
+_HERMES_SKILL_PRELOADED_PATTERN: re.Pattern = re.compile(
+    r'^\[IMPORTANT:\s+The\s+user\s+launched\s+this\s+(?:CLI\s+)?session\s+with\s+the\s+(?:"[^"\r\n\]]+"|\'[^\'\r\n\]]+\')\s+skill\s+preloaded(?:\.[^\]?\r\n]*|\s*)\]\s*',
+    re.IGNORECASE,
+)
 
 _HERMES_AUTHENTIC_MACHINE_PATTERNS: Tuple[re.Pattern, ...] = (
     *_HERMES_AUTHENTIC_SYSTEM_NOTES,
@@ -1317,6 +1505,7 @@ _HERMES_AUTHENTIC_MACHINE_PATTERNS: Tuple[re.Pattern, ...] = (
     _HERMES_MCP_RELOAD_PATTERN,
     _HERMES_WATCH_STATUS_PATTERN,
     _HERMES_MULTI_PROCESS_PATTERN,
+    _HERMES_SKILL_PRELOADED_PATTERN,
 )
 
 
@@ -1345,7 +1534,8 @@ def _sanitize_hermes_machine_envelope_core(user_content: str) -> Optional[str]:
     """Best-effort text-only sanitization of Hermes machine-generated envelopes.
 
     Filters synthetic execution notices (background processes, cron preambles,
-    delegation completions, compaction handoffs) from autosave in sync_turn().
+    delegation completions, compaction handoffs, preloaded CLI skills) from
+    autosave in sync_turn().
     Filtering is explicitly best-effort rather than an origin guarantee;
     ambiguous input and genuine human questions quoting notice terms are
     preserved conservatively.
@@ -1513,6 +1703,10 @@ def _sanitize_hermes_machine_envelope_core(user_content: str) -> Optional[str]:
     if _HERMES_MULTI_PROCESS_PATTERN.match(text):
         return None
 
+    # 5. Preloaded CLI skill envelope (banner + full skill body without an explicit end delimiter)
+    if _HERMES_SKILL_PRELOADED_PATTERN.match(text):
+        return None
+
     return text
 
 
@@ -1533,6 +1727,8 @@ def _is_human_inquiry_envelope(text: str) -> bool:
     if any(pat.match(text) for pat in _HERMES_AUTHENTIC_MACHINE_PATTERNS):
         return False
     header, rest = m.group(1), m.group(2).strip()
+    if rest and any(pat.match(rest) for pat in _HERMES_AUTHENTIC_MACHINE_PATTERNS):
+        return False
     return _is_conversational_inquiry(header) or (bool(rest) and _is_conversational_inquiry(rest))
 
 
@@ -1996,6 +2192,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if self._beam is not None:
             return
         if (self._agent_context or "").strip() in self._skip_contexts:
+            if (
+                self._init_error is None
+                and self._unavailable_reason_code == "never_initialized"
+            ):
+                self._unavailable_reason_code = "skipped_context"
+                self._unavailable_reason = (
+                    f"skipped for non-primary context={self._agent_context}"
+                    "; set memory.mnemosyne.skip_contexts: [] "
+                    "(or a list without this context) to enable it for new sessions"
+                )
+                logger.debug(
+                    "Mnemosyne skipped: non-primary context=%s", self._agent_context
+                )
             return
         if self._init_error is not None:
             return
@@ -2691,6 +2900,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _session_id(self, value):
         self._write_slot()["session_id"] = value
 
+    def _persona_hermes_home(self):
+        slot = self._binding_slot()
+        if "hermes_home" in slot:
+            return slot["hermes_home"] or None
+        parent = getattr(super(), "_persona_hermes_home", None)
+        return parent() if callable(parent) else (getattr(self, "_hermes_home", None) or None)
+
     def initialize(self, session_id: str, **kwargs) -> None:
         """Initialize Mnemosyne beam for this session."""
         _announce_embedding_engine_unavailable()
@@ -2795,6 +3011,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # half-built slot reads as beam=None, which every entry point already
         # handles — no silent reroute either way.
         self.__dict__["_ambient_key"] = init_key
+        self._write_slot()["hermes_home"] = self._hermes_home
         self._beam = None
         self._init_error = None
         self._unavailable_reason_code = "never_initialized"
@@ -2861,6 +3078,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 self._unavailable_reason_code = "skipped_context"
                 self._unavailable_reason = (
                     f"skipped for non-primary context={self._agent_context}"
+                    "; set memory.mnemosyne.skip_contexts: [] "
+                    "(or a list without this context) to enable it for new sessions"
                 )
                 logger.debug(
                     "Mnemosyne skipped: non-primary context=%s", self._agent_context
@@ -3484,21 +3703,31 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     ]
 
     def _capture_identity_signals(self, user_content: str) -> None:
+        if os.environ.get("MNEMOSYNE_DISABLE_IDENTITY_CAPTURE", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        ):
+            return
         content_lower = user_content.lower()
         for signal in self._IDENTITY_SIGNALS:
             if re.search(r'\b' + re.escape(signal) + r'\b', content_lower):
-                # Save identity memory with high importance for durable recall
-                from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
+                # Save identity memory through normal write admission using the
+                # active operation's policy snapshot so ignore_patterns and
+                # write_classifier still govern raw user turns (#1452).
+                from mnemosyne.core.filters import admit_memory_write
 
+                policy = self._current_operation_write_policy()
+                stored_identity = f"[IDENTITY] {user_content[:400]}"
+                if not admit_memory_write(stored_identity, policy=policy)[0]:
+                    return
                 self._beam.remember(
-                    content=f"[IDENTITY] {user_content[:400]}",
+                    content=stored_identity,
                     source="identity",
                     importance=0.85,
                     scope="global",
                     veracity="stated",
                     **self._write_identity_kwargs(),
-                    _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
-                    _write_policy=self._current_operation_write_policy(),
+                    _write_policy=policy,
+                    _write_policy_content=user_content,
                 )
                 break  # One identity memory per turn
 
@@ -3569,6 +3798,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 beam_lock = self._ensure_beam_access_lock()
 
                 def _sleep_isolated():
+                    started = time.perf_counter()
                     try:
                         BeamClass = _get_beam_class()
                         with beam_lock:
@@ -3584,9 +3814,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                             # would sweep every session in a shared-surface DB,
                             # collapsing a replica's entire mcp_{bank} backlog
                             # into a gist on one write (issue #771).
-                            sleep_beam.sleep()
+                            result = sleep_beam.sleep()
                     except Exception as inner:
-                        logger.debug("Mnemosyne auto-sleep worker failed: %s", inner)
+                        _log_sleep_outcome("auto-sleep", started, error=inner)
+                    else:
+                        _log_sleep_outcome("auto-sleep", started, result)
                     finally:
                         _release_thread_connection(sleep_args.get("db_path"))
 
@@ -3882,6 +4114,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         })
 
     def _handle_batch(self, args: Dict[str, Any]) -> str:
+        (
+            BatchValidationError,
+            validate_batch_operations,
+            batch_validation_error_payload,
+            dry_run_batch,
+            apply_beam_batch,
+        ) = _load_batch_tool()
         try:
             normalized = validate_batch_operations(args.get("operations"))
         except BatchValidationError as exc:
@@ -4036,8 +4275,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         for weight_key in ("vec_weight", "fts_weight", "importance_weight"):
             if weight_key in args:
                 recall_kwargs[weight_key] = args[weight_key]
+        # Apply the same non-blank filters to both banks before ranking.
+        filter_kwargs = {}
+        for filter_key in ("from_date", "to_date", "source"):
+            value = args.get(filter_key)
+            if isinstance(value, str) and value.strip():
+                filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
 
-        recall_payload = self._beam.recall(query, **recall_kwargs)
+        recall_payload = self._beam.recall(query, **recall_kwargs, **filter_kwargs)
         explain_payload = None
         if explain:
             explain_payload = recall_payload.get("explain", {})
@@ -4045,18 +4290,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         else:
             results = recall_payload
 
-        # Merge owner-scoped canonical facts into normal recall. Canonical rows
-        # are the adapter's compact profile/directive surface, so callers should
-        # not need to know a separate tool exists for ordinary profile/fact queries.
-        try:
-            store = getattr(self._beam, "canonical", None)
-            if store is None:
-                from mnemosyne.core.canonical import CanonicalStore
-                store = CanonicalStore(db_path=self._beam.db_path, conn=self._beam.conn)
-                self._beam.canonical = store
-            canonical_rows = _canonical_recall_rows(store, self._canonical_owner(), query, limit=max(2, min(top_k, 5)))
-        except Exception:
-            canonical_rows = []
+        # Canonical enrichment has category labels and validity dates. A
+        # filtered recall uses write-time tags and timestamps from Beam.
+        canonical_rows = []
+        if not filter_kwargs:
+            try:
+                store = getattr(self._beam, "canonical", None)
+                if store is None:
+                    from mnemosyne.core.canonical import CanonicalStore
+                    store = CanonicalStore(db_path=self._beam.db_path, conn=self._beam.conn)
+                    self._beam.canonical = store
+                canonical_rows = _canonical_recall_rows(store, self._canonical_owner(), query, limit=max(2, min(top_k, 5)))
+            except Exception:
+                canonical_rows = []
         if canonical_rows:
             results = list(results) + canonical_rows
             results.sort(key=lambda x: x.get("score") or 0.0, reverse=True)
@@ -4080,7 +4326,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 logger.warning("Mnemosyne shared surface read failed: %s", exc)
             if self._surface_beam is not None:
                 try:
-                    surface_results = self._surface_beam.recall(query, top_k=top_k)
+                    surface_results = self._surface_beam.recall(
+                        query, top_k=top_k, **filter_kwargs
+                    )
                     for r in surface_results:
                         r["shared_surface"] = True
                         r["bank"] = self._shared_surface_bank
@@ -5277,26 +5525,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # The active provider bank shares its SQLite database with auto_sleep.
         # Serialize the complete active-bank diagnostic operation (#498).
         with self._ensure_beam_access_lock():
+            result = collect(**diagnostic_kwargs)
+            result["sync_turn"] = self._sync_turn_diagnostics()
+
             active_db = None
             try:
                 active_db = getattr(self._beam, "db_path", None)
             except Exception:
                 active_db = None
-
-            # run_diagnostics() constructs its own Mnemosyne, and BeamMemory
-            # binds its connection through a per-thread cache keyed by DB
-            # path - for the active profile bank that is the very connection
-            # every later provider call uses. A "database is locked"
-            # collision during its in-session vec_working repair left that
-            # connection inside the half-finished transaction and wedged the
-            # whole session. When the active provider DB is known, the repair
-            # runs on a dedicated short-lived connection below instead, so
-            # keep the base diagnostics read-only.
-            base_kwargs = diagnostic_kwargs
-            if repair_requested and active_db:
-                base_kwargs = dict(diagnostic_kwargs, repair_vec_working=False)
-            result = collect(**base_kwargs)
-            result["sync_turn"] = self._sync_turn_diagnostics()
 
             if active_db:
                 result["active_provider_db_path"] = str(active_db)
@@ -5325,71 +5561,16 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     try:
                         from mnemosyne.core.beam import repair_vec_working as _repair_vec_working, vec_working_coverage
                         if repair_requested:
-                            # Dedicated short-lived connection for the WRITE
-                            # path: a "database is locked" collision during
-                            # the repair used to leave the provider's
-                            # long-lived connection inside the half-finished
-                            # transaction, wedging every later remember/recall
-                            # in the session. vec_working needs the sqlite-vec
-                            # extension loaded, so this connection is opened
-                            # here rather than reusing the count connection.
-                            repair_conn = sqlite3.connect(
-                                str(active_db), check_same_thread=False
+                            result["active_provider_vec_working_repair"] = _repair_vec_working(
+                                self._beam.conn, dry_run=dry_run
                             )
-                            repair_conn.row_factory = sqlite3.Row
-                            try:
-                                try:
-                                    from mnemosyne.core.journal import journal_mode
-                                    repair_conn.execute(
-                                        f"PRAGMA journal_mode={journal_mode()}"
-                                    )
-                                except Exception:
-                                    pass
-                                try:
-                                    from mnemosyne.core.sqlite_config import (
-                                        configure_busy_timeout,
-                                    )
-                                    configure_busy_timeout(repair_conn)
-                                except Exception:
-                                    pass
-                                try:
-                                    import sqlite_vec
-                                    repair_conn.enable_load_extension(True)
-                                    sqlite_vec.load(repair_conn)
-                                except Exception:
-                                    logger.warning(
-                                        "diagnose: sqlite-vec load failed on the "
-                                        "dedicated repair connection; vec_working "
-                                        "repair reports unavailable instead of "
-                                        "touching the provider connection"
-                                    )
-                                result["active_provider_vec_working_repair"] = _repair_vec_working(
-                                    repair_conn, dry_run=dry_run
-                                )
-                                result["active_provider_vec_working"] = result[
-                                    "active_provider_vec_working_repair"
-                                ].get("after", {})
-                            finally:
-                                try:
-                                    repair_conn.rollback()
-                                except Exception:
-                                    pass
-                                repair_conn.close()
+                            result["active_provider_vec_working"] = result[
+                                "active_provider_vec_working_repair"
+                            ].get("after", {})
                         else:
-                            # Read-only coverage on the provider connection:
-                            # no transaction can be left open behind.
                             result["active_provider_vec_working"] = vec_working_coverage(self._beam.conn)
                     except Exception as exc:
                         result["active_provider_vec_working_error"] = str(exc)
-                        # Defense in depth: if this path ever faults against
-                        # the provider connection again, drop whatever
-                        # transaction it opened so later calls stay healthy.
-                        try:
-                            beam_conn = getattr(self._beam, "conn", None)
-                            if beam_conn is not None:
-                                beam_conn.rollback()
-                        except Exception:
-                            pass
                 except Exception as exc:
                     result["active_provider_counts_error"] = str(exc)
 
@@ -5699,18 +5880,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 beam_lock = self._ensure_beam_access_lock()
 
             def _sleep_with_logging():
-                # Wrap the target so exceptions get logged at the same
-                # severity the previous synchronous version used, instead
-                # of bubbling out as an uncaught daemon-thread traceback.
+                started = time.perf_counter()
                 try:
                     with beam_lock:
                         BeamClass = _get_beam_class()
                         sleep_beam = BeamClass(**sleep_args)
                         sleep_beam.canonical_owner_id = canonical_owner_id
                         sleep_beam.agent_context = agent_context
-                        sleep_beam.sleep()
+                        result = sleep_beam.sleep()
                 except Exception as inner:
-                    logger.debug("Mnemosyne session-end sleep failed: %s", inner)
+                    _log_sleep_outcome("session-end", started, error=inner)
+                else:
+                    _log_sleep_outcome("session-end", started, result)
                 finally:
                     _release_thread_connection(sleep_args.get("db_path"))
 

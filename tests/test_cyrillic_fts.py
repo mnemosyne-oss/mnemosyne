@@ -453,6 +453,30 @@ class TestFtsSearchRoutesCyrillic:
             conn.close()
         assert any(r["rowid"] == 1 for r in rows)
 
+    @pytest.mark.parametrize("working", [True, False])
+    @pytest.mark.parametrize("excluded_match", [False, True])
+    def test_filtered_search_uses_cyrillic_fallback_only_without_a_global_match(
+        self, temp_db, working, excluded_match,
+    ):
+        seed = _seed_working if working else _seed_episodic
+        search = _fts_search_working if working else _fts_search
+        table = "working_memory" if working else "episodic_memory"
+        fixtures = [("target", "Пользователь предпочитает тёмную тему", 0.9)]
+        if excluded_match:
+            fixtures.append(("archive", "Тёмная тема доступна", 0.9))
+        seed(temp_db, fixtures)
+        conn = _open(temp_db)
+        try:
+            conn.execute(f"UPDATE {table} SET source='decision' WHERE id='target'")
+            rows = search(
+                conn, "тёмная", k=5, where_sql="source = ?", where_params=("decision",),
+                filter_before_limit=True,
+            )
+        finally:
+            conn.close()
+        key, target = ("id", "target") if working else ("rowid", 1)
+        assert [row[key] for row in rows] == ([] if excluded_match else [target])
+
     def test_latin_query_does_not_trigger_cyrillic_fallback(self, temp_db):
         # Sanity: a Latin-only query against a Cyrillic-free corpus
         # should return rows via the normal FTS5 path, not via our

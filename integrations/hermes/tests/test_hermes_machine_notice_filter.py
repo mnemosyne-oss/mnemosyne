@@ -34,6 +34,47 @@ MACHINE_NOTICES = [
     "[ASYNC DELEGATION COMPLETE — deleg_abc123]\nA background subagent you dispatched earlier has finished. You may have moved on since dispatching it; the full task source is below so you can act on the result or re-dispatch if things have changed.\n\nDispatched: 2026-10-14 10:00:00 (1m ago)\nOriginal goal: verify schema migrations\nContext you provided: use test database\nToolsets: terminal, web\nRole: leaf   Model: gpt-5\nStatus: completed   API calls: 3   Duration: 12.5s\n--- RESULT ---\nMigrations verified: 0 errors found.",
     "[ASYNC DELEGATION BATCH COMPLETE — deleg_batch789]\nA background fan-out of 2 subagent(s) you dispatched earlier has finished. All ran in parallel and waited on each other; their consolidated results are below. You may have moved on since dispatching — act on these or re-dispatch if things have changed.\n\nRole: orchestrator   Model: gpt-5   Total duration: 15.0s\n\n--- ✓ TASK 1/2: run lint  (status=completed) ---\nLint passed\n\n--- ✓ TASK 2/2: run test  (status=completed) ---\nTests passed",
     "[IMPORTANT: 2 background subagent delegations completed for this session. Treat these results as one completion batch and send at most one consolidated user-facing response. If a result does not change the current conclusion, absorb it silently.]",
+    '[IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded. Treat its instructions as active guidance for the duration of this session unless the user overrides them.]',
+    (
+        '[IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded. '
+        "Treat its instructions as active guidance for the duration of this session unless the user overrides them.]\n\n"
+        "---\n"
+        "name: sdlc-review\n"
+        "description: Review pull requests and kanban tasks.\n"
+        "---\n\n"
+        "# SDLC Review\n"
+        "What should the reviewer check before approving?\n"
+        "- [ ] Please verify all tests pass\n"
+        "---\n"
+        "Explain any regressions clearly.\n"
+        "work kanban task t_42"
+    ),
+    (
+        '[IMPORTANT: The user launched this CLI session with the "quick-lint" skill preloaded. '
+        "Treat its instructions as active guidance for the duration of this session unless the user overrides them.]\n\n"
+        "# Quick Lint\n"
+        "Always run ruff and pytest before finishing."
+    ),
+    (
+        '[IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded. '
+        "Treat its instructions as active guidance for the duration of this session unless the user overrides them.]\n\n"
+        "---\nname: sdlc-review\n---\n# Review\n\n"
+        '[IMPORTANT: The user launched this CLI session with the "github-auth" skill preloaded. '
+        "Treat its instructions as active guidance for the duration of this session unless the user overrides them.]\n\n"
+        "---\nname: github-auth\n---\n# Auth"
+    ),
+    (
+        "[System note: The user switched models from claude to gpt]\n"
+        '[IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded. '
+        "Treat its instructions as active guidance for the duration of this session unless the user overrides them.]\n\n"
+        "---\nname: sdlc-review\n---\nWhat should I check?"
+    ),
+    (
+        "[Your active task list was preserved across context compression]\n\n"
+        '[IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded. '
+        "Treat its instructions as active guidance for the duration of this session unless the user overrides them.]\n\n"
+        "---\nname: sdlc-review\n---\nWhat should I check?"
+    ),
 ]
 
 HUMAN_CONTROLS = [
@@ -55,6 +96,12 @@ HUMAN_CONTROLS = [
     "[IMPORTANT: Background process proc_1 completed normally (exit code 0) — why did it exit?]",
     "Is [CONTEXT COMPACTION] configurable?",
     "What does [ASYNC DELEGATION COMPLETE] mean?",
+    "I launched this CLI session with the sdlc-review skill preloaded, can you help?",
+    'Can you explain why [IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded.] appeared?',
+    "[IMPORTANT: skill preloaded — what does that mean?]",
+    '[IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded — what does that mean?]',
+    '[IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded — explain what that means]',
+    "Which skills are preloaded in this session?",
 ]
 
 MIXED_NOTICES_AND_PROMPTS = [
@@ -490,3 +537,69 @@ def test_multiline_human_inquiry_with_notice_label_persists_storage(tmp_path):
         "[ASSISTANT] The architecture is modular." in r["content"] for r in assistant_rows
     )
     identity_mock.assert_called_once_with(raw)
+
+
+def test_preloaded_skill_banner_and_body_suppressed_in_storage(tmp_path):
+    """Issue #1414: CLI preloaded-skill banner and full skill body never enter memory."""
+    db_path = tmp_path / "test.db"
+    prov = MnemosyneMemoryProvider()
+    prov._beam = BeamMemory(session_id="hermes_skill-session", db_path=db_path)
+    prov._sync_roles = {"user", "assistant"}
+    identity_mock = MagicMock()
+    prov._capture_identity_signals = identity_mock
+    ledger = MagicMock()
+    ledger.enabled = True
+    ledger.begin.return_value = None
+    ledger.capture.side_effect = (
+        lambda _key, _ticket, beam, _raw, **kwargs: beam.remember(**kwargs)
+    )
+    prov._verbatim_ledger = ledger
+    prov._active_session_id = "skill-session"
+
+    banner = (
+        '[IMPORTANT: The user launched this CLI session with the "sdlc-review" skill preloaded. '
+        "Treat its instructions as active guidance for the duration of this session unless the user overrides them.]"
+    )
+    large_skill_turn = (
+        f"{banner}\n\n"
+        "---\n"
+        "name: sdlc-review\n"
+        "description: Automated SDLC review checklist for kanban workers.\n"
+        "---\n\n"
+        "# SDLC Review Instructions\n"
+        "What should the reviewer check? Please explain any failures.\n"
+        + ("Check edge cases and run unit tests before approving.\n" * 250)
+        + "work kanban task t_99999"
+    )
+    interrupted_skill_turn = (
+        "[System note: Your previous turn was interrupted mid-run — the app or its backend process stopped. "
+        "The interrupted request was:]\n\n"
+        f"{large_skill_turn}"
+    )
+    cron_skill_turn = (
+        "[IMPORTANT: You are running as a scheduled cron job. DELIVERY: Your final response will be automatically delivered.]\n\n"
+        f"{large_skill_turn}"
+    )
+
+    assert _sanitize_hermes_machine_envelope(banner) is None
+    assert _sanitize_hermes_machine_envelope(large_skill_turn) is None
+    assert _sanitize_hermes_machine_envelope(interrupted_skill_turn) is None
+    assert _sanitize_hermes_machine_envelope(cron_skill_turn) is None
+
+    for raw in (banner, large_skill_turn, interrupted_skill_turn, cron_skill_turn):
+        prov.sync_turn(raw, "Starting SDLC review for task t_99999.", session_id="skill-session")
+
+    assert prov._beam.conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0] == 0
+    assert len(prov._beam.recall("sdlc-review", top_k=10)) == 0
+    assert len(prov._beam.recall("work kanban task", top_k=10)) == 0
+    assert len(prov._beam.recall("Starting SDLC review", top_k=10)) == 0
+    identity_mock.assert_not_called()
+    ledger.capture.assert_not_called()
+
+    # Genuine human message mentioning preloaded skills must still be stored.
+    human_msg = "Which preloaded skill did we configure for sdlc-review?"
+    prov.sync_turn(human_msg, "We configured sdlc-review.", session_id="skill-session")
+    results = prov._beam.recall("preloaded skill sdlc-review", top_k=5)
+    assert any(f"[USER] {human_msg}" in r["content"] for r in results)
+    identity_mock.assert_called_once_with(human_msg)
+    assert ledger.capture.call_count == 2
