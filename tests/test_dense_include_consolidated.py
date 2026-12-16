@@ -402,11 +402,24 @@ def test_same_id_twin_does_not_shadow_working_dense_content(tmp_path, monkeypatc
     sibling's text - content the score was never computed from. With the
     vector hit pinned to its producing tier, the result must carry the
     working row's content and tier label.
+
+    The episodic twin must be VISIBLE (correct session_id/importance columns)
+    and must carry its own, WEAKER native vector evidence. Two constraints
+    make this mandatory: memory_embeddings is keyed by memory_id, so a
+    shared row would score both tiers identically, and the JSON fallback
+    reads the episodic tier first - an equal score never dislodges it
+    (strict > in the dedup), so the working pin would never be exercised.
+    Seeding vec_episodes gives the episodic tier an independent, lower
+    score that the working numpy hit can strictly beat.
     """
+    pytest.importorskip("sqlite_vec")
     beam = BeamMemory(session_id="s-979", db_path=tmp_path / "twin.db")
+    if not beam_module._vec_available(beam.conn):
+        pytest.skip("sqlite-vec vec_episodes table unavailable")
     query_vec = _unit(11)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-    # Consolidated working row: dense-only match (no shared query tokens).
+    # Consolidated working row: dense-only match (no shared query tokens),
+    # full-strength embedding in the memory_embeddings fallback store.
     beam.conn.execute(
         "INSERT INTO working_memory "
         "(id, content, source, timestamp, importance, session_id, scope) "
@@ -423,12 +436,24 @@ def test_same_id_twin_does_not_shadow_working_dense_content(tmp_path, monkeypatc
     )
     # Visible episodic twin with DIFFERENT content and no lexical overlap
     # with the query, so it cannot be the source of the dense evidence.
+    # Column order: session_id then importance (CodeRabbit #1387 - a swapped
+    # seed made the twin invisible and let the test pass on the fallback
+    # to the working row without ever exercising the producing-tier pin).
     beam.conn.execute(
         "INSERT INTO episodic_memory "
         "(id, content, source, timestamp, session_id, importance, scope) "
-        "VALUES (?, ?, 'user', ?, 0.5, 's-979', 'session')",
+        "VALUES (?, ?, 'user', ?, 's-979', 0.5, 'session')",
         ("twin-row", "episodic decoy note", now),
     )
+    # Independent, weaker episodic vector evidence: cosine 0.8 to the query
+    # (sim 0.9 - above EM_VEC_ADMIT, strictly below the working hit's 1.0),
+    # stored in the native table the episodic voice scans first.
+    twin_rowid = beam.conn.execute(
+        "SELECT rowid FROM episodic_memory WHERE id = 'twin-row'"
+    ).fetchone()[0]
+    weaker = 0.8 * query_vec + 0.6 * _unit(14)
+    weaker = weaker / np.linalg.norm(weaker)
+    beam_module._vec_insert(beam.conn, int(twin_rowid), weaker.astype(np.float32).tolist())
     beam.conn.commit()
 
     monkeypatch.setenv(ENV, "1")
@@ -439,7 +464,10 @@ def test_same_id_twin_does_not_shadow_working_dense_content(tmp_path, monkeypatc
     results = beam.recall("zulu yankee", top_k=5)
     hits = [r for r in results if r.get("id") == "twin-row"]
     assert len(hits) == 1, "the two tiers must fuse into one result for a shared id"
+    assert hits[0]["tier"] == "working", (
+        "the shared-id hit must be pinned to the tier whose embedding "
+        "produced the dense evidence, before any content claim"
+    )
     assert hits[0]["content"] == "wug qlorf mboseo", (
         "a working-row dense score must not return the episodic twin's text"
     )
-    assert hits[0]["tier"] == "working"
