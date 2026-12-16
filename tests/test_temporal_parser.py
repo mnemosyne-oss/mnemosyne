@@ -503,6 +503,27 @@ def test_invalid_range_end_scan_continues_in_same_form(text, expected):
     assert (result[0], result[1]) == expected
 
 
+@pytest.mark.parametrize("text, reference, expected", [
+    # A yearless "29 Feb" end takes the year of the range's first date, not
+    # the reference year. 2028 is a leap year, 2027 is not.
+    ("10.5.2028-29 Feb; confirmed 11 June 2028", datetime(2027, 12, 3),
+     date(2028, 5, 10)),
+    ("10.5.2027-29 Feb; confirmed 11 June 2027", datetime(2028, 12, 3),
+     date(2027, 6, 11)),
+    # Without another date the invalid end leaves the first date as fallback.
+    ("10.5.2027-29 Feb", datetime(2028, 12, 3), date(2027, 5, 10)),
+])
+def test_yearless_range_end_uses_first_dates_year(text, reference, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(text, reference) == (
+        expected,
+        "day",
+        [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
+         expected.strftime("%A").lower()],
+    )
+
+
 @pytest.mark.parametrize("text, expected", [
     ("2.September 2026", date(2026, 9, 2)),
     ("2. September 2026", date(2026, 9, 2)),
