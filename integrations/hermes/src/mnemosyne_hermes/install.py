@@ -1956,15 +1956,18 @@ def activate() -> dict[str, object]:
         return True
 
     package_name = "mnemosyne_hermes"
+    # sys.modules is process-wide: another thread's import during a live iteration raises
+    # "dictionary changed size during iteration" (Hermes loads this wrapper inside a
+    # multi-threaded gateway/dashboard process). list() copies atomically under the GIL.
     cached_package = sys.modules.get(package_name)
     if cached_package is not None and not from_selected_package(cached_package):
         names_to_remove = [
-            name for name in sys.modules
+            name for name in list(sys.modules)
             if name == package_name or name.startswith(package_name + ".")
         ]
     else:
         names_to_remove = [
-            name for name, module in sys.modules.items()
+            name for name, module in list(sys.modules.items())
             if name.startswith(package_name + ".") and not from_selected_package(module)
         ]
     for name in names_to_remove:
