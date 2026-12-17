@@ -91,8 +91,9 @@ Archive and flag overrides retain their existing behavior.
 Cleanup accepts only `delete`, `archive`, `flag`, or `keep`. An unknown action
 (such as `--action archve`) makes the CLI list the allowed actions and exit
 with a nonzero status, even during a dry run or with an empty candidate list.
-If `--action` is last or followed by another option, the CLI reports
-`--action requires a value` instead of treating the flag as a filename. Core and MCP also
+If `--action` is last or followed by a long option such as `--force`, the CLI
+reports `--action requires a value`. Help takes precedence: `--help` or `-h`
+displays usage and exits successfully before action parsing. Core and MCP also
 reject invalid overrides before opening or initializing a bank; `--force` does
 not bypass action validation.
 
