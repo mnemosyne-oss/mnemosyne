@@ -376,5 +376,314 @@ def test_remember_skips_dotted_date_embedded_in_package_token(
     assert row[1] == precision
 
 
+@pytest.mark.parametrize("text, expected", [
+    # A range anchored by a later ISO/slash date keeps its dotted first date,
+    # even when an invalid dotted date comes earlier in the text.
+    ("31.2.2026 and 10.5.2026-2026-06-11", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-11/6/2026", date(2026, 5, 10)),
+    # Ranges whose second half uses the newer formats keep the first date.
+    ("Maintenance 10.5.2026-2026/06/11", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-2026/06/11", date(2026, 5, 10)),
+    ("Maintenance 10.5.2026-June 2026", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-June 2026", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-11 June 2026", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-11.June 2026", date(2026, 5, 10)),
+    ("31.2.2026 and 10.5.2026-11th Jun 2026", date(2026, 5, 10)),
+    # An ISO-anchored range wins over an earlier standalone dotted date,
+    # as ISO dates win over dotted ones.
+    ("9.4.2026 then 10.5.2026-2026-06-11", date(2026, 5, 10)),
+    # A compound token stays a compound token.
+    ("Installed pkg-10.5.2026-2026-06-11", date(2026, 6, 11)),
+    # A suffixed fragment is no range end, so the standalone date wins.
+    ("Installed 10.5.2026-2026/06/11rc1 on 12.7.2026", date(2026, 7, 12)),
+    ("Installed 10.5.2026-2026-06-11rc1 on 12.7.2026", date(2026, 7, 12)),
+    ("Installed 10.5.2026-11/6/2026rc1 on 12.7.2026", date(2026, 7, 12)),
+])
+def test_dotted_range_keeps_first_date(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(text, datetime(2027, 12, 3)) == (
+        expected,
+        "day",
+        [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
+         expected.strftime("%A").lower()],
+    )
+
+
+@pytest.mark.parametrize("text, expected", [
+    # An invalid second date ends no range, so it does not take precedence
+    # over a later valid date of the same form.
+    ("Draft 10.5.2026-2026-02-29; confirmed 2026-06-11", date(2026, 6, 11)),
+    ("Draft 10.5.2026-2/30/2026; confirmed 6/11/2026", date(2026, 6, 11)),
+    ("Draft 10.5.2026-13/13/2026; confirmed 6/11/2026", date(2026, 6, 11)),
+    # The same text with a valid second date keeps the range's first date.
+    ("Draft 10.5.2026-2026-03-01; confirmed 2026-06-11", date(2026, 5, 10)),
+    ("Draft 10.5.2026-3/1/2026; confirmed 6/11/2026", date(2026, 5, 10)),
+    # The dotted branch stops at the invalid 31.2.2026, so the YYYY/MM/DD
+    # branch must look past the invalid range end to the later valid date.
+    ("31.2.2026 and 10.5.2026-2026/02/29; confirmed 2026/06/11", date(2026, 6, 11)),
+    ("31.2.2026 and 10.5.2026-2026/03/01; confirmed 2026/06/11", date(2026, 5, 10)),
+])
+def test_invalid_range_end_does_not_hide_later_date(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    assert result is not None
+    assert result[0] == expected
+    assert result[1] == "day"
+
+
+@pytest.mark.parametrize("text, expected", [
+    # An invalid range end in any form the dotted branch accepts as a
+    # continuation does not hide a later valid date of another form.
+    ("10.5.2026-2026-02-29; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-2026/02/29; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-2/30/2026; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-30/2/2026; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-31 February 2026; confirmed 2026/06/11", date(2026, 6, 11)),
+    ("10.5.2026-31. February 2026; confirmed 2026/06/11", date(2026, 6, 11)),
+    ("10.5.2026-31 Feb; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-29.2.2026; confirmed 11 June 2026", date(2026, 6, 11)),
+    ("10.5.2026-2026-02-29; confirmed 11.6.2026", date(2026, 6, 11)),
+    ("10.5.2026-31.2.2026; confirmed 11.6.2026", date(2026, 6, 11)),
+    ("10.5.2026-2/30/2026; confirmed 2026/06/11", date(2026, 6, 11)),
+    # The same texts with a valid range end keep the range's first date.
+    ("10.5.2026-2026-03-01; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-2026/03/01; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-3/1/2026; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-30/3/2026; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-31 March 2026; confirmed 2026/06/11", date(2026, 5, 10)),
+    ("10.5.2026-31. March 2026; confirmed 2026/06/11", date(2026, 5, 10)),
+    ("10.5.2026-31 Mar; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-1.3.2026; confirmed 11 June 2026", date(2026, 5, 10)),
+    ("10.5.2026-June 2026; confirmed 2026/07/11", date(2026, 5, 10)),
+    ("10.5.2026-2026-03-01; confirmed 11.6.2026", date(2026, 5, 10)),
+    # Without any other valid date, a range with an invalid end still yields
+    # its first date, as before.
+    ("10.5.2026-2026-02-29", date(2026, 5, 10)),
+    ("10.5.2026-2026/02/29", date(2026, 5, 10)),
+    ("10.5.2026-2/30/2026", date(2026, 5, 10)),
+    ("10.5.2026-31 February 2026", date(2026, 5, 10)),
+    ("10.5.2026-29.2.2026", date(2026, 5, 10)),
+    ("10.5.2026-31 Feb and nothing else", date(2026, 5, 10)),
+    # A relative date is no reason to drop the first date.
+    ("10.5.2026-2026-02-29, noted today", date(2026, 5, 10)),
+    # The fallback ranks below every absolute date, also an earlier one.
+    ("11 June 2026, then 10.5.2026-2026-02-29", date(2026, 6, 11)),
+])
+def test_dotted_range_with_invalid_end_yields_to_later_date(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(text, datetime(2027, 12, 3)) == (
+        expected,
+        "day",
+        [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
+         expected.strftime("%A").lower()],
+    )
+
+
+@pytest.mark.parametrize("text, expected", [
+    # An invalid range end of the same form as the later valid date: the
+    # YYYY/MM/DD and month-year scans go past it.
+    ("10.5.2026-2026/02/29; confirmed 2026/06/11",
+     (date(2026, 6, 11), "day")),
+    ("10.5.2026-June 0000; confirmed July 2026", (date(2026, 7, 1), "month")),
+    # Valid range ends keep the first date.
+    ("10.5.2026-2026/03/01; confirmed 2026/06/11",
+     (date(2026, 5, 10), "day")),
+    ("10.5.2026-June 2026; confirmed July 2026", (date(2026, 5, 10), "day")),
+    # Without another date, the first date is still the fallback.
+    ("10.5.2026-June 0000", (date(2026, 5, 10), "day")),
+])
+def test_invalid_range_end_scan_continues_in_same_form(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    assert result is not None
+    assert (result[0], result[1]) == expected
+
+
+@pytest.mark.parametrize("text, reference, expected", [
+    # A yearless "29 Feb" end takes the year of the range's first date, not
+    # the reference year. 2028 is a leap year, 2027 is not.
+    ("10.5.2028-29 Feb; confirmed 11 June 2028", datetime(2027, 12, 3),
+     date(2028, 5, 10)),
+    ("10.5.2027-29 Feb; confirmed 11 June 2027", datetime(2028, 12, 3),
+     date(2027, 6, 11)),
+    # Without another date the invalid end leaves the first date as fallback.
+    ("10.5.2027-29 Feb", datetime(2028, 12, 3), date(2027, 5, 10)),
+])
+def test_yearless_range_end_uses_first_dates_year(text, reference, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(text, reference) == (
+        expected,
+        "day",
+        [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
+         expected.strftime("%A").lower()],
+    )
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("2.September 2026", date(2026, 9, 2)),
+    ("2. September 2026", date(2026, 9, 2)),
+    ("am 2.Sep 2026 behoben", date(2026, 9, 2)),
+    ("31 November 2026 then 2 September 2026", date(2026, 9, 2)),
+    ("31st Nov 2026, 2nd Sep 2026", date(2026, 9, 2)),
+])
+def test_day_first_month_name_variants(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(text, datetime(2027, 12, 3)) == (
+        expected,
+        "day",
+        [expected.isoformat(), f"week-{expected.isocalendar()[1]}-{expected.year}",
+         expected.strftime("%A").lower()],
+    )
+
+
+@pytest.mark.parametrize("text", ["31.November 2026", "29.Feb 2026"])
+def test_invalid_dotted_day_without_space_falls_through(text):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    assert parse_nl_date(text, datetime(2027, 12, 3)) is None
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("this may 2000 times", None),
+    ("results may 2026 differ", None),
+    ("costs mar 1500 EUR", None),
+    ("May 2026", date(2026, 5, 1)),
+    ("fixed in Mar 2026", date(2026, 3, 1)),
+    ("this may 2000 times, Sep 2026", date(2026, 9, 1)),
+])
+def test_ambiguous_month_words_need_capital(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    if expected is None:
+        assert result is None
+    else:
+        assert result == (expected, "month", [f"{expected.year}-{expected.month:02d}"])
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Installed pkg-2-10.5.2026 on staging", None),
+    ("Installed my_pkg-1-2-10.5.2026 on staging", None),
+    ("Installed pkg-2-10.5.2026 on 11.6.2026", date(2026, 6, 11)),
+    ("Maintenance 9.4.2026-10.5.2026", date(2026, 4, 9)),
+    ("Build 2-10.5.2026", date(2026, 5, 10)),
+])
+def test_dotted_date_in_multi_piece_compound_is_skipped(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    if expected is None:
+        assert result is None
+    else:
+        assert result is not None and result[0] == expected and result[1] == "day"
+
+
+@pytest.mark.parametrize("text, expected", [
+    # Compound exclusion through the range helper, not only the dotted loop.
+    ("Installed pkg-2-10.5.2026-2026-06-11", (date(2026, 6, 11), "day")),
+    ("2-10.5.2026-2026-06-11", (date(2026, 5, 10), "day")),
+    # Lowercase may/mar is no range end; capitalised or unambiguous is.
+    ("Installed 10.5.2026-may 2026 differ on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-mar 2026 build on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Maintenance 10.5.2026-May 2026", (date(2026, 5, 10), "day")),
+    ("Maintenance 10.5.2026-Mar 2026", (date(2026, 5, 10), "day")),
+    ("Maintenance 10.5.2026-june 2026", (date(2026, 5, 10), "day")),
+    # Unicode case expansion must not switch the capital check off.
+    ("\u0130 results may 2026 differ", None),
+    ("\u0130 costs mar 1500 EUR", None),
+    ("\u0130 fixed in May 2026", (date(2026, 5, 1), "month")),
+    ("\u0130 fixed in Mar 2026", (date(2026, 3, 1), "month")),
+    # A non-ASCII letter in the compound prefix behaves like an ASCII one.
+    ("Installed pkg\u0130-2-10.5.2026-June 2026", (date(2026, 6, 1), "month")),
+    ("Installed pkgi-2-10.5.2026-June 2026", (date(2026, 6, 1), "month")),
+    ("Installed pkg\u0130-2-10.5.2026-11 June 2026", (date(2026, 6, 11), "day")),
+    ("Installed pkgi-2-10.5.2026-11 June 2026", (date(2026, 6, 11), "day")),
+    # A Unicode case-folding look-alike of "sep" is no month.
+    ("\u017fep 2026", None),
+    # Look-alikes ("\u017fep" with long s, "Apr\u0131l" with dotless i) are no
+    # range end and no date; the ASCII spellings are.
+    ("31.2.2026 and 10.5.2026-11 \u017fep 2026", None),
+    ("31.2.2026 and 10.5.2026-11 Sep 2026", (date(2026, 5, 10), "day")),
+    ("31.2.2026 and 10.5.2026-11 Apr\u0131l 2026", None),
+    ("31.2.2026 and 10.5.2026-11 April 2026", (date(2026, 5, 10), "day")),
+    ("Installed 10.5.2026-\u017fep 2026 on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-Sep 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
+    ("Installed 10.5.2026-Apr\u0131l 2026 on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-April 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
+    # Day-first continuations without an invalid dotted prefix: the dotted
+    # scan reaches the continuation check, guarding _MONTH_NAMES_RE's ASCII
+    # scope independently of the invalid-prefix cases above.
+    ("Installed 10.5.2026-11 \u017fep 2026 on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-11.\u017fep 2026 on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-11 Apr\u0131l 2026 on 12.7.2026", (date(2026, 7, 12), "day")),
+    ("Installed 10.5.2026-11 Sep 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
+    ("Installed 10.5.2026-11.Sep 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
+    ("Installed 10.5.2026-11 April 2026 on 12.7.2026", (date(2026, 5, 10), "day")),
+    ("Apr\u0131l 2026", None),
+    ("2 Apr\u0131l 2026", None),
+    ("2 April 2026", (date(2026, 4, 2), "day")),
+])
+def test_range_helper_case_and_compound_handling(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    if expected is None:
+        assert result is None
+    else:
+        assert result is not None and (result[0], result[1]) == expected
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("digits", [63, 64, 65, 200])
+@pytest.mark.parametrize("suffix", ["", "-2026-06-11", "-2026/06/11", "-11 June 2026"])
+def test_long_compound_token_is_not_a_date(digits, suffix):
+    """A letter at the start of a long hyphenated token still marks a compound.
+
+    The backward scan is bounded; a token that runs past the bound is treated
+    as a compound rather than as letter-free, so its dotted fragment never
+    becomes a date or a range's first date.
+    """
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    text = "pkg" + "0" * digits + "-10.5.2026" + suffix
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    if suffix:
+        # The continuation is a date of its own, not a range end.
+        assert result is not None and result[0] == date(2026, 6, 11)
+    else:
+        assert result is None
+
+
+@pytest.mark.parametrize("text, expected", [
+    # A letter-free token of exactly the scan bound, after whitespace, is no
+    # compound: the dotted date counts, also as a range's first date.
+    ("v " + "1" * 64 + "-10.5.2026", date(2026, 5, 10)),
+    ("v " + "1" * 64 + "-10.5.2026-2026-06-11", date(2026, 5, 10)),
+    # A longer one is treated as a compound; a continuation is then a date
+    # of its own.
+    ("v " + "1" * 65 + "-10.5.2026", None),
+    ("v " + "1" * 65 + "-10.5.2026-2026-06-11", date(2026, 6, 11)),
+    # The same at the start of the text, where the scan ends at the text's
+    # start (64 digits) or at the bound on its first character (65 digits).
+    ("1" * 64 + "-10.5.2026", date(2026, 5, 10)),
+    ("1" * 64 + "-10.5.2026-2026-06-11", date(2026, 5, 10)),
+    ("1" * 65 + "-10.5.2026", None),
+    ("1" * 65 + "-10.5.2026-2026-06-11", date(2026, 6, 11)),
+])
+def test_scan_bound_for_letter_free_token(text, expected):
+    from mnemosyne.core.temporal_parser import parse_nl_date
+
+    result = parse_nl_date(text, datetime(2027, 12, 3))
+    if expected is None:
+        assert result is None
+    else:
+        assert result is not None and result[0] == expected
