@@ -71,3 +71,17 @@ def test_uncertain_truncation_does_not_revive_old_taste(tmp_path, suffix):
     mem.extract_and_store_facts("I love " + item + ".")
     result = mem._memoria_preference_retrieve("like")
     assert [f["preference"] for f in result["facts"]] == ["I love " + item]
+
+
+def test_older_truncation_does_not_hide_recovered_taste(tmp_path):
+    mem = BeamMemory(session_id="one", db_path=tmp_path / "test.db")
+    prefix = "dashboard " * 18
+    other = "I like " + prefix + "reports"
+    item = prefix + "dashboardsX"
+    current = "I love " + item
+    # Resolving the older object forces the scan past the truncated dislike.
+    for idx, text in enumerate([other, "I dislike " + item, current]):
+        mem.extract_and_store_facts(text + ".", message_idx=idx)
+
+    result = mem._memoria_preference_retrieve("dashboard")
+    assert sorted(f["preference"] for f in result["facts"]) == sorted([current, other])
