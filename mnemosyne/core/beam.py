@@ -2550,6 +2550,7 @@ def _init_beam_locked(db_path: Path) -> BeamInitResult:
         )
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_pref_session ON memoria_preferences(session_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_pref_session_topic ON memoria_preferences(session_id, topic COLLATE NOCASE)")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS memoria_kg (
