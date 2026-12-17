@@ -2,6 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from mnemosyne.core.beam import BeamMemory
 
 
@@ -55,13 +57,15 @@ def test_unicode_casefold(tmp_path):
     assert [f["preference"] for f in result["facts"]] == ["I hate Straße signs"]
 
 
-def test_uncertain_truncation_does_not_revive_old_taste(tmp_path):
+@pytest.mark.parametrize("suffix", ["", "X", "XY"])
+def test_uncertain_truncation_does_not_revive_old_taste(tmp_path, suffix):
     mem = BeamMemory(session_id="one", db_path=tmp_path / "test.db")
-    item = "dashboard " * 18 + "dashboards"
-    assert len("I dislike " + item) == 200
+    item = "dashboard " * 18 + "dashboards" + suffix
+    assert len("I dislike " + item) == 200 + len(suffix)
     mem.extract_and_store_facts("I like " + item + ".")
     mem.extract_and_store_facts("I dislike " + item + ".")
     assert not mem._memoria_preference_retrieve("like", top_k=1)["facts"]
+    assert not mem._memoria_preference_retrieve("like", top_k=10)["facts"]
     mem.extract_and_store_facts("I dislike " + item + " in green.")
     assert not mem._memoria_preference_retrieve("like")["facts"]
     mem.extract_and_store_facts("I love " + item + ".")

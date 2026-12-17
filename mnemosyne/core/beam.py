@@ -11232,12 +11232,16 @@ class BeamMemory:
             latest = {}
             for candidate in candidates:
                 key = taste_key(candidate)
-                if key in wanted:
-                    # At the storage limit the object may have been cut short.
-                    # Abstain rather than reviving an earlier assertion.
-                    latest.setdefault(key, candidate if len(candidate[0]) < 200 else None)
-                    if len(latest) == len(wanted):
-                        break
+                if key and len(candidate[0]) >= 200:
+                    # A longer verb can truncate the same object earlier. Abstain
+                    # for matching prefixes unless a newer row already resolved them.
+                    for obj in wanted:
+                        if obj.startswith(key):
+                            latest.setdefault(obj, None)
+                elif key in wanted:
+                    latest.setdefault(key, candidate)
+                if len(latest) == len(wanted):
+                    break
             resolved = []
             for row in rows:
                 key = taste_key(row)
