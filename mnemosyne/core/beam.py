@@ -10240,6 +10240,10 @@ class BeamMemory:
                 return 'it'
         return 'en'
 
+    _EN_NON_REQUIREMENT_PREFIX_RE = re.compile(
+        r"\b(?:no|not|(?:do|does|did)n['’]t)[^\S\r\n]+\Z", re.IGNORECASE
+    )
+
     MULTILINGUAL_PATTERNS = {
         'en': {
             'negation': r'\b(I(?: have|\'ve)?\s*(?:never|not)\s+[^.,;!?\n]{15,120})',
@@ -10249,7 +10253,12 @@ class BeamMemory:
             'instruction_false_positives': ['i think you should leave', 'should behave', 'their work style'],
             'instruction_imperative': 'always|never|remember|use|keep|avoid|ensure|check|verify|run|test|build|deploy|push|pull|merge|commit|close|open|update|install|configure|set|enable|disable|add|remove|create|delete|start|stop|restart|reload|reset|try|implement|write|read|switch|move|copy|rename|send|reply|respond',
             'instruction': r'\b(?:always|never|must|must not|should(?: not)?(?=\s+(?:you|we|i|one)\s+(?:IMPVERBS))|need(?:s)? to(?: not)?|required to|prefer(?: not)? to|want to(?: avoid| ensure| use| keep))\s+([^.,;!?\n]{10,200})',
-            'preference': r'(?:'
+            # Consume paired quotes before looking for a preference inside them.
+            # The single-quote boundaries distinguish quotes from contractions.
+            'preference': (
+                r'(?<!\w)"[^"]*"|“[^”]*”|'
+                r"(?<!\w)'[^\r\n]*?'(?!\w)|‘[^\r\n]*?’(?!\w)|"
+                r'(?:'
                 # First person (original) and second person
                 r'(?:I|You|you|YOU)(?: |\')?(?:like|love|prefer|hate|dislike|enjoy|use|stick with|switched to|moved to|changed to|want|need|tend to|usually|would rather|don\'t like|don\'t want|not a fan of|am okay with|am comfortable with|am used to|am happy with|am tired of|am sick of|prefer not to|try to avoid|find it easier to|find it better to|find it useful to)'
                 r'|'
@@ -10259,7 +10268,8 @@ class BeamMemory:
                 # Structural-start verbs (bullet/heading/em-dash clause start)
                 r'(?:(?<=^)|(?<=\n)|(?<=\-\s)|(?<=—\s))(?:Prefers|Likes|Loves|Hates|Dislikes|Wants|Needs|Tends to|Enjoys|Uses)'
                 r')'
-                r'\s+([^.,;!?\n]{10,200})',
+                r'\s+([^.,;!?\n]{10,200})'
+            ),
             'event_keywords': ['meeting', 'call', 'scheduled', 'happened', 'occurred', 'plan to', 'will be on', 'due on', 'release', 'deadline', 'launched', 'deployed', 'released', 'published', 'posted', 'started', 'began', 'finished', 'completed', 'ended', 'event', 'conference', 'workshop', 'appointment'],
             'named_months': r'((?:(?<!\w)\d{1,2}(?:st|nd|rd|th)?\s+(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b(?:(?:,\s*|\s+)\d{4}(?!\w)|(?!,?\s*\d)(?!\w))|(?<!\w)(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b\s+\d{1,2}(?:st|nd|rd|th)?(?:(?:,\s*|\s+)\d{4}(?!\w)|(?!,?\s*\d)(?!\w))))',
         },
@@ -10571,6 +10581,14 @@ class BeamMemory:
                 _instr_lower = instr.lower()
                 if any(fp in _instr_lower for fp in _INSTRUCTION_FALSE_POSITIVES):
                     continue
+                # "Don't need to" and "not required to" express no obligation.
+                # The match starts at the requirement, after the negation.
+                if (
+                    lang == "en"
+                    and _instr_lower.startswith(("need to", "needs to", "required to"))
+                    and self._EN_NON_REQUIREMENT_PREFIX_RE.search(content, 0, m.start())
+                ):
+                    continue
                 # Skip bare "should"/"sollte"/"dovrebbe"/"dovresti" questions not directed at anyone
                 if _re.match(r'^(?:should|sollte|dovrebbe|dovresti)\s+(?:i|we|it|they|he|she|the|ich|wir|es|man|der|die|das|io|noi|lui|lei|loro)\b', instr, _re.IGNORECASE):
                     continue
@@ -10582,6 +10600,8 @@ class BeamMemory:
 
             # Preferences (PF support): evolving user tastes — language-aware
             for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
+                if m.group(1) is None:
+                    continue  # The quoted-text alternative has no preference topic.
                 pref = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
                 # Extract a clean topic key from the preference for dedup

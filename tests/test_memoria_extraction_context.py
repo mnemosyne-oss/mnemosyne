@@ -1,0 +1,80 @@
+"""Regression coverage for the context surrounding MEMORIA matches."""
+
+import pytest
+
+from mnemosyne.core.beam import BeamMemory
+
+
+@pytest.fixture
+def memory(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    bank = BeamMemory(session_id="extraction-context", db_path=tmp_path / "memory.db")
+    try:
+        yield bank
+    finally:
+        bank.conn.close()
+
+
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        ("We don't need to archive the draft.", []),
+        ("We don't need to\tarchive the draft.", []),
+        ("We don’t need to archive the draft.", []),
+        ("We do not need to archive the draft.", []),
+        ("There is no need to archive the draft.", []),
+        ("We are not required to archive the draft.", []),
+        ("We don't need to always archive the draft.", []),
+        ("We need to archive the draft.", [("need to archive the draft", 1)]),
+        ("We must not archive the draft.", [("must not archive the draft", 1)]),
+        (
+            "We don't need to archive the draft. We need to publish the final report.",
+            [("need to publish the final report", 1)],
+        ),
+    ],
+)
+def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, expected):
+    memory_id = memory.remember(content)
+
+    rows = memory.conn.execute(
+        "SELECT instruction, active FROM memoria_instructions WHERE source_memory_id = ?",
+        (memory_id,),
+    )
+    assert [tuple(row) for row in rows] == expected
+
+
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        ('Morgan said, "I like the blue dashboard layout."', []),
+        ("Morgan said, “I like the blue dashboard layout.”", []),
+        ("Morgan said, 'I don't like the blue dashboard layout.'", []),
+        ("Morgan said, ‘I like the blue dashboard layout.’", []),
+        ('Morgan wrote, "\nI like the blue dashboard layout.\n"', []),
+        ("I like the blue dashboard layout.", ["I like the blue dashboard layout"]),
+        (
+            'Morgan said "I like the green dashboard layout" but I like the blue dashboard layout.',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            'I like the "blue dashboard layout".',
+            ['I like the "blue dashboard layout"'],
+        ),
+        (
+            "I don't like the blue dashboard layout.",
+            ["I don't like the blue dashboard layout"],
+        ),
+    ],
+)
+def test_memoria_preference_preserves_speaker_attribution(memory, content, expected):
+    memory_id = memory.remember(content)
+
+    rows = memory.conn.execute(
+        "SELECT preference FROM memoria_preferences WHERE source_memory_id = ?",
+        (memory_id,),
+    )
+    assert [row[0] for row in rows] == expected
+    raw = memory.conn.execute(
+        "SELECT content FROM working_memory WHERE id = ?", (memory_id,)
+    ).fetchone()
+    assert raw[0] == content
