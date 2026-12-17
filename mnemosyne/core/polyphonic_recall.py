@@ -58,6 +58,15 @@ def _env_disabled(name: str) -> bool:
     return val in ("0", "false", "no", "off")
 
 
+def _env_enabled(name: str) -> bool:
+    """Opt-in toggle helper: True iff env var is `1`/`true`/`yes`/`on`.
+    Complement of `_env_disabled`; mirrors `beam._env_truthy`, duplicated
+    rather than imported for the same self-containment reason.
+    """
+    val = os.environ.get(name, "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
 @dataclass
 class RecallResult:
     """Result from a single recall voice."""
@@ -243,13 +252,21 @@ class PolyphonicRecallEngine:
             scope_params=scope_params,
             **({"excluded_wm_ids": excluded} if excluded else {}),
         )
-        # Preserve the producing tier of surviving episodic vector hits when
-        # their WM twin was excluded BEFORE vector dedup. This is provenance,
-        # not post-fusion twin rescue. Ordinary explicit recall is unchanged.
+        # Pin every vector hit to the tier whose embedding produced it. The
+        # same id can exist in both tiers with different content, and the
+        # hydration contract says a typed result reads only its own tier:
+        # a working-row dense score must not come back as the episodic
+        # sibling's text, because the sibling is content the dense arm
+        # never saw. This becomes observable once consolidated working
+        # rows join the dense pool (#979 opt-in), where working hits are
+        # the norm. Surviving episodic hits whose WM twin was excluded
+        # before dedup keep their episodic pin; untyped voices (graph,
+        # fact) still take the documented episodic-first fallback. This
+        # is provenance, not post-fusion twin rescue.
         for result in vector_results:
-            if (result.memory_id in excluded
-                    and result.metadata.get("embedding_tier") == "episodic"):
-                result.metadata["_self_echo_tier"] = "episodic"
+            embed_tier = result.metadata.get("embedding_tier")
+            if embed_tier in ("working", "episodic"):
+                result.metadata["_self_echo_tier"] = embed_tier
         temporal_results = self._temporal_voice(
             query, scope_where=scope_where, scope_params=scope_params, limit=voice_limit,
             **({"excluded_wm_ids": excluded} if excluded else {})
@@ -787,8 +804,16 @@ class PolyphonicRecallEngine:
                 wm_dense_predicate = (
                     " AND (wm.source IS NULL OR (wm.source <> 'conversation'"
                     " AND wm.source <> 'honcho_message'))"
-                    " AND wm.consolidated_at IS NULL"
                 )
+                # Consolidated rows are excluded from the default dense pool
+                # (mirrors beam.recall and #979): on an additive store they
+                # are most of the archive and frequently have no episodic
+                # twin to carry their embedding. Set
+                # MNEMOSYNE_DENSE_INCLUDE_CONSOLIDATED=1 to opt them back
+                # in; the same env var governs the beam.recall dense
+                # predicate.
+                if not _env_enabled("MNEMOSYNE_DENSE_INCLUDE_CONSOLIDATED"):
+                    wm_dense_predicate += " AND wm.consolidated_at IS NULL"
             echo_clause, echo_params = exclusion_sql(excluded_wm_ids, "wm.id")
             wm_dense_predicate += echo_clause
             wm_dense_params.extend(echo_params)
