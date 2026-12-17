@@ -31,10 +31,77 @@ import threading
 import time
 import unicodedata
 from mnemosyne.core.journal import journal_mode
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 from dataclasses import dataclass
 from pathlib import Path
+
+_EPHEMERAL_STATE_WORDS = frozenset({
+    "restarting",
+    "shutting",
+    "back",
+    "up",
+    "down",
+    "over",
+    "offline",
+    "online",
+    "stuck",
+    "busy",
+    "failing",
+    "starting",
+    "stopping",
+    "stopped",
+    "running",
+    "idle",
+    "ready",
+    "loading",
+    "paused",
+    "resumed",
+    "connected",
+    "disconnected",
+})
+
+
+def _parse_iso_ts(value: Optional[str]) -> Optional[datetime]:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+_WINDOW_OVERLAP_TOLERANCE = timedelta(days=1)
+
+
+def _windows_overlap(
+    first_a: Optional[str],
+    last_a: Optional[str],
+    first_b: Optional[str],
+    last_b: Optional[str],
+) -> bool:
+    """Return True if [first_a, last_a] and [first_b, last_b] overlap within tolerance."""
+    fa, la = _parse_iso_ts(first_a), _parse_iso_ts(last_a)
+    fb, lb = _parse_iso_ts(first_b), _parse_iso_ts(last_b)
+    if fa is None or la is None or fb is None or lb is None:
+        return True
+    return fa <= lb + _WINDOW_OVERLAP_TOLERANCE and fb <= la + _WINDOW_OVERLAP_TOLERANCE
+
+
+def _is_non_contradicting_pair(
+    obj_a: str,
+    first_a: Optional[str],
+    last_a: Optional[str],
+    obj_b: str,
+    first_b: Optional[str],
+    last_b: Optional[str],
+) -> bool:
+    """Exclude lifecycle state sequences and disjoint validity windows from contradictions."""
+    norm_a = obj_a.strip().lower()
+    norm_b = obj_b.strip().lower()
+    if norm_a in _EPHEMERAL_STATE_WORDS and norm_b in _EPHEMERAL_STATE_WORDS:
+        return True
+    return not _windows_overlap(first_a, last_a, first_b, last_b)
 
 
 def compute_fact_id(subject: str, predicate: str, object: str) -> str:
@@ -602,7 +669,39 @@ class VeracityConsolidator:
                 """, (new_confidence, new_count, now, json.dumps(sources),
                       json.dumps(counts or {}), veracity, now, row["id"]))
 
-                return ConsolidatedFact(
+                # If advancing last_seen extends this fact's window so it now
+                # overlaps a previously disjoint sibling, enqueue the newly
+                # overlapping contradiction without duplicating recorded pairs.
+                cursor.execute("""
+                    SELECT * FROM consolidated_facts
+                    WHERE subject = ? AND predicate = ? AND object != ?
+                """, (subject, predicate, object))
+                for conflict in cursor.fetchall():
+                    if _is_non_contradicting_pair(
+                        object,
+                        row["first_seen"],
+                        now,
+                        conflict["object"],
+                        conflict["first_seen"],
+                        conflict["last_seen"],
+                    ):
+                        continue
+                    already_recorded = cursor.execute(
+                        """
+                        SELECT 1 FROM conflicts
+                        WHERE min(fact_a_id, fact_b_id) = min(?, ?)
+                          AND max(fact_a_id, fact_b_id) = max(?, ?)
+                        LIMIT 1
+                        """,
+                        (row["id"], conflict["id"], row["id"], conflict["id"]),
+                    ).fetchone()
+                    if already_recorded is None:
+                        self._enqueue_conflict_pair(
+                            cursor, row["id"], conflict["id"], "contradiction",
+                        )
+                        queued_new_pair = True
+
+                result = ConsolidatedFact(
                     subject=subject,
                     predicate=predicate,
                     object=object,
@@ -651,6 +750,15 @@ class VeracityConsolidator:
                 # _drain_pending_conflict_probes for the lock-scope and
                 # no-lost-contradictions guarantees.
                 for conflict in conflicts:
+                    if _is_non_contradicting_pair(
+                        object,
+                        now,
+                        now,
+                        conflict["object"],
+                        conflict["first_seen"],
+                        conflict["last_seen"],
+                    ):
+                        continue
                     self._enqueue_conflict_pair(
                         cursor, fact_id, conflict["id"], "contradiction",
                     )
@@ -867,15 +975,19 @@ class VeracityConsolidator:
 
         Runs on the caller's cursor, inside the caller's transaction: the
         queue row and the fact INSERT commit together, so the
-        contradiction is durable at the moment it is detected. ``INSERT
-        OR IGNORE`` on the pair PK keeps re-queuing idempotent.
+        contradiction is durable at the moment it is detected. The pair PK
+        handles identical inserts. Check the reverse orientation as well
+        so an in-flight probe can settle the original queue entry.
         """
         cursor.execute(self._PENDING_PAIR_TABLE_DDL)
         cursor.execute(
             "INSERT OR IGNORE INTO conflict_probe_pending "
             "(fact_a_id, fact_b_id, conflict_type, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (fact_a_id, fact_b_id, conflict_type, time.time()),
+            "SELECT ?, ?, ?, ? WHERE NOT EXISTS ("
+            "SELECT 1 FROM conflict_probe_pending "
+            "WHERE fact_a_id = ? AND fact_b_id = ? AND conflict_type = ?)",
+            (fact_a_id, fact_b_id, conflict_type, time.time(),
+             fact_b_id, fact_a_id, conflict_type),
         )
 
     def retry_pending_conflicts(self) -> int:
@@ -1228,14 +1340,19 @@ class VeracityConsolidator:
                 subject = row["subject"]
                 predicate = row["predicate"]
 
-                # Find conflicts
+                # The candidate list is a snapshot. A previous winner in
+                # this pass may already have superseded the current row.
                 cursor.execute(
                     """
                     SELECT * FROM consolidated_facts
                     WHERE subject = ? AND predicate = ? AND object != ?
                     AND superseded_by IS NULL
+                    AND EXISTS (
+                        SELECT 1 FROM consolidated_facts AS winner
+                        WHERE winner.id = ? AND winner.superseded_by IS NULL
+                    )
                     """,
-                    (subject, predicate, row["object"]),
+                    (subject, predicate, row["object"], row["id"]),
                 )
 
                 conflicts = cursor.fetchall()
@@ -1244,6 +1361,15 @@ class VeracityConsolidator:
                         break
                     if deadline is not None and time.monotonic() >= deadline:
                         break
+                    if _is_non_contradicting_pair(
+                        row["object"],
+                        row["first_seen"],
+                        row["last_seen"],
+                        conflict["object"],
+                        conflict["first_seen"],
+                        conflict["last_seen"],
+                    ):
+                        continue
                     # Auto-resolve: higher confidence wins
                     if row["confidence"] > conflict["confidence"]:
                         self.resolve_conflict_by_facts(
