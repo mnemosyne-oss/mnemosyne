@@ -11204,6 +11204,42 @@ class BeamMemory:
                 (self.session_id, top_k)
             ).fetchall()
 
+        # A search for "like" can miss a later "hate". Keep the original
+        # ranking, but refresh each direct taste from the same session.
+        taste = _re.compile(r"I (?:like|love|enjoy|hate|dislike|don't like) (.+)", _re.I)
+
+        def taste_key(row):
+            # Topics can be truncated or shared with other speakers.
+            pref = row[0] or ""
+            match = taste.fullmatch(pref) if len(pref) < 200 else None
+            return match[1].casefold() if match else None
+
+        wanted = {key: row[1] for row in rows if row[1] and (key := taste_key(row))}
+        if wanted:
+            topics = set(wanted.values())
+            placeholders = ",".join("?" for _ in topics)
+            candidates = cursor.execute(
+                "SELECT preference, topic, message_idx, evolution, context_snippet FROM memoria_preferences "
+                f"WHERE session_id = ? AND topic COLLATE NOCASE IN ({placeholders}) "
+                "ORDER BY message_idx DESC, id DESC", (self.session_id, *topics)
+            )
+            latest = {}
+            for candidate in candidates:
+                key = taste_key(candidate)
+                if key in wanted:
+                    latest.setdefault(key, candidate)
+                    if len(latest) == len(wanted):
+                        break
+            resolved = []
+            for row in rows:
+                key = taste_key(row)
+                if key in latest:
+                    row = latest[key]
+                    if row in resolved:
+                        continue
+                resolved.append(row)
+            rows = resolved
+
         if rows:
             facts = [dict(zip(['preference', 'topic', 'msg_idx', 'evolution', 'context'], r)) for r in rows]
             ctx_lines = []
