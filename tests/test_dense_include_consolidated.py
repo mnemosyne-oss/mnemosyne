@@ -392,6 +392,130 @@ def test_polyphonic_toggle_sequence_on_one_instance(tmp_path, monkeypatch):
     )
 
 
+def _seed_filtered_consolidated_row(
+    memory, row_id, timestamp, *, source="decision", session="current", scope="session", cosine=1.0
+):
+    query, orthogonal = np.eye(2, beam_module.EMBEDDING_DIM, dtype=np.float32)
+    embedding = cosine * query + np.sqrt(1 - cosine**2) * orthogonal
+    content = f"copper telescope calibration record {row_id}"
+    memory.conn.execute(
+        "INSERT INTO working_memory "
+        "(id, content, source, timestamp, session_id, scope, consolidated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (row_id, content, source, timestamp, session, scope, timestamp),
+    )
+    memory.conn.execute(
+        "INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, 'test-model')",
+        (row_id, json.dumps(embedding.tolist())),
+    )
+
+
+def _filter_recall(memory, monkeypatch, route, row_count):
+    query_vec = np.eye(1, beam_module.EMBEDDING_DIM, dtype=np.float32)[0]
+    monkeypatch.setenv(ENV, "1")
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1" if route == "polyphonic" else "0")
+    monkeypatch.setenv("MNEMOSYNE_VOICE_VECTOR", "1")
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _query: query_vec)
+
+    fell_back = False
+    real_fallback = beam_module._wm_vec_search_fallback
+
+    def observe_fallback(*args, **kwargs):
+        nonlocal fell_back
+        fell_back = True
+        return real_fallback(*args, **kwargs)
+
+    monkeypatch.setattr(beam_module, "_wm_vec_search_fallback", observe_fallback)
+    if route == "native":
+        pytest.importorskip("sqlite_vec")
+        if not beam_module._wm_vec_available(memory.conn):
+            pytest.skip("sqlite-vec vec_working table unavailable")
+        assert beam_module.repair_vec_working(memory.conn)["inserted"] == row_count
+
+    def recall(top_k=20, cross_session=False, **filters):
+        nonlocal fell_back
+        fell_back = False
+        rows = memory.recall(
+            "copper telescope calibration", top_k=top_k, _cross_session=cross_session,
+            _track_recall=False, **filters,
+        )
+        assert fell_back is (route == "json")
+        if route == "polyphonic":
+            return {row["id"]: bool(row.get("voice_scores", {}).get("vector")) for row in rows}
+        return {row["id"]: (row.get("dense_score") or 0) > 0 for row in rows}
+
+    return recall
+
+
+@pytest.mark.parametrize("route", ["json", "native", "polyphonic"])
+def test_opt_in_preserves_dense_recall_filters(tmp_path, monkeypatch, route):
+    memory = BeamMemory(session_id="current", db_path=tmp_path / "filtered.db")
+    day = "2026-09-10"
+    midday = f"{day}T12:00:00+00:00"
+    window = {"from_date": day, "to_date": day}
+    eligible_decisions = {"day-start", "day-end", "global"}
+
+    try:
+        _seed_filtered_consolidated_row(memory, "day-start", f"{day}T00:00:00+00:00")
+        _seed_filtered_consolidated_row(memory, "day-end", f"{day}T23:59:59.999+00:00")
+        _seed_filtered_consolidated_row(memory, "global", midday, session="other", scope="global")
+        _seed_filtered_consolidated_row(memory, "foreign-local", midday, session="other")
+        _seed_filtered_consolidated_row(memory, "before", "2026-09-09T12:00:00+00:00")
+        _seed_filtered_consolidated_row(memory, "after", "2026-09-11T12:00:00+00:00")
+        _seed_filtered_consolidated_row(memory, "different-source", midday, source="manual")
+        _seed_filtered_consolidated_row(memory, "raw", midday, source="conversation")
+        _seed_filtered_consolidated_row(memory, "honcho", midday, source="honcho_message")
+        memory.conn.commit()
+        recall = _filter_recall(memory, monkeypatch, route, 9)
+
+        undated = recall()
+        assert undated["before"] and undated["after"]
+        dated = recall(**window)
+        assert not {"before", "after", "foreign-local"} & dated.keys()
+        assert {row_id for row_id, dense in dated.items() if dense} == (
+            eligible_decisions | {"different-source"}
+        )
+        cross_session = recall(cross_session=True, **window)
+        assert cross_session["foreign-local"]
+
+        assert recall(source="decision", **window) == dict.fromkeys(eligible_decisions, True)
+        assert recall(topic="decision", **window) == dict.fromkeys(eligible_decisions, True)
+        assert recall(source="conversation", **window) == {"raw": True}
+        assert recall(topic="honcho_message", **window) == {"honcho": True}
+    finally:
+        memory.conn.close()
+
+
+@pytest.mark.parametrize("route", ["json", "native", "polyphonic"])
+def test_opt_in_filters_before_dense_candidate_cutoff(tmp_path, monkeypatch, route):
+    memory = BeamMemory(session_id="current", db_path=tmp_path / "cutoff.db")
+    day = "2026-09-10"
+    midday = f"{day}T12:00:00+00:00"
+    window = {"from_date": day, "to_date": day}
+    distractors_per_filter = 64
+
+    try:
+        _seed_filtered_consolidated_row(memory, "eligible", midday, cosine=0.8)
+        # Each group exceeds the dense candidate limit if admitted.
+        for index in range(distractors_per_filter):
+            _seed_filtered_consolidated_row(memory, f"before-{index}", "2026-09-09T12:00:00+00:00")
+            _seed_filtered_consolidated_row(memory, f"foreign-{index}", midday, session="other")
+        memory.conn.commit()
+        recall = _filter_recall(memory, monkeypatch, route, 1 + 2 * distractors_per_filter)
+        assert recall(top_k=1, **window) == {"eligible": True}
+
+        for index in range(distractors_per_filter):
+            _seed_filtered_consolidated_row(memory, f"other-source-{index}", midday, source="manual")
+        memory.conn.commit()
+        if route == "native":
+            assert beam_module.repair_vec_working(memory.conn)["inserted"] == distractors_per_filter
+        assert recall(top_k=1, source="decision", **window) == {"eligible": True}
+        assert recall(top_k=1, topic="decision", **window) == {"eligible": True}
+    finally:
+        memory.conn.close()
+
+
 def test_same_id_twin_does_not_shadow_working_dense_content(tmp_path, monkeypatch):
     """A working-row dense hit must hydrate the working row, not its twin.
 
