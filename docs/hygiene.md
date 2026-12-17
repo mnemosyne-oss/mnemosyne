@@ -88,9 +88,11 @@ is not suggested for deletion, including during a dry run. Review the audit firs
 Omitting `--action` (or using `--action keep`) applies each candidate's suggestion.
 Archive and flag overrides retain their existing behavior.
 
-Cleanup accepts only `delete`, `archive`, `flag`, or `keep`. An unknown action
-(such as `--action archve`) makes the CLI list the allowed actions and exit
-with a nonzero status, even during a dry run or with an empty candidate list.
+Cleanup accepts only `delete`, `archive`, `flag`, or `keep`. The CLI checks
+an action value only after it reads a valid report and confirms that the
+database exists. At that point, an unknown action such as `--action archve`
+makes the CLI list the allowed actions and exit with status 1, even during a
+dry run or with an empty candidate list.
 If `--action` is last or followed by a long option such as `--force`, the CLI
 reports `--action requires a value`. Help takes precedence: `--help` or `-h`
 displays usage and exits successfully before action parsing. Core and MCP also
