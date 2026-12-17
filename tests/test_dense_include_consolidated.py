@@ -478,6 +478,7 @@ def test_opt_in_preserves_dense_recall_filters(tmp_path, monkeypatch, route):
         )
         cross_session = recall(cross_session=True, **window)
         assert cross_session["foreign-local"]
+        assert not {"before", "after"} & cross_session.keys()
 
         assert recall(source="decision", **window) == dict.fromkeys(eligible_decisions, True)
         assert recall(topic="decision", **window) == dict.fromkeys(eligible_decisions, True)
