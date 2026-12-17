@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import threading
 import types
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -818,19 +819,29 @@ def test_builtin_remove_of_never_added_data_uri_writes_no_blob(
         provider._beam.conn.close()
 
 
-def test_pure_stored_content_form_matches_sanitizer_without_writing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", ["data_uri", "size_cap", "high_entropy"])
+def test_pure_stored_content_form_matches_sanitizer_without_writing(tmp_path, monkeypatch, reason):
     """The side-effect-free stub helper agrees with sanitize_content but writes nothing."""
     from mnemosyne.core.content_sanitizer import (
+        SIZE_BASE64_CHECK,
+        SIZE_HARD_CAP,
         sanitize_content,
         stored_content_form,
     )
 
     blob_dir = tmp_path / "blobs"
     monkeypatch.setenv("MNEMOSYNE_BLOB_DIR", str(blob_dir))
-    entry = "data:text/plain;base64," + base64.b64encode(b"hello world").decode()
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    entries = {
+        "data_uri": "data:text/plain;base64," + base64.b64encode(b"hello world").decode(),
+        "size_cap": "x" * (SIZE_HARD_CAP + 1),
+        "high_entropy": alphabet * (SIZE_BASE64_CHECK // len(alphabet) + 1),
+    }
+    entry = entries[reason]
     pure = stored_content_form(entry)
     assert not blob_dir.exists() or not any(p.is_file() for p in blob_dir.rglob("*"))
     sanitized, meta = sanitize_content(entry)
+    assert meta["extraction_reason"] == reason
     assert pure == sanitized
     assert meta["blob_ref"] in pure
     assert any(p.is_file() for p in blob_dir.rglob("*"))
@@ -842,6 +853,13 @@ def test_builtin_readd_after_stale_mirror_creates_active_mirror(
     tmp_path, monkeypatch, provider_modules, target, stale_mode
 ):
     """Re-adding text whose only mirror is stale must create a new usable mirror."""
+    from mnemosyne.core import beam as beam_module
+
+    class InvalidationClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2000, 1, 1, tzinfo=tz)
+
     text = "prefers tea over coffee"
     for name, module in provider_modules.items():
         provider = _mirror_provider(
@@ -853,7 +871,10 @@ def test_builtin_readd_after_stale_mirror_creates_active_mirror(
             (f"builtin_memory_{target}", text),
         ).fetchone()
         if stale_mode == "invalidate":
-            assert provider._beam.invalidate(mirror_id)
+            # Keep the invalidation timestamp safely behind SQLite's clock.
+            with monkeypatch.context() as clock:
+                clock.setattr(beam_module, "datetime", InvalidationClock)
+                assert provider._beam.invalidate(mirror_id)
         elif stale_mode == "superseded":
             provider._beam.conn.execute(
                 "UPDATE working_memory SET superseded_by = 'stale-test' WHERE id = ?",
