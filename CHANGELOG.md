@@ -13,6 +13,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
 ### Fixed
+- **Use the current same-session taste in MEMORIA preference retrieval (Refs #1502).** Hermes prefetch no longer presents an earlier “I like …” as current after “I hate …” for the same object. Stored history is unchanged.
 - **MEMORIA extraction respects negation and quotations (Refs #1501).** "We don't need to ..." no longer becomes an active instruction, a requirement that follows it in the same sentence is kept, and quoted speech is no longer stored as the user's own preference.
 - **The generated Hermes wrapper no longer fails to load when another thread imports during activation (Fixes #1495).** It now scans a snapshot of `sys.modules`. Existing installs keep the old wrapper until it is regenerated: after updating `mnemosyne-hermes`, run `mnemosyne-hermes install --mode wrapper --force --python <venv python>`.
 - **Sync and hygiene deletes remove `memory_validations` history too (follow-up to #1556).** Both now delete and redact the same rows as forget, unless a copy of the memory survives in another tier.
