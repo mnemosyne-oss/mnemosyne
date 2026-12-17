@@ -12988,6 +12988,12 @@ class BeamMemory:
                     if os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1"
                     else False
                 ),
+                # Voice knobs change what the polyphonic voices retain and how
+                # fusion weighs them, so raw values belong in the key: a flip
+                # must never replay a result computed under the earlier value.
+                # Two spellings of the same setting cost a harmless miss.
+                "voice_retention": os.environ.get("MNEMOSYNE_VOICE_RETENTION", ""),
+                "voice_weighing": os.environ.get("MNEMOSYNE_VOICE_WEIGHING", ""),
                 "query_intent": os.environ.get("MNEMOSYNE_QUERY_INTENT", "0") == "1",
                 # Invalidate the old permissive fallback only for cached
                 # recall with the optional fact arm enabled.
