@@ -447,6 +447,59 @@ def test_polyphonic_opt_in_keeps_fresh_match_and_recovers_archive(tmp_path, monk
         memory.conn.close()
 
 
+@pytest.mark.parametrize(
+    ("archive_count", "fresh_cosine", "top_id", "archive_score"),
+    [
+        pytest.param(2, 0.8, "archive-0", 0.98, id="two-stronger-archive-hits"),
+        pytest.param(3, 0.8, "fresh", 0.86, id="three-stronger-archive-hits"),
+        pytest.param(3, 0.0, "archive-0", 0.98, id="zero-fresh-cosine"),
+        pytest.param(3, None, "archive-0", 0.98, id="no-fresh-hit"),
+    ],
+)
+def test_vector_voice_consolidated_discount_boundary(
+    tmp_path, monkeypatch, archive_count, fresh_cosine, top_id, archive_score
+):
+    from mnemosyne.core.polyphonic_recall import PolyphonicRecallEngine
+
+    monkeypatch.setenv(ENV, "1")
+    monkeypatch.setenv("MNEMOSYNE_VOICE_VECTOR", "1")
+    db_path = tmp_path / "discount.db"
+    memory = BeamMemory(session_id="s-979", db_path=db_path)
+    query, orthogonal = np.eye(2, beam_module.EMBEDDING_DIM, dtype=np.float32)
+    rows = [
+        (f"archive-{index}", cosine, "2026-09-10")
+        for index, cosine in enumerate((0.96, 0.94, 0.92)[:archive_count])
+    ]
+    if fresh_cosine is not None:
+        rows.append(("fresh", fresh_cosine, None))
+
+    try:
+        for memory_id, cosine, consolidated_at in rows:
+            embedding = cosine * query + np.sqrt(1 - cosine**2) * orthogonal
+            memory.conn.execute(
+                "INSERT INTO working_memory "
+                "(id, content, source, timestamp, session_id, scope, consolidated_at) "
+                "VALUES (?, ?, 'decision', '2026-09-10', 's-979', 'session', ?)",
+                (memory_id, memory_id, consolidated_at),
+            )
+            memory.conn.execute(
+                "INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)",
+                (memory_id, json.dumps(embedding.tolist()), "test-model"),
+            )
+        memory.conn.commit()
+        engine = PolyphonicRecallEngine(db_path=db_path, conn=memory.conn)
+        hits = engine._vector_voice(query)
+
+        assert hits[0].memory_id == top_id
+        strongest_archive = next(hit for hit in hits if hit.memory_id == "archive-0")
+        assert strongest_archive.score == pytest.approx(archive_score)
+        assert strongest_archive.metadata["similarity"] == pytest.approx(0.98)
+        assert strongest_archive.metadata["cosine_similarity"] == pytest.approx(0.96)
+        assert strongest_archive.metadata["embedding_tier"] == "working"
+    finally:
+        memory.conn.close()
+
+
 def test_same_id_twin_does_not_shadow_working_dense_content(tmp_path, monkeypatch):
     """A working-row dense hit must hydrate the working row, not its twin.
 
