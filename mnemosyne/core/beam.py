@@ -2145,7 +2145,7 @@ def _init_beam_locked(db_path: Path) -> BeamInitResult:
         )
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_pref_session ON memoria_preferences(session_id)")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_pref_session_topic ON memoria_preferences(session_id, topic COLLATE NOCASE)")
+    cursor.execute(f"CREATE INDEX IF NOT EXISTS idx_pref_session_topic_key ON memoria_preferences(session_id, {_PREF_TOPIC_KEY})")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS memoria_kg (
@@ -7338,6 +7338,10 @@ def _cross_session_verdict_ttl_days() -> int:
         return _CROSS_SESSION_VERDICT_TTL_DAYS_DEFAULT
 
 
+# SQLite lower() only folds ASCII. Group other topics for full Python casefold comparison.
+_PREF_TOPIC_KEY = "CASE WHEN topic GLOB '*[^ -~]*' THEN '' ELSE lower(topic) END"
+
+
 class BeamMemory:
     """
     BEAM memory interface.
@@ -11212,23 +11216,26 @@ class BeamMemory:
         def taste_key(row):
             # Topics can be truncated or shared with other speakers.
             pref = row[0] or ""
-            match = taste.fullmatch(pref) if len(pref) < 200 else None
+            match = taste.fullmatch(pref)
             return match[1].casefold() if match else None
 
-        wanted = {key: row[1] for row in rows if row[1] and (key := taste_key(row))}
+        wanted = {key for row in rows if row[1] and (key := taste_key(row))}
         if wanted:
-            topics = set(wanted.values())
+            # Include the Unicode bucket even for ASCII queries (STRASSE / Straße).
+            topics = {key[:60] for key in wanted} | {""}
             placeholders = ",".join("?" for _ in topics)
             candidates = cursor.execute(
                 "SELECT preference, topic, message_idx, evolution, context_snippet FROM memoria_preferences "
-                f"WHERE session_id = ? AND topic COLLATE NOCASE IN ({placeholders}) "
+                f"WHERE session_id = ? AND {_PREF_TOPIC_KEY} IN ({placeholders}) "
                 "ORDER BY message_idx DESC, id DESC", (self.session_id, *topics)
             )
             latest = {}
             for candidate in candidates:
                 key = taste_key(candidate)
                 if key in wanted:
-                    latest.setdefault(key, candidate)
+                    # At the storage limit the object may have been cut short.
+                    # Abstain rather than reviving an earlier assertion.
+                    latest.setdefault(key, candidate if len(candidate[0]) < 200 else None)
                     if len(latest) == len(wanted):
                         break
             resolved = []
@@ -11236,7 +11243,7 @@ class BeamMemory:
                 key = taste_key(row)
                 if key in latest:
                     row = latest[key]
-                    if row in resolved:
+                    if row is None or row in resolved:
                         continue
                 resolved.append(row)
             rows = resolved

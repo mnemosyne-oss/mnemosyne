@@ -27,8 +27,15 @@ def test_first_prefetch_after_reversal(provider, first, last, verb):
     for text in (old, new):
         provider.sync_turn(text + ".", "Acknowledged.", session_id="example")
 
+    provider._beam.conn.execute(
+        "INSERT INTO memoria_preferences (session_id, preference, topic, message_idx) VALUES (?, ?, ?, ?)",
+        ("foreign", old, item, 999),
+    )
+    provider._beam.conn.commit()
     result = provider.prefetch(f"What do I {verb} about {item}?", session_id="example")
     assert f"[Preference] {new}" in result
     assert f"[Preference] {old}" not in result
-    rows = provider._beam.conn.execute("SELECT preference FROM memoria_preferences ORDER BY id")
+    rows = provider._beam.conn.execute(
+        "SELECT preference FROM memoria_preferences WHERE session_id = ? ORDER BY id", (provider._beam.session_id,)
+    )
     assert [row[0] for row in rows] == [old, new]
