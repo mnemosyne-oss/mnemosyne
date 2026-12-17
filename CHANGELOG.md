@@ -9,6 +9,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ### Added
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
+- **Opt-in relevance gate on the recall canonical/surface merge arms.** Canonical rows score on an absolute 0.72..1.0 scale while the beam arm returns RRF-weighted scores of roughly 0.016 per voice, so merging by raw score lets an unrelated canonical row take a top slot in every query by scale alone (measured on a 43-question set over a long-lived store: hit@3 4% ungated vs 38% gated). `MNEMOSYNE_RECALL_CANONICAL_GATE=1` requires distinctive lexical evidence (the prefetch predicate, with its own recall-side coverage floor `MNEMOSYNE_RECALL_CANONICAL_MIN_COVERAGE`) and admits at most one row per gated arm, failing closed. Default off: explicit recall keeps its pinned broad-merge behavior.
 
 ### Fixed
 - **Clarify `hygiene clean --action` errors (follow-up to #1484).** The CLI now reports a missing value or lists the allowed actions for an unknown value instead of reporting `hygiene_clean_failed`.
