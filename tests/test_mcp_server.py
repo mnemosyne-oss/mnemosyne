@@ -655,7 +655,7 @@ class TestToolHandlers:
         assert kwargs["importance_weight"] == 0.1
 
     def test_handle_recall_forwards_filters(self, mock_mnemosyne):
-        """#1447: from_date/to_date/source reach Mnemosyne.recall(); blanks do not."""
+        """#1447: from_date/to_date/source/veracity/memory_type reach Mnemosyne.recall(); blanks do not."""
         with patch("mnemosyne.mcp_tools._create_instance", return_value=mock_mnemosyne):
             handle_tool_call("mnemosyne_recall", {
                 "query": "test query",
@@ -663,11 +663,15 @@ class TestToolHandlers:
                 "from_date": "2026-11-01",
                 "to_date": " 2026-11-30 ",
                 "source": " decision ",
+                "veracity": " stated ",
+                "memory_type": " instruction ",
             })
         _, kwargs = mock_mnemosyne.recall.call_args
         assert kwargs["from_date"] == "2026-11-01"
         assert kwargs["to_date"] == "2026-11-30"
         assert kwargs["source"] == " decision "
+        assert kwargs["veracity"] == "stated"
+        assert kwargs["memory_type"] == "instruction"
 
         with patch("mnemosyne.mcp_tools._create_instance", return_value=mock_mnemosyne):
             handle_tool_call("mnemosyne_recall", {
@@ -675,10 +679,65 @@ class TestToolHandlers:
                 "bank": "default",
                 "from_date": "",
                 "source": "  ",
+                "veracity": " ",
+                "memory_type": "\t",
             })
         _, kwargs = mock_mnemosyne.recall.call_args
-        for key in ("from_date", "to_date", "source"):
+        for key in ("from_date", "to_date", "source", "veracity", "memory_type"):
             assert key not in kwargs
+
+    def test_handle_recall_filters_real_mnemosyne_by_veracity_and_memory_type(
+        self, tmp_path, monkeypatch
+    ):
+        """#1447: MCP mnemosyne_recall filters real Mnemosyne.recall() by veracity and memory_type."""
+        from mnemosyne.core.memory import Mnemosyne
+
+        monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+        monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+        mem = Mnemosyne(db_path=str(tmp_path / "mcp_filters.db"), session_id="mcp-test")
+        kept = mem.remember(
+            "Always archive the orchid ledger before rotating quarterly keys.",
+            source="decision",
+            scope="global",
+            veracity="stated",
+            memory_type="instruction",
+        )
+        wrong_veracity = mem.remember(
+            "Maybe archive the orchid ledger after lunch.",
+            source="decision",
+            scope="global",
+            veracity="inferred",
+            memory_type="instruction",
+        )
+        wrong_type = mem.remember(
+            "The orchid ledger artifact lives in the north cabinet.",
+            source="decision",
+            scope="global",
+            veracity="stated",
+            memory_type="artifact",
+        )
+        assert all((kept, wrong_veracity, wrong_type))
+
+        with patch("mnemosyne.mcp_tools._create_instance", return_value=mem):
+            by_veracity = handle_tool_call("mnemosyne_recall", {
+                "query": "orchid ledger",
+                "limit": 10,
+                "veracity": " stated ",
+            })
+            by_type = handle_tool_call("mnemosyne_recall", {
+                "query": "orchid ledger",
+                "limit": 10,
+                "memory_type": " instruction ",
+            })
+            combined = handle_tool_call("mnemosyne_recall", {
+                "query": "orchid ledger",
+                "limit": 10,
+                "veracity": "stated",
+                "memory_type": "instruction",
+            })
+        assert {r["id"] for r in by_veracity["results"]} == {kept, wrong_type}
+        assert {r["id"] for r in by_type["results"]} == {kept, wrong_veracity}
+        assert {r["id"] for r in combined["results"]} == {kept}
 
     def test_handle_recall_normalizes_blank_query_time(self, mock_mnemosyne):
         """Blank query_time reaches Mnemosyne.recall() as unset, not as "" (#555).

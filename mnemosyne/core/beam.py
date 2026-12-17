@@ -11621,9 +11621,11 @@ class BeamMemory:
             wm_params.append(channel_id)
         
         wm_where = " AND ".join(wm_where_clauses)
-        # Explicit date/source filters can exclude the entire global FTS
-        # window. Fill the bounded pool from eligible rows for these calls.
-        filter_fts_before_limit = bool(from_date or to_date or source)
+        # Explicit recall filters can exclude the entire global FTS window.
+        # Fill the bounded pool from eligible rows for these calls.
+        filter_fts_before_limit = bool(
+            from_date or to_date or source or veracity or memory_type
+        )
         wm_fts_budget = max(top_k * 3, 50)
         if not filter_fts_before_limit:
             wm_fts_budget += _echo_overfetch
@@ -11955,21 +11957,20 @@ class BeamMemory:
                     })
             
             # Apply recall filters to the episodic row, not its fact annotation.
-            fact_em_scope, fact_em_params = _recall_scope_where(
+            fact_em_where, fact_em_params = _episodic_recall_where(
                 session_id=self.session_id,
+                now_iso=datetime.now(timezone.utc).isoformat(),
                 cross_session=cross_session,
+                from_date=from_date,
+                to_date=to_date,
+                source=source,
+                topic=topic,
                 author_id=author_id,
                 author_type=author_type,
                 channel_id=channel_id,
+                veracity=veracity,
+                memory_type=memory_type,
             )
-            fact_em_where = " AND ".join((
-                fact_em_scope,
-                "(valid_until IS NULL OR julianday(valid_until) > julianday(?))",
-                "superseded_by IS NULL",
-                *date_source_clauses,
-            ))
-            fact_em_params.append(datetime.now(timezone.utc).isoformat())
-            fact_em_params.extend(date_source_params)
             em_fact_rows = _select_recall_rows_by_ids(
                 self.conn, f"""
                 SELECT id, content, source, timestamp, importance, recall_count, last_recalled, valid_until, superseded_by, scope, author_id, author_type, channel_id, veracity, memory_type
@@ -12753,7 +12754,8 @@ class BeamMemory:
             try:
                 fact_rows = self.fact_recall(
                     query, top_k=max(top_k, 10), from_date=from_date, to_date=to_date,
-                    source=source, channel_id=channel_id, author_id=author_id, author_type=author_type,
+                    source=source, veracity=veracity, memory_type=memory_type,
+                    channel_id=channel_id, author_id=author_id, author_type=author_type,
                     _cross_session=cross_session,
                 )
                 for fr in fact_rows:
@@ -12831,8 +12833,9 @@ class BeamMemory:
     # 30: Apply write-date and source filters to the opt-in fact merge.
     # 31: Filter linear FTS candidates by eligibility before the pool limit.
     # 32: Preserve FTS fallback routing when every ranked match is excluded.
+    # 33: Apply veracity and memory_type filters across linear FTS, episodic facts, and opt-in fact recall.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 32
+    _ENHANCED_RECALL_CACHE_VERSION = 33
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
@@ -13079,7 +13082,8 @@ class BeamMemory:
             _os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED") == "1"
             and _os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL") != "1"
             and any(kwargs.get(name) for name in (
-                "from_date", "to_date", "source", "channel_id", "author_id", "author_type",
+                "from_date", "to_date", "source", "veracity", "memory_type",
+                "channel_id", "author_id", "author_type",
             ))
         ):
             use_cache = False
@@ -13936,7 +13940,8 @@ class BeamMemory:
     def fact_recall(
         self, query: str, top_k: int = 30, *,
         from_date: Optional[str] = None, to_date: Optional[str] = None,
-        source: Optional[str] = None, channel_id: Optional[str] = None,
+        source: Optional[str] = None, veracity: Optional[str] = None,
+        memory_type: Optional[str] = None, channel_id: Optional[str] = None,
         author_id: Optional[str] = None, author_type: Optional[str] = None,
         _cross_session: Optional[bool] = None,
     ) -> List[Dict]:
@@ -13949,19 +13954,23 @@ class BeamMemory:
         the veracity consolidator is available — covers the polyphonic fact voice
         source without requiring MNEMOSYNE_POLYPHONIC_RECALL=1.
 
-        Write-date, source, channel and author filters require an active,
-        visible backing memory that satisfies them. Consolidated facts need
-        all recorded mentions to be attributed to matching sources. Stored
-        IDs refer to current memory rows and do not distinguish replacements
-        that reuse the same ID.
+        Write-date, source, veracity, memory_type, channel and author filters
+        require an active, visible backing memory that satisfies them.
+        Consolidated facts need all recorded mentions to be attributed to
+        matching sources. Stored IDs refer to current memory rows and do not
+        distinguish replacements that reuse the same ID.
         """
-        if not any((from_date, to_date, source, channel_id, author_id, author_type)):
+        if not any((
+            from_date, to_date, source, veracity, memory_type,
+            channel_id, author_id, author_type,
+        )):
             return self._search_facts(query, top_k, "", [])
 
         cross_session = _cross_session_enabled() if _cross_session is None else _cross_session
         source_where, source_params = _episodic_recall_where(
             session_id=self.session_id, now_iso=datetime.now(timezone.utc).isoformat(),
             cross_session=cross_session, from_date=from_date, to_date=to_date, source=source,
+            veracity=veracity, memory_type=memory_type,
             channel_id=channel_id, author_id=author_id, author_type=author_type,
         )
         # The candidate, hydration and provenance reads must share a snapshot.
@@ -13992,11 +14001,11 @@ class BeamMemory:
                     SELECT MIN(COALESCE(({source_where}), 0))
                     FROM (
                         SELECT timestamp, source, session_id, scope, valid_until, superseded_by,
-                               channel_id, author_id, author_type
+                               channel_id, author_id, author_type, veracity, memory_type
                         FROM working_memory WHERE id = {{source_id}}
                         UNION ALL
                         SELECT timestamp, source, session_id, scope, valid_until, superseded_by,
-                               channel_id, author_id, author_type
+                               channel_id, author_id, author_type, veracity, memory_type
                         FROM episodic_memory WHERE id = {{source_id}}
                     )
                 ) = 1
