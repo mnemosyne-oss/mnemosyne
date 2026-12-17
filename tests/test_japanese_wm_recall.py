@@ -11,6 +11,9 @@ from mnemosyne.core.beam import (
     BeamMemory,
     _cjk_bigram_relevance,
     _lexical_relevance,
+    _prepare_lexical_content,
+    _prepare_lexical_query,
+    _prepared_lexical_relevance,
     _recall_tokens,
     _wm_cjk_bigram_enabled,
     _wm_full_embedding_cosine,
@@ -101,6 +104,95 @@ def test_wm_recall_cjk_bigram_rejects_unrelated_japanese_query(tmp_path, monkeyp
         assert [h["id"] for h in hits] == []
     finally:
         memory.conn.close()
+
+
+def test_wm_bigram_recall_keeps_relevant_japanese_paraphrase_in_a_long_note(tmp_path, monkeypatch):
+    """A query about preventing overlapping runs still finds the longer operations note (#1491)."""
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: False)
+    memory = BeamMemory(session_id="jp-length", db_path=tmp_path / "jp-length.db")
+    try:
+        _insert_wm(
+            memory,
+            "batch-locking",
+            "cronジョブの重複実行対策として、ジョブ開始時にファイルロックを使い排他制御を行う。"
+            "ロック取得に失敗した場合は前回の実行が残っているとみなし、そのまま終了してログに警告を出力する。"
+            "実行時間が長引くケースに備え、タイムアウトは三十分に設定する。"
+            "定義は毎日二時に起動し、同一ホストで複数台が動く場合は対象ホストを限定すること。",
+        )
+        _insert_wm(
+            memory,
+            "observatory",
+            "天文台の屋上では望遠鏡を南へ向け、月の満ち欠けを観察する。"
+            "雲が増えた場合は天候の変化を観測日誌に記し、器材を乾いた棚へ戻す。"
+            "訪問者には暗闇に目が慣れるまで足元の照明を弱めてもらう。",
+            importance=0.9,
+        )
+        _insert_wm(
+            memory,
+            "pottery",
+            "陶芸教室では粘土を練り、均一な厚さになるまで手のひらで形を整える。"
+            "乾燥した器に釉薬を塗り、窯の温度が十分に下がってから取り出す。"
+            "焼き上がった作品は参加者の札を添えて展示棚に並べる。",
+            importance=0.9,
+        )
+        query = "定時実行のバッチが前回の処理と重なって二重に動かないようにするには、どんな方法がありますか？"
+        hits = memory.recall(query, top_k=16, _track_recall=False)
+        assert [hit["id"] for hit in hits] == ["batch-locking"]
+    finally:
+        memory.conn.close()
+
+
+_KATAKANA_COVERAGE_QUERY = "白鳥とオートミールの関連を記録したい"
+_KATAKANA_COVERAGE_NOTE = (
+    "{}を使った白鳥の観察について記・録をまとめる。"
+    "現地の気温や標高、測定器の仕様、担当者の連絡先などは別の資料に整理する。"
+    "集合場所までの交通手段と調査終了後の片付けについては事前に共有する。"
+)
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
+@pytest.mark.parametrize(
+    ("query", "note", "expected_score"),
+    [
+        # 白鳥 and the complete オートミール match two of the four query terms.
+        pytest.param(
+            _KATAKANA_COVERAGE_QUERY, _KATAKANA_COVERAGE_NOTE.format("オートミール"),
+            0.5, id="complete-term",
+        ),
+        # オートミールバー is a different term, so use the six shared bigrams.
+        pytest.param(
+            _KATAKANA_COVERAGE_QUERY, _KATAKANA_COVERAGE_NOTE.format("オートミールバー"),
+            6 / 101, id="compound",
+        ),
+        # The longer note still has only one term match and one of 39 bigrams.
+        pytest.param(
+            _KATAKANA_COVERAGE_QUERY,
+            "白鳥を眺める夕暮れ。湖畔の風が冷たく、遠くで鐘が鳴る。",
+            1 / 39, id="single-term",
+        ),
+        # Punctuation splits 雪山 and 古城 as terms. All seven query bigrams
+        # remain, so Jaccard beats the two-out-of-four coverage score.
+        pytest.param(
+            "白鳥 黒猫 雪山 古城", "白鳥黒猫雪、山古、城跡", 7 / 8, id="jaccard-above-coverage"
+        ),
+    ],
+)
+def test_wm_bigram_query_coverage_scores(prepared, query, note, expected_score):
+    if prepared:
+        prepared_query = _prepare_lexical_query(_recall_tokens(query), query, cjk_bigram=True)
+        score = _prepared_lexical_relevance(prepared_query, _prepare_lexical_content(note))
+    else:
+        score = _cjk_bigram_relevance(query, note)
+
+    assert score == pytest.approx(expected_score)
+
+
+def test_wm_bigram_query_coverage_does_not_promote_a_short_note_with_generic_overlap():
+    query = "来週の作業で使うツールを確認したい"
+    other_note = "来週の作業は水曜に開始。担当は未定。"
+
+    assert _cjk_bigram_relevance(query, other_note) < 0.15
 
 
 
