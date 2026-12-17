@@ -5,16 +5,20 @@ Fleet Conflict Census
 Read-only, cross-bank discovery of conflict-row twins, run on the sleep-time
 path so the accepted-scope bound is MEASURED rather than asserted.
 
-Why this exists (policy, not invention): the federation handshake between
-banks probes the shared surface only, so a conflict pair that lands in two
-DIFFERENT home banks is accepted scope. That acceptance is bounded by the
-fleet census — per bank holding a ``conflicts`` table, the order-normalized
+Why this exists (policy, not invention): the federation handshake probes in
+R3 §(e) order — shared surface first, root bank second, every other
+non-shared bank third — so a conflict pair held by two DIFFERENT home banks
+is accepted scope. That acceptance is bounded by the fleet census — per bank
+holding a ``conflicts`` table, the order-normalized
 ``(min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))`` pairs,
 cross-joined across banks — and the bound has to be RECOMPUTED at every
 sleep pass, because a non-zero home↔home twin count means the bound no
-longer holds and the disposition policy must be revised to widen the
-handshake. An asserted bound decays as the fleet grows; a recomputed one
-does not.
+longer holds and the disposition policy must be revised. Since v3 widened the
+probe, that revision is not automatically "widen the handshake further": it
+is an explanation of why this pair is live in more than one home bank — a
+genuinely shared fact that belongs on a surface, or a pair that should never
+have been recorded as a conflict. An asserted bound decays as the fleet
+grows; a recomputed one does not.
 
 Scope, delimited on purpose:
 
@@ -23,6 +27,13 @@ Scope, delimited on purpose:
     SQLite's ``mode=ro`` URI, so "no writes" is enforced by the engine
     rather than promised by this code, and the call site treats a census
     failure as a logged diagnostic rather than a consolidation failure.
+  - The handshake checks the configured shared surface first and skips paths
+    without a regular file
+    (``federation_handshake._check_bank_retrying``). The census reads the
+    discovered candidates or the caller's explicit bank list. It counts a
+    shared surface only when its path is among those candidates after path
+    resolution. An empty ``surface_home_twins`` can therefore reflect an
+    unmeasured surface or an absence of observed pairs.
   - The per-bank invariant (one order-normalized unique pair key) lives in
     the schema: the canonical DDL in ``veracity_consolidation`` for fresh
     banks, plus the E8 package migration for existing ones. This census is
@@ -152,9 +163,15 @@ def default_fleet_root() -> Path:
 def shared_db_path(root: Path) -> Path:
     """Return the shared-surface bank, resolved the way the MCP surface does.
 
-    Same precedence as ``mcp_tools._shared_db_path``: an explicit
-    ``MNEMOSYNE_SHARED_DB_PATH``, else ``MNEMOSYNE_HOME``/data/shared, else
-    ``<root>/mnemosyne/data/shared/mnemosyne.db``.
+    A common absolute ``MNEMOSYNE_SHARED_DB_PATH`` aligns this resolver with
+    ``mcp_tools._shared_db_path``. An absolute ``MNEMOSYNE_HOME`` can align
+    the paths when the shared database override is unset. With neither
+    override, this resolver uses
+    ``<root>/mnemosyne/data/shared/mnemosyne.db``, while the MCP tools use
+    ``$HERMES_HOME/mnemosyne/data/shared/mnemosyne.db``. The defaults agree
+    when both use the same root. When the roots differ, set the same override
+    for both processes to align the paths. The returned path classifies a
+    discovered or explicitly listed bank as shared.
     """
     override = os.environ.get("MNEMOSYNE_SHARED_DB_PATH")
     if override:
@@ -424,6 +441,11 @@ def census(root: Optional[Path] = None, banks: Optional[List[Path]] = None) -> D
         "surface_home_twins": surface_home_twins,
         # R6's accepted-scope bound, stated as a boolean so a caller does not
         # have to remember which direction of the count is the safe one.
+        # The bound is a NON-SHARED statement by construction: ``home_home_twins``
+        # counts holders that are not surface banks. A fleet with no shared
+        # surface measures its entire bank set this way, so there the bound is
+        # not narrower — it is the only statement available, and an empty
+        # ``surface_home_twins`` carries no information about it.
         # Fail CLOSED on partial data: a bank that could not be read is an
         # unmeasured holder, so a census taken over a fleet with one
         # unreadable bank must not report the bound as holding — "no twins
