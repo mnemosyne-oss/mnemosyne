@@ -392,6 +392,61 @@ def test_polyphonic_toggle_sequence_on_one_instance(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("top_k", [1, 3])
+def test_polyphonic_opt_in_keeps_fresh_match_and_recovers_archive(tmp_path, monkeypatch, top_k):
+    memory = BeamMemory(session_id="s-979", db_path=tmp_path / "mixed-pool.db")
+    fresh_query, archive_direction, other_direction = np.eye(3, beam_module.EMBEDDING_DIM, dtype=np.float32)
+    fresh_embedding = 0.8 * fresh_query + 0.6 * other_direction
+    # The fresh row is also relevant to the second query, but only the archive
+    # target has stronger evidence for that query.
+    archive_query = 0.82 * fresh_embedding + np.sqrt(1.0 - 0.82**2) * archive_direction
+    rows = [
+        ("fresh", "the greenhouse uses lime pellets", None, fresh_embedding),
+        ("archive-target", "the telescope uses a copper plate", "2026-09-10", archive_query),
+    ]
+    # More closer archive neighbors than the vector voice retains by default.
+    for index, cosine in enumerate(np.linspace(1.0, 0.94, 24), start=1):
+        rows.append((
+            f"neighbor-{index}", f"earlier procedure {index}", "2026-09-10",
+            cosine * fresh_query + np.sqrt(1.0 - cosine**2) * other_direction,
+        ))
+
+    try:
+        for memory_id, content, consolidated_at, embedding in rows:
+            memory.conn.execute(
+                "INSERT INTO working_memory "
+                "(id, content, source, timestamp, session_id, scope, consolidated_at) "
+                "VALUES (?, ?, 'decision', ?, 's-979', 'session', ?)",
+                (memory_id, content, consolidated_at or "2026-12-17", consolidated_at),
+            )
+            memory.conn.execute(
+                "INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)",
+                (memory_id, json.dumps(embedding.tolist()), "test-model"),
+            )
+        memory.conn.commit()
+        queries = {"soil amendment": fresh_query, "instrument assembly": archive_query}
+        monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+        monkeypatch.setattr(beam_module._embeddings, "embed_query", queries.__getitem__)
+        monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1")
+
+        def ids(query, top_k):
+            return [row["id"] for row in memory.recall(query, top_k=top_k, _track_recall=False)]
+
+        monkeypatch.delenv(ENV, raising=False)
+        assert ids("soil amendment", 1) == ["fresh"]
+        assert "archive-target" not in ids("instrument assembly", 3)
+
+        monkeypatch.setenv(ENV, "1")
+        assert ids("instrument assembly", 1) == ["archive-target"]
+        assert "fresh" in ids("soil amendment", top_k)
+
+        monkeypatch.delenv(ENV, raising=False)
+        assert ids("soil amendment", 1) == ["fresh"]
+        assert "archive-target" not in ids("instrument assembly", 3)
+    finally:
+        memory.conn.close()
+
+
 def test_same_id_twin_does_not_shadow_working_dense_content(tmp_path, monkeypatch):
     """A working-row dense hit must hydrate the working row, not its twin.
 
