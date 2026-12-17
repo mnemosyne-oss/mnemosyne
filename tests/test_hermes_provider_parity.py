@@ -180,6 +180,20 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
             wrong_type, too_late, too_early,
         }
 
+        common_matches = {matching_private, matching_shared, wrong_source, too_late, too_early}
+        for label_filter, expected in (
+            ({"veracity": " stated "}, common_matches | {wrong_type}),
+            ({"memory_type": " artifact "}, common_matches | {wrong_veracity}),
+        ):
+            single_filter = json.loads(provider.handle_tool_call(
+                "mnemosyne_recall", {**args, **label_filter, "explain": True},
+            ))
+            assert "error" not in single_filter, single_filter
+            assert {row["id"]: row["bank"] for row in single_filter["results"]} == {
+                row_id: "private" if row_id == matching_private else "surface"
+                for row_id in expected
+            }, label_filter
+
         filtered = json.loads(provider.handle_tool_call("mnemosyne_recall", {
             **args,
             "from_date": "2026-09-10",
@@ -251,8 +265,13 @@ def test_filtered_standalone_recall_skips_canonical_enrichment(
 
 
 @pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
+@pytest.mark.parametrize(("label_filters", "expected_labels"), [
+    pytest.param({"veracity": "stated"}, ("eligible", "wrong_type"), id="veracity-only"),
+    pytest.param({"memory_type": "instruction"}, ("eligible", "wrong_veracity"), id="memory-type-only"),
+    pytest.param({"veracity": "stated", "memory_type": "instruction"}, ("eligible",), id="both-labels"),
+])
 def test_recall_label_filters_enforce_episodic_facts_and_guard_older_core(
-    provider_modules, provider_name, tmp_path, monkeypatch,
+    provider_modules, provider_name, tmp_path, monkeypatch, label_filters, expected_labels,
 ):
     from mnemosyne.core.beam import BeamMemory
 
@@ -284,11 +303,10 @@ def test_recall_label_filters_enforce_episodic_facts_and_guard_older_core(
         filtered = json.loads(provider.handle_tool_call("mnemosyne_recall", {
             "query": "orchid",
             "limit": 10,
-            "veracity": "stated",
-            "memory_type": "instruction",
+            **label_filters,
         }))
         assert "error" not in filtered
-        assert {row["id"] for row in filtered["results"]} == {ids["eligible"]}
+        assert {row["id"] for row in filtered["results"]} == {ids[label] for label in expected_labels}
         assert all(row["tier"] == "episodic" and row.get("fact_match") for row in filtered["results"])
 
         # Simulate Core 4.0.0 (ee74fb1), where fact_recall lacked veracity/memory_type
@@ -300,8 +318,7 @@ def test_recall_label_filters_enforce_episodic_facts_and_guard_older_core(
         blocked = json.loads(provider.handle_tool_call("mnemosyne_recall", {
             "query": "orchid",
             "limit": 10,
-            "veracity": "stated",
-            "memory_type": "instruction",
+            **label_filters,
         }))
         assert "error" in blocked
         assert "mnemosyne-memory" in blocked["error"]
