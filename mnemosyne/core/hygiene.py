@@ -91,6 +91,7 @@ class NoiseCandidate:
 
 _ALLOWED_HYGIENE_TABLES = {"working_memory", "memories", "episodic_memory"}
 _ALLOWED_HYGIENE_ACTIONS = {"delete", "archive", "keep", "flag"}
+ACTION_OVERRIDE_ERROR = f"action must be one of {sorted(_ALLOWED_HYGIENE_ACTIONS)}"
 
 # Base table -> sqlite-vec mirror for the delete cascade below. FTS needs
 # no handling: the em_ad/wm_ad triggers maintain fts_episodes/fts_working
@@ -735,7 +736,7 @@ def validate_delete_override(candidates: List[NoiseCandidate], action: str, forc
     if type(force) is not bool:
         return "force must be a boolean"
     if not isinstance(action, str) or action not in _ALLOWED_HYGIENE_ACTIONS:
-        return f"action must be one of {sorted(_ALLOWED_HYGIENE_ACTIONS)}"
+        return ACTION_OVERRIDE_ERROR
     if action == "delete" and not force and any(
         c.suggested_action != "delete" for c in candidates
     ):
