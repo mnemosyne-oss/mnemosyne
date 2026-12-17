@@ -143,31 +143,49 @@ def test_wm_bigram_recall_keeps_relevant_japanese_paraphrase_in_a_long_note(tmp_
         memory.conn.close()
 
 
+_KATAKANA_COVERAGE_QUERY = "白鳥とオートミールの関連を記録したい"
+_KATAKANA_COVERAGE_NOTE = (
+    "{}を使った白鳥の観察について記・録をまとめる。"
+    "現地の気温や標高、測定器の仕様、担当者の連絡先などは別の資料に整理する。"
+    "集合場所までの交通手段と調査終了後の片付けについては事前に共有する。"
+)
+
+
 @pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
 @pytest.mark.parametrize(
-    ("katakana", "admitted"),
+    ("query", "note", "expected_score"),
     [
-        pytest.param("オートミール", True, id="complete-term"),
-        pytest.param("オートミールバー", False, id="compound"),
+        # 白鳥 and the complete オートミール match two of the four query terms.
+        pytest.param(
+            _KATAKANA_COVERAGE_QUERY, _KATAKANA_COVERAGE_NOTE.format("オートミール"),
+            0.5, id="complete-term",
+        ),
+        # オートミールバー is a different term, so use the six shared bigrams.
+        pytest.param(
+            _KATAKANA_COVERAGE_QUERY, _KATAKANA_COVERAGE_NOTE.format("オートミールバー"),
+            6 / 101, id="compound",
+        ),
+        # The longer note still has only one term match and one of 39 bigrams.
+        pytest.param(
+            _KATAKANA_COVERAGE_QUERY,
+            "白鳥を眺める夕暮れ。湖畔の風が冷たく、遠くで鐘が鳴る。",
+            1 / 39, id="single-term",
+        ),
+        # Punctuation splits 雪山 and 古城 as terms. All seven query bigrams
+        # remain, so Jaccard beats the two-out-of-four coverage score.
+        pytest.param(
+            "白鳥 黒猫 雪山 古城", "白鳥黒猫雪、山古、城跡", 7 / 8, id="jaccard-above-coverage"
+        ),
     ],
 )
-def test_wm_bigram_query_coverage_requires_a_complete_katakana_term(prepared, katakana, admitted):
-    query = "白鳥とオートミールの関連を記録したい"
-    # 白鳥 is the only adjacent Han match. The punctuated 記・録 cannot
-    # corroborate it, so coverage requires the complete Katakana term.
-    note = (
-        f"{katakana}を使った白鳥の観察について記・録をまとめる。"
-        "現地の気温や標高、測定器の仕様、担当者の連絡先などは別の資料に整理する。"
-        "集合場所までの交通手段と調査終了後の片付けについては事前に共有する。"
-    )
-
+def test_wm_bigram_query_coverage_scores(prepared, query, note, expected_score):
     if prepared:
         prepared_query = _prepare_lexical_query(_recall_tokens(query), query, cjk_bigram=True)
         score = _prepared_lexical_relevance(prepared_query, _prepare_lexical_content(note))
     else:
         score = _cjk_bigram_relevance(query, note)
 
-    assert (score >= 0.15) is admitted
+    assert score == pytest.approx(expected_score)
 
 
 def test_wm_bigram_query_coverage_does_not_promote_a_short_note_with_generic_overlap():
