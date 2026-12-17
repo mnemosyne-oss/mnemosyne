@@ -1732,6 +1732,69 @@ def _parse_env_optional_int(key: str, default: Optional[int]) -> Optional[int]:
     return _coerce_optional_int(os.environ.get(key), default)
 
 
+def _builtin_mirror_ids(
+    beam, source: str, content: str, *, sanitized: bool = False, active_only: bool = False
+) -> List[str]:
+    """Ids of one target's mirror rows of a built-in entry; ``sanitized`` also matches the sanitizer's stub.
+
+    ``active_only`` restricts to live rows (not superseded or expired) for the
+    add on-check; cleanup lookups keep finding historical rows.
+    """
+    stored = {content}
+    if sanitized:
+        # Pure stub lookup: computing the stored form must not write a blob
+        # for content that was never admitted (remember() stores on write).
+        # An older core (the hermes package allows mnemosyne-memory>=4.0.0
+        # with no upper bound) may lack stored_content_form; degrade to raw
+        # matching only instead of aborting the whole remove/replace.
+        try:
+            from mnemosyne.core.content_sanitizer import stored_content_form
+        except ImportError:
+            stored_content_form = None  # type: ignore[assignment]
+        if stored_content_form is not None:
+            stored.add(stored_content_form(content))
+    stored = sorted(stored)
+    placeholders = ", ".join("?" for _ in stored)
+    sql = (
+        f"SELECT id FROM working_memory WHERE source = ? AND content IN ({placeholders}) "
+        "AND (session_id = ? OR scope = 'global')"
+    )
+    params: List[Any] = [source, *stored, beam.session_id]
+    if active_only:
+        sql += (
+            " AND superseded_by IS NULL"
+            " AND (valid_until IS NULL OR julianday(valid_until) > julianday(?))"
+        )
+        params.append(datetime.now(timezone.utc).isoformat())
+    rows = beam.conn.execute(sql, params).fetchall()
+    return [row[0] for row in rows]
+
+
+_BUILTIN_MIRROR_OWNER_KEY = "_builtin_mirror_owner"
+
+
+def _builtin_mirror_owned_by(beam, memory_id: str, target: str) -> bool:
+    """True only for a mirror row the per-target path wrote for ``target``.
+
+    Rows seeded before that path carry no owner marker: the old deduping
+    write folded every target's (and any ordinary write's) identical text
+    into one shared row whose source names only the last writer, so no
+    single owner can be established for it. Such rows must survive a
+    built-in remove (see _builtin_mirror_ids callers) rather than lose
+    the only copy on upgrade.
+    """
+    row = beam.conn.execute(
+        "SELECT metadata_json FROM working_memory WHERE id = ?", (memory_id,)
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        metadata = json.loads(row[0] or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(metadata, dict) and metadata.get(_BUILTIN_MIRROR_OWNER_KEY) == target
+
+
 class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     """Mnemosyne native memory — local SQLite with vector + FTS5 hybrid search."""
 
@@ -5072,8 +5135,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         except Exception as e:
             logger.debug("Mnemosyne session-end sleep failed: %s", e)
 
-    def on_memory_write(self, action: str, target: str, content: str) -> None:
-        if action not in ("add", "replace"):
+    def on_memory_write(
+        self,
+        action: str,
+        target: str,
+        content: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if action not in ("add", "replace", "remove"):
+            return
+        # Hermes passes the text a replace or remove dropped as previous_content.
+        previous = str((metadata or {}).get("previous_content") or "")
+        if action == "remove" and not previous:
             return
         try:
             from mnemosyne.core.filters import write_policy_operation
@@ -5085,12 +5158,39 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 beam = self._beam
                 if beam is None:
                     return
+                source = f"builtin_memory_{target}"
+                if previous:
+                    for memory_id in _builtin_mirror_ids(beam, source, previous, sanitized=True):
+                        # Only drop mirrors whose owning target is established;
+                        # a pre-existing shared row may be the other target's
+                        # or an ordinary write's only copy.
+                        if _builtin_mirror_owned_by(beam, memory_id, target):
+                            beam.forget_working(memory_id)
+                if action == "remove":
+                    return
+                # Each target keeps its own row, so removing one never drops the other's mirror.
+                # Only a live mirror counts: a stale (invalidated, superseded, or
+                # expired) row must not suppress recreating a usable mirror.
+                # And only a mirror owned by this target suppresses the write:
+                # an unmarked legacy shared row may be an ordinary write's (or the
+                # other target's) only copy, so this target must still get its own
+                # marked row (written with dedupe=False below) even when such a
+                # shared row happens to carry this target's source.
+                if any(
+                    _builtin_mirror_owned_by(beam, memory_id, target)
+                    for memory_id in _builtin_mirror_ids(
+                        beam, source, content, sanitized=True, active_only=True
+                    )
+                ):
+                    return
                 scope = "global" if target == "user" else "session"
                 beam.remember(
                     content=content,
-                    source=f"builtin_memory_{target}",
+                    source=source,
                     importance=0.7 if target == "user" else 0.5,
                     scope=scope,
+                    metadata={_BUILTIN_MIRROR_OWNER_KEY: target},
+                    dedupe=False,
                     _write_policy=self._current_operation_write_policy(),
                     **self._write_identity_kwargs(),
                 )
