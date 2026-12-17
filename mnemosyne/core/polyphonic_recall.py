@@ -47,6 +47,11 @@ from mnemosyne.core.veracity_consolidation import (
     compute_fact_id,
 )
 
+# Protect the nearest three ranks from crowding by consolidated working rows.
+_FRESH_WM_RANK_WINDOW = 3
+_CONSOLIDATED_WM_RANK_WEIGHT = 0.75
+
+
 def _env_disabled(name: str) -> bool:
     """A/B toggle helper: return True iff env var is set to a falsy
     value (`0`/`false`/`no`/`off`). Used by the per-voice ablation
@@ -783,6 +788,7 @@ class PolyphonicRecallEngine:
             # saturated by dialog when the linear path would not.
             wm_dense_predicate = ""
             wm_dense_params = []
+            include_consolidated = False
             if source:
                 # Explicit source filter: mirror beam._wm_search semantics
                 # (source = ?) and apply BEFORE top-K selection so the
@@ -812,7 +818,8 @@ class PolyphonicRecallEngine:
                 # MNEMOSYNE_DENSE_INCLUDE_CONSOLIDATED=1 to opt them back
                 # in; the same env var governs the beam.recall dense
                 # predicate.
-                if not _env_enabled("MNEMOSYNE_DENSE_INCLUDE_CONSOLIDATED"):
+                include_consolidated = _env_enabled("MNEMOSYNE_DENSE_INCLUDE_CONSOLIDATED")
+                if not include_consolidated:
                     wm_dense_predicate += " AND wm.consolidated_at IS NULL"
             echo_clause, echo_params = exclusion_sql(excluded_wm_ids, "wm.id")
             wm_dense_predicate += echo_clause
@@ -821,9 +828,16 @@ class PolyphonicRecallEngine:
                 wm_dense_predicate += f" AND {scope_where}"
                 wm_dense_params.extend(scope_params)
             try:
+                rank_mixed_wm_pool = include_consolidated and any(
+                    column[1] == "consolidated_at"
+                    for column in conn.execute("PRAGMA table_info(working_memory)")
+                )
+                consolidated_column = (
+                    ", wm.consolidated_at IS NOT NULL AS consolidated" if rank_mixed_wm_pool else ""
+                )
                 wm_rows = conn.execute(
                     f"""
-                    SELECT wm.id AS memory_id, me.embedding_json
+                    SELECT wm.id AS memory_id, me.embedding_json{consolidated_column}
                     FROM memory_embeddings me
                     JOIN working_memory wm ON me.memory_id = wm.id
                     WHERE wm.superseded_by IS NULL
@@ -835,6 +849,8 @@ class PolyphonicRecallEngine:
                 ).fetchall()
             except sqlite3.OperationalError:
                 wm_rows = []
+            consolidated_hits = set()
+            best_fresh_score = 0.5
             for row in wm_rows:
                 try:
                     memory_id = row["memory_id"]
@@ -864,8 +880,24 @@ class PolyphonicRecallEngine:
                                 "backend": "memory_embeddings",
                             },
                         )
+                        if rank_mixed_wm_pool:
+                            if row["consolidated"]:
+                                consolidated_hits.add(memory_id)
+                            else:
+                                best_fresh_score = max(best_fresh_score, sim)
                 except (ValueError, TypeError, json.JSONDecodeError):
                     continue
+
+            # Use raw similarity to choose the producing tier. If archive rows
+            # crowd a positive fresh match out of the first three working ranks,
+            # discount the archive's positive cosine before the voice limit and
+            # RRF. The raw similarity stays available in metadata.
+            if best_fresh_score > 0.5 and sum(
+                by_id[memory_id].score > best_fresh_score for memory_id in consolidated_hits
+            ) >= _FRESH_WM_RANK_WINDOW:
+                for memory_id in consolidated_hits:
+                    result = by_id[memory_id]
+                    result.score -= (1.0 - _CONSOLIDATED_WM_RANK_WEIGHT) * max(0.0, result.score - 0.5)
 
             results = sorted(
                 by_id.values(), key=lambda r: r.score, reverse=True
