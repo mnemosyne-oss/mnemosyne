@@ -76,8 +76,6 @@ if LLM_PROVIDER:
     _preset_base_url, _preset_model = resolve_provider_defaults(LLM_PROVIDER, LLM_REGION)
     if not LLM_BASE_URL and _preset_base_url:
         LLM_BASE_URL = _preset_base_url.rstrip("/")
-    if not LLM_REMOTE_MODEL and _preset_model:
-        LLM_REMOTE_MODEL = _preset_model
 
 LLM_TIMEOUT = float(os.environ.get("MNEMOSYNE_LLM_TIMEOUT", "60"))
 
@@ -133,6 +131,14 @@ def _parse_extra_body(var: str) -> dict:
 
 LLM_EXTRA_BODY = _parse_extra_body("MNEMOSYNE_LLM_EXTRA_BODY")
 LLM_FALLBACK_EXTRA_BODY = _parse_extra_body("MNEMOSYNE_LLM_FALLBACK_EXTRA_BODY")
+
+if LLM_PROVIDER and not LLM_REMOTE_MODEL and _preset_model:
+    thinking = LLM_EXTRA_BODY.get("thinking")
+    # Older MiniMax configurations could disable thinking with the implicit M3 model.
+    if LLM_PROVIDER.lower() == "minimax" and isinstance(thinking, dict) and thinking.get("type") == "disabled":
+        LLM_REMOTE_MODEL = "MiniMax-M3"
+    else:
+        LLM_REMOTE_MODEL = _preset_model
 
 # Host LLM adapter (Hermes or another agent). Disabled by default to preserve
 # existing standalone behavior. When the host opt-in is enabled and a backend
