@@ -10240,6 +10240,10 @@ class BeamMemory:
                 return 'it'
         return 'en'
 
+    _EN_PREFERENCE_QUALIFIER = re.compile(
+        r"\b(?:if|unless|whether|(?:do\s+not|don['’]t)\s+think(?:\s+that)?)\s+\Z", re.IGNORECASE
+    )
+
     MULTILINGUAL_PATTERNS = {
         'en': {
             'negation': r'\b(I(?: have|\'ve)?\s*(?:never|not)\s+[^.,;!?\n]{15,120})',
@@ -10583,6 +10587,9 @@ class BeamMemory:
             # Preferences (PF support): evolving user tastes — language-aware
             for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
                 pref = m.group(0).strip()
+                # Check only the immediate lead-in, not every preceding sentence.
+                if lang == 'en' and self._EN_PREFERENCE_QUALIFIER.search(content, max(0, m.start() - 64), m.start()):
+                    continue
                 topic = m.group(1).strip()[:60]
                 # Extract a clean topic key from the preference for dedup
                 _topic_key = ' '.join(
