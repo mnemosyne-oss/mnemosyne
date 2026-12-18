@@ -48,6 +48,22 @@ def memory(tmp_path, monkeypatch):
             [("must not publish the final report", 1)],
         ),
         ("We don't need to archive the draft and always keep a backup.", []),
+        (
+            "We don't need to archive the draft but never delete the final report.",
+            [("never delete the final report", 1)],
+        ),
+        (
+            "We don't need to archive the draft but the team must publish the final report.",
+            [("must publish the final report", 1)],
+        ),
+        (
+            "We don't need to archive the draft but always keep the final report.",
+            [("always keep the final report", 1)],
+        ),
+        ("We don't\nneed to archive the draft.", []),
+        ("We don’t \r\n\tneed to archive the draft.", []),
+        ("We don't.\nNeed to archive the draft.", [("Need to archive the draft", 1)]),
+        ("We don't\n\nNeed to archive the draft.", [("Need to archive the draft", 1)]),
     ],
 )
 def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, expected):
@@ -87,6 +103,25 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
         (
             "I don't like the blue dashboard layout.",
             ["I don't like the blue dashboard layout"],
+        ),
+        (
+            "In the '90s we used old dashboards. I like the blue dashboard layout. Morgan said 'hello'.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "In the ’90s we used old dashboards. I like the blue dashboard layout. Morgan said ‘hello’.",
+            ["I like the blue dashboard layout"],
+        ),
+        ("Morgan said, ‘I like my dogs’ food. I love the blue dashboard layout.’", []),
+        ("Morgan said, 'I like my dogs' food.\nI love the blue dashboard layout.'", []),
+        (
+            "Morgan said, ‘The report belongs to the analysts’ but I like the blue dashboard layout.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan said, 'The report belongs to the analysts' but I like the blue dashboard layout. "
+            "Morgan added 'I love the old dashboard theme.'",
+            ["I like the blue dashboard layout"],
         ),
     ],
 )

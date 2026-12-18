@@ -580,18 +580,27 @@ _VERSION_STRING_RE = re.compile(
 )
 
 _EN_REQUIREMENT_START = r"(?:needs? to|required to)\b"
+# Negation can wrap once within a paragraph, including CRLF and indentation.
+_EN_REQUIREMENT_SPACE = r"(?:[^\S\r\n]*(?:\r\n?|\n)[^\S\r\n]*|[^\S\r\n]+)"
 _EN_NON_REQUIREMENT_PREFIX_RE = re.compile(
-    rf"\b(?:no|not|(?:do|does|did)n['’]t)[^\S\r\n]+(?={_EN_REQUIREMENT_START})",
+    rf"\b(?:no|not|(?:do|does|did)n['’]t){_EN_REQUIREMENT_SPACE}(?={_EN_REQUIREMENT_START})",
     re.IGNORECASE,
 )
-_EN_COORDINATED_REQUIREMENT_RE = re.compile(
-    rf"\b(?:and|but|yet)\s+(?:(?:i|you|we|they|he|she|it|one)\s+)?"
+_EN_REQUIREMENT_SUBJECT = (
+    r"(?:(?:i|you|we|they|he|she|it|one)\s+)?"
     r"(?:(?:am|are|is|was|were)\s+(?=required to\b))?"
-    rf"(?=(?:must\b|{_EN_REQUIREMENT_START}))",
+)
+_EN_COORDINATED_REQUIREMENT_RE = re.compile(
+    # "And always" can still be part of the negated obligation.
+    rf"\b(?:and|but|yet)\s+{_EN_REQUIREMENT_SUBJECT}(?=must\b|{_EN_REQUIREMENT_START})"
+    r"|\b(?:but|yet)\s+(?=always\b|never\b)"
+    rf"|\b(?:but|yet)\s+(?:the|a|an|our|your|their)\s+(?:[\w-]+\s+){{1,3}}?"
+    rf"(?=must\b|{_EN_REQUIREMENT_START})",
     re.IGNORECASE,
 )
 _EN_QUOTE_ENDS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
 _EN_QUOTE_RE = re.compile(r"""["'“”‘’]""")
+_EN_DECADE_RE = re.compile(r"[0-9]{2}s\b", re.IGNORECASE)
 
 
 def _english_instruction_matches(pattern: re.Pattern[str], content: str):
@@ -613,22 +622,44 @@ def _english_quote_spans(content: str):
     """Pair quote delimiters in one forward scan, keeping outer spans."""
     pending: dict[str, list[int]] = {end: [] for end in _EN_QUOTE_ENDS.values()}
     ends_by_start: dict[int, int | None] = {}
+    possible_closes: dict[str, int] = {}
+
+    def close(delimiter: str, end: int) -> None:
+        for opening in pending[delimiter]:
+            ends_by_start[opening] = end
+        pending[delimiter].clear()
+        possible_closes.pop(delimiter, None)
+
     for token in _EN_QUOTE_RE.finditer(content):
         delimiter = token.group()
         start, end = token.span()
-        # A word-internal apostrophe cannot end a single-quoted passage.
         after = content[end:end + 1]
-        waiting = pending.get(delimiter)
-        if waiting and (delimiter not in "'’" or not (after.isalnum() or after == "_")):
-            for opening in waiting:
-                ends_by_start[opening] = end
-            waiting.clear()
-        # A straight quote immediately after a word cannot start a passage.
         before = content[max(0, start - 1):start]
+        after_word = after.isalnum() or after == "_"
         closing = _EN_QUOTE_ENDS.get(delimiter)
-        if closing and (delimiter not in "\"'" or not (before.isalnum() or before == "_")):
+        if delimiter in "\"'" and (before.isalnum() or before == "_"):
+            closing = None
+        if delimiter in "'‘’" and _EN_DECADE_RE.match(content, end):
+            continue
+        # A new opening ends the search for a clearer close of the old quote.
+        if closing in possible_closes and (delimiter == "‘" or after_word):
+            close(closing, possible_closes[closing])
+        if pending.get(delimiter):
+            if delimiter not in "'’":
+                close(delimiter, end)
+            elif not after_word:
+                # "dogs' food" can be inside a quote. Keep the apostrophe as
+                # a fallback close until a clearer close or another opening.
+                if before.lower() == "s" and after.isspace():
+                    possible_closes.setdefault(delimiter, end)
+                else:
+                    close(delimiter, end)
+        if closing is not None:
             pending[closing].append(start)
             ends_by_start[start] = None
+
+    for delimiter, end in list(possible_closes.items()):
+        close(delimiter, end)
 
     last_end = 0
     for start, end in ends_by_start.items():
