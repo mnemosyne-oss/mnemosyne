@@ -10241,8 +10241,9 @@ class BeamMemory:
         return 'en'
 
     _EN_PREFERENCE_QUALIFIER = re.compile(
-        r"\b(?:if|unless|whether|(?:do\s+not|don['’]t)\s+think(?:\s+that)?)\s+\Z", re.IGNORECASE
+        r"\b(?:if|unless|whether|(?P<hedge>do\s+not|don['’]t)\s+think(?:\s+that)?)\s+\Z", re.IGNORECASE
     )
+    _EN_PREFERENCE_CONTRAST = re.compile(r"\bbut\s+(?=I\b)", re.IGNORECASE)
 
     MULTILINGUAL_PATTERNS = {
         'en': {
@@ -10587,9 +10588,20 @@ class BeamMemory:
             # Preferences (PF support): evolving user tastes — language-aware
             for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
                 pref = m.group(0).strip()
-                # Check only the immediate lead-in, not every preceding sentence.
-                if lang == 'en' and self._EN_PREFERENCE_QUALIFIER.search(content, max(0, m.start() - 64), m.start()):
-                    continue
+                if lang == 'en':
+                    qualifier = self._EN_PREFERENCE_QUALIFIER.search(content, max(0, m.start() - 64), m.start())
+                    if qualifier:
+                        # A hedge can end at “but I …”; a condition can govern both clauses.
+                        if not qualifier['hedge']:
+                            continue
+                        contrast = self._EN_PREFERENCE_CONTRAST.search(content, m.start(1), m.end())
+                        if not contrast:
+                            continue
+                        direct = m.re.match(content, contrast.end(), m.end())
+                        if not direct:
+                            continue
+                        m = direct
+                        pref = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
                 # Extract a clean topic key from the preference for dedup
                 _topic_key = ' '.join(
