@@ -41,6 +41,32 @@ def test_message_order_and_shared_topic(tmp_path):
     assert [f["preference"] for f in result["facts"]] == [current, other]
 
 
+@pytest.mark.parametrize('case', ['mixed', 'replay', 'assistant', 'orphan', 'delayed'])
+def test_source_order_not_extraction_order(tmp_path, case):
+    mem = BeamMemory(session_id='one', db_path=tmp_path / 'test.db')
+    old = 'I like the blue dashboard layout'
+    new = 'I hate the blue dashboard layout'
+    expected = [new]
+    if case == 'mixed':
+        mem.extract_and_store_facts(old, message_idx=1)
+        mem.remember(new)
+        expected = []  # A message index cannot be compared to a timestamp.
+    else:
+        first = mem.remember(old)
+        if case == 'delayed':
+            mem.conn.execute('DELETE FROM memoria_preferences')
+        second = mem.remember(('[ASSISTANT] ' if case == 'assistant' else '') + new)
+        if case in ('replay', 'delayed'):
+            mem.extract_and_store_facts(old, source_memory_id=first)
+        else:
+            if case == 'orphan':
+                mem.conn.execute('DELETE FROM working_memory WHERE id = ?', (second,))
+            expected = [old]
+    for query in ('like', 'hate', 'xyzzy'):
+        result = mem._memoria_preference_retrieve(query, top_k=1)
+        assert [f['preference'] for f in result['facts']] == expected
+
+
 def test_unicode_casefold(tmp_path):
     mem = BeamMemory(session_id="one", db_path=tmp_path / "test.db")
     mem.extract_and_store_facts("I like crème tarts.")
