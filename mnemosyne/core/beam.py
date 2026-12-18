@@ -583,7 +583,8 @@ _EN_REQUIREMENT_START = r"(?:needs? to|required to)\b"
 # Negation can wrap once within a paragraph, including CRLF and indentation.
 _EN_REQUIREMENT_SPACE = r"(?:[^\S\r\n]*(?:\r\n?|\n)[^\S\r\n]*|[^\S\r\n]+)"
 _EN_NON_REQUIREMENT_PREFIX_RE = re.compile(
-    rf"\b(?:no|not|(?:do|does|did)n['’]t){_EN_REQUIREMENT_SPACE}(?={_EN_REQUIREMENT_START})",
+    rf"\b(?:no|not|(?:do|does|did|are|is|was|were)n['’]t)"
+    rf"{_EN_REQUIREMENT_SPACE}(?={_EN_REQUIREMENT_START})",
     re.IGNORECASE,
 )
 _EN_REQUIREMENT_SUBJECT = (
