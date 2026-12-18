@@ -630,8 +630,7 @@ def _english_quote_spans(content: str):
     """Pair quote delimiters in one forward scan, keeping outer spans."""
     pending: dict[str, list[int]] = {end: [] for end in _EN_QUOTE_ENDS.values()}
     ends_by_start: dict[int, int | None] = {}
-    possible_closes: dict[str, int] = {}
-    decade_opening: int | None = None
+    possible_closes: dict[str, tuple[int, int]] = {}
 
     def close(delimiter: str, end: int) -> None:
         for opening in pending[delimiter]:
@@ -648,44 +647,39 @@ def _english_quote_spans(content: str):
         closing = _EN_QUOTE_ENDS.get(delimiter)
         if delimiter in "\"'" and (before.isalnum() or before == "_"):
             closing = None
+        # A decade abbreviation needs an explicit introduction to act as a
+        # quote opening. A later quote or measurement mark is insufficient.
+        if delimiter in "'‘" and _EN_DECADE_RE.match(content, end):
+            if not _EN_QUOTE_INTRO_RE.search(content, max(0, start - 64), start):
+                continue
         starts_clause = (
             delimiter in "'’" and after.isspace()
             and _EN_AFTER_QUOTE_CLAUSE_RE.match(content, end) is not None
         )
-        if delimiter == "'":
-            # A straight decade apostrophe is an ambiguous opener. A later
-            # clear opening takes precedence over it.
-            if _EN_DECADE_RE.match(content, end) and not _EN_QUOTE_INTRO_RE.search(
-                content, max(0, start - 64), start
-            ):
-                if closing and not pending[delimiter] and decade_opening is None:
-                    decade_opening = start
-                    ends_by_start[start] = None
-                continue
-            if decade_opening is not None:
-                if closing and after_word:
-                    decade_opening = None
-                elif not after_word and (before.lower() != "s" or not after or starts_clause):
-                    pending[delimiter].append(decade_opening)
-                    decade_opening = None
         # A new opening ends the search for a clearer close of the old quote.
         if closing in possible_closes and (delimiter == "‘" or after_word):
-            close(closing, possible_closes[closing])
+            close(closing, possible_closes[closing][1])
         if pending.get(delimiter):
             if delimiter not in "'’":
                 close(delimiter, end)
             elif not after_word:
-                # "dogs' food" can be inside a quote. Keep the apostrophe as
-                # a fallback close until a clearer close or another opening.
-                if before.lower() == "s" and after.isspace() and not starts_clause:
-                    possible_closes.setdefault(delimiter, end)
+                # The apostrophe after a word ending in s can mark possession.
+                # Prefer a fallback before a new clause, then before punctuation.
+                # A clear closing delimiter still takes precedence.
+                if before.lower() == "s":
+                    priority = 1 if after.isspace() else 2
+                    if starts_clause:
+                        priority = 3
+                    previous = possible_closes.get(delimiter)
+                    if previous is None or priority > previous[0]:
+                        possible_closes[delimiter] = (priority, end)
                 else:
                     close(delimiter, end)
         if closing is not None:
             pending[closing].append(start)
             ends_by_start[start] = None
 
-    for delimiter, end in list(possible_closes.items()):
+    for delimiter, (_, end) in list(possible_closes.items()):
         close(delimiter, end)
 
     last_end = 0

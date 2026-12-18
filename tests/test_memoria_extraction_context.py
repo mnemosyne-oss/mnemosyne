@@ -112,6 +112,14 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
             "In the ’90s we used old dashboards. I like the blue dashboard layout. Morgan said ‘hello’.",
             ["I like the blue dashboard layout"],
         ),
+        (
+            "In the ‘90s we used old dashboards. I like the blue dashboard layout. Morgan said ‘hello’.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "In the '90s we used old dashboards. I like the blue dashboard layout. The shelf is 6' long.",
+            ["I like the blue dashboard layout"],
+        ),
         ("Morgan said, ‘90s music is timeless. I like the blue dashboard layout.’", []),
         ("Morgan said, '90s music is timeless. I like the blue dashboard layout.'", []),
         ("'90s music is timeless. I like the blue dashboard layout.'", []),
@@ -139,6 +147,9 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
             "Morgan said 'hello friends' but I like the blue dashboard layout. That bike is James'.",
             ["I like the blue dashboard layout"],
         ),
+        ("Morgan said ‘That bike is James’ but I like the blue dashboard layout.’", []),
+        ("Morgan said 'That bike is James' but I like the blue dashboard layout.'", []),
+        ("Morgan said 'I like my dogs' food. I love all these kitchen layouts'.", []),
     ],
 )
 def test_memoria_preference_preserves_speaker_attribution(memory, content, expected):
