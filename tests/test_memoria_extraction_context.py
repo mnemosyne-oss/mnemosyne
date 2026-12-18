@@ -100,6 +100,14 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
             ["I like the blue dashboard layout"],
         ),
         ("An unpaired “ is here. I like the blue dashboard layout.", ["I like the blue dashboard layout"]),
+        (
+            'An unpaired " is here. I like the 6" wide dashboard layout.',
+            ['I like the 6" wide dashboard layout'],
+        ),
+        (
+            "An unpaired “ is here. I like the 6” wide dashboard layout.",
+            ["I like the 6” wide dashboard layout"],
+        ),
         ("I like the blue dashboard layout.", ["I like the blue dashboard layout"]),
         (
             'Morgan said "I like the green dashboard layout" but I like the blue dashboard layout.',
@@ -207,12 +215,42 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
             ["I like the blue dashboard layout"],
         ),
         (
+            'Morgan said "I rolled a 6" across the table. '
+            'I like the blue dashboard layout. Morgan said "...hello".',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan said “I rolled a 6” across the table. "
+            "I like the blue dashboard layout. Morgan said “...hello”.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            'Morgan said "I rolled a 6" across the table. '
+            'I like the blue dashboard layout. Morgan said, "...I love the old dashboard layout."',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan said “I rolled a 6” across the table. "
+            "I like the blue dashboard layout. Morgan said, “...I love the old dashboard layout.”",
+            ["I like the blue dashboard layout"],
+        ),
+        (
             'Morgan said "I love the old dashboard layout. I rolled a 6" across the table. '
             'I like the blue dashboard layout.',
             ["I like the blue dashboard layout"],
         ),
         (
             "Morgan said “I love the old dashboard layout. I rolled a 6” across the table. "
+            "I like the blue dashboard layout.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            'Morgan said " I love the old dashboard layout. I rolled a 6" across the table. '
+            'I like the blue dashboard layout.',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan said “ I love the old dashboard layout. I rolled a 6” across the table. "
             "I like the blue dashboard layout.",
             ["I like the blue dashboard layout"],
         ),

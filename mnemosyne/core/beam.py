@@ -603,7 +603,7 @@ _EN_QUOTE_ENDS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
 _EN_QUOTE_RE = re.compile(r"""["'“”‘’]""")
 _EN_DECADE_RE = re.compile(r"[0-9]{2}s\b", re.IGNORECASE)
 _EN_QUOTE_INTRO_RE = re.compile(
-    r"(?:^|[,:;(\]]|\b(?:said|wrote|asked|replied|added|quoted|read))\s*\Z",
+    r"(?:^|[,:;(\]]|(?P<speech>\b(?:said|wrote|asked|replied|added|quoted|read)[,:]?))\s*\Z",
     re.IGNORECASE,
 )
 _EN_AFTER_QUOTE_CLAUSE_RE = re.compile(
@@ -647,6 +647,9 @@ def _english_quote_spans(content: str):
     possible_closes: dict[str, tuple[int, int]] = {}
     previous_opening: tuple[str, int] | None = None
 
+    def introduction_at(start: int) -> re.Match[str] | None:
+        return _EN_QUOTE_INTRO_RE.search(content, max(0, start - 64), start)
+
     def close(delimiter: str, end: int) -> None:
         for opening in pending[delimiter]:
             ends_by_start[opening] = end
@@ -673,21 +676,30 @@ def _english_quote_spans(content: str):
                 and _EN_QUOTED_NUMBER_RE.fullmatch(content, preceding_opening[1], start)
             ):
                 # An inch-like mark can also end a quoted phrase. Keep it as
-                # a fallback until a clearer close or the next quote opening.
+                # a fallback for an opener with text or an introduction.
                 if delimiter in '"”' and pending[delimiter]:
-                    possible_closes.setdefault(delimiter, (0, end))
+                    opening = pending[delimiter][0]
+                    if not content[opening + 1].isspace() or introduction_at(opening):
+                        possible_closes.setdefault(delimiter, (0, end))
                 continue
         # A decade abbreviation needs an explicit introduction to act as a
         # quote opening. A later quote or measurement mark is insufficient.
         if delimiter in "'‘" and _EN_DECADE_RE.match(content, end):
-            if not _EN_QUOTE_INTRO_RE.search(content, max(0, start - 64), start):
+            if not introduction_at(start):
                 continue
         starts_clause = (
             delimiter in "'’" and after.isspace()
             and _EN_AFTER_QUOTE_CLAUSE_RE.match(content, end) is not None
         )
         # A new opening ends the search for a clearer close of the old quote.
-        if closing in possible_closes and (delimiter in "‘“" or after_word):
+        if closing in possible_closes and (
+            delimiter in "‘“"
+            or after_word
+            or (
+                delimiter == '"' and after and not after.isspace()
+                and (intro := introduction_at(start)) is not None and intro["speech"]
+            )
+        ):
             close(closing, possible_closes[closing][1])
         if pending.get(delimiter):
             if delimiter not in "'’":
