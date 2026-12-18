@@ -684,17 +684,17 @@ def _english_quote_spans(content: str):
                 close(delimiter, end)
             elif not after_word:
                 # The apostrophe after a word ending in s can mark possession.
-                # Rank name possessives below other possible closes. Among the
-                # latter, prefer a clause boundary and then punctuation.
                 if before.lower() == "s":
                     if _EN_NAME_POSSESSIVE_RE.search(
                         content, max(0, start - 64), start
                     ):
-                        priority = 0
+                        # A name at a boundary outranks a possible plural
+                        # possessive before a noun. Prefer a clearer close.
+                        priority = 2 if starts_clause or not after.isspace() else 0
                     elif starts_clause:
-                        priority = 3
+                        priority = 4
                     else:
-                        priority = 1 if after.isspace() else 2
+                        priority = 1 if after.isspace() else 3
                     previous = possible_closes.get(delimiter)
                     if previous is None or priority > previous[0]:
                         possible_closes[delimiter] = (priority, end)

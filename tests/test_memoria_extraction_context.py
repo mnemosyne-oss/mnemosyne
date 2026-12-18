@@ -179,6 +179,14 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
         ),
         ("Morgan said ‘The shelf is 6’ long. I like the blue dashboard layout.’", []),
         (
+            "Morgan said 'My name is James'. I like the blue dashboard layout. The dogs' food is expensive.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan said ‘My name is James’. I like the blue dashboard layout. The dogs’ food is expensive.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
             "Morgan said 'My name is James' but I like the blue dashboard layout. That bike is James'.",
             ["I like the blue dashboard layout"],
         ),
@@ -186,6 +194,7 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
             "Morgan said ‘My name is James’ but I like the blue dashboard layout. That bike is James’.",
             ["I like the blue dashboard layout"],
         ),
+        ("Morgan said 'The first bike is James'. I like all these kitchen layouts'.", []),
         ("Morgan said ‘The first bike is James’. I like all these kitchen layouts’.", []),
         ("Morgan said 'I like my dogs' food. I love all these kitchen layouts'.", []),
     ],
