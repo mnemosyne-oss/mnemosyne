@@ -610,8 +610,13 @@ _EN_AFTER_QUOTE_CLAUSE_RE = re.compile(
     r"[^\S\r\n]+(?:and|but|or|yet|then)\s+(?:i|you|we|they|he|she|it)\b",
     re.IGNORECASE,
 )
-_EN_AFTER_FEET_MARK_RE = re.compile(
-    r"[^\S\r\n]*(?:[0-9]|(?:long|wide|tall|high|deep|across|away)\b)",
+_EN_AFTER_QUOTE_ATTRIBUTION_RE = re.compile(
+    r"[^\S\r\n]+(?:before|after|while)\s+[a-z]+ing\b",
+    re.IGNORECASE,
+)
+_EN_MEASUREMENT_MARK_RE = re.compile(
+    r"""(?:['’][^\S\r\n]*[0-9]|["'”’][^\S\r\n]*"""
+    r"(?:long(?![^\S\r\n]+ago\b)|wide|tall|high|deep|across|away)\b)",
     re.IGNORECASE,
 )
 _EN_QUOTED_NUMBER_RE = re.compile(r"[^\S\r\n]*[+-]?\d+(?:[.,]\d+)*[^\S\r\n]*")
@@ -659,8 +664,9 @@ def _english_quote_spans(content: str):
         closing = _EN_QUOTE_ENDS.get(delimiter)
         if delimiter in "\"'" and (before.isalnum() or before == "_"):
             closing = None
-        if delimiter in "'’" and before.isdecimal() and _EN_AFTER_FEET_MARK_RE.match(content, end):
-            # A matching adjacent opener around a number establishes a quote.
+        if before.isdecimal() and _EN_MEASUREMENT_MARK_RE.match(content, start):
+            # Keep feet and inch marks inside the surrounding quote. An
+            # adjacent opener around just the number establishes its own quote.
             if not (
                 preceding_opening is not None
                 and preceding_opening[0] == delimiter
@@ -685,16 +691,20 @@ def _english_quote_spans(content: str):
             elif not after_word:
                 # The apostrophe after a word ending in s can mark possession.
                 if before.lower() == "s":
+                    ends_at_boundary = (
+                        not after.isspace()
+                        or _EN_AFTER_QUOTE_ATTRIBUTION_RE.match(content, end) is not None
+                    )
                     if _EN_NAME_POSSESSIVE_RE.search(
                         content, max(0, start - 64), start
                     ):
                         # A name at a boundary outranks a possible plural
                         # possessive before a noun. Prefer a clearer close.
-                        priority = 2 if starts_clause or not after.isspace() else 0
+                        priority = 2 if starts_clause or ends_at_boundary else 0
                     elif starts_clause:
                         priority = 4
                     else:
-                        priority = 1 if after.isspace() else 3
+                        priority = 3 if ends_at_boundary else 1
                     previous = possible_closes.get(delimiter)
                     if previous is None or priority > previous[0]:
                         possible_closes[delimiter] = (priority, end)
