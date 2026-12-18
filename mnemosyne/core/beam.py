@@ -579,6 +579,79 @@ _VERSION_STRING_RE = re.compile(
     r'([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)\s+v?(\d+\.\d+(?:\.\d+)?)'
 )
 
+_EN_REQUIREMENT_START = r"(?:needs? to|required to)\b"
+_EN_NON_REQUIREMENT_PREFIX_RE = re.compile(
+    rf"\b(?:no|not|(?:do|does|did)n['’]t)[^\S\r\n]+(?={_EN_REQUIREMENT_START})",
+    re.IGNORECASE,
+)
+_EN_COORDINATED_REQUIREMENT_RE = re.compile(
+    rf"\b(?:and|but|yet)\s+(?:(?:i|you|we|they|he|she|it|one)\s+)?"
+    r"(?:(?:am|are|is|was|were)\s+(?=required to\b))?"
+    rf"(?=(?:must\b|{_EN_REQUIREMENT_START}))",
+    re.IGNORECASE,
+)
+_EN_QUOTE_ENDS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+_EN_QUOTE_RE = re.compile(r"""["'“”‘’]""")
+
+
+def _english_instruction_matches(pattern: re.Pattern[str], content: str):
+    """Skip non-obligations and resume at a coordinated requirement."""
+    negated_starts = {m.end() for m in _EN_NON_REQUIREMENT_PREFIX_RE.finditer(content)}
+    pos = 0
+    while match := pattern.search(content, pos):
+        pos = match.end()
+        if match.start() not in negated_starts:
+            yield match
+            continue
+        # A greedy match may include a new obligation in the same sentence.
+        following = _EN_COORDINATED_REQUIREMENT_RE.search(content, match.start(), pos)
+        if following:
+            pos = following.end()
+
+
+def _english_quote_spans(content: str):
+    """Pair quote delimiters in one forward scan, keeping outer spans."""
+    pending: dict[str, list[int]] = {end: [] for end in _EN_QUOTE_ENDS.values()}
+    ends_by_start: dict[int, int | None] = {}
+    for token in _EN_QUOTE_RE.finditer(content):
+        delimiter = token.group()
+        start, end = token.span()
+        # A word-internal apostrophe cannot end a single-quoted passage.
+        after = content[end:end + 1]
+        waiting = pending.get(delimiter)
+        if waiting and (delimiter not in "'’" or not (after.isalnum() or after == "_")):
+            for opening in waiting:
+                ends_by_start[opening] = end
+            waiting.clear()
+        # A straight quote immediately after a word cannot start a passage.
+        before = content[max(0, start - 1):start]
+        closing = _EN_QUOTE_ENDS.get(delimiter)
+        if closing and (delimiter not in "\"'" or not (before.isalnum() or before == "_")):
+            pending[closing].append(start)
+            ends_by_start[start] = None
+
+    last_end = 0
+    for start, end in ends_by_start.items():
+        if end is not None and start >= last_end:
+            yield start, end
+            last_end = end
+
+
+def _english_preference_matches(pattern: re.Pattern[str], content: str):
+    """Skip matches that start inside quotes, preserving quoted objects."""
+    quotes = _english_quote_spans(content)
+    span = next(quotes, None)
+    pos = 0
+    while match := pattern.search(content, pos):
+        while span is not None and span[1] <= match.start():
+            span = next(quotes, None)
+        if span is not None and span[0] <= match.start():
+            pos = span[1]
+            continue
+        yield match
+        pos = match.end()
+
+
 # On Fly.io and other ephemeral VMs, only ~/.hermes is persisted.
 # Default to the legacy Hermes path so memories survive restarts.
 _DEFAULT_ROOT = Path(
@@ -10240,10 +10313,6 @@ class BeamMemory:
                 return 'it'
         return 'en'
 
-    _EN_NON_REQUIREMENT_PREFIX_RE = re.compile(
-        r"\b(?:no|not|(?:do|does|did)n['’]t)[^\S\r\n]+\Z", re.IGNORECASE
-    )
-
     MULTILINGUAL_PATTERNS = {
         'en': {
             'negation': r'\b(I(?: have|\'ve)?\s*(?:never|not)\s+[^.,;!?\n]{15,120})',
@@ -10253,11 +10322,7 @@ class BeamMemory:
             'instruction_false_positives': ['i think you should leave', 'should behave', 'their work style'],
             'instruction_imperative': 'always|never|remember|use|keep|avoid|ensure|check|verify|run|test|build|deploy|push|pull|merge|commit|close|open|update|install|configure|set|enable|disable|add|remove|create|delete|start|stop|restart|reload|reset|try|implement|write|read|switch|move|copy|rename|send|reply|respond',
             'instruction': r'\b(?:always|never|must|must not|should(?: not)?(?=\s+(?:you|we|i|one)\s+(?:IMPVERBS))|need(?:s)? to(?: not)?|required to|prefer(?: not)? to|want to(?: avoid| ensure| use| keep))\s+([^.,;!?\n]{10,200})',
-            # Consume paired quotes before looking for a preference inside them.
-            # The single-quote boundaries distinguish quotes from contractions.
             'preference': (
-                r'(?<!\w)"[^"]*"|“[^”]*”|'
-                r"(?<!\w)'[^\r\n]*?'(?!\w)|‘[^\r\n]*?’(?!\w)|"
                 r'(?:'
                 # First person (original) and second person
                 r'(?:I|You|you|YOU)(?: |\')?(?:like|love|prefer|hate|dislike|enjoy|use|stick with|switched to|moved to|changed to|want|need|tend to|usually|would rather|don\'t like|don\'t want|not a fan of|am okay with|am comfortable with|am used to|am happy with|am tired of|am sick of|prefer not to|try to avoid|find it easier to|find it better to|find it useful to)'
@@ -10573,21 +10638,19 @@ class BeamMemory:
             # Instructions (IF support): language-aware
             _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
             _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
-            _instr_re = pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS)
-            for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
+            instr_pattern = _re.compile(
+                pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS), _re.IGNORECASE
+            )
+            instruction_matches = (
+                _english_instruction_matches(instr_pattern, content)
+                if lang == "en" else instr_pattern.finditer(content)
+            )
+            for m in instruction_matches:
                 instr = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
                 # Skip known false positives
                 _instr_lower = instr.lower()
                 if any(fp in _instr_lower for fp in _INSTRUCTION_FALSE_POSITIVES):
-                    continue
-                # "Don't need to" and "not required to" express no obligation.
-                # The match starts at the requirement, after the negation.
-                if (
-                    lang == "en"
-                    and _instr_lower.startswith(("need to", "needs to", "required to"))
-                    and self._EN_NON_REQUIREMENT_PREFIX_RE.search(content, 0, m.start())
-                ):
                     continue
                 # Skip bare "should"/"sollte"/"dovrebbe"/"dovresti" questions not directed at anyone
                 if _re.match(r'^(?:should|sollte|dovrebbe|dovresti)\s+(?:i|we|it|they|he|she|the|ich|wir|es|man|der|die|das|io|noi|lui|lei|loro)\b', instr, _re.IGNORECASE):
@@ -10599,9 +10662,12 @@ class BeamMemory:
                 counts["instruction"] = counts.get("instruction", 0) + 1
 
             # Preferences (PF support): evolving user tastes — language-aware
-            for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
-                if m.group(1) is None:
-                    continue  # The quoted-text alternative has no preference topic.
+            pref_pattern = _re.compile(pat['preference'], _re.IGNORECASE)
+            preference_matches = (
+                _english_preference_matches(pref_pattern, content)
+                if lang == "en" else pref_pattern.finditer(content)
+            )
+            for m in preference_matches:
                 pref = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
                 # Extract a clean topic key from the preference for dedup

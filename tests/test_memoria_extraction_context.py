@@ -31,6 +31,23 @@ def memory(tmp_path, monkeypatch):
             "We don't need to archive the draft. We need to publish the final report.",
             [("need to publish the final report", 1)],
         ),
+        (
+            "We do not need to archive the draft but must publish the final report.",
+            [("must publish the final report", 1)],
+        ),
+        (
+            "We do not need to archive the draft and we need to publish the final report.",
+            [("need to publish the final report", 1)],
+        ),
+        (
+            "We are not required to archive the draft yet we are required to publish the final report.",
+            [("required to publish the final report", 1)],
+        ),
+        (
+            "We don't need to archive the draft but must not publish the final report.",
+            [("must not publish the final report", 1)],
+        ),
+        ("We don't need to archive the draft and always keep a backup.", []),
     ],
 )
 def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, expected):
@@ -51,6 +68,13 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
         ("Morgan said, 'I don't like the blue dashboard layout.'", []),
         ("Morgan said, ‘I like the blue dashboard layout.’", []),
         ('Morgan wrote, "\nI like the blue dashboard layout.\n"', []),
+        ("Morgan wrote, 'I don't like the blue dashboard layout.\nI love the green dashboard theme.'", []),
+        ("Morgan wrote, ‘I don’t like the blue dashboard layout.\nI love the green dashboard theme.’", []),
+        (
+            "Morgan wrote ‘I like the green dashboard theme.\nI use the old layout’ but I like the blue dashboard layout.",
+            ["I like the blue dashboard layout"],
+        ),
+        ("An unpaired “ is here. I like the blue dashboard layout.", ["I like the blue dashboard layout"]),
         ("I like the blue dashboard layout.", ["I like the blue dashboard layout"]),
         (
             'Morgan said "I like the green dashboard layout" but I like the blue dashboard layout.',
