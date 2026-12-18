@@ -11224,13 +11224,17 @@ class BeamMemory:
             # Include the Unicode bucket even for ASCII queries (STRASSE / Straße).
             topics = {key[:60] for key in wanted} | {""}
             placeholders = ",".join("?" for _ in topics)
+            # The copied 'was' note has no source ID to check after a deletion.
             candidates = cursor.execute(
-                "SELECT preference, topic, message_idx, evolution, context_snippet, source_memory_id, "
-                "COALESCE(w.timestamp, e.timestamp), substr(COALESCE(w.content, e.content), 1, 11) "
+                "SELECT preference, topic, message_idx, NULL AS evolution, context_snippet, source_memory_id, "
+                "COALESCE(w.timestamp, e.timestamp) "
                 "FROM memoria_preferences p "
                 "LEFT JOIN working_memory w ON w.id = p.source_memory_id "
                 "LEFT JOIN episodic_memory e ON e.id = p.source_memory_id "
                 f"WHERE p.session_id = ? AND {_PREF_TOPIC_KEY} IN ({placeholders}) "
+                # Edits can remove the original preference without refreshing derived rows.
+                "AND (p.source_memory_id IS NULL OR (instr(COALESCE(w.content, e.content), p.preference) > 0 "
+                "AND substr(COALESCE(w.content, e.content), 1, 11) != '[ASSISTANT]')) "
                 "ORDER BY source_memory_id IS NULL, message_idx DESC, p.id DESC", (self.session_id, *topics)
             )
             # Indexed messages and remembered sources have different clocks.
@@ -11242,11 +11246,9 @@ class BeamMemory:
                 if len(indexed) == len(wanted):
                     break
                 key = taste_key(candidate)
-                if not key or candidate[7] == '[ASSISTANT]':
+                if not key or (candidate[4] or '').startswith('[ASSISTANT]'):
                     continue
                 source, timestamp = candidate[5:7]
-                if not timestamp and not self._derived_source_is_alive(source):
-                    continue
                 # A longer verb may cut the same object short at the storage limit.
                 truncated = len(candidate[0]) >= 200
                 keys = (obj for obj in wanted if obj.startswith(key)) if truncated else (key,)
