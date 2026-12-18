@@ -11211,7 +11211,7 @@ class BeamMemory:
 
         # A search for "like" can miss a later "hate". Keep the original
         # ranking, but refresh each direct taste from the same session.
-        taste = _re.compile(r"I (?:like|love|enjoy|hate|dislike|don't like) (.+)", _re.I)
+        taste = _re.compile(r"I (?:like|love|enjoy|hate|dislike|don't like)\s+(.+)", _re.I)
 
         def taste_key(row):
             # Topics can be truncated or shared with other speakers.
