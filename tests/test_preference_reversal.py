@@ -67,6 +67,46 @@ def test_source_order_not_extraction_order(tmp_path, case):
         assert [f['preference'] for f in result['facts']] == expected
 
 
+@pytest.mark.parametrize('case', ['edited', 'role_removed', 'unlinked_assistant', 'tie', 'current_replay'])
+def test_replacement_source(tmp_path, case):
+    mem = BeamMemory(session_id='one', db_path=tmp_path / 'test.db')
+    old = 'I like the blue dashboard layout'
+    new = 'I hate the blue dashboard layout'
+    first = mem.remember(old)
+    expected = [old]
+    if case == 'unlinked_assistant':
+        mem.extract_and_store_facts('[ASSISTANT] ' + new, message_idx=2)
+    else:
+        second = mem.remember(('[ASSISTANT] ' if case == 'role_removed' else '') + new)
+        assert first and second
+        if case in ('edited', 'role_removed'):
+            assert mem.update_working(second, content=new if case == 'role_removed' else 'No decision yet.')
+        else:
+            assert mem.update_working(first, timestamp='2026-01-01T00:00:00')
+            assert mem.update_working(second, timestamp='2026-01-01T00:00:00' if case == 'tie' else '2026-01-02T00:00:00')
+            expected = [] if case == 'tie' else [new]
+            if case == 'current_replay':
+                mem.extract_and_store_facts(new, source_memory_id=second)
+    assert [f['preference'] for f in mem._memoria_preference_retrieve('like')['facts']] == expected
+
+
+def test_replacement_does_not_revive_forgotten_history(tmp_path):
+    mem = BeamMemory(session_id='one', db_path=tmp_path / 'test.db')
+    mem.remember('I like the blue dashboard layout')
+    middle = mem.remember('I enjoy the blue dashboard layout')
+    mem.remember('I hate the blue dashboard layout')
+    assert middle
+    # Simulate a history note captured before the middle source was forgotten.
+    mem.conn.execute(
+        "UPDATE memoria_preferences SET evolution='was: I enjoy the blue dashboard layout' WHERE preference LIKE 'I hate%'"
+    )
+    mem.conn.commit()
+    assert mem.forget_working(middle)
+    result = mem._memoria_preference_retrieve('like')
+    assert 'I hate' in result['context']
+    assert 'I enjoy' not in str(result)
+
+
 def test_unicode_casefold(tmp_path):
     mem = BeamMemory(session_id="one", db_path=tmp_path / "test.db")
     mem.extract_and_store_facts("I like crème tarts.")
