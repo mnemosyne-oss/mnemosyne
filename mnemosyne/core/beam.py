@@ -10240,10 +10240,11 @@ class BeamMemory:
                 return 'it'
         return 'en'
 
+    _EN_HEDGE = r"(?:do\s+not|don['’]t)\s+think(?:\s+that)?"
     _EN_PREFERENCE_QUALIFIER = re.compile(
-        r"\b(?:if|unless|whether|(?P<hedge>do\s+not|don['’]t)\s+think(?:\s+that)?)\s+\Z", re.IGNORECASE
+        rf"\b(?:(?P<condition>if|unless|whether)(?:\s+I\s+{_EN_HEDGE})?|{_EN_HEDGE})\s+\Z", re.I
     )
-    _EN_PREFERENCE_CONTRAST = re.compile(r"\bbut\s+(?=I\b)", re.IGNORECASE)
+    _EN_PREFERENCE_CONTRAST = re.compile(r"\bbut\s+(?=I\b)", re.I)
 
     MULTILINGUAL_PATTERNS = {
         'en': {
@@ -10588,20 +10589,19 @@ class BeamMemory:
             # Preferences (PF support): evolving user tastes — language-aware
             for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
                 pref = m.group(0).strip()
-                if lang == 'en':
-                    qualifier = self._EN_PREFERENCE_QUALIFIER.search(content, max(0, m.start() - 64), m.start())
-                    if qualifier:
-                        # A hedge can end at “but I …”; a condition can govern both clauses.
-                        if not qualifier['hedge']:
-                            continue
-                        contrast = self._EN_PREFERENCE_CONTRAST.search(content, m.start(1), m.end())
-                        if not contrast:
-                            continue
-                        direct = m.re.match(content, contrast.end(), m.end())
-                        if not direct:
-                            continue
-                        m = direct
-                        pref = m.group(0).strip()
+                if lang == 'en' and (qualifier := self._EN_PREFERENCE_QUALIFIER.search(
+                    content, max(0, m.start() - 64), m.start()
+                )):
+                    if qualifier['condition']:
+                        continue
+                    # Only the contrast must start inside the hedge, not its entire object.
+                    for contrast in self._EN_PREFERENCE_CONTRAST.finditer(content, m.start(1), m.end()):
+                        if direct := m.re.match(content, contrast.end()):
+                            m = direct
+                            pref = m.group(0).strip()
+                            break
+                    else:
+                        continue
                 topic = m.group(1).strip()[:60]
                 # Extract a clean topic key from the preference for dedup
                 _topic_key = ' '.join(

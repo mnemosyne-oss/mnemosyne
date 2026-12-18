@@ -17,6 +17,15 @@ from mnemosyne.core.beam import BeamMemory
             ["I love the green dashboard layout"],
         ),
         ("If I like the blue dashboard layout but I need more time to decide, I will call.", []),
+        ("If I don't think I like the blue dashboard layout but I need more time to decide, I will call.", []),
+        (
+            "I don't think I like the blue dashboard layout but I think it is slow but I love the green dashboard layout.",
+            ["I love the green dashboard layout"],
+        ),
+        (
+            "I don't think I like " + "x" * 170 + " but I love the green dashboard layout.",
+            ["I love the green dashboard layout"],
+        ),
         ("I like the blue dashboard layout.", ["I like the blue dashboard layout"]),
         ("I don't like the blue dashboard layout.", ["I don't like the blue dashboard layout"]),
         ("If I like the blue dashboard layout, I will keep it. I love the green dashboard layout.",
