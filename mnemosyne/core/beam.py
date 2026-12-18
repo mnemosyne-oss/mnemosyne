@@ -614,6 +614,7 @@ _EN_AFTER_FEET_MARK_RE = re.compile(
     r"[^\S\r\n]*(?:[0-9]|(?:long|wide|tall|high|deep|across|away)\b)",
     re.IGNORECASE,
 )
+_EN_QUOTED_NUMBER_RE = re.compile(r"[^\S\r\n]*[+-]?\d+(?:[.,]\d+)*[^\S\r\n]*")
 _EN_NAME_POSSESSIVE_RE = re.compile(
     r"(?i:\b(?:is|was|are|were|be))\s+[A-Z][\w-]*[sS]\Z",
 )
@@ -639,6 +640,7 @@ def _english_quote_spans(content: str):
     pending: dict[str, list[int]] = {end: [] for end in _EN_QUOTE_ENDS.values()}
     ends_by_start: dict[int, int | None] = {}
     possible_closes: dict[str, tuple[int, int]] = {}
+    previous_opening: tuple[str, int] | None = None
 
     def close(delimiter: str, end: int) -> None:
         for opening in pending[delimiter]:
@@ -649,6 +651,8 @@ def _english_quote_spans(content: str):
     for token in _EN_QUOTE_RE.finditer(content):
         delimiter = token.group()
         start, end = token.span()
+        preceding_opening = previous_opening
+        previous_opening = None
         after = content[end:end + 1]
         before = content[max(0, start - 1):start]
         after_word = after.isalnum() or after == "_"
@@ -656,7 +660,13 @@ def _english_quote_spans(content: str):
         if delimiter in "\"'" and (before.isalnum() or before == "_"):
             closing = None
         if delimiter in "'’" and before.isdecimal() and _EN_AFTER_FEET_MARK_RE.match(content, end):
-            continue
+            # A matching adjacent opener around a number establishes a quote.
+            if not (
+                preceding_opening is not None
+                and preceding_opening[0] == delimiter
+                and _EN_QUOTED_NUMBER_RE.fullmatch(content, preceding_opening[1], start)
+            ):
+                continue
         # A decade abbreviation needs an explicit introduction to act as a
         # quote opening. A later quote or measurement mark is insufficient.
         if delimiter in "'‘" and _EN_DECADE_RE.match(content, end):
@@ -674,14 +684,17 @@ def _english_quote_spans(content: str):
                 close(delimiter, end)
             elif not after_word:
                 # The apostrophe after a word ending in s can mark possession.
-                # Prefer a fallback before a new clause, then before punctuation.
-                # A clear closing delimiter still takes precedence.
+                # Rank name possessives below other possible closes. Among the
+                # latter, prefer a clause boundary and then punctuation.
                 if before.lower() == "s":
-                    priority = 1 if after.isspace() else 2
-                    if starts_clause and not _EN_NAME_POSSESSIVE_RE.search(
+                    if _EN_NAME_POSSESSIVE_RE.search(
                         content, max(0, start - 64), start
                     ):
+                        priority = 0
+                    elif starts_clause:
                         priority = 3
+                    else:
+                        priority = 1 if after.isspace() else 2
                     previous = possible_closes.get(delimiter)
                     if previous is None or priority > previous[0]:
                         possible_closes[delimiter] = (priority, end)
@@ -690,6 +703,7 @@ def _english_quote_spans(content: str):
         if closing is not None:
             pending[closing].append(start)
             ends_by_start[start] = None
+            previous_opening = closing, end
 
     for delimiter, (_, end) in list(possible_closes.items()):
         close(delimiter, end)
