@@ -180,6 +180,12 @@ embedding separately from `vec_working` index coverage. `--repair-vec-working`
 copies existing embeddings into the index; it does not create embeddings for
 vectorless rows.
 
+MEMORIA preference retrieval, including Hermes prefetch, uses the latest direct
+English taste statement for the same object in a session. For example, after
+“I like the blue dashboard layout” followed by “I hate the blue dashboard
+layout”, the earlier preference remains in history but is not presented as
+current. This does not reconcile paraphrases or preferences across sessions.
+
 Human-readable `recall` output reads the current full content of selected
 working-memory, episodic-memory and MEMORIA hits. Ranking and scores stay the
 same; public `recall()` results, JSON output and cached payloads retain their
