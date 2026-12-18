@@ -11194,7 +11194,7 @@ class BeamMemory:
         if q_words:
             for word in q_words[:5]:
                 rows = cursor.execute(
-                    "SELECT preference, topic, message_idx, evolution, context_snippet FROM memoria_preferences "
+                    "SELECT preference, topic, message_idx, evolution, context_snippet, source_memory_id FROM memoria_preferences "
                     "WHERE (preference LIKE ? OR topic LIKE ?) AND session_id = ? LIMIT ?",
                     (f'%{word}%', f'%{word}%', self.session_id, top_k)
                 ).fetchall()
@@ -11204,7 +11204,7 @@ class BeamMemory:
         if not rows:
             # Fallback: return all preferences
             rows = cursor.execute(
-                "SELECT preference, topic, message_idx, evolution, context_snippet FROM memoria_preferences "
+                "SELECT preference, topic, message_idx, evolution, context_snippet, source_memory_id FROM memoria_preferences "
                 "WHERE session_id = ? ORDER BY message_idx DESC LIMIT ?",
                 (self.session_id, top_k)
             ).fetchall()
@@ -11225,33 +11225,63 @@ class BeamMemory:
             topics = {key[:60] for key in wanted} | {""}
             placeholders = ",".join("?" for _ in topics)
             candidates = cursor.execute(
-                "SELECT preference, topic, message_idx, evolution, context_snippet FROM memoria_preferences "
-                f"WHERE session_id = ? AND {_PREF_TOPIC_KEY} IN ({placeholders}) "
-                "ORDER BY message_idx DESC, id DESC", (self.session_id, *topics)
+                "SELECT preference, topic, message_idx, evolution, context_snippet, source_memory_id, "
+                "COALESCE(w.timestamp, e.timestamp), substr(COALESCE(w.content, e.content), 1, 11) "
+                "FROM memoria_preferences p "
+                "LEFT JOIN working_memory w ON w.id = p.source_memory_id "
+                "LEFT JOIN episodic_memory e ON e.id = p.source_memory_id "
+                f"WHERE p.session_id = ? AND {_PREF_TOPIC_KEY} IN ({placeholders}) "
+                "ORDER BY source_memory_id IS NULL, message_idx DESC, p.id DESC", (self.session_id, *topics)
             )
-            latest = {}
+            # Indexed messages and remembered sources have different clocks.
+            # Extraction order can change during replay or concurrent writes.
+            indexed, remembered = {}, {}
             for candidate in candidates:
-                key = taste_key(candidate)
-                if key and len(candidate[0]) >= 200:
-                    # A longer verb can truncate the same object earlier. Abstain
-                    # for matching prefixes unless a newer row already resolved them.
-                    for obj in wanted:
-                        if obj.startswith(key):
-                            latest.setdefault(obj, None)
-                elif key in wanted:
-                    latest.setdefault(key, candidate)
-                if len(latest) == len(wanted):
+                # Linked sources come first. Once all indexed matches are known,
+                # older indexed rows cannot change the result.
+                if len(indexed) == len(wanted):
                     break
+                key = taste_key(candidate)
+                if not key or candidate[7] == '[ASSISTANT]':
+                    continue
+                source, timestamp = candidate[5:7]
+                if not timestamp and not self._derived_source_is_alive(source):
+                    continue
+                # A longer verb may cut the same object short at the storage limit.
+                truncated = len(candidate[0]) >= 200
+                keys = (obj for obj in wanted if obj.startswith(key)) if truncated else (key,)
+                for obj in keys:
+                    if obj not in wanted:
+                        continue
+                    value = None if truncated else candidate[:6]
+                    if source is None:
+                        indexed.setdefault(obj, value)
+                        continue
+                    when = _parse_ts_fast(timestamp)
+                    if obj not in remembered:
+                        remembered[obj] = (when, value)
+                        continue
+                    prior, previous = remembered[obj]
+                    if not when or not prior:
+                        remembered[obj] = (None, None)
+                    elif when > prior:
+                        remembered[obj] = (when, value)
+                    elif when == prior and (not previous or previous[5] != source):
+                        remembered[obj] = (when, None)
+
             resolved = []
             for row in rows:
                 key = taste_key(row)
-                if key in latest:
-                    row = latest[key]
+                if key in wanted:
+                    if key in remembered and key in indexed:
+                        continue  # No common chronology: do not assert either preference.
+                    row = remembered[key][1] if key in remembered else indexed.get(key)
                     if row is None or row in resolved:
                         continue
                 resolved.append(row)
             rows = resolved
 
+        rows = [r[:5] for r in rows if self._derived_source_is_alive(r[5])]
         if rows:
             facts = [dict(zip(['preference', 'topic', 'msg_idx', 'evolution', 'context'], r)) for r in rows]
             ctx_lines = []
