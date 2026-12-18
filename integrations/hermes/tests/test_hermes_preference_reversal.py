@@ -21,9 +21,10 @@ def provider(request, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("first, last", [("like", "hate"), ("hate", "like")])
 @pytest.mark.parametrize("verb", ["like", "hate"])
-def test_first_prefetch_after_reversal(provider, first, last, verb):
+@pytest.mark.parametrize("separator", [" ", "  ", "\t"])
+def test_first_prefetch_after_reversal(provider, first, last, verb, separator):
     item = "the blue dashboard layout"
-    old, new = f"I {first} {item}", f"I {last} {item}"
+    old, new = f"I {first} {item}", f"I {last}{separator}{item}"
     for text in (old, new):
         provider.sync_turn(text + ".", "Acknowledged.", session_id="example")
 
@@ -33,7 +34,8 @@ def test_first_prefetch_after_reversal(provider, first, last, verb):
     )
     provider._beam.conn.commit()
     result = provider.prefetch(f"What do I {verb} about {item}?", session_id="example")
-    assert f"[Preference] {new}" in result
+    # Prefetch may collapse whitespace; stored rows must preserve the original text.
+    assert f"[Preference] I {last} {item}" in " ".join(result.split())
     assert f"[Preference] {old}" not in result
     rows = provider._beam.conn.execute(
         "SELECT preference FROM memoria_preferences WHERE session_id = ? ORDER BY id", (provider._beam.session_id,)
