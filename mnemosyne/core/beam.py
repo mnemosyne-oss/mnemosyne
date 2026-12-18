@@ -609,6 +609,13 @@ _EN_AFTER_QUOTE_CLAUSE_RE = re.compile(
     r"[^\S\r\n]+(?:and|but|or|yet|then)\s+(?:i|you|we|they|he|she|it)\b",
     re.IGNORECASE,
 )
+_EN_AFTER_FEET_MARK_RE = re.compile(
+    r"[^\S\r\n]*(?:[0-9]|(?:long|wide|tall|high|deep|across|away)\b)",
+    re.IGNORECASE,
+)
+_EN_NAME_POSSESSIVE_RE = re.compile(
+    r"(?i:\b(?:is|was|are|were|be))\s+[A-Z][\w-]*[sS]\Z",
+)
 
 
 def _english_instruction_matches(pattern: re.Pattern[str], content: str):
@@ -647,6 +654,8 @@ def _english_quote_spans(content: str):
         closing = _EN_QUOTE_ENDS.get(delimiter)
         if delimiter in "\"'" and (before.isalnum() or before == "_"):
             closing = None
+        if delimiter in "'’" and before.isdecimal() and _EN_AFTER_FEET_MARK_RE.match(content, end):
+            continue
         # A decade abbreviation needs an explicit introduction to act as a
         # quote opening. A later quote or measurement mark is insufficient.
         if delimiter in "'‘" and _EN_DECADE_RE.match(content, end):
@@ -668,7 +677,9 @@ def _english_quote_spans(content: str):
                 # A clear closing delimiter still takes precedence.
                 if before.lower() == "s":
                     priority = 1 if after.isspace() else 2
-                    if starts_clause:
+                    if starts_clause and not _EN_NAME_POSSESSIVE_RE.search(
+                        content, max(0, start - 64), start
+                    ):
                         priority = 3
                     previous = possible_closes.get(delimiter)
                     if previous is None or priority > previous[0]:
