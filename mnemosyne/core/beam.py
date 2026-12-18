@@ -672,6 +672,10 @@ def _english_quote_spans(content: str):
                 and preceding_opening[0] == delimiter
                 and _EN_QUOTED_NUMBER_RE.fullmatch(content, preceding_opening[1], start)
             ):
+                # An inch-like mark can also end a quoted phrase. Keep it as
+                # a fallback until a clearer close or the next quote opening.
+                if delimiter in '"”' and pending[delimiter]:
+                    possible_closes.setdefault(delimiter, (0, end))
                 continue
         # A decade abbreviation needs an explicit introduction to act as a
         # quote opening. A later quote or measurement mark is insufficient.
@@ -683,7 +687,7 @@ def _english_quote_spans(content: str):
             and _EN_AFTER_QUOTE_CLAUSE_RE.match(content, end) is not None
         )
         # A new opening ends the search for a clearer close of the old quote.
-        if closing in possible_closes and (delimiter == "‘" or after_word):
+        if closing in possible_closes and (delimiter in "‘“" or after_word):
             close(closing, possible_closes[closing][1])
         if pending.get(delimiter):
             if delimiter not in "'’":
