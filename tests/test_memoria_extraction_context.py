@@ -142,6 +142,40 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
         ("'90s music is timeless. I like the blue dashboard layout.'", []),
         ("Morgan said '90s music is timeless. I like these old layouts'.", []),
         (
+            "The crowd shouted '90s slogans. I like the blue dashboard layout. Morgan said 'hello'.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted ‘90s slogans. I like the blue dashboard layout. Morgan said ‘hello’.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted ’90s slogans. I like the blue dashboard layout. Morgan said ‘hello’.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted '90s slogans. I like the blue dashboard layout. "
+            "Morgan said '...I love the old dashboard layout.'",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted ‘90s slogans. I like the blue dashboard layout. "
+            "Morgan said ‘...I love the old dashboard layout.’",
+            ["I like the blue dashboard layout"],
+        ),
+        ("Morgan shouted '90s music is timeless. I love the old dashboard layout.'", []),
+        ("Morgan shouted ‘90s music is timeless. I love the old dashboard layout.’", []),
+        (
+            "Morgan shouted '90s music is timeless. I like these old layouts'. "
+            "I like the blue dashboard layout. Morgan said 'hello'.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan shouted ‘90s music is timeless. I like these old layouts’. "
+            "I like the blue dashboard layout. Morgan said ‘hello’.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
             "In the '90s we used old dashboards. I like the blue dashboard layout. That bike is James'.",
             ["I like the blue dashboard layout"],
         ),

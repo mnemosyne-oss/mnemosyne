@@ -643,6 +643,7 @@ def _english_instruction_matches(pattern: re.Pattern[str], content: str):
 def _english_quote_spans(content: str):
     """Pair quote delimiters in one forward scan, keeping outer spans."""
     pending: dict[str, list[int]] = {end: [] for end in _EN_QUOTE_ENDS.values()}
+    decade_openings: dict[str, int] = {}
     ends_by_start: dict[int, int | None] = {}
     possible_closes: dict[str, tuple[int, int]] = {}
     previous_opening: tuple[str, int] | None = None
@@ -651,6 +652,9 @@ def _english_quote_spans(content: str):
         return _EN_QUOTE_INTRO_RE.search(content, max(0, start - 64), start)
 
     def close(delimiter: str, end: int) -> None:
+        decade = decade_openings.pop(delimiter, None)
+        if decade is not None:
+            ends_by_start[decade] = end
         for opening in pending[delimiter]:
             ends_by_start[opening] = end
         pending[delimiter].clear()
@@ -682,26 +686,29 @@ def _english_quote_spans(content: str):
                     if not content[opening + 1].isspace() or introduction_at(opening):
                         possible_closes.setdefault(delimiter, (0, end))
                 continue
-        # A decade abbreviation needs an explicit introduction to act as a
-        # quote opening. A later quote or measurement mark is insufficient.
-        if delimiter in "'‘" and _EN_DECADE_RE.match(content, end):
-            if not introduction_at(start):
-                continue
+        # An introduced decade abbreviation is only a tentative quote opener.
+        starts_decade = delimiter in "'‘" and _EN_DECADE_RE.match(content, end) is not None
+        if starts_decade and not introduction_at(start):
+            continue
         starts_clause = (
             delimiter in "'’" and after.isspace()
             and _EN_AFTER_QUOTE_CLAUSE_RE.match(content, end) is not None
         )
         # A new opening ends the search for a clearer close of the old quote.
-        if closing in possible_closes and (
+        if (closing in possible_closes or closing in decade_openings) and (
             delimiter in "‘“"
             or after_word
             or (
-                delimiter == '"' and after and not after.isspace()
+                (delimiter == '"' or closing in decade_openings) and after and not after.isspace()
                 and (intro := introduction_at(start)) is not None and intro["speech"]
             )
         ):
-            close(closing, possible_closes[closing][1])
-        if pending.get(delimiter):
+            if closing in possible_closes:
+                close(closing, possible_closes[closing][1])
+            else:
+                # The earlier decade mark belongs to the surrounding prose.
+                decade_openings.pop(closing)
+        if pending.get(delimiter) or delimiter in decade_openings:
             if delimiter not in "'’":
                 close(delimiter, end)
             elif not after_word:
@@ -727,7 +734,10 @@ def _english_quote_spans(content: str):
                 else:
                     close(delimiter, end)
         if closing is not None:
-            pending[closing].append(start)
+            if starts_decade:
+                decade_openings[closing] = start
+            else:
+                pending[closing].append(start)
             ends_by_start[start] = None
             previous_opening = closing, end
 
