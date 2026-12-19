@@ -603,7 +603,7 @@ _EN_QUOTE_ENDS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
 _EN_QUOTE_RE = re.compile(r"""["'“”‘’]""")
 _EN_DECADE_RE = re.compile(r"[0-9]{2}s\b", re.IGNORECASE)
 _EN_QUOTE_INTRO_RE = re.compile(
-    r"(?:^|[,:;(\]]|(?P<speech>\b(?:said|wrote|asked|replied|added|quoted|read)[,:]?))\s*\Z",
+    r"(?:^|[,:;(\]]|(?P<speech>\b(?:said|wrote|asked|replied|added|quoted|read|shouted)[,:]?))\s*\Z",
     re.IGNORECASE,
 )
 _EN_AFTER_QUOTE_CLAUSE_RE = re.compile(
