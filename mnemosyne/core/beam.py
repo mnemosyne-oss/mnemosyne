@@ -589,6 +589,10 @@ _EN_NON_REQUIREMENT_PREFIX_RE = re.compile(
     rf"{_EN_REQUIREMENT_SPACE}(?={_EN_REQUIREMENT_START})",
     re.IGNORECASE,
 )
+_EN_NEVER_REQUIRED_RE = re.compile(
+    rf"never{_EN_REQUIREMENT_SPACE}(?:have|need){_EN_REQUIREMENT_SPACE}to\b",
+    re.IGNORECASE,
+)
 _EN_REQUIREMENT_SUBJECT = (
     r"(?:(?:i|you|we|they|he|she|it|one)\s+)?"
     r"(?:(?:am|are|is|was|were)\s+(?=required to\b))?"
@@ -633,7 +637,9 @@ def _english_instruction_matches(pattern: re.Pattern[str], content: str):
     pos = 0
     while match := pattern.search(content, pos):
         pos = match.end()
-        if match.start() not in negated_starts:
+        if match.start() not in negated_starts and not _EN_NEVER_REQUIRED_RE.match(
+            content, match.start(), pos
+        ):
             yield match
             continue
         # A greedy match may include a new obligation in the same sentence.
