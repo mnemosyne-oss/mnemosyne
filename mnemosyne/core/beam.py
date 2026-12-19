@@ -691,7 +691,12 @@ def _english_quote_spans(content: str):
         starts_decade = delimiter in "'‘" and _EN_DECADE_RE.match(content, end) is not None
         if starts_decade and not introduction_at(start):
             continue
-        if closing in decade_openings and _EN_EM_ELISION_RE.match(content, end):
+        # A quoted hesitation like 'Em, ...' can follow any speech verb.
+        if (
+            closing in decade_openings
+            and _EN_EM_ELISION_RE.match(content, end)
+            and not content.startswith("Em,", end)
+        ):
             # Keep 'em within the tentative quote unless speech restarts here.
             intro = introduction_at(start)
             if intro is None or intro["speech"] is None:

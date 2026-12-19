@@ -154,6 +154,16 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
             [],
         ),
         (
+            "Morgan said '90s music is timeless. I like the blue dashboard layout "
+            "and listen to 'em, especially at night.'",
+            [],
+        ),
+        (
+            "Morgan said ‘90s music is timeless. I like the blue dashboard layout "
+            "and listen to ‘em, especially at night.’",
+            [],
+        ),
+        (
             "The crowd shouted '90s slogans. I like the blue dashboard layout. Morgan said 'hello'.",
             ["I like the blue dashboard layout"],
         ),
@@ -183,6 +193,16 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
         (
             "The crowd shouted ‘90s slogans. I like the blue dashboard layout. "
             "Morgan said ‘Em, I love the old dashboard layout.’",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted '90s slogans. I like the blue dashboard layout. "
+            "Morgan whispered 'Em, I love the old dashboard layout.'",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted ‘90s slogans. I like the blue dashboard layout. "
+            "Morgan whispered ‘Em, I love the old dashboard layout.’",
             ["I like the blue dashboard layout"],
         ),
         ("Morgan shouted '90s music is timeless. I love the old dashboard layout.'", []),
