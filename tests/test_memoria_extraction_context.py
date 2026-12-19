@@ -159,6 +159,28 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
                 ("ellipsis", "… especially at night"),
             ]
         ),
+        *(
+            pytest.param(
+                f"Morgan said {opening}90s music is timeless. I like the blue dashboard layout. "
+                f"{apostrophe}Em{punctuation} I listen to them nightly.{closing}",
+                [],
+                id=f"capitalized-em-elision-{style}-{mark}",
+            )
+            for style, opening, apostrophe, closing in [
+                ("straight", "'", "'", "'"),
+                ("curly-left", "‘", "‘", "’"),
+                ("curly-right", "‘", "’", "’"),
+            ]
+            for mark, punctuation in [("question-mark", "?"), ("ellipsis", "…"), ("comma", ",")]
+        ),
+        (
+            "Morgan said '90s lyrics are timeless. I like these old layouts. We whispered 'em quietly.'",
+            [],
+        ),
+        (
+            "Morgan said ‘90s lyrics are timeless. I like these old layouts. We whispered ‘em quietly.’",
+            [],
+        ),
         (
             "The crowd shouted '90s slogans. I like the blue dashboard layout. Morgan said 'hello'.",
             ["I like the blue dashboard layout"],
