@@ -10604,10 +10604,14 @@ class BeamMemory:
                 evolution = None
                 if existing:
                     evolution = f"was: {existing[0][:120]}"
+                snippet = self._context_snippet(content, m.start())
+                # Keep the speaker marker when the context window cuts it off.
+                if content.startswith('[ASSISTANT]') and not snippet.startswith('[ASSISTANT]'):
+                    snippet = '[ASSISTANT] ' + snippet
                 self.conn.execute(
                     "INSERT INTO memoria_preferences (session_id, message_idx, preference, topic, evolution, context_snippet, source_memory_id) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (session, message_idx, pref[:200], topic, evolution, self._context_snippet(content, m.start()), source_memory_id))
+                    (session, message_idx, pref[:200], topic, evolution, snippet, source_memory_id))
                 counts["preference"] = counts.get("preference", 0) + 1
 
         self.conn.commit()
@@ -11227,19 +11231,19 @@ class BeamMemory:
             # The copied 'was' note has no source ID to check after a deletion.
             candidates = cursor.execute(
                 "SELECT preference, topic, message_idx, NULL AS evolution, context_snippet, source_memory_id, "
-                "COALESCE(w.timestamp, e.timestamp) "
+                "COALESCE(w.timestamp, e.timestamp), COALESCE(w.content, e.content), "
+                "COALESCE(w.valid_until, e.valid_until) "
                 "FROM memoria_preferences p "
                 "LEFT JOIN working_memory w ON w.id = p.source_memory_id "
-                "LEFT JOIN episodic_memory e ON e.id = p.source_memory_id "
+                "LEFT JOIN episodic_memory e ON w.id IS NULL AND e.id = p.source_memory_id "
                 f"WHERE p.session_id = ? AND {_PREF_TOPIC_KEY} IN ({placeholders}) "
-                # Edits can remove the original preference without refreshing derived rows.
-                "AND (p.source_memory_id IS NULL OR (instr(COALESCE(w.content, e.content), p.preference) > 0 "
-                "AND substr(COALESCE(w.content, e.content), 1, 11) != '[ASSISTANT]')) "
+                "AND w.superseded_by IS NULL AND e.superseded_by IS NULL "
                 "ORDER BY source_memory_id IS NULL, message_idx DESC, p.id DESC", (self.session_id, *topics)
             )
             # Indexed messages and remembered sources have different clocks.
             # Extraction order can change during replay or concurrent writes.
             indexed, remembered = {}, {}
+            now_iso = datetime.now(timezone.utc).isoformat()
             for candidate in candidates:
                 # Linked sources come first. Once all indexed matches are known,
                 # older indexed rows cannot change the result.
@@ -11248,7 +11252,15 @@ class BeamMemory:
                 key = taste_key(candidate)
                 if not key or (candidate[4] or '').startswith('[ASSISTANT]'):
                     continue
-                source, timestamp = candidate[5:7]
+                source, timestamp, content, expiry = candidate[5:]
+                if source is not None:
+                    if not content or content.startswith('[ASSISTANT]'):
+                        continue
+                    if expiry is not None and not _valid_until_active(expiry, now_iso):
+                        continue
+                    # A case-only edit does not withdraw the original preference.
+                    if candidate[0] not in content and candidate[0].casefold() not in content.casefold():
+                        continue
                 # A longer verb may cut the same object short at the storage limit.
                 truncated = len(candidate[0]) >= 200
                 keys = (obj for obj in wanted if obj.startswith(key)) if truncated else (key,)

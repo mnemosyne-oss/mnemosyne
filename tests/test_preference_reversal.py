@@ -90,6 +90,38 @@ def test_replacement_source(tmp_path, case):
     assert [f['preference'] for f in mem._memoria_preference_retrieve('like')['facts']] == expected
 
 
+@pytest.mark.parametrize('role', ['USER', 'ASSISTANT'])
+def test_unlinked_speaker_outside_snippet(tmp_path, role):
+    mem = BeamMemory(session_id='one', db_path=tmp_path / 'test.db')
+    old = 'I like the blue dashboard layout'
+    new = 'I hate the blue dashboard layout'
+    mem.extract_and_store_facts(old, message_idx=1)
+    mem.extract_and_store_facts(f'[{role}] ' + 'Some context. ' * 6 + new, message_idx=2)
+    result = mem._memoria_preference_retrieve('like')
+    assert [f['preference'] for f in result['facts']] == [old if role == 'ASSISTANT' else new]
+
+
+@pytest.mark.parametrize('change', ['case', 'expire', 'supersede'])
+def test_current_source_after_change(tmp_path, change):
+    mem = BeamMemory(session_id='one', db_path=tmp_path / 'test.db')
+    old = 'I like the blue dashboard layout'
+    new = 'I hate the blue dashboard layout'
+    mem.remember(old)
+    source = mem.remember(new)
+    assert source
+    if change == 'case':
+        assert mem.update_working(source, content=new.replace('hate', 'HATE'))
+    elif change == 'supersede':
+        replacement = mem.remember('Correction recorded.')
+        assert replacement
+        assert mem.invalidate(source, replacement_id=replacement)
+    else:
+        assert mem.invalidate(source)
+    for query in ('like', 'hate'):
+        result = mem._memoria_preference_retrieve(query, top_k=1)
+        assert [f['preference'] for f in result['facts']] == [new if change == 'case' else old]
+
+
 def test_replacement_does_not_revive_forgotten_history(tmp_path):
     mem = BeamMemory(session_id='one', db_path=tmp_path / 'test.db')
     mem.remember('I like the blue dashboard layout')
@@ -103,7 +135,8 @@ def test_replacement_does_not_revive_forgotten_history(tmp_path):
     mem.conn.commit()
     assert mem.forget_working(middle)
     result = mem._memoria_preference_retrieve('like')
-    assert 'I hate' in result['context']
+    assert [f['preference'] for f in result['facts']] == ['I hate the blue dashboard layout']
+    assert result['context'] == '[Preference] I hate the blue dashboard layout'
     assert 'I enjoy' not in str(result)
 
 
