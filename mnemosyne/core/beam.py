@@ -603,7 +603,13 @@ _EN_QUOTE_ENDS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
 _EN_QUOTE_RE = re.compile(r"""["'“”‘’]""")
 _EN_DECADE_RE = re.compile(r"[0-9]{2}s\b", re.IGNORECASE)
 _EN_EM_ELISION_RE = re.compile(r"em\b", re.IGNORECASE)
-_EN_WHISPERED_INTRO_RE = re.compile(r"\bwhispered[,:]?\s*\Z", re.IGNORECASE)
+# These attributions can introduce a capitalized hesitation. A lowercase
+# pronoun can also be the object of the verb, as in "we whispered 'em quietly".
+_EN_EM_SPEECH_TAG_RE = re.compile(
+    r"\b(?:whispered|murmured|muttered|mumbled|sighed|remarked|answered|responded)"
+    r"(?:[^\S\r\n]+[a-z]+ly)?[,:]?\s*\Z",
+    re.IGNORECASE,
+)
 _EN_QUOTE_INTRO_RE = re.compile(
     r"(?:^|[,:;(\]]|(?P<speech>\b(?:said|wrote|asked|replied|added|quoted|read|shouted)[,:]?))\s*\Z",
     re.IGNORECASE,
@@ -698,7 +704,7 @@ def _english_quote_spans(content: str):
             introduces_speech = intro is not None and intro["speech"] is not None
             if not introduces_speech and not (
                 content.startswith("Em", end)
-                and _EN_WHISPERED_INTRO_RE.search(content, max(0, start - 64), start)
+                and _EN_EM_SPEECH_TAG_RE.search(content, max(0, start - 64), start)
             ):
                 continue
         starts_clause = (

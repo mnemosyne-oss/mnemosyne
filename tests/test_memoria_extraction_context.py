@@ -230,6 +230,22 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
                 ("question-mark", "?"),
             ]
         ),
+        *(
+            pytest.param(
+                f"The crowd shouted {opening}90s slogans. I like the blue dashboard layout. "
+                f"Morgan {speech_verb} {opening}Em{punctuation} I love the old dashboard layout.{closing}",
+                ["I like the blue dashboard layout"],
+                id=f"{speech_verb}-hesitation-{style}-{mark}",
+            )
+            for speech_verb in ("murmured", "muttered")
+            for style, opening, closing in [("straight", "'", "'"), ("curly", "‘", "’")]
+            for mark, punctuation in [("comma", ","), ("ellipsis", "…"), ("question-mark", "?")]
+        ),
+        (
+            "The crowd shouted '90s slogans. I like the blue dashboard layout. "
+            "Morgan mumbled quietly, 'Em? I love the old dashboard layout.'",
+            ["I like the blue dashboard layout"],
+        ),
         ("Morgan shouted '90s music is timeless. I love the old dashboard layout.'", []),
         ("Morgan shouted ‘90s music is timeless. I love the old dashboard layout.’", []),
         (
