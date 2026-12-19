@@ -603,6 +603,8 @@ _EN_QUOTE_ENDS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
 _EN_QUOTE_RE = re.compile(r"""["'“”‘’]""")
 _EN_DECADE_RE = re.compile(r"[0-9]{2}s\b", re.IGNORECASE)
 _EN_EM_ELISION_RE = re.compile(r"em\b", re.IGNORECASE)
+# A capitalized hesitation may be followed by punctuation other than a quote.
+_EN_EM_HESITATION_RE = re.compile(r"""Em[^\S\r\n]*[^\w\s"'“”‘’]""")
 _EN_QUOTE_INTRO_RE = re.compile(
     r"(?:^|[,:;(\]]|(?P<speech>\b(?:said|wrote|asked|replied|added|quoted|read|shouted)[,:]?))\s*\Z",
     re.IGNORECASE,
@@ -691,11 +693,10 @@ def _english_quote_spans(content: str):
         starts_decade = delimiter in "'‘" and _EN_DECADE_RE.match(content, end) is not None
         if starts_decade and not introduction_at(start):
             continue
-        # A quoted hesitation like 'Em, ...' can follow any speech verb.
         if (
             closing in decade_openings
             and _EN_EM_ELISION_RE.match(content, end)
-            and not content.startswith("Em,", end)
+            and not _EN_EM_HESITATION_RE.match(content, end)
         ):
             # Keep 'em within the tentative quote unless speech restarts here.
             intro = introduction_at(start)

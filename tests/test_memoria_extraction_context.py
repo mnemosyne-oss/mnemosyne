@@ -141,27 +141,23 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
         ("Morgan said, '90s music is timeless. I like the blue dashboard layout.'", []),
         ("'90s music is timeless. I like the blue dashboard layout.'", []),
         ("Morgan said '90s music is timeless. I like these old layouts'.", []),
-        (
-            "Morgan said '90s music is timeless. I like the blue dashboard layout and listen to 'em nightly.'",
-            [],
-        ),
-        (
-            "Morgan said ‘90s music is timeless. I like the blue dashboard layout and listen to ‘em nightly.’",
-            [],
-        ),
-        (
-            "Morgan said ‘90s music is timeless. I like the blue dashboard layout and listen to ’em nightly.’",
-            [],
-        ),
-        (
-            "Morgan said '90s music is timeless. I like the blue dashboard layout "
-            "and listen to 'em, especially at night.'",
-            [],
-        ),
-        (
-            "Morgan said ‘90s music is timeless. I like the blue dashboard layout "
-            "and listen to ‘em, especially at night.’",
-            [],
+        *(
+            pytest.param(
+                f"Morgan said {opening}90s music is timeless. I like the blue dashboard layout "
+                f"and listen to {apostrophe}em{ending}.{closing}",
+                [],
+                id=f"em-elision-{style}-{suffix}",
+            )
+            for style, opening, apostrophe, closing in [
+                ("straight", "'", "'", "'"),
+                ("curly-left", "‘", "‘", "’"),
+                ("curly-right", "‘", "’", "’"),
+            ]
+            for suffix, ending in [
+                ("adverb", " nightly"),
+                ("comma", ", especially at night"),
+                ("ellipsis", "… especially at night"),
+            ]
         ),
         (
             "The crowd shouted '90s slogans. I like the blue dashboard layout. Morgan said 'hello'.",
@@ -195,15 +191,22 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
             "Morgan said ‘Em, I love the old dashboard layout.’",
             ["I like the blue dashboard layout"],
         ),
-        (
-            "The crowd shouted '90s slogans. I like the blue dashboard layout. "
-            "Morgan whispered 'Em, I love the old dashboard layout.'",
-            ["I like the blue dashboard layout"],
-        ),
-        (
-            "The crowd shouted ‘90s slogans. I like the blue dashboard layout. "
-            "Morgan whispered ‘Em, I love the old dashboard layout.’",
-            ["I like the blue dashboard layout"],
+        *(
+            pytest.param(
+                f"The crowd shouted {opening}90s slogans. I like the blue dashboard layout. "
+                f"Morgan whispered {opening}Em{punctuation} I love the old dashboard layout.{closing}",
+                ["I like the blue dashboard layout"],
+                id=f"whispered-hesitation-{style}-{mark}",
+            )
+            for style, opening, closing in [("straight", "'", "'"), ("curly", "‘", "’")]
+            for mark, punctuation in [
+                ("comma", ","),
+                ("ellipsis", "…"),
+                ("three-dots", "..."),
+                ("em-dash", "—"),
+                ("spaced-em-dash", " —"),
+                ("question-mark", "?"),
+            ]
         ),
         ("Morgan shouted '90s music is timeless. I love the old dashboard layout.'", []),
         ("Morgan shouted ‘90s music is timeless. I love the old dashboard layout.’", []),
