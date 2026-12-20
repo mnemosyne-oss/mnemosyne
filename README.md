@@ -175,6 +175,11 @@ mnemosyne import backup.json
 mnemosyne sync --db-path /path/to/mnemosyne.db --remote https://my-vps:8765
 ```
 
+During sleep, automatic model refresh checks renamed facts against the same
+owner's current slots in that category. A renamed duplicate is rejected.
+A changed fact needs the usual supersession evidence to update the original
+slot. Ambiguous matches stay pending for review.
+
 `mnemosyne diagnose` reports working-memory rows without a stored compatibility
 embedding separately from `vec_working` index coverage. `--repair-vec-working`
 copies existing embeddings into the index; it does not create embeddings for

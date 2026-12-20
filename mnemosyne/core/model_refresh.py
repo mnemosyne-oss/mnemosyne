@@ -436,6 +436,33 @@ def reject_model_refresh_proposal(
     return {"status": "rejected", "proposal_id": proposal_id, "metadata": metadata}
 
 
+def _slot_key(name: str) -> str:
+    return "".join(ch for ch in name.casefold() if ch.isalnum())
+
+
+def _fact_tokens(body: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]{3,}", body.casefold())) - {
+        "user", "prefers", "and", "the", "for", "with",
+    }
+
+
+def _renamed_slots(rows: List[Dict], name: str, body: str) -> List[Dict]:
+    """Prefer normalized slot names over a more tentative restatement match."""
+    key = _slot_key(name)
+    named = [row for row in rows if key and _slot_key(row["name"]) == key]
+    if named:
+        return named
+
+    tokens = _fact_tokens(body)
+    matches = []
+    for row in rows:
+        existing = _fact_tokens(row["body"])
+        smaller, larger = sorted((tokens, existing), key=len)
+        if smaller <= larger and (len(smaller) >= 2 or any(len(t) >= 5 for t in smaller)):
+            matches.append(row)
+    return matches
+
+
 def maybe_auto_apply_model_refresh_proposal(
     beam,
     proposal_id: str,
@@ -497,17 +524,31 @@ def maybe_auto_apply_model_refresh_proposal(
         )
         return False
 
+    category = str(metadata.get("category") or "")
+    name = str(metadata.get("name") or "")
+    body = str(metadata.get("body") or "").strip()
     try:
         from mnemosyne.core.canonical import CanonicalStore
         store = CanonicalStore(db_path=beam.db_path, conn=beam.conn)
-        current = store.recall(
-            owner_id,
-            str(metadata.get("category") or ""),
-            str(metadata.get("name") or ""),
-        )
+        current = store.recall(owner_id, category, name)
+        if current is None:
+            matches = _renamed_slots(store.list(owner_id, category), name, body)
+            # Never pick an arbitrary supersession target. Leave it pending
+            # for manual review, just as when the store cannot be read.
+            if len(matches) > 1:
+                return False
+            current = matches[0] if matches else None
     except Exception:
-        current = None
-    if current is not None and str(current.get("body") or "").strip() != str(metadata.get("body") or "").strip():
+        return False
+
+    if current is not None and current["name"] != name and current["body"].strip() == body:
+        reject_model_refresh_proposal(
+            beam, proposal_id,
+            reason=f"duplicate of canonical slot {category}::{current['name']}",
+            validator="sleep_model_refresh_auto_validation",
+        )
+        return False
+    if current is not None and current["body"].strip() != body:
         if confidence < auto_apply_conflict_min_confidence() or len(evidence_ids) < auto_apply_conflict_min_evidence():
             reject_model_refresh_proposal(
                 beam, proposal_id,
@@ -515,6 +556,10 @@ def maybe_auto_apply_model_refresh_proposal(
                 validator="sleep_model_refresh_auto_validation",
             )
             return False
+
+        if current["name"] != name:
+            metadata["name"] = current["name"]
+            _save_metadata(beam, proposal_id, metadata)
 
     apply_model_refresh_proposal(
         beam,
