@@ -1,7 +1,7 @@
 """Regression tests for standalone-plugin persona tool registration."""
 
 import mnemosyne_hermes as plugin
-from mnemosyne_hermes import persona_adapter
+from mnemosyne_hermes import MnemosyneMemoryProvider, persona_adapter
 
 
 class _Context:
@@ -22,8 +22,8 @@ class _Provider:
     def __init__(self):
         self._beam = object()
 
-    def handle_tool_call(self, _tool_name, _arguments):
-        return '{"status": "ok"}'
+    def handle_tool_call(self, tool_name, arguments):
+        return MnemosyneMemoryProvider._dispatch_tool_call_locked(self, tool_name, arguments)
 
     def _handle_persona_tool(self, tool_name, arguments):
         adapter = persona_adapter.PersonaAdapter(beam_instance=self._beam)

@@ -2308,12 +2308,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             raise ValueError(f"Unknown Mnemosyne tool(s) in memory.mnemosyne.tools: {bad}. Known tools: {known}")
         return [available[name] for name in configured]
 
-    def _configured_tool_names(self) -> Set[str]:
-        return {schema["name"] for schema in self._configured_tool_schemas()}
-
     def has_tool(self, tool_name: str) -> bool:
         """Return whether a tool is currently exposed by this provider."""
-        return tool_name in self._configured_tool_names()
+        return any(schema["name"] == tool_name for schema in self.get_tool_schemas())
 
     def _reflection_skip_response(self, reason: str, trigger: str) -> Dict[str, Any]:
         """Structured skip payload for reflection/sleep guardrails."""

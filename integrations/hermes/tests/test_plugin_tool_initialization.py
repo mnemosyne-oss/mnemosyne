@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock
 from concurrent.futures import ThreadPoolExecutor
 
 import mnemosyne_hermes as plugin
@@ -40,8 +41,11 @@ class _BindingProvider:
             {"name": "mnemosyne_persona_list"},
         ]
 
-    def handle_tool_call(self, tool_name, _arguments):
-        return f"memory:{self.identity}:{tool_name}"
+    def handle_tool_call(self, tool_name, arguments):
+        return MnemosyneMemoryProvider._dispatch_tool_call_locked(self, tool_name, arguments)
+
+    def _handle_remember(self, _arguments):
+        return f"memory:{self.identity}:mnemosyne_remember"
 
     def _handle_sync_tool(self, tool_name, _arguments):
         return f"sync:{self.identity}:{tool_name}"
@@ -156,3 +160,51 @@ def test_plugin_remember_without_prior_initialize_stores(tmp_path, monkeypatch):
     finally:
         if context.provider is not None:
             context.provider.shutdown()
+
+
+def test_plugin_first_write_respects_policy_loaded_by_lazy_initialization(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(plugin, "_provider", None)
+    (tmp_path / "config.yaml").write_text(
+        "memory:\n  mnemosyne:\n    read_only_contexts: primary\n", encoding="utf-8"
+    )
+    context = _Context()
+    plugin.register(context)
+    provider = context.provider
+    try:
+        assert provider._beam is None
+        result = context.tools["mnemosyne_remember"]({"content": "Must not be stored."})
+        assert "read-only" in json.loads(result)["error"]
+        assert provider._beam is not None
+        assert provider._beam.conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0] == 0
+    finally:
+        provider.shutdown()
+
+
+def test_registered_adapter_callbacks_follow_resolved_policy(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(plugin, "_provider", None)
+    context = _Context()
+    plugin.register(context)
+    provider = context.provider
+    tools = {
+        "mnemosyne_sync_push": "_handle_sync_tool",
+        "mnemosyne_persona_promote": "_handle_persona_tool",
+    }
+    try:
+        for name, method in tools.items():
+            callback = context.tools[name]
+            with monkeypatch.context() as patch:
+                handler = Mock(return_value="called")
+                patch.setattr(provider, method, handler)
+                provider.initialize("writable", hermes_home=str(tmp_path))
+                assert callback({}) == "called"
+                handler.assert_called_once_with(name, {})
+                handler.reset_mock()
+                provider.initialize(
+                    "read-only", hermes_home=str(tmp_path), read_only_contexts=["primary"]
+                )
+                assert "read-only" in json.loads(callback({}))["error"]
+                handler.assert_not_called()
+    finally:
+        provider.shutdown()

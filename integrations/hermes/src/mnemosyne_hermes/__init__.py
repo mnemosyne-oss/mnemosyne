@@ -2448,6 +2448,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             or current_write_policy()
         )
 
+    # Keep scheduler parsing local so the published Core floor still works.
+    _CRON_ENVELOPE = re.compile(
+        r"\A\[IMPORTANT: You are running as a scheduled cron job\.[^\r\n]*\]\r?\n\r?\n"
+        r"(?:\[CURRENT RUN TIME:[^\r\n]*\]\r?\n\r?\n)?"
+    )
+
     _READ_ONLY_TOOLS = frozenset({
         "mnemosyne_recall", "mnemosyne_recall_canonical", "mnemosyne_get",
         "mnemosyne_stats", "mnemosyne_triple_query", "mnemosyne_graph_query",
@@ -2512,12 +2518,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             raise ToolConfigValidationError(f"Unknown Mnemosyne tool(s) in memory.mnemosyne.tools: {bad}. Known tools: {known}")
         return [available[name] for name in configured]
 
-    def _configured_tool_names(self) -> Set[str]:
-        return {schema["name"] for schema in self._configured_tool_schemas()}
-
     def has_tool(self, tool_name: str) -> bool:
         """Return whether a tool is currently exposed by this provider."""
-        return tool_name in self._configured_tool_names()
+        return any(schema["name"] == tool_name for schema in self.get_tool_schemas())
 
     def _reflection_skip_response(self, reason: str, trigger: str) -> Dict[str, Any]:
         """Structured skip payload for reflection/sleep guardrails."""
@@ -3225,9 +3228,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._init_audit_log()
 
     def system_prompt_block(self) -> str:
+        self._maybe_retry_init()
         if self._beam and self._is_read_only_context():
             return "# Mnemosyne Memory\nRead-only in this context. Use mnemosyne_recall to search."
-        self._maybe_retry_init()
         if self._beam:
             # Merge resolution (PR #106 + C27): keep PR #106's description
             # update that adds "identity" to the recognized memory kinds
@@ -3304,9 +3307,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return ""
         try:
             if self._is_read_only_context() and self._agent_context == "cron":
-                from mnemosyne.core.query_sanitize import strip_hermes_cron_envelope
-
-                query = strip_hermes_cron_envelope(query)
+                query = self._CRON_ENVELOPE.sub("", query, count=1)
             query = _sanitize_prefetch_query(query)
             if not query.strip():
                 return ""
@@ -3887,6 +3888,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if tool_name == "mnemosyne_batch" and bool(args.get("dry_run", False)):
             # A preview may inspect an active Beam, never initialize or retry one.
             with self._ensure_beam_access_lock():
+                if self._is_read_only_context():
+                    return json.dumps({"error": "Mnemosyne is read-only in this context."})
                 return self._handle_batch(args)
         if tool_name == "mnemosyne_sleep" and self._reflect_disabled_for_cron and (self._agent_context or "").strip().lower() == "cron":
             return json.dumps(self._reflection_skip_response("reflect_disabled_for_cron", "tool"))
@@ -3901,6 +3904,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 with self._ensure_surface_adapter_lock():
                     self._maybe_retry_init()
                     self._ensure_initialized_for_tools()
+                    if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOLS:
+                        return json.dumps({"error": "Mnemosyne is read-only in this context."})
                     policy_context = (
                         write_policy_operation(self._resolve_effective_write_policy())
                         if tool_name in self._WRITE_POLICY_TOOL_NAMES
@@ -6135,19 +6140,11 @@ def register(ctx):
 
     for _schema in provider.get_tool_schemas():
         _name = _schema["name"]
-        # Sync tools route through SyncAdapter, persona tools through PersonaAdapter,
-        # memory tools through main provider.
-        if _name.startswith("mnemosyne_sync_"):
-            _handler = _get_sync_handler(_name, provider=provider)
-        elif _name.startswith("mnemosyne_persona_"):
-            _handler = _get_persona_handler(_name, provider=provider)
-        else:
-            _handler = partial(provider.handle_tool_call, _name)
         ctx.register_tool(
             name=_name,
             toolset="memory",
             schema=_schema,
-            handler=_handler,
+            handler=partial(provider.handle_tool_call, _name),
             description=_schema.get("description", ""),
         )
 

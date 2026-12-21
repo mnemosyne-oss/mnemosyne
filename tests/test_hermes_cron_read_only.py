@@ -3,6 +3,7 @@
 import importlib
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -86,6 +87,8 @@ def test_read_only_cron_rejects_remember(provider_factory):
     names = {schema["name"] for schema in provider.get_tool_schemas()}
     assert "mnemosyne_recall" in names
     assert "mnemosyne_remember" not in names
+    assert provider.has_tool("mnemosyne_recall")
+    assert not provider.has_tool("mnemosyne_remember")
 
 
 @pytest.mark.parametrize("hook", ["sync_turn", "on_memory_write"])
@@ -104,6 +107,7 @@ def test_cron_is_skipped_by_default(provider_factory):
 
 def test_writable_cron_write_control(provider_factory):
     provider, before = initialized_cron(provider_factory, read_only=False)
+    assert provider.has_tool("mnemosyne_remember")
     reply = json.loads(provider.handle_tool_call("mnemosyne_remember", {"content": "Synthetic tool write."}))
     assert not reply.get("error"), reply
     assert records(provider._beam.conn) != before
@@ -123,15 +127,39 @@ def test_cron_read_only_configuration(provider_factory, monkeypatch, tmp_path, s
     assert "read-only" in cron.handle_tool_call("mnemosyne_sleep", {}).lower()
 
 
-def test_read_only_cron_skips_session_end(provider_factory, monkeypatch):
-    from unittest.mock import Mock
-
-    provider, before = initialized_cron(provider_factory, read_only=True)
-    reserve_reflection = Mock()
-    monkeypatch.setattr(provider, "_reserve_reflection_budget", reserve_reflection)
+@pytest.mark.parametrize("read_only", [True, False])
+def test_cron_session_end_respects_read_only(provider_factory, monkeypatch, read_only):
+    provider, before = initialized_cron(provider_factory, read_only)
+    reserve_reflection = Mock(return_value={"status": "skipped"})
+    hook = (
+        "_reserve_reflection_budget_locked"
+        if provider.__class__.__module__ == "mnemosyne_hermes"
+        else "_reserve_reflection_budget"
+    )
+    monkeypatch.setattr(provider, "_reflect_disabled_for_cron", False)
+    monkeypatch.setattr(provider, hook, reserve_reflection)
     provider.on_session_end([{"role": "user", "content": "Synthetic scheduled turn."}])
-    reserve_reflection.assert_not_called()
+    if read_only:
+        reserve_reflection.assert_not_called()
+    else:
+        reserve_reflection.assert_called_once_with("session_end")
     assert records(provider._beam.conn) == before
+
+
+@pytest.mark.parametrize("provider_factory", ["mnemosyne_hermes"], indirect=True)
+def test_packaged_prompt_uses_policy_from_retry(provider_factory, monkeypatch):
+    provider, _ = initialized_cron(provider_factory, read_only=True)
+    beam = provider._beam
+    provider._beam = None
+
+    def recover():
+        provider._beam = beam
+
+    monkeypatch.setattr(provider, "_maybe_retry_init", recover)
+    prompt = provider.system_prompt_block()
+    assert "Read-only" in prompt
+    assert "mnemosyne_remember" not in prompt
+
 
 def test_read_only_cron_prefetch_ignores_scheduler_envelope(provider_factory):
     provider, before = initialized_cron(provider_factory, read_only=True)

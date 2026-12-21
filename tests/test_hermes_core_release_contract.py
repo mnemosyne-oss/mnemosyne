@@ -295,6 +295,38 @@ def _assert_provider_lifecycle(
         assert provider._beam is not None, provider._init_error
         original = call(provider, "mnemosyne_recall", {{"query": private_token, "limit": 5}})
         assert any(private_token in row.get("content", "") for row in original["results"])
+        cron_fact = "The violet otter observatory opens on Thursday."
+        assert call(provider, "mnemosyne_remember", {{
+            "content": cron_fact, "scope": "global", "source": "decision", "importance": 0.95,
+        }})["status"] == "stored"
+        provider.initialize(
+            "release-pair-cron",
+            agent_context="cron",
+            hermes_home={str(home)!r},
+            read_only_contexts=["cron"],
+        )
+        assert provider._beam is not None, provider._init_error
+
+        def counters():
+            return [
+                tuple(row)
+                for table in ("working_memory", "episodic_memory")
+                for row in provider._beam.conn.execute(
+                    "SELECT id, recall_count, last_recalled FROM " + table + " ORDER BY id"
+                )
+            ]
+
+        before = counters()
+        query = "violet otter observatory"
+        envelope = (
+            "[IMPORTANT: You are running as a scheduled cron job. "
+            + "Unrelated dispatcher metadata and delivery instructions. " * 10
+            + "]\\n\\n[CURRENT RUN TIME: Monday, 07:47 UTC]\\n\\n"
+        )
+        assert cron_fact in provider.prefetch(envelope + query, session_id="release-pair-cron")
+        recall = call(provider, "mnemosyne_recall", {{"query": query}})
+        assert any(cron_fact in row.get("content", "") for row in recall["results"])
+        assert counters() == before
         provider.shutdown()
         """
     )
