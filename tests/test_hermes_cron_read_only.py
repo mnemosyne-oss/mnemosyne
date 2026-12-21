@@ -171,3 +171,47 @@ def test_read_only_cron_prefetch_ignores_scheduler_envelope(provider_factory):
     )
     assert FACT in provider.prefetch(envelope + QUERY, session_id="test-cron")
     assert records(provider._beam.conn) == before
+
+
+@pytest.mark.parametrize("hook", ["sync_turn", "on_session_end", "on_memory_write"])
+def test_writable_hook_rechecks_policy_after_reinit(provider_factory, monkeypatch, tmp_path, hook):
+    provider = provider_factory(agent_context="primary")
+    # Simulate initialization winning the race immediately before the hook
+    # acquires the lock. The new context has a real Beam in a different store.
+    ensure_lock = provider._ensure_beam_access_lock
+    successor = tmp_path / "successor"
+    successor.mkdir()
+    original_beam = provider._beam
+    if hook == "on_session_end":
+        reserve = Mock(return_value={"status": "skipped"})
+        reserve_name = (
+            "_reserve_reflection_budget_locked"
+            if provider.__class__.__module__ == "mnemosyne_hermes"
+            else "_reserve_reflection_budget"
+        )
+        monkeypatch.setattr(provider, reserve_name, reserve)
+
+    def reinitialize_then_lock():
+        monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+        provider.initialize(
+            "successor", agent_context="cron", hermes_home=str(successor),
+            read_only_contexts=["cron"], reflect_disabled_for_cron=False,
+        )
+        monkeypatch.setattr(provider, "_reflect_disabled_for_cron", False)
+        assert provider._beam is not None and provider._beam is not original_beam
+        return ensure_lock()
+
+    if hook == "sync_turn" and hasattr(provider, "_maybe_retry_init"):
+        # The writable Beam is already initialized. Inject the switch at
+        # capture, after the entry point’s separate initialization check.
+        monkeypatch.setattr(provider, "_maybe_retry_init", lambda: None)
+    monkeypatch.setattr(provider, "_ensure_beam_access_lock", reinitialize_then_lock)
+    if hook == "sync_turn":
+        provider.sync_turn("Synthetic old turn transcript.", "", session_id="old")
+    elif hook == "on_memory_write":
+        provider.on_memory_write("add", "user", "Synthetic old mirror.")
+    else:
+        provider.on_session_end([])
+        reserve.assert_not_called()
+    assert provider._beam is not original_beam
+    assert records(provider._beam.conn) == {"working_memory": (), "episodic_memory": ()}

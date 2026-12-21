@@ -369,3 +369,51 @@ def test_session_switch_after_later_init_targets_the_turn_home(tmp_path, fake_ho
     assert not bindings[str(home_b)]["session_id"].endswith("sess-a2"), (
         "residue steering: the A session switch updated B's stored slot"
     )
+
+
+@pytest.mark.parametrize("merge_a", [True, False])
+def test_shared_recall_uses_active_binding_path_and_merge_setting(tmp_path, fake_host, merge_a):
+    provider = register_memory_provider(_RegisteringCtx())
+    query = "violet otter observatory"
+    facts = {name: f"The violet otter observatory opens on {day}."
+             for name, day in (("a", "Monday"), ("b", "Tuesday"))}
+    homes = {name: _seed_home(tmp_path, name) for name in facts}
+
+    def activate(name):
+        fake_host.update(home=str(homes[name]), profile=f"profile_{name}")
+
+    def call(tool, **args):
+        return json.loads(provider.handle_tool_call(tool, args))
+
+    try:
+        for name, home in homes.items():
+            activate(name)
+            provider.initialize(
+                name, hermes_home=str(home), shared_surface_path=str(home / "shared.db"),
+                shared_surface_read=merge_a if name == "a" else not merge_a,
+            )
+            result = call("mnemosyne_shared_remember", content=facts[name], importance=0.95)
+            assert result.get("status") == "stored_shared", result
+            if name == "a":
+                provider.initialize(
+                    "cron", hermes_home=str(home), agent_context="cron",
+                    read_only_contexts=["cron"], shared_surface_path=str(home / "shared.db"),
+                    shared_surface_read=merge_a,
+                )
+
+        activate("a")
+        merged = call("mnemosyne_recall", query=query)
+        assert merged["shared_surface_read"] is merge_a
+        assert [row["content"] for row in merged["results"]] == (
+            [f"Surface meta: {facts['a']}"] if merge_a else []
+        )
+        explicit = call("mnemosyne_shared_recall", query=query)
+        assert explicit["shared_db"] == str(homes["a"] / "shared.db")
+        assert [row["content"] for row in explicit["results"]] == [f"Surface meta: {facts['a']}"]
+
+        activate("b")
+        explicit = call("mnemosyne_shared_recall", query=query)
+        assert explicit["shared_db"] == str(homes["b"] / "shared.db")
+        assert [row["content"] for row in explicit["results"]] == [f"Surface meta: {facts['b']}"]
+    finally:
+        provider.shutdown()

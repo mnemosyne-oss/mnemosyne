@@ -2950,6 +2950,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._ensure_beam_access_lock():
+                if self._is_read_only_context():
+                    return
                 ledger_session_id = str(session_id or "").strip()
                 if ledger_session_id and not getattr(self, "_active_session_id", ""):
                     self._active_session_id = ledger_session_id
@@ -3132,6 +3134,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def _auto_sleep_snapshot_locked(self):
         """Return one immutable auto-sleep snapshot while Beam is locked."""
+        if self._is_read_only_context():
+            return None
         beam = self._beam
         if beam is None:
             return None
@@ -5065,6 +5069,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.info("Mnemosyne session end — running consolidation")
             timeout = self.SESSION_END_SLEEP_TIMEOUT_SECONDS
             with self._ensure_beam_access_lock():
+                if self._is_read_only_context():
+                    return
                 skip = self._reserve_reflection_budget("session_end")
                 if skip is not None:
                     logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(skip))
@@ -5120,6 +5126,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._ensure_beam_access_lock():
+                if self._is_read_only_context():
+                    return
                 beam = self._beam
                 if beam is None:
                     return

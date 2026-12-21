@@ -1874,15 +1874,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # turn-scoped HERMES_HOME — __init__ runs before initialize() exists.
         _ambient = self._bindings[self._ambient_key]
         _ambient["beam"] = None
-        self._surface_beam: Optional[Any] = None
+        self._surface_bindings: Dict[str, Dict[str, Any]] = {}
         self._shared_surface_bank = "surface"
-        self._shared_surface_path: Optional[Path] = None
         # When true, mnemosyne_recall merges shared-surface results into the
         # private bank's recall response. Each result is tagged with `bank`
         # ("private" or "surface") so callers can distinguish provenance.
         # Default false preserves existing behavior for deployments that have
         # not opted in.
-        self._shared_surface_read = False
         self._audit: Optional[Any] = None
         # C27: capture init exception so downstream methods can surface it
         # instead of silently no-op'ing. `_beam is None AND _init_error is None`
@@ -1955,8 +1953,6 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # Mnemosyne bank (separate SQLite DB). Default OFF for backward compatibility.
         self._profile_isolation_enabled = False
         self._memory: Optional[Any] = None
-        self._provider_sync_adapter: Optional[Any] = None
-        self._provider_persona_adapter: Optional[Any] = None
         # Coordinates only the shared-surface Beam and adapters that retain it.
         # Construction is optimistic; publication validates this generation.
         self._surface_adapter_lock = threading.RLock()
@@ -2053,11 +2049,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         global _sync_adapter
 
         adapters = [
-            (attr_name, getattr(self, attr_name, None))
-            for attr_name in ("_provider_sync_adapter", "_provider_persona_adapter")
+            (name, slot.pop(name, None))
+            for slot in getattr(self, "_surface_bindings", {}).values()
+            for name in ("sync_adapter", "persona_adapter")
         ]
-        self._provider_sync_adapter = None
-        self._provider_persona_adapter = None
         if globals().get("_provider") is self:
             adapters.append(("_sync_adapter", globals().get("_sync_adapter")))
             _sync_adapter = None
@@ -2090,7 +2085,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _invalidate_surface_locked(self) -> None:
         """Invalidate adapters and their Beam as one lifecycle transition."""
         self._clear_provider_adapters()
-        self._surface_beam = None
+        self.__dict__.setdefault("_surface_bindings", {}).clear()
         self._surface_generation = getattr(self, "_surface_generation", 0) + 1
 
     def _audit_event(self, action: str, **kwargs) -> None:
@@ -2329,8 +2324,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         shared_surface_path = kwargs.get("shared_surface_path")
         if shared_surface_path is None:
             shared_surface_path = self._read_config_key("shared_surface_path")
-        if shared_surface_path:
-            self._shared_surface_path = Path(str(shared_surface_path)).expanduser()
+        self._shared_surface_path = (
+            Path(str(shared_surface_path)).expanduser() if shared_surface_path else None
+        )
 
         # sync_roles: controls which turn roles are autosaved. User-only
         # autosave configurations avoid assistant transcript noise in automatic
@@ -2362,11 +2358,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         shared_surface_read = kwargs.get("shared_surface_read")
         if shared_surface_read is None:
             shared_surface_read = self._read_config_key("shared_surface_read")
-        if shared_surface_read is not None:
-            if isinstance(shared_surface_read, str):
-                self._shared_surface_read = shared_surface_read.lower() in ("true", "1", "yes", "on")
-            else:
-                self._shared_surface_read = bool(shared_surface_read)
+        self._shared_surface_read = (
+            shared_surface_read.lower() in ("true", "1", "yes", "on")
+            if isinstance(shared_surface_read, str) else bool(shared_surface_read)
+        )
 
         # default_scope: overrides the scope argument for remember() calls when
         # scope is not explicitly set by the caller. "session" (default) limits
@@ -2915,6 +2910,51 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _beam(self, value):
         self._write_slot()["beam"] = value
 
+    def _surface_slot(self) -> Dict[str, Any]:
+        # Standalone tools may use these resources before a private binding exists.
+        key = self._current_binding_key() or self.__dict__.get("_ambient_key", "default")
+        return self.__dict__.setdefault("_surface_bindings", {}).setdefault(key, {})
+
+    @property
+    def _surface_beam(self):
+        return self._surface_slot().get("beam")
+
+    @_surface_beam.setter
+    def _surface_beam(self, value):
+        self._surface_slot()["beam"] = value
+
+    @property
+    def _shared_surface_path(self):
+        return self._binding_slot().get("shared_surface_path") or self._surface_slot().get("path")
+
+    @_shared_surface_path.setter
+    def _shared_surface_path(self, value):
+        self._write_slot()["shared_surface_path"] = value
+
+    @property
+    def _shared_surface_read(self):
+        return self._binding_slot().get("shared_surface_read", False)
+
+    @_shared_surface_read.setter
+    def _shared_surface_read(self, value):
+        self._write_slot()["shared_surface_read"] = value
+
+    @property
+    def _provider_sync_adapter(self):
+        return self._surface_slot().get("sync_adapter")
+
+    @_provider_sync_adapter.setter
+    def _provider_sync_adapter(self, adapter):
+        self._surface_slot()["sync_adapter"] = adapter
+
+    @property
+    def _provider_persona_adapter(self):
+        return self._surface_slot().get("persona_adapter")
+
+    @_provider_persona_adapter.setter
+    def _provider_persona_adapter(self, adapter):
+        self._surface_slot()["persona_adapter"] = adapter
+
     @property
     def _agent_context(self):
         return self._binding_slot().get("agent_context", "primary")
@@ -2997,7 +3037,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if key == previous_ambient:
             return
         slot = self.__dict__.get("_bindings", {}).get(key)
-        if slot is not None and slot.get("beam") is not None:
+        if slot is not None and (
+            slot.get("beam") is not None
+            or slot.get("agent_context", "primary") in slot.get("read_only_contexts", ())
+        ):
+            # A failed read-only init must not enable an ambient adapter fallback.
             return
         self.__dict__["_ambient_key"] = previous_ambient
 
@@ -3650,7 +3694,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._beam_session_scope(session_id) as beam:
-                if beam is None:
+                if beam is None or self._is_read_only_context():
                     return
                 beam_session_id = getattr(beam, "session_id", None)
                 durable_session_id = getattr(
@@ -3783,6 +3827,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def _auto_sleep_snapshot_locked(self, expected_session_id: str = ""):
         """Return one immutable auto-sleep snapshot while Beam is locked."""
+        if self._is_read_only_context():
+            return None
         beam_ref = self._beam
         if beam_ref is None:
             return None
@@ -4052,11 +4098,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         else:
             return json.dumps({"error": f"Unknown Mnemosyne tool: {tool_name}"})
 
-    def _sync_is_read_only(self) -> bool:
+    def _adapter_context_is_read_only(self) -> bool:
         slot = self._binding_slot()
         contexts = slot.get("read_only_contexts")
         if contexts is None:
-            # Standalone sync can run before private Beam initialization.
+            # Standalone adapters can run before private Beam initialization.
             contexts = self._resolve_read_only_contexts(hermes_home=_p1b_current_key())
         return slot.get("agent_context", "primary") in contexts
 
@@ -4066,7 +4112,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
             while True:
                 with self._ensure_surface_adapter_lock():
-                    if self._sync_is_read_only():
+                    if self._adapter_context_is_read_only():
                         return json.dumps({"error": "Mnemosyne is read-only in this context."})
                     adapter = getattr(self, "_provider_sync_adapter", None)
                     if adapter is not None:
@@ -4083,7 +4129,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     ):
                         candidate.shutdown()
                         continue
-                    if self._sync_is_read_only():
+                    if self._adapter_context_is_read_only():
                         candidate.shutdown()
                         return json.dumps({"error": "Mnemosyne is read-only in this context."})
                     adapter = getattr(self, "_provider_sync_adapter", None)
@@ -4096,9 +4142,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         except Exception as exc:
             return json.dumps({"status": "error", "error": f"Sync adapter unavailable: {exc}"})
 
+    def _handle_standalone_persona_tool(self, tool_name: str, args: Dict[str, Any]) -> str:
+        with self._ensure_beam_access_lock():
+            if self._adapter_context_is_read_only():
+                return json.dumps({"error": "Mnemosyne is read-only in this context."})
+            return self._handle_persona_tool(tool_name, args)
+
     def _handle_persona_tool(self, tool_name: str, args: Dict[str, Any]) -> str:
         try:
-            adapter = getattr(self, "_provider_persona_adapter", None)
+            adapter = self._provider_persona_adapter
             if adapter is None:
                 from mnemosyne_hermes.persona_adapter import PersonaAdapter
                 adapter = PersonaAdapter(self._beam, {})
@@ -4454,8 +4506,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         BeamMemory = _get_beam_class()
         shared_path = self._shared_surface_path or (Path.home() / ".mnemosyne" / "data" / "shared" / "mnemosyne.db")
         shared_path.parent.mkdir(parents=True, exist_ok=True)
-        self._shared_surface_path = shared_path
         self._surface_beam = BeamMemory(session_id="hermes_shared_surface", db_path=shared_path)
+        self._surface_slot()["path"] = shared_path
         logger.info("Mnemosyne shared surface initialized: db=%s", shared_path)
 
     def _require_surface_beam(self) -> Optional[str]:
@@ -5932,6 +5984,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.info("Mnemosyne session end — running consolidation")
             timeout = self.SESSION_END_SLEEP_TIMEOUT_SECONDS
             with self._ensure_beam_access_lock():
+                if self._is_read_only_context():
+                    return
                 skip = self._reserve_reflection_budget_locked("session_end")
                 if skip is not None:
                     logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(skip))
@@ -5997,7 +6051,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._beam_session_scope("") as beam:
-                if beam is None:
+                if beam is None or self._is_read_only_context():
                     return
                 scope = "global" if target == "user" else "session"
                 beam.remember(
@@ -6172,15 +6226,17 @@ def register(ctx):
 
     for _schema in provider.get_tool_schemas():
         _name = _schema["name"]
+        if _name.startswith("mnemosyne_sync_"):
+            handler = _get_sync_handler(_name, provider=provider)
+        elif _name.startswith("mnemosyne_persona_"):
+            handler = _get_persona_handler(_name, provider=provider)
+        else:
+            handler = partial(provider.handle_tool_call, _name)
         ctx.register_tool(
             name=_name,
             toolset="memory",
             schema=_schema,
-            handler=(
-                _get_sync_handler(_name, provider=provider)
-                if _name.startswith("mnemosyne_sync_")
-                else partial(provider.handle_tool_call, _name)
-            ),
+            handler=handler,
             description=_schema.get("description", ""),
         )
 
@@ -6244,7 +6300,7 @@ def _get_persona_handler(tool_name: str, provider=None):
     """Return a provider-bound handler, or the legacy module-level binding."""
     if provider is not None:
         from functools import partial
-        return partial(provider._handle_persona_tool, tool_name)
+        return partial(provider._handle_standalone_persona_tool, tool_name)
 
     def _handler(args: dict) -> str:
         global _persona_adapter

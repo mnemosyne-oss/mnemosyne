@@ -53,6 +53,8 @@ class _BindingProvider:
     def _handle_persona_tool(self, tool_name, _arguments):
         return f"persona:{self.identity}:{tool_name}"
 
+    _handle_standalone_persona_tool = _handle_persona_tool
+
 
 def test_register_uses_one_provider_per_call_for_manager_and_tools(monkeypatch):
     created = []
