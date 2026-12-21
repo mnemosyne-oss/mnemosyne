@@ -186,6 +186,43 @@ def test_a_b_a_turns_route_every_write_to_the_turn_home(tmp_path, fake_host):
     assert ("regression", "b1") not in rows_a, "B's write leaked into A's store"
 
 
+def test_a_b_a_read_only_policy_follows_the_active_binding(tmp_path, fake_host):
+    home_a = _seed_home(tmp_path, "readonly-a")
+    home_b = _seed_home(tmp_path, "writable-b")
+    provider = register_memory_provider(_RegisteringCtx())
+    try:
+        fake_host.update(home=str(home_a), profile="profile_a")
+        provider.initialize("a", hermes_home=str(home_a), agent_context="cron",
+                            read_only_contexts=["cron"])
+        beam_a = provider._beam
+        assert beam_a is not None
+        fact = "The violet otter observatory opens on Thursday."
+        assert beam_a.remember(fact, scope="global", importance=0.95)
+        before = beam_a.conn.execute(
+            "SELECT id, recall_count, last_recalled FROM working_memory ORDER BY id"
+        ).fetchall()
+
+        fake_host.update(home=str(home_b), profile="profile_b")
+        provider.initialize("b", hermes_home=str(home_b), read_only_contexts=[])
+        assert provider.has_tool("mnemosyne_remember")
+        _write_canonical(provider, "b", "Writable profile B can store facts.")
+
+        fake_host.update(home=str(home_a), profile="profile_a")
+        assert provider._beam is beam_a
+        assert not provider.has_tool("mnemosyne_remember")
+        write = json.loads(provider.handle_tool_call("mnemosyne_remember", {"content": "Blocked write."}))
+        assert "read-only" in write["error"]
+        provider.on_memory_write("add", "user", "Blocked mirrored write.")
+        query = {"query": "violet otter observatory"}
+        recall = json.loads(provider.handle_tool_call("mnemosyne_recall", query))
+        assert any(fact in row["content"] for row in recall["results"])
+        assert beam_a.conn.execute(
+            "SELECT id, recall_count, last_recalled FROM working_memory ORDER BY id"
+        ).fetchall() == before
+    finally:
+        provider.shutdown()
+
+
 def test_canonical_writes_carry_writer_provenance_at_rest(tmp_path, fake_host):
     home_a = _seed_home(tmp_path, "turn-home-a")
     home_b = _seed_home(tmp_path, "turn-home-b")
