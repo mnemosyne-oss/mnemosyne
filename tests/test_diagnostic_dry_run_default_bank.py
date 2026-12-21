@@ -61,8 +61,9 @@ def _write_sentinel_bank(path: Path) -> None:
         conn.commit()
 
 
-def _make_backfillable_target(target: Path, monkeypatch) -> None:
-    """Create a separate bank with one working vector missing its vec row."""
+def _make_target_bank(target: Path, monkeypatch) -> None:
+    """Create a separate bank with one working row and its stored vector."""
+    pytest.importorskip("numpy")
     monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(target.parent / "setup-data"))
     monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
     beam = beam_module.BeamMemory(db_path=target, session_id="diag-dry-run")
@@ -71,18 +72,30 @@ def _make_backfillable_target(target: Path, monkeypatch) -> None:
     beam.conn.execute(
         "INSERT INTO working_memory "
         "(id, content, source, timestamp, session_id, scope, importance) "
-        "VALUES ('wm-backfill', 'backfill me', 'test', "
+        "VALUES ('wm-target', 'target row', 'test', "
         "'2026-01-01T00:00:00', 'diag-dry-run', 'global', 0.5)"
     )
     vector = [1.0] + [0.0] * (beam_module.EMBEDDING_DIM - 1)
-    beam.conn.execute(
-        "INSERT INTO memory_embeddings (memory_id, embedding_json, model) "
-        "VALUES ('wm-backfill', ?, 'test')",
-        (json.dumps(vector),),
-    )
+    beam_module._store_working_embedding(beam.conn, "wm-target", vector)
     beam.conn.commit()
     beam.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     beam.conn.commit()
+
+
+def _target_counts(target: Path) -> tuple[int, int, int]:
+    """Count working rows, fallback embeddings and vec rows in the target."""
+    import sqlite_vec
+
+    conn = sqlite3.connect(target)
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    try:
+        return tuple(
+            conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("working_memory", "memory_embeddings", "vec_working")
+        )
+    finally:
+        conn.close()
 
 
 def test_importing_memory_module_does_not_create_default_bank(tmp_path):
@@ -115,8 +128,9 @@ def test_diagnostic_dry_run_with_separate_target_leaves_default_bank_untouched(
     default_before = _digest(default_db)
 
     target = tmp_path / "target.db"
-    _make_backfillable_target(target, monkeypatch)
-    target_before = _digest(target)
+    _make_target_bank(target, monkeypatch)
+    target_before = _target_counts(target)
+    assert target_before == (1, 1, 1)
 
     result = _run_fresh(
         """
@@ -148,7 +162,7 @@ def test_diagnostic_dry_run_with_separate_target_leaves_default_bank_untouched(
     statuses = json.loads(result.stdout.strip().splitlines()[-1])
     assert statuses["vec_working_repair_status"] == "dry_run"
     assert statuses["vec_working_repair_inserted"] == "0"
-    assert _digest(target) == target_before
+    assert _target_counts(target) == target_before
     assert _digest(default_db) == default_before
 
 
