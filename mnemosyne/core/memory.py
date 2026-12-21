@@ -303,11 +303,10 @@ def close_thread_connection(db_path=None, *, allow_main_thread: bool = False) ->
     owns the contract, the caches it covers and the close-failure policy.
 
     The logic lives in that module so the release can be reached without
-    importing this one: importing this module runs the ``init_db()`` below,
-    which opens a connection for the default database and republishes it into
-    ``beam``'s thread-local cache, displacing the handle the caller asked to
-    close. A cold worker that imported this helper therefore left its original
-    handle open.
+    importing this one. This module no longer opens the default database at
+    import time, but keeping the release helper independent of this module's
+    imports still guarantees cleanup never creates or displaces a cached
+    handle before the caller has selected the one to close.
     """
     from mnemosyne.core.connection_release import close_thread_connection as _close
 
@@ -402,10 +401,6 @@ def _init_db_locked(db_path):
 
     # Already inside the shared schema lock.
     beam_module._init_beam_locked(db_path)
-
-
-# Initialize on module load
-init_db()
 
 
 def generate_id(content: str) -> str:
