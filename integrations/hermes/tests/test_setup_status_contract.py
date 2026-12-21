@@ -182,14 +182,17 @@ def test_status_config_normalizes_all_supported_provider_setting_shapes():
         {
             "ignore_patterns": " one, two\n one ",
             "skip_contexts": ("cron", "cron", "invalid", "flush"),
+            "read_only_contexts": ("CRON", "cron", "invalid", "subagent"),
             "sync_roles": {"USER", "assistant", "unknown"},
         }
     )
 
     assert status["ignore_patterns"] == "2 configured"
     assert status["skip_contexts"] == "cron,flush"
+    assert status["read_only_contexts"] == "cron,subagent"
     assert set(status["sync_roles"]) == {"user", "assistant"}
     assert len(status["skip_contexts"]) < 256
+    assert len(status["read_only_contexts"]) < 256
     assert len(status["sync_roles"]) == 2
 
 
@@ -197,11 +200,13 @@ def test_status_config_bounds_repeated_context_and_role_values():
     status = MnemosyneMemoryProvider().get_status_config(
         {
             "skip_contexts": ["cron"] * 10_000,
+            "read_only_contexts": ["cron"] * 10_000,
             "sync_roles": ["user"] * 10_000,
         }
     )
 
     assert status["skip_contexts"] == "cron"
+    assert status["read_only_contexts"] == "cron"
     assert status["sync_roles"] == ["user"]
     assert len(repr(status)) < 256
 
