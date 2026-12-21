@@ -2113,8 +2113,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         shared_surface_path = kwargs.get("shared_surface_path")
         if shared_surface_path is None:
             shared_surface_path = self._read_config_key("shared_surface_path")
-        if shared_surface_path:
-            self._shared_surface_path = Path(str(shared_surface_path)).expanduser()
+        self._shared_surface_path = (
+            Path(str(shared_surface_path)).expanduser() if shared_surface_path else None
+        )
 
         # skip_contexts: kwargs > config.yaml > env var (already set in __init__)
         _skip_raw = kwargs.get("skip_contexts")
@@ -2168,11 +2169,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         shared_surface_read = kwargs.get("shared_surface_read")
         if shared_surface_read is None:
             shared_surface_read = self._read_config_key("shared_surface_read")
-        if shared_surface_read is not None:
-            if isinstance(shared_surface_read, str):
-                self._shared_surface_read = shared_surface_read.lower() in ("true", "1", "yes", "on")
-            else:
-                self._shared_surface_read = bool(shared_surface_read)
+        self._shared_surface_read = (
+            shared_surface_read.lower() in ("true", "1", "yes", "on")
+            if isinstance(shared_surface_read, str) else bool(shared_surface_read)
+        )
 
         # default_scope: overrides the scope argument for remember() calls when
         # scope is not explicitly set by the caller. "session" (default) limits
@@ -3182,8 +3182,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 def _sleep_isolated():
                     started = time.perf_counter()
                     try:
-                        BeamClass = _get_beam_class()
                         with beam_lock:
+                            if self._is_read_only_context():
+                                return
+                            BeamClass = _get_beam_class()
                             sleep_beam = BeamClass(**sleep_args)
                             result = sleep_beam.sleep()
                     except Exception as inner:

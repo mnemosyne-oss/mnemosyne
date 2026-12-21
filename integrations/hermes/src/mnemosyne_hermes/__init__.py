@@ -3896,8 +3896,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 def _sleep_isolated():
                     started = time.perf_counter()
                     try:
-                        BeamClass = _get_beam_class()
                         with beam_lock:
+                            if self._is_read_only_context():
+                                return
+                            BeamClass = _get_beam_class()
                             sleep_beam = BeamClass(
                                 **sleep_args,
                             )

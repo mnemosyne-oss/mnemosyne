@@ -215,3 +215,78 @@ def test_writable_hook_rechecks_policy_after_reinit(provider_factory, monkeypatc
         reserve.assert_not_called()
     assert provider._beam is not original_beam
     assert records(provider._beam.conn) == {"working_memory": (), "episodic_memory": ()}
+
+
+@pytest.mark.parametrize("provider_factory", ["hermes_memory_provider"], indirect=True)
+def test_legacy_read_only_cron_does_not_inherit_shared_bank(
+    provider_factory, monkeypatch, tmp_path
+):
+    legacy = importlib.import_module("hermes_memory_provider")
+    monkeypatch.setattr(legacy, "_mnemosyne_root", tmp_path)
+    old_path = tmp_path / "custom.db"
+    provider = provider_factory(
+        agent_context="primary", shared_surface_path=str(old_path), shared_surface_read=True
+    )
+
+    def call(tool, **args):
+        return json.loads(provider.handle_tool_call(tool, args))
+
+    assert call("mnemosyne_shared_remember", content=FACT)["status"] == "stored_shared"
+    assert call("mnemosyne_shared_recall", query=QUERY)["results"]
+    assert call("mnemosyne_recall", query=QUERY)["shared_surface_read"] is True
+
+    provider.initialize(
+        "cron", hermes_home=str(tmp_path / "hermes"),
+        agent_context="cron", read_only_contexts=["cron"],
+    )
+    recall = call("mnemosyne_shared_recall", query=QUERY)
+    default_path = tmp_path / "data" / "shared" / "mnemosyne.db"
+    assert recall["shared_db"] == str(default_path)
+    assert recall["results"] == []
+    assert call("mnemosyne_shared_stats")["shared_db"] == str(default_path)
+    merged = call("mnemosyne_recall", query=QUERY)
+    assert merged["shared_surface_read"] is False
+    assert merged["results"] == []
+
+
+@pytest.mark.parametrize("switch_to_read_only", [True, False])
+def test_auto_sleep_worker_rechecks_policy_after_snapshot(
+    provider_factory, monkeypatch, tmp_path, switch_to_read_only
+):
+    provider = provider_factory(agent_context="primary")
+    module = importlib.import_module(provider.__class__.__module__)
+    ensure_lock = provider._ensure_beam_access_lock
+    sleep_args = {"db_path": provider._beam.db_path, "session_id": provider._beam.session_id}
+    snapshot = (2, 1, sleep_args)
+    if module.__name__ == "mnemosyne_hermes":
+        snapshot += ("default", "primary")
+
+    sleep_beam = Mock()
+    constructor = Mock(return_value=sleep_beam)
+
+    def lock_for_worker():
+        monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+        if switch_to_read_only:
+            provider.initialize(
+                "cron", hermes_home=str(tmp_path / "hermes"),
+                agent_context="cron", read_only_contexts=["cron"],
+            )
+            assert provider._beam is not None
+            assert provider._is_read_only_context()
+        monkeypatch.setattr(module, "_get_beam_class", lambda: constructor)
+        return ensure_lock()
+
+    def capture(*_args):
+        # The next lock lookup is for the worker. Re-initialize before it runs.
+        monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+        return snapshot
+
+    monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+    provider._maybe_auto_sleep()
+    if switch_to_read_only:
+        assert provider._is_read_only_context()
+        constructor.assert_not_called()
+        sleep_beam.sleep.assert_not_called()
+    else:
+        constructor.assert_called_once_with(**sleep_args)
+        sleep_beam.sleep.assert_called_once_with()
