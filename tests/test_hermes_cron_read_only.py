@@ -1,0 +1,145 @@
+"""Acceptance cases for read-only cron on both Hermes providers (issue #1508)."""
+
+import importlib
+import json
+from pathlib import Path
+
+import pytest
+
+QUERY = "violet otter observatory"
+FACT = "The violet otter observatory opens on Thursday."
+
+
+@pytest.fixture(params=["hermes_memory_provider", "mnemosyne_hermes"])
+def provider_factory(request, tmp_path, monkeypatch):
+    from mnemosyne.core.config import MnemosyneConfig
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+    cls = importlib.import_module(request.param).MnemosyneMemoryProvider
+    providers = []
+
+    def make(**kwargs):
+        provider = cls()
+        providers.append(provider)
+        provider.initialize(session_id="test-cron", hermes_home=str(home), **kwargs)
+        return provider
+
+    yield make
+    for provider in reversed(providers):
+        provider.shutdown()
+    MnemosyneConfig.reset_instance()
+
+
+def initialized_cron(make, read_only):
+    seed = make(agent_context="primary")
+    row_id = seed._beam.remember(FACT, importance=0.95, scope="global", source="decision")
+    assert row_id
+    before = records(seed._beam.conn)
+    options = {"read_only_contexts": ["cron"]} if read_only else {"skip_contexts": []}
+    cron = make(agent_context="cron", **options)
+    assert cron._beam is not None
+    assert Path(cron._beam.db_path) == Path(seed._beam.db_path)
+    return cron, before
+
+
+def records(connection):
+    columns = "id, content, recall_count, last_recalled"
+    return {
+        tier: tuple(map(tuple, connection.execute(f"SELECT {columns} FROM {tier} ORDER BY id")))
+        for tier in ("working_memory", "episodic_memory")
+    }
+
+
+def read(provider, path):
+    if path == "recall":
+        return provider.handle_tool_call("mnemosyne_recall", {"query": QUERY})
+    return provider.prefetch(QUERY, session_id="test-cron")
+
+
+@pytest.mark.parametrize("path", ["recall", "prefetch"])
+def test_writable_cron_read_control(provider_factory, path):
+    provider, before = initialized_cron(provider_factory, read_only=False)
+    assert FACT in read(provider, path)
+    assert records(provider._beam.conn) != before
+
+
+@pytest.mark.parametrize("path", ["recall", "prefetch"])
+def test_read_only_cron_reads_without_credit(provider_factory, path):
+    provider, before = initialized_cron(provider_factory, read_only=True)
+    assert records(provider._beam.conn) == before
+    assert FACT in read(provider, path)
+    assert records(provider._beam.conn) == before
+
+
+def test_read_only_cron_rejects_remember(provider_factory):
+    provider, before = initialized_cron(provider_factory, read_only=True)
+    answer = provider.handle_tool_call("mnemosyne_remember", {"content": "Synthetic tool write."})
+    assert records(provider._beam.conn) == before
+    assert "read-only" in answer.lower()
+    names = {schema["name"] for schema in provider.get_tool_schemas()}
+    assert "mnemosyne_recall" in names
+    assert "mnemosyne_remember" not in names
+
+
+@pytest.mark.parametrize("hook", ["sync_turn", "on_memory_write"])
+def test_read_only_cron_skips_write_hooks(provider_factory, hook):
+    provider, before = initialized_cron(provider_factory, read_only=True)
+    if hook == "sync_turn":
+        provider.sync_turn("Synthetic scheduled turn.", "Synthetic response.", session_id="test-cron")
+    else:
+        provider.on_memory_write("add", "user", "Synthetic mirrored write.")
+    assert records(provider._beam.conn) == before
+
+
+def test_cron_is_skipped_by_default(provider_factory):
+    assert provider_factory(agent_context="cron")._beam is None
+
+
+def test_writable_cron_write_control(provider_factory):
+    provider, before = initialized_cron(provider_factory, read_only=False)
+    reply = json.loads(provider.handle_tool_call("mnemosyne_remember", {"content": "Synthetic tool write."}))
+    assert not reply.get("error"), reply
+    assert records(provider._beam.conn) != before
+
+
+@pytest.mark.parametrize("source", ["env", "hermes-config"])
+def test_cron_read_only_configuration(provider_factory, monkeypatch, tmp_path, source):
+    if source == "env":
+        monkeypatch.setenv("MNEMOSYNE_READ_ONLY_CONTEXTS", "cron")
+    else:
+        (tmp_path / "hermes" / "config.yaml").write_text(
+            "memory:\n  mnemosyne:\n    read_only_contexts: [cron]\n", encoding="utf-8"
+        )
+    cron = provider_factory(agent_context="cron")
+    assert cron._beam is not None
+    assert "read-only" in cron.handle_tool_call("mnemosyne_forget", {}).lower()
+    assert "read-only" in cron.handle_tool_call("mnemosyne_sleep", {}).lower()
+
+
+def test_read_only_cron_skips_session_end(provider_factory, monkeypatch):
+    from unittest.mock import Mock
+
+    provider, before = initialized_cron(provider_factory, read_only=True)
+    reserve_reflection = Mock()
+    monkeypatch.setattr(provider, "_reserve_reflection_budget", reserve_reflection)
+    provider.on_session_end([{"role": "user", "content": "Synthetic scheduled turn."}])
+    reserve_reflection.assert_not_called()
+    assert records(provider._beam.conn) == before
+
+def test_read_only_cron_prefetch_ignores_scheduler_envelope(provider_factory):
+    provider, before = initialized_cron(provider_factory, read_only=True)
+    envelope = (
+        "[IMPORTANT: You are running as a scheduled cron job. "
+        + "Dispatch instructions about a completely unrelated task, schedule and delivery. " * 3
+        + "Use [SILENT] to suppress delivery.]\n\n"
+        + "[CURRENT RUN TIME: Monday, 2026-12-21 07:47 UTC (UTC+00:00)]\n\n"
+    )
+    assert FACT in provider.prefetch(envelope + QUERY, session_id="test-cron")
+    assert records(provider._beam.conn) == before
