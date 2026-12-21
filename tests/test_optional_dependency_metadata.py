@@ -122,6 +122,18 @@ PYPROJECT_PLATFORMS = {
         "platform_machine": "AMD64",
         "python_version": "3.14",
     },
+    "freebsd_amd64_py312": {
+        "sys_platform": "freebsd14",
+        "platform_system": "FreeBSD",
+        "platform_machine": "amd64",
+        "python_version": "3.12",
+    },
+    "openbsd_amd64_py312": {
+        "sys_platform": "openbsd8",
+        "platform_system": "OpenBSD",
+        "platform_machine": "amd64",
+        "python_version": "3.12",
+    },
 }
 
 WHEEL_PLATFORMS = (
@@ -210,3 +222,18 @@ def test_lockfile_selected_packages_match_pyproject(pyproject_extras):
                 extra,
                 platform,
             )
+
+
+@pytest.mark.parametrize("platform", ["freebsd_amd64_py312", "openbsd_amd64_py312"])
+@pytest.mark.parametrize("extra", ["llm", "embeddings", "sync", "all"])
+def test_wheel_dependent_extras_are_empty_on_other_systems(
+    pyproject_extras, platform, extra
+):
+    """The platform_system allowlist excludes native-wheel extras there."""
+    assert _selected_packages(pyproject_extras, extra, platform) == set()
+
+
+@pytest.mark.parametrize("platform", ["freebsd_amd64_py312", "openbsd_amd64_py312"])
+def test_mcp_extra_stays_available_without_native_wheels(pyproject_extras, platform):
+    """Only extras that require wheels are gated, not pure-Python ones."""
+    assert _selected_packages(pyproject_extras, "mcp", platform) == {"mcp", "anyio"}
