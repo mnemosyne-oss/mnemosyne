@@ -1917,8 +1917,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             _active_provider_count = max(0, _active_provider_count - 1)
             _provider_active = (_active_provider_count > 0)
 
-    def _acquire_host_llm_backend_ownership(self) -> None:
-        """Register and record this initialized primary provider's lease once."""
+    def _acquire_host_llm_backend_ownership(self, *, take_lease: bool = True) -> None:
+        """Register the backend, taking a shutdown lease for writable providers."""
         global _host_llm_owner_count
         with _host_llm_lock:
             if self._owns_host_llm_backend:
@@ -1930,8 +1930,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             except Exception as exc:
                 logger.debug("Mnemosyne could not register Hermes auxiliary LLM backend: %s", exc)
                 return
-            self._owns_host_llm_backend = True
-            _host_llm_owner_count += 1
+            if take_lease:
+                self._owns_host_llm_backend = True
+                _host_llm_owner_count += 1
 
     def _release_host_llm_backend_ownership(self) -> None:
         """Release this provider's lease and clear only after the final owner."""
@@ -2249,8 +2250,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     _READ_ONLY_TOOLS = frozenset({
         "mnemosyne_recall", "mnemosyne_recall_canonical", "mnemosyne_get",
         "mnemosyne_stats", "mnemosyne_triple_query", "mnemosyne_graph_query",
-        "mnemosyne_shared_recall", "mnemosyne_shared_stats", "mnemosyne_scratchpad_read",
+        "mnemosyne_scratchpad_read",
     })
+
+    def _read_only_tool_allowed(self, tool_name: str) -> bool:
+        return tool_name in self._READ_ONLY_TOOLS or (
+            tool_name in ("mnemosyne_shared_recall", "mnemosyne_shared_stats")
+            and self._shared_surface_read
+        )
 
     def _is_read_only_context(self) -> bool:
         return getattr(self, "_agent_context", "") in getattr(self, "_read_only_contexts", ())
@@ -2534,22 +2541,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # Apply provider-specific config from kwargs (Hermes-passed) or config.yaml fallback
         self._apply_provider_config(kwargs)
 
-        # Release a former primary lease before the skip context registers its
-        # backend. Releasing the final lease afterwards would clear that backend.
-        if self._agent_context in self._skip_contexts and not self._is_read_only_context():
+        read_only_context = self._is_read_only_context()
+        skip_context = self._agent_context in self._skip_contexts and not read_only_context
+        if skip_context or read_only_context:
             self._release_host_llm_backend_ownership()
 
-        if self._agent_context in self._skip_contexts and not self._is_read_only_context():
-            # Skip contexts retain their existing process-global registration.
-            # A primary registers only when its successful init acquires a lease,
-            # so a failed new primary cannot replace or clear this backend.
-            with _host_llm_lock:
-                try:
-                    from hermes_memory_provider.hermes_llm_adapter import register_hermes_host_llm
-                    if register_hermes_host_llm():
-                        logger.info("Mnemosyne registered Hermes auxiliary LLM backend for memory operations")
-                except Exception as exc:
-                    logger.debug("Mnemosyne could not register Hermes auxiliary LLM backend: %s", exc)
+        if skip_context:
+            self._acquire_host_llm_backend_ownership(take_lease=False)
             if had_beam:
                 self._unavailable_reason_code = "reset_by_reinit"
                 self._unavailable_reason = (
@@ -2649,13 +2647,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._beam.canonical_owner_id = self._canonical_owner()
             self._beam.agent_context = self._agent_context
             self._activate_in_module()
-            self._acquire_host_llm_backend_ownership()
+            self._acquire_host_llm_backend_ownership(take_lease=not read_only_context)
             self._init_audit_log()
 
 
     def system_prompt_block(self) -> str:
         if self._beam and self._is_read_only_context():
-            return "# Mnemosyne Memory\nRead-only in this context. Use mnemosyne_recall to search."
+            return self._with_persona_block(
+                "# Mnemosyne Memory\nRead-only in this context. Use mnemosyne_recall to search."
+            )
         if self._beam:
             # Merge resolution (PR #106 + C27): keep PR #106's description
             # update that adds "identity" to the recognized memory kinds
@@ -3204,7 +3204,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         """Return configured tool schemas; independent of Beam initialization state."""
         schemas = self._configured_tool_schemas()
         if self._is_read_only_context():
-            return [schema for schema in schemas if schema["name"] in self._READ_ONLY_TOOLS]
+            return [schema for schema in schemas if self._read_only_tool_allowed(schema["name"])]
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
@@ -3215,7 +3215,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def _handle_tool_call_locked(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         """Dispatch one tool while the provider-wide Beam lock is held."""
-        if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOLS:
+        if self._is_read_only_context() and not self._read_only_tool_allowed(tool_name):
             return json.dumps({"error": "Mnemosyne is read-only in this context."})
         if tool_name == "mnemosyne_batch" and bool(args.get("dry_run", False)):
             try:
@@ -5096,6 +5096,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 started = time.perf_counter()
                 try:
                     with beam_lock:
+                        if self._is_read_only_context():
+                            return
                         BeamClass = _get_beam_class()
                         sleep_beam = BeamClass(**sleep_args)
                         result = sleep_beam.sleep()

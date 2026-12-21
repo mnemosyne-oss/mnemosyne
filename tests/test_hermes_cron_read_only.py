@@ -217,10 +217,8 @@ def test_writable_hook_rechecks_policy_after_reinit(provider_factory, monkeypatc
     assert records(provider._beam.conn) == {"working_memory": (), "episodic_memory": ()}
 
 
-@pytest.mark.parametrize("provider_factory", ["hermes_memory_provider"], indirect=True)
-def test_legacy_read_only_cron_does_not_inherit_shared_bank(
-    provider_factory, monkeypatch, tmp_path
-):
+def test_read_only_cron_shared_bank_requires_opt_in(provider_factory, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     legacy = importlib.import_module("hermes_memory_provider")
     monkeypatch.setattr(legacy, "_mnemosyne_root", tmp_path)
     old_path = tmp_path / "custom.db"
@@ -239,19 +237,30 @@ def test_legacy_read_only_cron_does_not_inherit_shared_bank(
         "cron", hermes_home=str(tmp_path / "hermes"),
         agent_context="cron", read_only_contexts=["cron"],
     )
-    recall = call("mnemosyne_shared_recall", query=QUERY)
-    default_path = tmp_path / "data" / "shared" / "mnemosyne.db"
-    assert recall["shared_db"] == str(default_path)
-    assert recall["results"] == []
-    assert call("mnemosyne_shared_stats")["shared_db"] == str(default_path)
+    for name in ("mnemosyne_shared_recall", "mnemosyne_shared_stats"):
+        assert not provider.has_tool(name)
+        assert "read-only" in call(name, query=QUERY)["error"]
+    assert provider._surface_beam is None
+    assert provider._shared_surface_path is None
     merged = call("mnemosyne_recall", query=QUERY)
     assert merged["shared_surface_read"] is False
     assert merged["results"] == []
 
+    provider.initialize(
+        "cron", hermes_home=str(tmp_path / "hermes"), agent_context="cron",
+        read_only_contexts=["cron"], shared_surface_read=True,
+        shared_surface_path=str(old_path),
+    )
+    for name in ("mnemosyne_shared_recall", "mnemosyne_shared_stats"):
+        assert provider.has_tool(name)
+        assert call(name, query=QUERY)["shared_db"] == str(old_path)
+    assert call("mnemosyne_shared_recall", query=QUERY)["results"]
 
+
+@pytest.mark.parametrize("trigger", ["auto_sleep", "session_end"])
 @pytest.mark.parametrize("switch_to_read_only", [True, False])
-def test_auto_sleep_worker_rechecks_policy_after_snapshot(
-    provider_factory, monkeypatch, tmp_path, switch_to_read_only
+def test_sleep_worker_rechecks_policy_after_snapshot(
+    provider_factory, monkeypatch, tmp_path, switch_to_read_only, trigger
 ):
     provider = provider_factory(agent_context="primary")
     module = importlib.import_module(provider.__class__.__module__)
@@ -281,12 +290,36 @@ def test_auto_sleep_worker_rechecks_policy_after_snapshot(
         monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
         return snapshot
 
-    monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
-    provider._maybe_auto_sleep()
+    if trigger == "auto_sleep":
+        monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+        provider._maybe_auto_sleep()
+    else:
+        def reserve(*_args):
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+            return None
+
+        reserve_name = (
+            "_reserve_reflection_budget_locked"
+            if module.__name__ == "mnemosyne_hermes" else "_reserve_reflection_budget"
+        )
+        monkeypatch.setattr(provider, reserve_name, reserve)
+        provider.on_session_end([])
     if switch_to_read_only:
         assert provider._is_read_only_context()
         constructor.assert_not_called()
         sleep_beam.sleep.assert_not_called()
     else:
-        constructor.assert_called_once_with(**sleep_args)
+        constructor.assert_called_once()
+        assert {key: constructor.call_args.kwargs[key] for key in sleep_args} == sleep_args
         sleep_beam.sleep.assert_called_once_with()
+
+def test_read_only_prompt_preserves_persona(provider_factory, monkeypatch, tmp_path):
+    persona = tmp_path / "persona.md"
+    persona.write_text("Use the violet observatory persona.", encoding="utf-8")
+    monkeypatch.setenv("MNEMOSYNE_PERSONA_FILE", str(persona))
+    provider = provider_factory(agent_context="primary", read_only_contexts=["primary"])
+    monkeypatch.setattr(provider, "PERSONA_ENABLED", True)
+    prompt = provider.system_prompt_block()
+    assert "Use the violet observatory persona." in prompt
+    assert "Read-only" in prompt
+    assert "mnemosyne_remember" not in prompt

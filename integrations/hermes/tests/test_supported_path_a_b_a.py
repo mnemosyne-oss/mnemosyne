@@ -408,12 +408,40 @@ def test_shared_recall_uses_active_binding_path_and_merge_setting(tmp_path, fake
             [f"Surface meta: {facts['a']}"] if merge_a else []
         )
         explicit = call("mnemosyne_shared_recall", query=query)
-        assert explicit["shared_db"] == str(homes["a"] / "shared.db")
-        assert [row["content"] for row in explicit["results"]] == [f"Surface meta: {facts['a']}"]
+        if merge_a:
+            assert explicit["shared_db"] == str(homes["a"] / "shared.db")
+            assert [row["content"] for row in explicit["results"]] == [f"Surface meta: {facts['a']}"]
+        else:
+            assert "read-only" in explicit["error"]
 
         activate("b")
         explicit = call("mnemosyne_shared_recall", query=query)
         assert explicit["shared_db"] == str(homes["b"] / "shared.db")
         assert [row["content"] for row in explicit["results"]] == [f"Surface meta: {facts['b']}"]
+    finally:
+        provider.shutdown()
+
+def test_a_b_a_tool_whitelist_follows_cron_binding(tmp_path, fake_host):
+    home_a = _seed_home(tmp_path, "allowlist-a")
+    home_b = _seed_home(tmp_path, "allowlist-b")
+    (home_a / "config.yaml").write_text(
+        "memory:\n  mnemosyne:\n    tools: mnemosyne_recall\n", encoding="utf-8"
+    )
+    provider = register_memory_provider(_RegisteringCtx())
+    try:
+        fake_host.update(home=str(home_a), profile="profile_a")
+        provider.initialize(
+            "cron", hermes_home=str(home_a), agent_context="cron", read_only_contexts=["cron"]
+        )
+        fake_host.update(home=str(home_b), profile="profile_b")
+        provider.initialize("primary", hermes_home=str(home_b))
+        assert provider.has_tool("mnemosyne_stats")
+
+        fake_host.update(home=str(home_a), profile="profile_a")
+        assert [schema["name"] for schema in provider.get_tool_schemas()] == ["mnemosyne_recall"]
+        denied = json.loads(provider.handle_tool_call("mnemosyne_stats", {}))
+        assert denied["error"] == "Unknown Mnemosyne tool: mnemosyne_stats"
+        recall = json.loads(provider.handle_tool_call("mnemosyne_recall", {"query": "otter"}))
+        assert "results" in recall
     finally:
         provider.shutdown()

@@ -203,6 +203,10 @@ blocks write tools (including sync and persona changes), automatic turn
 capture, mirrored writes, and session-end consolidation in that context.
 Opening the database can still create or migrate its schema.
 
+Shared-bank reads in read-only contexts require `shared_surface_read: true`
+under `memory.mnemosyne`. This setting enables shared-result merging and
+makes the shared recall and stats tools eligible for the configured tool list.
+
 ### Machine notice filtering
 
 `sync_turn()` uses a deterministic, best-effort text filter to detect and drop

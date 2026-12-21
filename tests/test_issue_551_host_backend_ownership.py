@@ -354,3 +354,24 @@ def test_acquire_waits_for_final_release_to_finish(tmp_path, provider_class, mon
         leaving.shutdown()
         joining.shutdown()
         set_host_llm_backend(None)
+
+
+def test_read_only_cron_shutdown_preserves_skipped_peers_backend(tmp_path, provider_class):
+    cron = provider_class()
+    skipped = provider_class()
+    try:
+        cron.initialize(
+            "cron", hermes_home=str(tmp_path / "cron"),
+            agent_context="cron", read_only_contexts=["cron"],
+        )
+        assert cron._beam is not None
+        skipped.initialize("skip", hermes_home=str(tmp_path / "skip"), agent_context="subagent")
+        assert skipped._beam is None
+        backend = get_host_llm_backend()
+        assert backend is not None
+        cron.shutdown()
+        assert get_host_llm_backend() is backend
+    finally:
+        cron.shutdown()
+        skipped.shutdown()
+        set_host_llm_backend(None)
