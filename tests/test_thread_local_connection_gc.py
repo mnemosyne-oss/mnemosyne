@@ -128,6 +128,7 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
     module = importlib.import_module(module_name)
     ready = threading.Event()
     release = threading.Event()
+    release_timed_out = threading.Event()
     errors = []
 
     def churn_connections():
@@ -135,7 +136,8 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
             for index in range(64):
                 module._get_connection(tmp_path / f"database-{index}.db")
             ready.set()
-            release.wait(timeout=_CHURN_TIMEOUT)
+            if not release.wait(timeout=_CHURN_TIMEOUT):
+                release_timed_out.set()
         except Exception as exc:  # pragma: no cover - surfaced by the assertion
             errors.append(exc)
             ready.set()
@@ -148,6 +150,8 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
         assert ready.wait(timeout=_CHURN_TIMEOUT)
         assert not errors
         assert _directory_database_fd_count(tmp_path) <= 20
+        # The count only means something if the worker was still waiting.
+        assert not release_timed_out.is_set()
     finally:
         if gc_was_enabled:
             gc.enable()
