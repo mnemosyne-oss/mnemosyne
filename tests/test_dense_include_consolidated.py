@@ -579,3 +579,47 @@ def test_same_id_twin_does_not_shadow_working_dense_content(tmp_path, monkeypatc
     assert hits[0]["content"] == "wug qlorf mboseo", (
         "a working-row dense score must not return the episodic twin's text"
     )
+
+
+def test_enhanced_recall_does_not_replay_results_ranked_without_the_discount(tmp_path, monkeypatch):
+    """Entries persisted under version 32 predate the consolidated discount."""
+    from mnemosyne.core import polyphonic_recall
+
+    query_vec, other_direction = np.eye(2, beam_module.EMBEDDING_DIM, dtype=np.float32)
+    monkeypatch.setenv(ENV, "1")
+    monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1")
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _q: query_vec)
+    memory = BeamMemory(session_id="s-979", db_path=tmp_path / "upgrade.db")
+    rows = [("fresh", None, 0.8 * query_vec + 0.6 * other_direction)]
+    for index, cosine in enumerate(np.linspace(1.0, 0.94, 24), start=1):
+        rows.append((
+            f"neighbor-{index}", "2026-09-10",
+            cosine * query_vec + np.sqrt(1.0 - cosine**2) * other_direction,
+        ))
+    try:
+        for memory_id, consolidated_at, embedding in rows:
+            memory.conn.execute(
+                "INSERT INTO working_memory "
+                "(id, content, source, timestamp, session_id, scope, consolidated_at) "
+                "VALUES (?, ?, 'decision', '2026-12-17', 's-979', 'session', ?)",
+                (memory_id, f"note {memory_id}", consolidated_at),
+            )
+            memory.conn.execute(
+                "INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)",
+                (memory_id, json.dumps(embedding.tolist()), "test-model"),
+            )
+        memory.conn.commit()
+
+        def ids():
+            return [row["id"] for row in memory.recall_enhanced("soil amendment", top_k=1)]
+
+        with monkeypatch.context() as previous_release:
+            previous_release.setattr(BeamMemory, "_ENHANCED_RECALL_CACHE_VERSION", 32)
+            previous_release.setattr(polyphonic_recall, "_CONSOLIDATED_WM_RANK_WEIGHT", 1.0)
+            assert ids() == ["neighbor-1"]
+
+        assert ids() == ["fresh"]
+    finally:
+        memory.conn.close()
