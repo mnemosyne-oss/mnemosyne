@@ -2352,10 +2352,6 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             elif isinstance(_skip_raw, (list, tuple, set)):
                 self._skip_contexts = set(str(s).strip() for s in _skip_raw if str(s).strip())
 
-        self._write_slot()["read_only_contexts"] = self._resolve_read_only_contexts(
-            kwargs.get("read_only_contexts")
-        )
-
         shared_surface_read = kwargs.get("shared_surface_read")
         if shared_surface_read is None:
             shared_surface_read = self._read_config_key("shared_surface_read")
@@ -3139,11 +3135,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # Apply provider-specific config from kwargs (Hermes-passed) or config.yaml fallback
         self._apply_provider_config(kwargs)
 
-        skip_context = (
-            agent_context in self._skip_contexts
-            and agent_context not in self._write_slot()["read_only_contexts"]
-        )
-        read_only_context = agent_context in self._write_slot()["read_only_contexts"]
+        read_only_contexts = self._resolve_read_only_contexts(kwargs.get("read_only_contexts"))
+        self._write_slot()["read_only_contexts"] = read_only_contexts
+        read_only_context = agent_context in read_only_contexts
+        skip_context = agent_context in self._skip_contexts and not read_only_context
         if skip_context or read_only_context:
             self._release_host_llm_backend_ownership()
 
