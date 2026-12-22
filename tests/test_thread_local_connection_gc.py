@@ -150,8 +150,6 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
         assert ready.wait(timeout=_CHURN_TIMEOUT)
         assert not errors
         assert _directory_database_fd_count(tmp_path) <= 20
-        # The count only means something if the worker was still waiting.
-        assert not release_timed_out.is_set()
     finally:
         if gc_was_enabled:
             gc.enable()
@@ -160,6 +158,9 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
         gc.collect()
         # Checked here so a stuck worker is also reported when the body fails.
         assert not worker.is_alive(), "churn worker did not exit"
+        # The count only means something if the worker waited to be released.
+        # Read after the join, so the flag cannot still be on its way.
+        assert not release_timed_out.is_set(), "churn worker stopped waiting early"
 
 
 # ── Explicit release contract (mnemosyne#1163) ───────────────────────────────
