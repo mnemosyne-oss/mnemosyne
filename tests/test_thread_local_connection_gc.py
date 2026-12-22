@@ -154,7 +154,8 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
         release.set()
         worker.join(timeout=_CHURN_TIMEOUT)
         gc.collect()
-    assert not worker.is_alive()
+        # Checked here so a stuck worker is also reported when the body fails.
+        assert not worker.is_alive(), "churn worker did not exit"
 
 
 # ── Explicit release contract (mnemosyne#1163) ───────────────────────────────
