@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import sys
 import threading
+import types
 from pathlib import Path
 
 import pytest
@@ -438,3 +439,60 @@ def test_read_only_cold_start_registers_route_before_failed_open(tmp_path, provi
     finally:
         provider.shutdown()
         set_host_llm_backend(previous_backend)
+
+
+@pytest.mark.parametrize("read_only_open", ("succeeds", "fails"))
+@pytest.mark.parametrize("other_binding", ("open_fails", "validation_fails", "skipped"))
+def test_read_only_binding_keeps_lease_when_another_home_is_unavailable(
+    tmp_path, monkeypatch, read_only_open, other_binding
+):
+    """Only the packaged adapter retains one binding per Hermes home."""
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.syspath_prepend(str(INTEGRATION_SRC))
+    # Without the host every home shares one binding key.
+    host = types.ModuleType("hermes_constants")
+    host.get_hermes_home = lambda: None
+    host.hermes_home_key = str
+    monkeypatch.setitem(sys.modules, "hermes_constants", host)
+    module = importlib.import_module("mnemosyne_hermes")
+    provider = module.MnemosyneMemoryProvider()
+    real_beam_class = module._get_beam_class
+
+    def unavailable_beam():
+        return _raise_init_failure
+
+    try:
+        if read_only_open == "fails":
+            monkeypatch.setattr(module, "_get_beam_class", unavailable_beam)
+        provider.initialize(
+            "cron", hermes_home=str(tmp_path / "cron"),
+            agent_context="cron", read_only_contexts=["cron"],
+        )
+        backend = get_host_llm_backend()
+        assert backend is not None
+        monkeypatch.setattr(module, "_get_beam_class", real_beam_class)
+
+        other_home = str(tmp_path / "other")
+        if other_binding == "open_fails":
+            monkeypatch.setattr(module, "_get_beam_class", unavailable_beam)
+            provider.initialize("other", hermes_home=other_home)
+        elif other_binding == "validation_fails":
+            def invalid_tools(**_kwargs):
+                raise ValueError("synthetic unknown tool")
+
+            monkeypatch.setattr(provider, "_configured_tool_schemas", invalid_tools)
+            with pytest.raises(ValueError):
+                provider.initialize("other", hermes_home=other_home)
+        else:
+            provider.initialize("other", hermes_home=other_home, agent_context="subagent")
+
+        assert provider._owns_host_llm_backend
+        assert module._host_llm_owner_count == 1
+        assert get_host_llm_backend() is backend
+
+        provider.shutdown()
+        assert module._host_llm_owner_count == 0
+        assert get_host_llm_backend() is None
+    finally:
+        provider.shutdown()
+        set_host_llm_backend(None)

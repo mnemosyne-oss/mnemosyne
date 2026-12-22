@@ -2054,10 +2054,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     logger.debug("Mnemosyne could not unregister Hermes auxiliary LLM backend: %s", exc)
 
     def _release_host_llm_lease_if_idle(self, *, keep_registered: bool = False) -> None:
-        """A reinitialization can leave other writable bindings on this provider."""
+        """A reinitialization can leave other bindings that still use the route.
+
+        A read-only binding keeps it even when its database open failed.
+        """
         if any(
             slot.get("beam") is not None
-            and slot.get("agent_context", "primary") not in slot.get("read_only_contexts", ())
+            or slot.get("agent_context", "primary") in slot.get("read_only_contexts", ())
             for slot in self._bindings.values()
         ):
             return
