@@ -7,7 +7,7 @@ Facts are stored as TripleStore triples, not replacements for raw text.
 
 Uses the same LLM fallback chain as local_llm.py:
 
-0. Host-provided LLM backend (when MNEMOSYNE_HOST_LLM_ENABLED=true and a
+0. Host-provided LLM backend (when host_llm_enabled resolves to true and a
    backend is registered). On host attempt with no usable output, skips
    the remote URL and goes straight to local GGUF.
 1. Remote OpenAI-compatible API (if MNEMOSYNE_LLM_BASE_URL set

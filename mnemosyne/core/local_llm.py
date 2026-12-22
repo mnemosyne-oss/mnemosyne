@@ -1010,7 +1010,7 @@ def _summarize_memories(
 
     Fallback chain:
 
-    0. Host-provided LLM backend, only if MNEMOSYNE_HOST_LLM_ENABLED=true,
+    0. Host-provided LLM backend, only if host_llm_enabled resolves to true,
        MNEMOSYNE_LLM_ENABLED=true, AND a backend is registered. When this
        path is attempted but produces no usable text, the existing remote
        URL is **skipped** — falls through to local GGUF, then None. This
