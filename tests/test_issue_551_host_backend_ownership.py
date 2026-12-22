@@ -356,7 +356,8 @@ def test_acquire_waits_for_final_release_to_finish(tmp_path, provider_class, mon
         set_host_llm_backend(None)
 
 
-def test_read_only_cron_shutdown_preserves_skipped_peers_backend(tmp_path, provider_class):
+@pytest.mark.parametrize("cron_first", (True, False))
+def test_read_only_and_skipped_peer_share_route_until_last_shutdown(tmp_path, provider_class, cron_first):
     cron = provider_class()
     skipped = provider_class()
     try:
@@ -369,8 +370,12 @@ def test_read_only_cron_shutdown_preserves_skipped_peers_backend(tmp_path, provi
         assert skipped._beam is None
         backend = get_host_llm_backend()
         assert backend is not None
-        cron.shutdown()
+
+        first, last = (cron, skipped) if cron_first else (skipped, cron)
+        first.shutdown()
         assert get_host_llm_backend() is backend
+        last.shutdown()
+        assert get_host_llm_backend() is None
     finally:
         cron.shutdown()
         skipped.shutdown()
@@ -395,8 +400,10 @@ def test_failed_read_only_reinit_preserves_host_route(tmp_path, provider_class, 
         )
         assert provider._beam is None
         assert isinstance(provider._init_error, OSError)
-        assert not provider._owns_host_llm_backend
+        assert provider._owns_host_llm_backend
         assert get_host_llm_backend() is backend
+        provider.shutdown()
+        assert get_host_llm_backend() is None
     finally:
         provider.shutdown()
         set_host_llm_backend(None)
@@ -425,9 +432,9 @@ def test_read_only_cold_start_registers_route_before_failed_open(tmp_path, provi
         backend = backends_at_open[0]
         assert backend is not None
         assert get_host_llm_backend() is backend
-        assert not provider._owns_host_llm_backend
+        assert provider._owns_host_llm_backend
         provider.shutdown()
-        assert get_host_llm_backend() is backend
+        assert get_host_llm_backend() is None
     finally:
         provider.shutdown()
         set_host_llm_backend(previous_backend)

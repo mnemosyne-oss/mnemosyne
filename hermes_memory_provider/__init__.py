@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import threading
+import weakref
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -448,6 +449,8 @@ _active_provider_count: int = 0
 # acquire nor release this ownership lease. _host_llm_lock serializes every
 # lease transition with the register/unregister call it guards.
 _host_llm_owner_count: int = 0
+_host_llm_skipped_users = weakref.WeakSet()
+_host_llm_cleanup_pending = False
 _host_llm_lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
@@ -1920,35 +1923,45 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _acquire_host_llm_backend_ownership(
         self, *, take_lease: bool = True, keep_existing: bool = False
     ) -> None:
-        """Register the backend, taking a shutdown lease for writable providers."""
+        """Register the backend and track the provider's use of the route."""
         global _host_llm_owner_count
         with _host_llm_lock:
             if self._owns_host_llm_backend:
                 return
             try:
-                if keep_existing:
-                    from mnemosyne.core.llm_backends import get_host_llm_backend
-                    if get_host_llm_backend() is not None:
-                        return
+                from mnemosyne.core.llm_backends import get_host_llm_backend
                 from hermes_memory_provider.hermes_llm_adapter import register_hermes_host_llm
-                if not register_hermes_host_llm():
-                    return
+
+                if not (keep_existing and get_host_llm_backend() is not None):
+                    if not register_hermes_host_llm():
+                        return
             except Exception as exc:
                 logger.debug("Mnemosyne could not register Hermes auxiliary LLM backend: %s", exc)
                 return
             if take_lease:
+                _host_llm_skipped_users.discard(self)
                 self._owns_host_llm_backend = True
                 _host_llm_owner_count += 1
+            else:
+                _host_llm_skipped_users.add(self)
 
     def _release_host_llm_backend_ownership(self, *, keep_registered: bool = False) -> None:
-        """Release this provider's lease and optionally retain the registration."""
-        global _host_llm_owner_count
+        """Release one lifecycle and finish deferred cleanup after its last user."""
+        global _host_llm_owner_count, _host_llm_cleanup_pending
         with _host_llm_lock:
-            if not self._owns_host_llm_backend:
-                return
-            self._owns_host_llm_backend = False
-            _host_llm_owner_count = max(0, _host_llm_owner_count - 1)
-            if _host_llm_owner_count == 0 and not keep_registered:
+            _host_llm_skipped_users.discard(self)
+            if self._owns_host_llm_backend:
+                self._owns_host_llm_backend = False
+                _host_llm_owner_count -= 1
+                if _host_llm_owner_count == 0 and not keep_registered:
+                    _host_llm_cleanup_pending = True
+            if (
+                not keep_registered
+                and _host_llm_cleanup_pending
+                and not _host_llm_owner_count
+                and not _host_llm_skipped_users
+            ):
+                _host_llm_cleanup_pending = False
                 try:
                     from hermes_memory_provider.hermes_llm_adapter import unregister_hermes_host_llm
                     unregister_hermes_host_llm()
@@ -2549,12 +2562,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
         read_only_context = self._is_read_only_context()
         skip_context = self._agent_context in self._skip_contexts and not read_only_context
-        if skip_context or read_only_context:
-            self._release_host_llm_backend_ownership(keep_registered=read_only_context)
+        if skip_context:
+            self._release_host_llm_backend_ownership(keep_registered=True)
 
         if read_only_context:
             # Like skipped contexts, publish Hermes routing before DB work.
-            self._acquire_host_llm_backend_ownership(take_lease=False, keep_existing=True)
+            self._acquire_host_llm_backend_ownership(keep_existing=True)
 
         if skip_context:
             self._acquire_host_llm_backend_ownership(take_lease=False)
@@ -2633,10 +2646,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._init_error = e
             self._unavailable_reason_code = "init_failed"
             self._unavailable_reason = ""
-            # A failed re-init releases only its own former primary lease.
-            # New failed primaries never registered a backend, so they must not
-            # clear an existing skip-context or peer registration.
-            self._release_host_llm_backend_ownership()
+            # Read-only initialization publishes routing before opening the
+            # database, so its lease survives the failure until shutdown.
+            if not read_only_context:
+                self._release_host_llm_backend_ownership()
 
         # C13: activate AFTER the BeamMemory init result is known. If
         # init succeeded (_beam is set) the provider is the live memory
@@ -5185,9 +5198,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         drain_timed_out = thread is not None and thread.is_alive()
         self._session_end_thread = None
 
-        # Only a successfully initialized primary provider owns a backend lease.
-        # Releasing a non-owner (skip context or failed initialization) is a no-op;
-        # the final owner clears the global backend.
+        # The last lease schedules cleanup. A live skipped peer may still
+        # need the route, in which case its shutdown completes cleanup.
         self._release_host_llm_backend_ownership()
         # The consolidation worker owns this lock while sleeping. After the
         # bounded drain expires, reacquiring it here would turn the timeout into
