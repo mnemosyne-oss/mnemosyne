@@ -177,13 +177,14 @@ mnemosyne sync --db-path /path/to/mnemosyne.db --remote https://my-vps:8765
 
 During sleep, automatic model refresh checks renamed facts against the same
 owner's current slots in that category. Generic answers such as `off` can
-belong to independent settings. If a distinctive fact matches one slot
-exactly, sleep rejects the duplicate and records the existing slot name.
-Updating a renamed slot requires a normalized name match or a known user
-alias with matching content, plus supersession evidence. Body similarity
-alone leaves the proposal pending, as do ambiguous matches
-and concurrent changes to the target. Hermes diagnostics list pending
-proposals but cannot resolve them. Sleep does not automatically retry them.
+belong to independent settings. A normalized name match or a known user
+alias with matching content identifies a renamed slot. For that slot, an
+identical value is rejected with the existing name recorded, and a changed
+value requires supersession evidence. A shared value alone (for example,
+the same home city and birth city) leaves the proposal pending, as do
+ambiguous matches and concurrent changes to the target. Hermes diagnostics
+list pending proposals but cannot resolve them. Sleep does not automatically
+retry them.
 An operator can inspect them with `list_model_refresh_proposals` in
 `mnemosyne.core.model_refresh` and use `reject_model_refresh_proposal`
 to close an unwanted proposal. Applying one manually uses its proposed name.

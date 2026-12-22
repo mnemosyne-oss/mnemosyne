@@ -157,15 +157,36 @@ def test_changed_body_under_new_name_supersedes_only_with_evidence(card):
 
 
 @pytest.mark.parametrize(
-    "name, body", [("code_editor", "Python"), ("lang", "Prefers Rust.")]
+    "original, name, body",
+    [
+        ("home_city", "birth_city", "Tokyo"),
+        ("programming_language", "code_editor", "Python"),
+        ("programming_language", "lang", "Prefers Rust."),
+    ],
 )
-def test_identical_fact_under_a_new_name_is_rejected_without_writing(card, name, body):
+def test_equal_values_in_unrelated_slots_stay_pending(card, original, name, body):
     store, propose = card
-    assert propose("programming_language", body)
+    assert propose(original, body)
+    before = store.export_all()
+    assert not propose(name, body, status="pending", **STRONG)
+    assert store.export_all() == before
+
+
+@pytest.mark.parametrize(
+    "original, name, body",
+    [
+        ("home_city", "Home City", "Tokyo"),
+        ("username", "handle", "necopinus"),
+        ("language", "lang", "Prefers Rust."),
+    ],
+)
+def test_renamed_duplicate_records_the_matched_slot(card, original, name, body):
+    store, propose = card
+    assert propose(original, body)
     before = store.export_all()
     assert not propose(
         name, body, status="rejected",
-        reason="duplicate of canonical slot model:user::programming_language",
+        reason=f"duplicate of canonical slot model:user::{original}",
         **STRONG,
     )
     assert store.export_all() == before

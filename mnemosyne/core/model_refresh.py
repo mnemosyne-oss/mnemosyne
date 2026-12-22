@@ -575,6 +575,9 @@ def maybe_auto_apply_model_refresh_proposal(
         return False
 
     if current is not None and current["name"] != name:
+        # A shared value alone cannot justify a terminal rejection or a write.
+        if not _same_slot(category, name, current["name"]):
+            return False
         if _is_ephemeral_or_sensitive({**metadata, "name": current["name"]}):
             reject_model_refresh_proposal(
                 beam, proposal_id,
@@ -588,9 +591,6 @@ def maybe_auto_apply_model_refresh_proposal(
                 reason=f"duplicate of canonical slot {category}::{current['name']}",
                 validator="sleep_model_refresh_auto_validation",
             )
-            return False
-        # Rejecting a duplicate is a no-op. Only a write needs slot identity.
-        if not _same_slot(category, name, current["name"]):
             return False
     if current is not None and current["body"].strip() != body:
         if confidence < auto_apply_conflict_min_confidence() or len(evidence_ids) < auto_apply_conflict_min_evidence():
