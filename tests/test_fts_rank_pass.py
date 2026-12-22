@@ -21,12 +21,16 @@ def test_episode_rank_pass_does_not_push_rowids_into_the_match(tmp_path):
     finally:
         beam.conn.set_trace_callback(None)
 
-    assert len(rows) == 8
-    assert not [s for s in statements if "rowid IN (" in s and "MATCH" in s]
-    expected = dict(beam.conn.execute(
-        "SELECT rowid, rank FROM fts_episodes WHERE fts_episodes MATCH ?",
-        (" OR ".join(terms),),
-    ).fetchall())
-    assert [(r["rowid"], r["rank"]) for r in rows] == [
-        (r["rowid"], expected[r["rowid"]]) for r in rows
+    # Candidate selection orders and limits its statements; the rank pass does neither.
+    rank_passes = [
+        s for s in statements
+        if s.startswith("SELECT rowid, rank FROM fts_episodes") and "ORDER BY" not in s
     ]
+    assert len(rank_passes) == 1
+    assert "rowid IN (" not in rank_passes[0]
+    expected = beam.conn.execute(
+        "SELECT rowid, rank FROM fts_episodes WHERE fts_episodes MATCH ?"
+        " ORDER BY rank, rowid LIMIT 8",
+        (" OR ".join(terms),),
+    ).fetchall()
+    assert [(r["rowid"], r["rank"]) for r in rows] == [tuple(r) for r in expected]
