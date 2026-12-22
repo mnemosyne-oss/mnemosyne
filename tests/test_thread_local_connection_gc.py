@@ -149,11 +149,12 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
         assert not errors
         assert _directory_database_fd_count(tmp_path) <= 20
     finally:
-        release.set()
-        worker.join(timeout=_CHURN_TIMEOUT)
         if gc_was_enabled:
             gc.enable()
+        release.set()
+        worker.join(timeout=_CHURN_TIMEOUT)
         gc.collect()
+    assert not worker.is_alive()
 
 
 # ── Explicit release contract (mnemosyne#1163) ───────────────────────────────
