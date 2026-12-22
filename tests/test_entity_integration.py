@@ -12,10 +12,11 @@ import sys
 import os
 import unittest
 import tempfile
-import sqlite3
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
+from mnemosyne.core.annotations import AnnotationStore
+from mnemosyne.core.beam import BeamMemory
 from mnemosyne.core.entities import extract_entities_regex, find_similar_entities
 from mnemosyne.core.triples import TripleStore
 from mnemosyne.core.memory import remember, recall, _get_connection
@@ -165,6 +166,20 @@ class TestRememberEntityIntegration(unittest.TestCase):
         results = recall("Abdias", top_k=5)
         contents = [r.get("content", "") for r in results]
         self.assertTrue(any("Abdias" in c for c in contents))
+
+    def test_remember_stores_proper_name_mentions(self):
+        """Months, weekdays, places and languages reach stored mentions (#1128)."""
+        beam = BeamMemory(session_id="s1", db_path=self.db_path)
+        memory_id = beam.remember(
+            "she flew to Europe in August, spoke English on Monday",
+            extract_entities=True,
+        )
+
+        rows = AnnotationStore(self.db_path).query_by_memory(memory_id, kind="mentions")
+        self.assertEqual(
+            sorted(r["value"] for r in rows),
+            ["August", "English", "Europe", "Monday"],
+        )
 
 
 class TestEndToEndEntityWorkflow(unittest.TestCase):

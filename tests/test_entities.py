@@ -467,6 +467,27 @@ class TestStopWords(unittest.TestCase):
         # Stop words are lowercase
         self.assertIn("The".lower(), ENTITY_EXTRACTION_STOP_WORDS)
 
+    def test_proper_names_are_not_stop_words(self):
+        # The built-in list applies to every store, so a real name in it can
+        # never be extracted as a single word (#1128).
+        cases = {
+            "We are expanding to Europe next year": ["Europe"],
+            "The report is in English": ["English"],
+            "August revenue was strong": ["August"],
+            "Lunch with Sarah on Monday": ["Lunch", "Monday", "Sarah"],
+            "Standup moved to Mondays": ["Mondays", "Standup"],
+            "she flew to Europe in August, spoke English on Monday":
+                ["August", "English", "Europe", "Monday"],
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(sorted(extract_entities_regex(text)), expected)
+
+    def test_neighbouring_noise_words_stay_filtered(self):
+        self.assertEqual(
+            extract_entities_regex("Audit the Endpoints, Even the Mixture"), []
+        )
+
 
 class TestEdgeCases(unittest.TestCase):
     """Test edge cases and error handling."""
