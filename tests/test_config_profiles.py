@@ -597,12 +597,16 @@ def test_config_write_keeps_the_owner_of_the_replaced_file(tmp_path, monkeypatch
     path.write_text("host_llm_enabled: false\n", encoding="utf-8")
     owner = path.stat()
     calls = []
-    monkeypatch.setattr(os, "chown", lambda _path, uid, gid: calls.append((uid, gid)))
+    monkeypatch.setattr(os, "chown", lambda *args: calls.append(args))
 
     with config_module._atomic_config_write(path) as handle:
         handle.write("host_llm_enabled: true\n")
 
-    assert calls == [(owner.st_uid, owner.st_gid)]
+    [(chowned, uid, gid)] = calls
+    assert (uid, gid) == (owner.st_uid, owner.st_gid)
+    # Ownership belongs on the replacement, before it takes the target's place.
+    assert Path(chowned).parent == path.parent
+    assert Path(chowned).suffix == ".tmp"
 
 
 def test_config_cleanup_failure_does_not_hide_the_write_error(tmp_path, monkeypatch):
@@ -611,7 +615,10 @@ def test_config_cleanup_failure_does_not_hide_the_write_error(tmp_path, monkeypa
     path = tmp_path / "config.yaml"
     path.write_text("host_llm_enabled: false\n", encoding="utf-8")
 
-    def locked(*_args, **_kwargs):
+    attempts = []
+
+    def locked(target, **_kwargs):
+        attempts.append(target)
         raise PermissionError("temporary file is locked")
 
     monkeypatch.setattr(Path, "unlink", locked)
@@ -619,4 +626,5 @@ def test_config_cleanup_failure_does_not_hide_the_write_error(tmp_path, monkeypa
         with config_module._atomic_config_write(path):
             raise RuntimeError("write failed")
 
+    assert [attempt.suffix for attempt in attempts] == [".tmp"]
     assert path.read_text(encoding="utf-8") == "host_llm_enabled: false\n"
