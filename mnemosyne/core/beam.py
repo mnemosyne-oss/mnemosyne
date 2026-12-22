@@ -652,6 +652,8 @@ def _english_quote_spans(content: str):
     """Pair quote delimiters in one forward scan, keeping outer spans."""
     pending: dict[str, list[int]] = {end: [] for end in _EN_QUOTE_ENDS.values()}
     decade_openings: dict[str, int] = {}
+    # Decade openers set aside for a newer quote, in case they close after all.
+    displaced_decades: dict[str, int] = {}
     ends_by_start: dict[int, int | None] = {}
     possible_closes: dict[str, tuple[int, int]] = {}
     previous_opening: tuple[str, int] | None = None
@@ -723,8 +725,18 @@ def _english_quote_spans(content: str):
             if closing in possible_closes:
                 close(closing, possible_closes[closing][1])
             else:
-                # The earlier decade mark belongs to the surrounding prose.
-                decade_openings.pop(closing)
+                # The earlier decade mark belongs to the surrounding prose,
+                # unless a closing mark is later left over for it.
+                displaced_decades[closing] = decade_openings.pop(closing)
+        if (
+            delimiter in displaced_decades and delimiter not in decade_openings
+            # A straight closer is also held as a tentative opener; only a
+            # real opener may claim this mark first.
+            and all(content[opening - 1] in ".!?…" for opening in pending.get(delimiter, ()))
+            and before and before in ".!?…" and not after_word
+        ):
+            ends_by_start[displaced_decades.pop(delimiter)] = end
+            continue
         if pending.get(delimiter) or delimiter in decade_openings:
             if delimiter not in "'’":
                 close(delimiter, end)

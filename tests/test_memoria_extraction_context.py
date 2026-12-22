@@ -246,6 +246,27 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
             "Morgan mumbled quietly, 'Em? I love the old dashboard layout.'",
             ["I like the blue dashboard layout"],
         ),
+        # A later stray closing mark shows the decade opened a real quotation.
+        (
+            "Morgan said '90s music is timeless. I like the blue dashboard layout. "
+            "Riley murmured 'Em?' and left.'",
+            [],
+        ),
+        (
+            "Morgan said ‘90s music is timeless. I like the blue dashboard layout. "
+            "Riley murmured ‘Em?’ and left.’",
+            [],
+        ),
+        (
+            "Morgan said '90s music is timeless. I like the blue dashboard layout. "
+            "Riley said 'hello' and left.'",
+            [],
+        ),
+        (
+            "The crowd shouted '90s slogans. I like the blue dashboard layout. "
+            "Morgan said 'hello'.",
+            ["I like the blue dashboard layout"],
+        ),
         ("Morgan shouted '90s music is timeless. I love the old dashboard layout.'", []),
         ("Morgan shouted ‘90s music is timeless. I love the old dashboard layout.’", []),
         (
