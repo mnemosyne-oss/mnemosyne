@@ -529,3 +529,61 @@ class TestProfileCreate:
         assert not config_path.exists()
         config.ensure_seeded()
         assert config_path.exists()
+
+
+@pytest.mark.parametrize("writer", ["set", "set_many"])
+def test_reader_during_a_config_write_still_sees_the_opt_out(tmp_path, monkeypatch, writer):
+    """A reader must never fall back to the environment while YAML is rewritten."""
+    import yaml
+
+    from mnemosyne.core.config import MnemosyneConfig, peek_bool
+
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
+    MnemosyneConfig.reset_instance()
+    try:
+        config = MnemosyneConfig.get_instance()
+        config.set("host_llm_enabled", False)
+        path = tmp_path / "config.yaml"
+        path.chmod(0o640)
+        seen = []
+        real_dump = yaml.dump
+
+        def read_during_write(*args, **kwargs):
+            seen.append(peek_bool("host_llm_enabled"))
+            return real_dump(*args, **kwargs)
+
+        monkeypatch.setattr(yaml, "dump", read_during_write)
+        if writer == "set":
+            config.set("vec_type", "int8")
+        else:
+            config.set_many({"vec_type": "int8"})
+
+        assert seen == [False]
+        assert peek_bool("host_llm_enabled") is False
+        if os.name != "nt":
+            assert path.stat().st_mode & 0o777 == 0o640
+        assert not list(tmp_path.glob("*.tmp"))
+    finally:
+        MnemosyneConfig.reset_instance()
+
+
+def test_config_write_keeps_a_symlinked_file(tmp_path, monkeypatch):
+    from mnemosyne.core.config import MnemosyneConfig
+
+    target = tmp_path / "dotfiles.yaml"
+    target.write_text("host_llm_enabled: false\n", encoding="utf-8")
+    data = tmp_path / "data"
+    data.mkdir()
+    try:
+        (data / "config.yaml").symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(data))
+    MnemosyneConfig.reset_instance()
+    try:
+        MnemosyneConfig.get_instance().set("vec_type", "int8")
+        assert (data / "config.yaml").is_symlink()
+        assert "vec_type: int8" in target.read_text(encoding="utf-8")
+    finally:
+        MnemosyneConfig.reset_instance()

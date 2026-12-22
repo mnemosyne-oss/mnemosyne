@@ -101,3 +101,20 @@ def test_set_none_unregisters_backend():
     assert get_host_llm_backend() is not None
     set_host_llm_backend(None)
     assert get_host_llm_backend() is None
+
+
+def test_backend_registered_during_a_run_is_used_by_later_calls(tmp_path, monkeypatch):
+    """The run snapshots the opt-in, not whether a backend already exists."""
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
+    previous = llm_backends.get_host_llm_backend()
+    llm_backends.set_host_llm_backend(None)
+    try:
+        with llm_backends.beam_host_llm_config():
+            llm_backends.set_host_llm_backend(
+                llm_backends.CallableLLMBackend("late", lambda *a, **k: "x")
+            )
+            assert llm_backends.host_llm_enabled() is True
+    finally:
+        llm_backends.set_host_llm_backend(previous)

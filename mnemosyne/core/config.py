@@ -20,7 +20,11 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import threading
+import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -354,6 +358,31 @@ DEFAULTS: Dict[str, Any] = {
 }
 
 
+@contextmanager
+def _atomic_config_write(path: Path):
+    """Replace config.yaml in one step so readers never see a partial file."""
+    target = Path(os.path.realpath(path))  # keep a symlinked config a symlink
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(temporary, "x", encoding="utf-8") as handle:
+            try:
+                os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
+            except FileNotFoundError:
+                pass
+            yield handle
+        for attempt in range(5):
+            try:
+                os.replace(temporary, target)
+                break
+            except PermissionError:
+                # Windows refuses the swap while a reader holds the file open.
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _default_config_path(hermes_home: Optional[str] = None) -> Path:
     """Resolve the config.yaml path."""
     data_dir = os.environ.get("MNEMOSYNE_DATA_DIR")
@@ -482,7 +511,7 @@ class MnemosyneConfig:
                     seed_data[key] = default_val
 
             self._config_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._config_path, "w") as f:
+            with _atomic_config_write(self._config_path) as f:
                 f.write("# Mnemosyne config — edit freely, hot-reload with `mnemosyne config reload`\n")
                 f.write("# Precedence: config.yaml > env vars > hardcoded defaults\n")
                 f.write("# Values below reflect your current env vars where set, otherwise defaults.\n")
@@ -735,7 +764,7 @@ class MnemosyneConfig:
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Write back
-        with open(self._config_path, "w") as f:
+        with _atomic_config_write(self._config_path) as f:
             yaml.dump(existing, f, default_flow_style=False, sort_keys=True)
 
         # Refresh cache
@@ -767,7 +796,7 @@ class MnemosyneConfig:
         existing.update(items)
 
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._config_path, "w") as f:
+        with _atomic_config_write(self._config_path) as f:
             yaml.dump(existing, f, default_flow_style=False, sort_keys=True)
 
         self._yaml_mtime = 0.0

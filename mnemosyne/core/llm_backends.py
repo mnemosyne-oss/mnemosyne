@@ -130,8 +130,7 @@ def beam_host_llm_config(hermes_home: Optional[str] = None):
     if snapshot is not None and (not hermes_home or hermes_home == snapshot[0]):
         yield
         return
-    enabled = get_host_llm_backend() is not None and _resolve_host_llm_enabled(hermes_home)
-    token = _host_llm_opt_in.set((hermes_home, enabled))
+    token = _host_llm_opt_in.set((hermes_home, _resolve_host_llm_enabled(hermes_home)))
     try:
         yield
     finally:
