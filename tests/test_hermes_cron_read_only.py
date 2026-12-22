@@ -2,6 +2,8 @@
 
 import importlib
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -229,9 +231,16 @@ def test_read_only_cron_shared_bank_requires_opt_in(provider_factory, monkeypatc
     def call(tool, **args):
         return json.loads(provider.handle_tool_call(tool, args))
 
+    def shared_records():
+        with closing(sqlite3.connect(old_path)) as connection:
+            return records(connection)
+
     assert call("mnemosyne_shared_remember", content=FACT)["status"] == "stored_shared"
-    assert call("mnemosyne_shared_recall", query=QUERY)["results"]
-    assert call("mnemosyne_recall", query=QUERY)["shared_surface_read"] is True
+    for tool in ("mnemosyne_shared_recall", "mnemosyne_recall"):
+        before = shared_records()
+        result = call(tool, query=QUERY)
+        assert any(FACT in row["content"] for row in result["results"])
+        assert shared_records() != before
 
     provider.initialize(
         "cron", hermes_home=str(tmp_path / "hermes"),
@@ -251,10 +260,18 @@ def test_read_only_cron_shared_bank_requires_opt_in(provider_factory, monkeypatc
         read_only_contexts=["cron"], shared_surface_read=True,
         shared_surface_path=str(old_path),
     )
+    before = shared_records()
     for name in ("mnemosyne_shared_recall", "mnemosyne_shared_stats"):
         assert provider.has_tool(name)
-        assert call(name, query=QUERY)["shared_db"] == str(old_path)
-    assert call("mnemosyne_shared_recall", query=QUERY)["results"]
+        result = call(name, query=QUERY)
+        assert result["shared_db"] == str(old_path)
+        if name == "mnemosyne_shared_recall":
+            assert any(FACT in row["content"] for row in result["results"])
+        assert shared_records() == before
+    merged = call("mnemosyne_recall", query=QUERY)
+    assert any(FACT in row["content"] for row in merged["results"])
+    assert shared_records() == before
+
 
 
 @pytest.mark.parametrize("trigger", ["auto_sleep", "session_end"])

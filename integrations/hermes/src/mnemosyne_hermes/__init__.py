@@ -2019,20 +2019,30 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 self._owns_host_llm_backend = True
                 _host_llm_owner_count += 1
 
-    def _release_host_llm_backend_ownership(self) -> None:
-        """Release this provider's lease and clear only after the final owner."""
+    def _release_host_llm_backend_ownership(self, *, keep_registered: bool = False) -> None:
+        """Release this provider's lease and optionally retain the registration."""
         global _host_llm_owner_count
         with _provider_lock:
             if not self._owns_host_llm_backend:
                 return
             self._owns_host_llm_backend = False
             _host_llm_owner_count = max(0, _host_llm_owner_count - 1)
-            if _host_llm_owner_count == 0:
+            if _host_llm_owner_count == 0 and not keep_registered:
                 try:
                     from .hermes_llm_adapter import unregister_hermes_host_llm
                     unregister_hermes_host_llm()
                 except Exception as exc:
                     logger.debug("Mnemosyne could not unregister Hermes auxiliary LLM backend: %s", exc)
+
+    def _release_host_llm_lease_if_idle(self, *, keep_registered: bool = False) -> None:
+        """A reinitialization can leave other writable bindings on this provider."""
+        if any(
+            slot.get("beam") is not None
+            and slot.get("agent_context", "primary") not in slot.get("read_only_contexts", ())
+            for slot in self._bindings.values()
+        ):
+            return
+        self._release_host_llm_backend_ownership(keep_registered=keep_registered)
 
     def _init_audit_log(self) -> None:
         """Initialize audit log co-located with the active provider DB."""
@@ -3109,6 +3119,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
         agent_context = kwargs.get("agent_context", "primary")
         self._agent_context = agent_context
+        read_only_contexts = self._resolve_read_only_contexts(kwargs.get("read_only_contexts"))
+        self._write_slot()["read_only_contexts"] = read_only_contexts
+        read_only_context = agent_context in read_only_contexts
 
         # Re-init rebinds the verbatim ledger: entries recorded under a
         # previous session must never leak their exclusion into the new one.
@@ -3123,7 +3136,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         try:
             self._configured_tool_schemas(hermes_home=self._hermes_home or None)
         except Exception:
-            self._release_host_llm_backend_ownership()
+            self._release_host_llm_lease_if_idle(keep_registered=read_only_context)
             self._deactivate_in_module()
             raise
         self._agent_identity = (
@@ -3135,12 +3148,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # Apply provider-specific config from kwargs (Hermes-passed) or config.yaml fallback
         self._apply_provider_config(kwargs)
 
-        read_only_contexts = self._resolve_read_only_contexts(kwargs.get("read_only_contexts"))
-        self._write_slot()["read_only_contexts"] = read_only_contexts
-        read_only_context = agent_context in read_only_contexts
         skip_context = agent_context in self._skip_contexts and not read_only_context
         if skip_context or read_only_context:
-            self._release_host_llm_backend_ownership()
+            self._release_host_llm_lease_if_idle(keep_registered=read_only_context)
 
         if skip_context:
             self._acquire_host_llm_backend_ownership(take_lease=False)
@@ -3249,7 +3259,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             # A failed re-init releases only its own former primary lease.
             # New failed primaries never registered a backend, so they must not
             # clear an existing skip-context or peer registration.
-            self._release_host_llm_backend_ownership()
+            self._release_host_llm_lease_if_idle(keep_registered=read_only_context)
             # A transient SQLite failure (writer holding the lock at the exact
             # moment this session initialized) must not disable memory for the
             # session's whole lifetime. Stash the init args so the per-turn

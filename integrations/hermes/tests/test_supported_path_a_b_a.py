@@ -26,6 +26,7 @@ import json
 import sqlite3
 import sys
 import types
+from contextlib import closing
 
 import pytest
 
@@ -401,12 +402,20 @@ def test_shared_recall_uses_active_binding_path_and_merge_setting(tmp_path, fake
                     shared_surface_read=merge_a,
                 )
 
+        def shared_credit(name):
+            with closing(sqlite3.connect(homes[name] / "shared.db")) as connection:
+                return connection.execute(
+                    "SELECT id, recall_count, last_recalled FROM working_memory ORDER BY id"
+                ).fetchall()
+
         activate("a")
+        before_a = shared_credit("a")
         merged = call("mnemosyne_recall", query=query)
         assert merged["shared_surface_read"] is merge_a
         assert [row["content"] for row in merged["results"]] == (
             [f"Surface meta: {facts['a']}"] if merge_a else []
         )
+        assert shared_credit("a") == before_a
         explicit = call("mnemosyne_shared_recall", query=query)
         if merge_a:
             assert explicit["shared_db"] == str(homes["a"] / "shared.db")
@@ -414,10 +423,13 @@ def test_shared_recall_uses_active_binding_path_and_merge_setting(tmp_path, fake
         else:
             assert "read-only" in explicit["error"]
 
+        assert shared_credit("a") == before_a
         activate("b")
+        before_b = shared_credit("b")
         explicit = call("mnemosyne_shared_recall", query=query)
         assert explicit["shared_db"] == str(homes["b"] / "shared.db")
         assert [row["content"] for row in explicit["results"]] == [f"Surface meta: {facts['b']}"]
+        assert shared_credit("b") != before_b
     finally:
         provider.shutdown()
 
@@ -445,3 +457,40 @@ def test_a_b_a_tool_whitelist_follows_cron_binding(tmp_path, fake_host):
         assert "results" in recall
     finally:
         provider.shutdown()
+
+def test_failed_read_only_binding_keeps_writable_peers_llm_lease(tmp_path, fake_host, monkeypatch):
+    import mnemosyne_hermes as plugin
+    from mnemosyne.core.llm_backends import get_host_llm_backend, set_host_llm_backend
+
+    home_a = _seed_home(tmp_path, "leased-a")
+    home_b = _seed_home(tmp_path, "failing-b")
+    previous_backend = get_host_llm_backend()
+    provider = register_memory_provider(_RegisteringCtx())
+    try:
+        fake_host.update(home=str(home_a), profile="profile_a")
+        provider.initialize("primary", hermes_home=str(home_a))
+        backend = get_host_llm_backend()
+        assert backend is not None
+        assert provider._owns_host_llm_backend
+        beam_a = provider._beam
+
+        def fail_open(**_kwargs):
+            assert get_host_llm_backend() is backend
+            raise OSError("Profile database is unavailable")
+
+        monkeypatch.setattr(plugin, "_get_beam_class", lambda: fail_open)
+        fake_host.update(home=str(home_b), profile="profile_b")
+        provider.initialize(
+            "cron", hermes_home=str(home_b), agent_context="cron", read_only_contexts=["cron"],
+        )
+        assert provider._beam is None
+        assert isinstance(provider._init_error, OSError)
+        assert provider._owns_host_llm_backend
+        assert get_host_llm_backend() is backend
+
+        fake_host.update(home=str(home_a), profile="profile_a")
+        assert provider._beam is beam_a
+        _write_canonical(provider, "a", "The writable binding is still available.")
+    finally:
+        provider.shutdown()
+        set_host_llm_backend(previous_backend)

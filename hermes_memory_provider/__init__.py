@@ -1934,15 +1934,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 self._owns_host_llm_backend = True
                 _host_llm_owner_count += 1
 
-    def _release_host_llm_backend_ownership(self) -> None:
-        """Release this provider's lease and clear only after the final owner."""
+    def _release_host_llm_backend_ownership(self, *, keep_registered: bool = False) -> None:
+        """Release this provider's lease and optionally retain the registration."""
         global _host_llm_owner_count
         with _host_llm_lock:
             if not self._owns_host_llm_backend:
                 return
             self._owns_host_llm_backend = False
             _host_llm_owner_count = max(0, _host_llm_owner_count - 1)
-            if _host_llm_owner_count == 0:
+            if _host_llm_owner_count == 0 and not keep_registered:
                 try:
                     from hermes_memory_provider.hermes_llm_adapter import unregister_hermes_host_llm
                     unregister_hermes_host_llm()
@@ -2544,7 +2544,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         read_only_context = self._is_read_only_context()
         skip_context = self._agent_context in self._skip_contexts and not read_only_context
         if skip_context or read_only_context:
-            self._release_host_llm_backend_ownership()
+            self._release_host_llm_backend_ownership(keep_registered=read_only_context)
 
         if skip_context:
             self._acquire_host_llm_backend_ownership(take_lease=False)

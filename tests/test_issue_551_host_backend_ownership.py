@@ -375,3 +375,28 @@ def test_read_only_cron_shutdown_preserves_skipped_peers_backend(tmp_path, provi
         cron.shutdown()
         skipped.shutdown()
         set_host_llm_backend(None)
+
+
+def test_failed_read_only_reinit_preserves_host_route(tmp_path, provider_class, monkeypatch):
+    provider = provider_class()
+    module = sys.modules[provider_class.__module__]
+    try:
+        home = str(tmp_path / "hermes")
+        provider.initialize("primary", hermes_home=home)
+        backend = get_host_llm_backend()
+        assert backend is not None
+
+        def unavailable(**_kwargs):
+            raise OSError("Profile database is unavailable")
+
+        monkeypatch.setattr(module, "_get_beam_class", lambda: unavailable)
+        provider.initialize(
+            "cron", hermes_home=home, agent_context="cron", read_only_contexts=["cron"],
+        )
+        assert provider._beam is None
+        assert isinstance(provider._init_error, OSError)
+        assert not provider._owns_host_llm_backend
+        assert get_host_llm_backend() is backend
+    finally:
+        provider.shutdown()
+        set_host_llm_backend(None)
