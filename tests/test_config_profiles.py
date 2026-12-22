@@ -587,3 +587,36 @@ def test_config_write_keeps_a_symlinked_file(tmp_path, monkeypatch):
         assert "vec_type: int8" in target.read_text(encoding="utf-8")
     finally:
         MnemosyneConfig.reset_instance()
+
+
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="POSIX ownership")
+def test_config_write_keeps_the_owner_of_the_replaced_file(tmp_path, monkeypatch):
+    from mnemosyne.core import config as config_module
+
+    path = tmp_path / "config.yaml"
+    path.write_text("host_llm_enabled: false\n", encoding="utf-8")
+    owner = path.stat()
+    calls = []
+    monkeypatch.setattr(os, "chown", lambda _path, uid, gid: calls.append((uid, gid)))
+
+    with config_module._atomic_config_write(path) as handle:
+        handle.write("host_llm_enabled: true\n")
+
+    assert calls == [(owner.st_uid, owner.st_gid)]
+
+
+def test_config_cleanup_failure_does_not_hide_the_write_error(tmp_path, monkeypatch):
+    from mnemosyne.core import config as config_module
+
+    path = tmp_path / "config.yaml"
+    path.write_text("host_llm_enabled: false\n", encoding="utf-8")
+
+    def locked(*_args, **_kwargs):
+        raise PermissionError("temporary file is locked")
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    with pytest.raises(RuntimeError, match="write failed"):
+        with config_module._atomic_config_write(path):
+            raise RuntimeError("write failed")
+
+    assert path.read_text(encoding="utf-8") == "host_llm_enabled: false\n"

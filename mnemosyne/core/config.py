@@ -360,15 +360,26 @@ DEFAULTS: Dict[str, Any] = {
 
 @contextmanager
 def _atomic_config_write(path: Path):
-    """Replace config.yaml in one step so readers never see a partial file."""
+    """Replace config.yaml in one step so readers never see a partial file.
+
+    Keeps the mode and, where permitted, the owner. Windows ACL entries and
+    hard links to the previous file are not carried over.
+    """
     target = Path(os.path.realpath(path))  # keep a symlinked config a symlink
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     try:
         with open(temporary, "x", encoding="utf-8") as handle:
             try:
-                os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
+                previous = target.stat()
             except FileNotFoundError:
-                pass
+                previous = None
+            if previous is not None:
+                if hasattr(os, "chown"):
+                    try:
+                        os.chown(temporary, previous.st_uid, previous.st_gid)
+                    except PermissionError:
+                        logger.debug("Could not keep the owner of %s", target)
+                os.chmod(temporary, stat.S_IMODE(previous.st_mode))
             yield handle
         for attempt in range(5):
             try:
@@ -380,7 +391,11 @@ def _atomic_config_write(path: Path):
                     raise
                 time.sleep(0.05)
     finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            # Never replace the write error with a cleanup error.
+            logger.warning("Could not remove temporary config file %s", temporary, exc_info=True)
 
 
 def _default_config_path(hermes_home: Optional[str] = None) -> Path:
