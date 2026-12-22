@@ -247,7 +247,7 @@ class CanonicalStore:
         writer_id: str = "",
         writer_home: str = "",
         *,
-        _expected_current_id: Optional[int] = None,
+        _expected_current: Optional[tuple[int, str]] = None,
     ) -> Optional[Dict]:
         """Upsert the canonical value for ``(owner_id, category, name)``.
 
@@ -261,8 +261,8 @@ class CanonicalStore:
         ``status`` key: ``"created"``, ``"unchanged"``, or ``"updated"``.
         Returns ``None`` when the current write policy rejects ``body``;
         policy rejection does not modify the canonical slot or its history.
-        If supplied, ``_expected_current_id`` must still be live under the
-        write lock. A stale match also returns ``None`` without writing.
+        If supplied, ``_expected_current`` must match the live (id, body) under
+        the write lock. A stale match returns ``None`` without writing.
 
         Raises ``ValueError`` if owner_id / category / name / body is empty —
         the slot key and value must all be non-blank for the uniqueness
@@ -292,8 +292,9 @@ class CanonicalStore:
                 (owner_id, category, name),
             ).fetchone()
 
-            if _expected_current_id is not None and (
-                current is None or current["id"] != _expected_current_id
+            # A forced import can replace the body while retaining the row ID.
+            if _expected_current is not None and (
+                current is None or (current["id"], current["body"]) != _expected_current
             ):
                 self.conn.rollback()
                 return None

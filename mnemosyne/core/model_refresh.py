@@ -409,7 +409,9 @@ def apply_model_refresh_proposal(
         source="sleep_model_refresh",
         confidence=coerce_confidence(metadata.get("confidence"), 0.5),
         _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
-        _expected_current_id=_matched_slot["id"] if _matched_slot is not None else None,
+        _expected_current=(
+            (_matched_slot["id"], _matched_slot["body"]) if _matched_slot is not None else None
+        ),
     )
     if canonical is None:
         # A concurrent replacement or retirement invalidates the decision.
@@ -472,8 +474,15 @@ def _renamed_slots(rows: List[Dict], name: str, body: str) -> List[Dict]:
         return named
 
     tokens = _fact_tokens(body)
+    # Short facts like "Prefers Rust." need full equality. A bare answer
+    # like "yes" can legitimately belong to many unrelated slots.
+    short_fact = len(tokens) == 1 and tokens != {"yes"}
+    normalized = " ".join(body.casefold().split()) if short_fact else None
     matches = []
     for row in rows:
+        if normalized and normalized == " ".join(row["body"].casefold().split()):
+            matches.append(row)
+            continue
         existing = _fact_tokens(row["body"])
         smaller, larger = sorted((tokens, existing), key=len)
         if smaller <= larger and (len(smaller) >= 2 or any(len(t) >= 5 for t in smaller)):

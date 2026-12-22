@@ -7,18 +7,21 @@ from mnemosyne.core.beam import BeamMemory
 from mnemosyne.core.canonical import CanonicalStore
 
 
+STRONG = {"confidence": 0.99, "evidence_count": 3}
+
+
 @pytest.fixture
 def card(tmp_path):
     beam = BeamMemory(session_id="aliases", db_path=tmp_path / "mnemo.db")
     store = CanonicalStore(db_path=beam.db_path, conn=beam.conn)
 
-    def propose(name, body, *, strong=False, status=None):
-        ids = ["wm-a", "wm-b", "wm-c"] if strong else ["wm-a", "wm-b"]
+    def propose(name, body, *, confidence=0.94, evidence_count=2, status=None):
+        ids = [f"wm-{i}" for i in range(evidence_count)]
         proposal = {
             "category": "model:user",
             "name": name,
             "body": body,
-            "confidence": 0.99 if strong else 0.94,
+            "confidence": confidence,
             "evidence_ids": ids,
             "action": "update",
         }
@@ -45,11 +48,11 @@ def test_renamed_model_refresh_uses_the_existing_live_slot(card):
     store, propose = card
     assert propose("user_name", "necopinus")
     assert not propose("user_name", "different")
-    assert not propose("handle", "necopinus", strong=True, status="rejected")
+    assert not propose("handle", "necopinus", status="rejected", **STRONG)
     assert not propose("user_handle", "User handle/name: necopinus.", status="pending")
     assert not propose("User-Name", "different")
-    assert propose("UserName", "revised", strong=True)
-    assert propose("handle", "User handle: revised.", strong=True)
+    assert propose("UserName", "revised", **STRONG)
+    assert propose("handle", "User handle: revised.", **STRONG)
     live = store.list("default", "model:user")
     assert [(row["name"], row["body"]) for row in live] == [
         ("user_name", "User handle: revised.")
@@ -65,6 +68,8 @@ def test_short_words_and_unrelated_slots_do_not_block_new_facts(card):
     store.forget("default", "model:user", "old")
     assert propose("replies", "yes")
     assert propose("region_code", "northern hemisphere")
+    assert propose("programming_language", "Prefers Rust.")
+    assert propose("editor", "Uses Rust extensions.")
 
 
 def test_ambiguous_restatement_does_not_replace_an_arbitrary_fact(card):
@@ -72,7 +77,7 @@ def test_ambiguous_restatement_does_not_replace_an_arbitrary_fact(card):
     store.remember("default", "model:user", "home", "north west London")
     store.remember("default", "model:user", "office", "north west Manchester")
     before = store.list("default", "model:user")
-    assert not propose("region", "north west", strong=True, status="pending")
+    assert not propose("region", "north west", status="pending", **STRONG)
     assert store.list("default", "model:user") == before
 
 
@@ -80,23 +85,49 @@ def test_normalized_name_takes_precedence_over_body_similarity(card):
     store, propose = card
     store.remember("default", "model:user", "first", "Spanish")
     store.remember("default", "model:user", "ui_language", "English")
-    assert propose("UI-Language", "Spanish", strong=True)
+    assert propose("UI-Language", "Spanish", **STRONG)
     assert store.recall("default", "model:user", "ui_language")["body"] == "Spanish"
 
 
-@pytest.mark.parametrize("value", ["Español", "日本語を勉強中"])
-def test_non_ascii_renamed_duplicate_is_rejected(card, value):
+@pytest.mark.parametrize("value", ["Español", "日本語を勉強中", "日本語", "Rust"])
+def test_renamed_language_duplicate_is_rejected(card, value):
     store, propose = card
     assert propose("language", value)
-    assert not propose("lang", value, strong=True, status="rejected")
+    assert not propose("lang", value, status="rejected", **STRONG)
     assert len(store.list("default", "model:user")) == 1
+
+
+@pytest.mark.parametrize("confidence,evidence_count", [(0.99, 2), (0.94, 3)])
+def test_renamed_slot_requires_both_thresholds(card, confidence, evidence_count):
+    store, propose = card
+    assert propose("home_city", "Tokyo")
+    before = store.export_all()
+    assert not propose(
+        "Home City", "Osaka", confidence=confidence,
+        evidence_count=evidence_count, status="rejected",
+    )
+    assert store.export_all() == before
+
+
+@pytest.mark.parametrize("method", ["recall", "list"])
+def test_lookup_failure_leaves_original_proposal_pending(card, monkeypatch, method):
+    store, propose = card
+    assert propose("home_city", "Tokyo")
+    before = store.export_all()
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("canonical lookup unavailable")
+
+    monkeypatch.setattr(CanonicalStore, method, unavailable)
+    assert not propose("Home City", "Osaka", status="pending", **STRONG)
+    assert store.export_all() == before
 
 
 def test_changed_body_under_new_name_supersedes_only_with_evidence(card):
     store, propose = card
     assert propose("home_city", "Tokyo")
     assert not propose("Home City", "Osaka", status="rejected")
-    assert propose("Home City", "Osaka", strong=True, status="applied")
+    assert propose("Home City", "Osaka", status="applied", **STRONG)
     assert [r["name"] for r in store.list("default", "model:user")] == ["home_city"]
     history = store.history("default", "model:user", "home_city")
     assert [(r["version"], r["body"]) for r in history] == [(2, "Osaka"), (1, "Tokyo")]
@@ -107,34 +138,47 @@ def test_shared_value_does_not_identify_the_slot(card, body):
     store, propose = card
     assert propose("programming_language", "Python")
     before = store.list("default", "model:user")
-    assert not propose("code_editor", body, strong=True, status="pending")
+    assert not propose("code_editor", body, status="pending", **STRONG)
     assert store.list("default", "model:user") == before
+
+
+@pytest.mark.parametrize("body", ["Prefers Rust.", "  prefers   RUST.  "])
+def test_short_identical_fact_under_unrelated_name_stays_pending(card, body):
+    store, propose = card
+    assert propose("programming_language", "Prefers Rust.")
+    before = store.export_all()
+    assert not propose("lang", body, status="pending", **STRONG)
+    assert store.export_all() == before
 
 
 def test_resolved_slot_must_pass_write_policy(card):
     store, propose = card
     store.remember("default", "model:user", "temporary city", "Osaka")
-    assert not propose("temporary_city", "Tokyo", strong=True, status="rejected")
+    assert not propose("temporary_city", "Tokyo", status="rejected", **STRONG)
     assert store.recall("default", "model:user", "temporary city")["body"] == "Osaka"
 
 
-@pytest.mark.parametrize("retire", [False, True])
-def test_concurrent_change_to_matched_slot_leaves_proposal_pending(card, monkeypatch, retire):
+@pytest.mark.parametrize("change", ["replace", "retire", "restore"])
+def test_concurrent_change_to_matched_slot_leaves_proposal_pending(card, monkeypatch, change):
     store, propose = card
     assert propose("home_city", "Tokyo")
     remember = CanonicalStore.remember
 
     def change_first(self, *args, **kwargs):
-        if retire:
+        if change == "restore":
+            row, = store.export_all()
+            stats = store.import_all([{**row, "body": "Kyoto"}], force=True)
+            assert stats["overwritten"] == 1
+        elif change == "retire":
             store.forget("default", "model:user", "home_city")
         else:
             remember(store, "default", "model:user", "home_city", "Kyoto")
         return remember(self, *args, **kwargs)
 
     monkeypatch.setattr(CanonicalStore, "remember", change_first)
-    assert not propose("Home City", "Osaka", strong=True, status="pending")
+    assert not propose("Home City", "Osaka", status="pending", **STRONG)
     current = store.recall("default", "model:user", "home_city")
-    if retire:
+    if change == "retire":
         assert current is None
     else:
         assert current["body"] == "Kyoto"
