@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 
 from mnemosyne.core import llm_backends
 from mnemosyne.core.llm_backends import (
