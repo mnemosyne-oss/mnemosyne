@@ -19,6 +19,11 @@ _CONNECTION_MODULES = (
     "mnemosyne.core.beam",
 )
 
+# Opening connections triggers periodic full ``gc.collect()`` calls, whose cost
+# grows with the heap, so a late test in a full-suite run can take many times
+# longer than the same test in isolation. These waits only guard against a hang.
+_CHURN_TIMEOUT = 60
+
 
 def _database_fd_count(db_path: Path) -> int:
     """Count descriptors held for one SQLite database and its sidecars."""
@@ -130,7 +135,7 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
             for index in range(64):
                 module._get_connection(tmp_path / f"database-{index}.db")
             ready.set()
-            release.wait(timeout=5)
+            release.wait(timeout=_CHURN_TIMEOUT)
         except Exception as exc:  # pragma: no cover - surfaced by the assertion
             errors.append(exc)
             ready.set()
@@ -140,12 +145,12 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
     worker = threading.Thread(target=churn_connections)
     worker.start()
     try:
-        assert ready.wait(timeout=5)
+        assert ready.wait(timeout=_CHURN_TIMEOUT)
         assert not errors
         assert _directory_database_fd_count(tmp_path) <= 20
     finally:
         release.set()
-        worker.join(timeout=5)
+        worker.join(timeout=_CHURN_TIMEOUT)
         if gc_was_enabled:
             gc.enable()
         gc.collect()
