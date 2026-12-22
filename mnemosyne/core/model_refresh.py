@@ -380,6 +380,7 @@ def apply_model_refresh_proposal(
     owner_id: str = "default",
     validator: str = "",
     auto_applied: bool = False,
+    _matched_slot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Apply one pending proposal to CanonicalStore and mark it applied."""
 
@@ -398,6 +399,8 @@ def apply_model_refresh_proposal(
     from mnemosyne.core.canonical import CanonicalStore
 
     store = CanonicalStore(db_path=beam.db_path, conn=beam.conn)
+    if _matched_slot is not None:
+        metadata["name"] = _matched_slot["name"]
     canonical = store.remember(
         owner_id,
         metadata["category"],
@@ -406,7 +409,11 @@ def apply_model_refresh_proposal(
         source="sleep_model_refresh",
         confidence=coerce_confidence(metadata.get("confidence"), 0.5),
         _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
+        _expected_current_id=_matched_slot["id"] if _matched_slot is not None else None,
     )
+    if canonical is None:
+        # A concurrent replacement or retirement invalidates the decision.
+        return {"status": "pending", "proposal_id": proposal_id}
     metadata["status"] = "applied"
     metadata["applied_by"] = validator or "system"
     metadata["applied_owner_id"] = owner_id
@@ -441,9 +448,20 @@ def _slot_key(name: str) -> str:
 
 
 def _fact_tokens(body: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9]{3,}", body.casefold())) - {
+    return set(re.findall(r"[^\W_]{3,}", body.casefold())) - {
         "user", "prefers", "and", "the", "for", "with",
     }
+
+
+def _same_slot(category: str, name: str, target: str) -> bool:
+    """A shared value alone never authorizes a write to a different key."""
+    key, other = _slot_key(name), _slot_key(target)
+    if key and key == other:
+        return True
+    # Only consider these aliases after the bodies also matched.
+    return category == "model:user" and {key, other} in (
+        {"username", "handle"}, {"language", "lang"},
+    )
 
 
 def _renamed_slots(rows: List[Dict], name: str, body: str) -> List[Dict]:
@@ -472,8 +490,8 @@ def maybe_auto_apply_model_refresh_proposal(
     """Validate and automatically resolve one sleep model-refresh proposal.
 
     Normal product behavior is automated: strong durable candidates are applied;
-    weak, ephemeral, unsupported, or unsafe candidates are rejected. Pending rows
-    remain only when auto-apply is explicitly disabled by deployment config.
+    weak, ephemeral, unsupported, or unsafe candidates are rejected. Uncertain
+    matches, stale targets and unavailable stores leave the proposal pending.
     """
 
     if not auto_apply_enabled():
@@ -533,21 +551,30 @@ def maybe_auto_apply_model_refresh_proposal(
         current = store.recall(owner_id, category, name)
         if current is None:
             matches = _renamed_slots(store.list(owner_id, category), name, body)
-            # Never pick an arbitrary supersession target. Leave it pending
-            # for manual review, just as when the store cannot be read.
+            # Never pick an arbitrary supersession target.
             if len(matches) > 1:
                 return False
             current = matches[0] if matches else None
     except Exception:
         return False
 
-    if current is not None and current["name"] != name and current["body"].strip() == body:
-        reject_model_refresh_proposal(
-            beam, proposal_id,
-            reason=f"duplicate of canonical slot {category}::{current['name']}",
-            validator="sleep_model_refresh_auto_validation",
-        )
-        return False
+    if current is not None and current["name"] != name:
+        if not _same_slot(category, name, current["name"]):
+            return False
+        if _is_ephemeral_or_sensitive({**metadata, "name": current["name"]}):
+            reject_model_refresh_proposal(
+                beam, proposal_id,
+                reason="resolved canonical slot is ephemeral or sensitive",
+                validator="sleep_model_refresh_auto_validation",
+            )
+            return False
+        if current["body"].strip() == body:
+            reject_model_refresh_proposal(
+                beam, proposal_id,
+                reason=f"duplicate of canonical slot {category}::{current['name']}",
+                validator="sleep_model_refresh_auto_validation",
+            )
+            return False
     if current is not None and current["body"].strip() != body:
         if confidence < auto_apply_conflict_min_confidence() or len(evidence_ids) < auto_apply_conflict_min_evidence():
             reject_model_refresh_proposal(
@@ -557,15 +584,12 @@ def maybe_auto_apply_model_refresh_proposal(
             )
             return False
 
-        if current["name"] != name:
-            metadata["name"] = current["name"]
-            _save_metadata(beam, proposal_id, metadata)
-
-    apply_model_refresh_proposal(
+    result = apply_model_refresh_proposal(
         beam,
         proposal_id,
         owner_id=owner_id,
         validator="sleep_model_refresh_auto_apply",
         auto_applied=True,
+        _matched_slot=current,
     )
-    return True
+    return result["status"] == "applied"

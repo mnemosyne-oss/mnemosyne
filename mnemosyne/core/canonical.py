@@ -246,6 +246,8 @@ class CanonicalStore:
         _write_kind: object = "public",
         writer_id: str = "",
         writer_home: str = "",
+        *,
+        _expected_current_id: Optional[int] = None,
     ) -> Optional[Dict]:
         """Upsert the canonical value for ``(owner_id, category, name)``.
 
@@ -259,6 +261,8 @@ class CanonicalStore:
         ``status`` key: ``"created"``, ``"unchanged"``, or ``"updated"``.
         Returns ``None`` when the current write policy rejects ``body``;
         policy rejection does not modify the canonical slot or its history.
+        If supplied, ``_expected_current_id`` must still be live under the
+        write lock. A stale match also returns ``None`` without writing.
 
         Raises ``ValueError`` if owner_id / category / name / body is empty —
         the slot key and value must all be non-blank for the uniqueness
@@ -287,6 +291,12 @@ class CanonicalStore:
                 "AND valid_until IS NULL",
                 (owner_id, category, name),
             ).fetchone()
+
+            if _expected_current_id is not None and (
+                current is None or current["id"] != _expected_current_id
+            ):
+                self.conn.rollback()
+                return None
 
             if current is not None and current["body"] == body:
                 self.conn.commit()

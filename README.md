@@ -176,9 +176,15 @@ mnemosyne sync --db-path /path/to/mnemosyne.db --remote https://my-vps:8765
 ```
 
 During sleep, automatic model refresh checks renamed facts against the same
-owner's current slots in that category. A renamed duplicate is rejected.
-A changed fact needs the usual supersession evidence to update the original
-slot. Ambiguous matches stay pending for review.
+owner's current slots in that category. A normalized name match, or a known
+user alias with matching content, can identify a renamed duplicate. Sleep
+rejects duplicates and requires supersession evidence for a changed fact.
+Body similarity alone leaves the proposal pending, as do ambiguous matches
+and concurrent changes to the target. Hermes diagnostics list pending
+proposals but cannot resolve them. Sleep does not automatically retry them.
+An operator can inspect them with `list_model_refresh_proposals` in
+`mnemosyne.core.model_refresh` and use `reject_model_refresh_proposal`
+to close an unwanted proposal. Applying one manually uses its proposed name.
 
 `mnemosyne diagnose` reports working-memory rows without a stored compatibility
 embedding separately from `vec_working` index coverage. `--repair-vec-working`
