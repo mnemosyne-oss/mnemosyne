@@ -458,13 +458,16 @@ def test_a_b_a_tool_whitelist_follows_cron_binding(tmp_path, fake_host):
     finally:
         provider.shutdown()
 
-def test_failed_read_only_binding_keeps_writable_peers_llm_lease(tmp_path, fake_host, monkeypatch):
+
+@pytest.mark.parametrize("agent_context", ["primary", "cron"])
+def test_failed_binding_keeps_writable_peers_llm_lease(tmp_path, fake_host, monkeypatch, agent_context):
     import mnemosyne_hermes as plugin
     from mnemosyne.core.llm_backends import get_host_llm_backend, set_host_llm_backend
 
     home_a = _seed_home(tmp_path, "leased-a")
     home_b = _seed_home(tmp_path, "failing-b")
     previous_backend = get_host_llm_backend()
+    owners_before = plugin._host_llm_owner_count
     provider = register_memory_provider(_RegisteringCtx())
     try:
         fake_host.update(home=str(home_a), profile="profile_a")
@@ -481,7 +484,8 @@ def test_failed_read_only_binding_keeps_writable_peers_llm_lease(tmp_path, fake_
         monkeypatch.setattr(plugin, "_get_beam_class", lambda: fail_open)
         fake_host.update(home=str(home_b), profile="profile_b")
         provider.initialize(
-            "cron", hermes_home=str(home_b), agent_context="cron", read_only_contexts=["cron"],
+            "failed-b", hermes_home=str(home_b),
+            agent_context=agent_context, read_only_contexts=["cron"],
         )
         assert provider._beam is None
         assert isinstance(provider._init_error, OSError)
@@ -491,6 +495,18 @@ def test_failed_read_only_binding_keeps_writable_peers_llm_lease(tmp_path, fake_
         fake_host.update(home=str(home_a), profile="profile_a")
         assert provider._beam is beam_a
         _write_canonical(provider, "a", "The writable binding is still available.")
+
+        fake_host.update(home=None, profile=None)
+        if agent_context == "primary":
+            assert provider._beam is beam_a
+        else:
+            assert provider._beam is None
+
+        provider.shutdown()
+        assert not provider._owns_host_llm_backend
+        assert plugin._host_llm_owner_count == owners_before
+        if owners_before == 0:
+            assert get_host_llm_backend() is None
     finally:
         provider.shutdown()
         set_host_llm_backend(previous_backend)

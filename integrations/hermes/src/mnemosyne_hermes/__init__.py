@@ -2002,13 +2002,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 _active_provider_count = max(0, _active_provider_count - 1)
                 _provider_active = (_active_provider_count > 0)
 
-    def _acquire_host_llm_backend_ownership(self, *, take_lease: bool = True) -> None:
+    def _acquire_host_llm_backend_ownership(
+        self, *, take_lease: bool = True, keep_existing: bool = False
+    ) -> None:
         """Register the backend, taking a shutdown lease for writable providers."""
         global _host_llm_owner_count
         with _provider_lock:
             if self._owns_host_llm_backend:
                 return
             try:
+                if keep_existing:
+                    from mnemosyne.core.llm_backends import get_host_llm_backend
+                    if get_host_llm_backend() is not None:
+                        return
                 from .hermes_llm_adapter import register_hermes_host_llm
                 if not register_hermes_host_llm():
                     return
@@ -3152,6 +3158,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if skip_context or read_only_context:
             self._release_host_llm_lease_if_idle(keep_registered=read_only_context)
 
+        if read_only_context:
+            # Like skipped contexts, publish Hermes routing before DB work.
+            self._acquire_host_llm_backend_ownership(take_lease=False, keep_existing=True)
+
         if skip_context:
             self._acquire_host_llm_backend_ownership(take_lease=False)
             if had_beam:
@@ -3290,7 +3300,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._beam.canonical_owner_id = self._canonical_owner()
             self._beam.agent_context = agent_context
             self._activate_in_module()
-            self._acquire_host_llm_backend_ownership(take_lease=not read_only_context)
+            if not read_only_context:
+                self._acquire_host_llm_backend_ownership()
             self._init_audit_log()
 
     def system_prompt_block(self) -> str:

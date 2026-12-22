@@ -400,3 +400,34 @@ def test_failed_read_only_reinit_preserves_host_route(tmp_path, provider_class, 
     finally:
         provider.shutdown()
         set_host_llm_backend(None)
+
+
+def test_read_only_cold_start_registers_route_before_failed_open(tmp_path, provider_class, monkeypatch):
+    provider = provider_class()
+    module = sys.modules[provider_class.__module__]
+    previous_backend = get_host_llm_backend()
+    backends_at_open = []
+
+    def unavailable(**_kwargs):
+        backends_at_open.append(get_host_llm_backend())
+        raise OSError("Profile database is unavailable")
+
+    try:
+        set_host_llm_backend(None)
+        monkeypatch.setattr(module, "_get_beam_class", lambda: unavailable)
+        provider.initialize(
+            "cron", hermes_home=str(tmp_path / "hermes"),
+            agent_context="cron", read_only_contexts=["cron"],
+        )
+        assert provider._beam is None
+        assert isinstance(provider._init_error, OSError)
+        assert len(backends_at_open) == 1
+        backend = backends_at_open[0]
+        assert backend is not None
+        assert get_host_llm_backend() is backend
+        assert not provider._owns_host_llm_backend
+        provider.shutdown()
+        assert get_host_llm_backend() is backend
+    finally:
+        provider.shutdown()
+        set_host_llm_backend(previous_backend)
