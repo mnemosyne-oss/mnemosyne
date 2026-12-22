@@ -449,10 +449,17 @@ def _slot_key(name: str) -> str:
     return "".join(ch for ch in name.casefold() if ch.isalnum())
 
 
+_GENERIC_ANSWERS = {
+    "yes", "no", "on", "off", "true", "false", "none", "null", "enabled", "disabled",
+}
+
+
 def _fact_tokens(body: str) -> set[str]:
-    return set(re.findall(r"[^\W_]{3,}", body.casefold())) - {
+    tokens = set(re.findall(r"[^\W_]{3,}", body.casefold())) - {
         "user", "prefers", "and", "the", "for", "with",
     }
+    # Separate settings often share a bare answer. It cannot identify a slot.
+    return set() if tokens <= _GENERIC_ANSWERS else tokens
 
 
 def _same_slot(category: str, name: str, target: str) -> bool:
@@ -474,10 +481,10 @@ def _renamed_slots(rows: List[Dict], name: str, body: str) -> List[Dict]:
         return named
 
     tokens = _fact_tokens(body)
-    # Short facts like "Prefers Rust." need full equality. A bare answer
-    # like "yes" can legitimately belong to many unrelated slots.
-    short_fact = len(tokens) == 1 and tokens != {"yes"}
-    normalized = " ".join(body.casefold().split()) if short_fact else None
+    if not tokens:
+        return []
+    # Short facts like "Prefers Rust." need full equality.
+    normalized = " ".join(body.casefold().split()) if len(tokens) == 1 else None
     matches = []
     for row in rows:
         if normalized and normalized == " ".join(row["body"].casefold().split()):
@@ -568,8 +575,6 @@ def maybe_auto_apply_model_refresh_proposal(
         return False
 
     if current is not None and current["name"] != name:
-        if not _same_slot(category, name, current["name"]):
-            return False
         if _is_ephemeral_or_sensitive({**metadata, "name": current["name"]}):
             reject_model_refresh_proposal(
                 beam, proposal_id,
@@ -583,6 +588,9 @@ def maybe_auto_apply_model_refresh_proposal(
                 reason=f"duplicate of canonical slot {category}::{current['name']}",
                 validator="sleep_model_refresh_auto_validation",
             )
+            return False
+        # Rejecting a duplicate is a no-op. Only a write needs slot identity.
+        if not _same_slot(category, name, current["name"]):
             return False
     if current is not None and current["body"].strip() != body:
         if confidence < auto_apply_conflict_min_confidence() or len(evidence_ids) < auto_apply_conflict_min_evidence():

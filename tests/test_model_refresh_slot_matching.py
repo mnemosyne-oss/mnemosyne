@@ -15,7 +15,9 @@ def card(tmp_path):
     beam = BeamMemory(session_id="aliases", db_path=tmp_path / "mnemo.db")
     store = CanonicalStore(db_path=beam.db_path, conn=beam.conn)
 
-    def propose(name, body, *, confidence=0.94, evidence_count=2, status=None):
+    def propose(
+        name, body, *, confidence=0.94, evidence_count=2, status=None, reason=None
+    ):
         ids = [f"wm-{i}" for i in range(evidence_count)]
         proposal = {
             "category": "model:user",
@@ -36,6 +38,8 @@ def card(tmp_path):
             row = model_refresh._proposal_row(beam, pid)
             saved = model_refresh._load_metadata(row)
             assert saved["status"] == status
+            if reason is not None:
+                assert saved["rejection_reason"] == reason
             if status == "pending":
                 assert saved["name"] == name
         return applied
@@ -70,6 +74,25 @@ def test_short_words_and_unrelated_slots_do_not_block_new_facts(card):
     assert propose("region_code", "northern hemisphere")
     assert propose("programming_language", "Prefers Rust.")
     assert propose("editor", "Uses Rust extensions.")
+    assert {r["name"]: r["body"] for r in store.list("default", "model:user")} == {
+        "notifications": "yes",
+        "replies": "yes",
+        "region_code": "northern hemisphere",
+        "programming_language": "Prefers Rust.",
+        "editor": "Uses Rust extensions.",
+    }
+
+
+@pytest.mark.parametrize("answer", ["off", "true", "none", "false", "OFF.", "disabled"])
+def test_generic_answers_belong_to_independent_settings(card, answer):
+    store, propose = card
+    assert propose("email_notifications", answer)
+    assert not propose("Email Notifications", answer, status="rejected", **STRONG)
+    assert propose("desktop_notifications", answer, status="applied", **STRONG)
+    assert {r["name"]: r["body"] for r in store.list("default", "model:user")} == {
+        "email_notifications": answer,
+        "desktop_notifications": answer,
+    }
 
 
 def test_ambiguous_restatement_does_not_replace_an_arbitrary_fact(card):
@@ -133,21 +156,33 @@ def test_changed_body_under_new_name_supersedes_only_with_evidence(card):
     assert [(r["version"], r["body"]) for r in history] == [(2, "Osaka"), (1, "Tokyo")]
 
 
-@pytest.mark.parametrize("body", ["Python", "Uses Python extensions in VS Code."])
-def test_shared_value_does_not_identify_the_slot(card, body):
+@pytest.mark.parametrize(
+    "name, body", [("code_editor", "Python"), ("lang", "Prefers Rust.")]
+)
+def test_identical_fact_under_a_new_name_is_rejected_without_writing(card, name, body):
     store, propose = card
-    assert propose("programming_language", "Python")
-    before = store.list("default", "model:user")
-    assert not propose("code_editor", body, status="pending", **STRONG)
-    assert store.list("default", "model:user") == before
-
-
-@pytest.mark.parametrize("body", ["Prefers Rust.", "  prefers   RUST.  "])
-def test_short_identical_fact_under_unrelated_name_stays_pending(card, body):
-    store, propose = card
-    assert propose("programming_language", "Prefers Rust.")
+    assert propose("programming_language", body)
     before = store.export_all()
-    assert not propose("lang", body, status="pending", **STRONG)
+    assert not propose(
+        name, body, status="rejected",
+        reason="duplicate of canonical slot model:user::programming_language",
+        **STRONG,
+    )
+    assert store.export_all() == before
+
+
+@pytest.mark.parametrize(
+    "name, value, body",
+    [
+        ("code_editor", "Python", "Uses Python extensions in VS Code."),
+        ("lang", "Prefers Rust.", "  prefers   RUST.  "),
+    ],
+)
+def test_body_similarity_alone_cannot_retarget_a_write(card, name, value, body):
+    store, propose = card
+    assert propose("programming_language", value)
+    before = store.export_all()
+    assert not propose(name, body, status="pending", **STRONG)
     assert store.export_all() == before
 
 
