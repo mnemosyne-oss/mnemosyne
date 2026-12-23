@@ -22,6 +22,19 @@ _MAX_PARSED = 8000  # longer notes match only verbatim; never truncate them
 
 _FILLER = frozenset({"a", "an", "the", "please", "kindly", "just", "also", "always", "you"})
 _CONDITION = frozenset({"before", "after", "when", "if", "while", "unless", "until"})
+# Words that say how advice is phrased rather than what it is about. A
+# corrective plain-prose note only revises an earlier one when they share a
+# word beyond these, so unrelated advice does not reopen old notes.
+_GENERIC = frozenset(
+    """
+    about all also any are as at be because been before but by call can could
+    did do does doing for from get gets got had has have having in into is it
+    its just make may might must not now of on once only or over retry retries
+    retrying run set should so some than that the their then there these they
+    this those to try up use used using was were what when where which while
+    who will with without would
+    """.split()
+)
 _CORRECTIVE = frozenset(
     "not no cannot instead now correction corrected updated outdated wrong changed longer".split()
 )
@@ -86,7 +99,11 @@ def _revises(later: tuple, words: frozenset, subjects: frozenset) -> bool:
     shared = words & other_words
     if shared and len(shared) >= 0.5 * len(words | other_words):
         return True
-    return bool(other_words & _CORRECTIVE) and any("_" in w for w in shared)
+    if not (other_words & _CORRECTIVE):
+        return False
+    # Identifiers were the original corrective signal; plain prose needs a
+    # shared topic word that is not just instruction wording.
+    return any("_" in w for w in shared) or bool(shared - _GENERIC - _CORRECTIVE - _CONDITION)
 
 
 class Recent:

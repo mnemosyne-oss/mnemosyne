@@ -1,0 +1,65 @@
+"""Synthetic regression tests for plain-prose note revisions."""
+
+import pytest
+
+from mnemosyne_hermes.note_duplicates import Recent
+
+A = "For timeout retry with exponential backoff."
+B = "For timeout use a local cache instead."
+
+
+def row(content, id="m1"):
+    return {"id": id, "content": content}
+
+
+def given(*contents):
+    recent = Recent()
+    for content in contents:
+        recent.remember(row(content))
+    return recent
+
+
+def test_plain_prose_revision_allows_return_to_earlier_advice():
+    recent = given(A, B)
+    assert not recent.repeated(row(A, id="returning"))
+
+
+def test_plain_prose_revision_can_be_remembered_again():
+    recent = given(A, B)
+    recent.remember(row(A, id="returning"))
+    assert recent.repeated(row(A, id="later"))
+
+
+def test_plain_prose_revision_still_suppresses_the_replacement_itself():
+    assert given(A, B).repeated(row(B, id="other"))
+
+
+@pytest.mark.parametrize(
+    "unrelated",
+    [
+        "For large uploads use a local cache instead.",
+        "Use a local cache instead for invoices.",
+        "For disk errors use a local cache instead.",
+    ],
+)
+def test_unrelated_corrective_advice_does_not_invalidate_earlier_note(unrelated):
+    recent = given(A, unrelated)
+    assert recent.repeated(row(A, id="later"))
+
+
+@pytest.mark.parametrize(
+    "unrelated",
+    [
+        "Always use a local cache instead for invoices.",
+        "For billing retry uploads with a local cache instead.",
+    ],
+)
+def test_only_shared_generic_instruction_words_do_not_reopen_note(unrelated):
+    recent = given("Always use exponential backoff for timeout retries.", unrelated)
+    assert recent.repeated(row("Always use exponential backoff for timeout retries."))
+
+
+def test_shared_condition_word_alone_does_not_reopen_note():
+    note = "For timeout retry after failure."
+    recent = given(note, "After lunch use a local cache instead.")
+    assert recent.repeated(row(note))

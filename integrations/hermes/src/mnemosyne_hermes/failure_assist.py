@@ -17,10 +17,11 @@ import threading
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 
 from .failure_events import summarize
 from .failure_match import match_note
-from .failure_recall import recall_for
+from .failure_recall import _authors, recall_for
 from .failure_trigger import failure_step
 from .note_duplicates import Recent
 from .note_source import attribution
@@ -55,6 +56,7 @@ _NOTICE = (
 _FAILED = frozenset({"error", "failed"})
 _MARKERS = ('"error"', '"success"', '"exit_code"', '"returncode"')
 _live: weakref.WeakSet[FailureAssist] = weakref.WeakSet()
+# Serialize ownership changes with recording a delivered note.
 _guard = threading.Lock()
 
 
@@ -120,6 +122,23 @@ def _attach(result: str, payload: dict | None, note: str, source: str) -> str:
     return output
 
 
+def _owner_key(provider, session, beam) -> tuple:
+    # A profile may use the same physical bank as another profile. Use the
+    # host's profile even when the provider's bank isolation is disabled.
+    from . import _p1b_active_profile
+
+    bound_home = getattr(provider, "_persona_hermes_home", None)
+    home = bound_home() if callable(bound_home) else getattr(provider, "_hermes_home", None)
+    return (
+        session,
+        getattr(beam, "session_id", None),
+        Path(beam.db_path).resolve(),
+        Path(home).expanduser().resolve() if home else None,
+        _p1b_active_profile(),
+        _authors(provider, beam),
+    )
+
+
 @dataclass(eq=False)
 class _Turn:
     session: str
@@ -143,44 +162,51 @@ class FailureAssist:
 
     def arm(self, init_kwargs: dict) -> None:
         """Set eligibility from what the host explicitly passed to initialize()."""
-        self.stop()
-        self._armed = (
-            init_kwargs.get("agent_context") == "primary"
-            and isinstance(init_kwargs.get("platform"), str)
-            and init_kwargs.get("platform") in _INTERACTIVE_PLATFORMS
-        )
+        with _guard:
+            self._turn = None
+            self._armed = (
+                init_kwargs.get("agent_context") == "primary"
+                and isinstance(init_kwargs.get("platform"), str)
+                and init_kwargs.get("platform") in _INTERACTIVE_PLATFORMS
+            )
 
     def disarm(self) -> None:
-        self.arm({})
-        self._owner, self._recent = (), Recent()
+        with _guard:
+            self._armed = False
+            self._turn = None
+            self._owner, self._recent = (), Recent()
 
     def stop(self) -> None:
         """End the turn; a search still running can no longer deliver."""
-        with self._lock:
+        with _guard:
             self._turn = None
 
     def start(self, request: object) -> None:
         """Bind a turn to the current session and bank. Starts no work."""
-        self.stop()
-        if not self._armed or not enabled() or not isinstance(request, str):
-            return
         try:
-            session = self._provider._active_session_id
-            beam = self._provider._beam
-            if not session or session.strip().lower().startswith("cron_") or beam is None:
-                return
-            owner = (session, str(Path(beam.db_path).resolve()))
-            with self._lock:
+            with _guard:
+                self._turn = None
+                if not self._armed or not enabled() or not isinstance(request, str):
+                    return
+                session = self._provider._active_session_id
+                beam = self._provider._beam
+                if not session or session.strip().lower().startswith("cron_") or beam is None:
+                    return
+                owner = _owner_key(self._provider, session, beam)
                 if owner != self._owner:
                     self._owner, self._recent = owner, Recent()
-                self._turn = _Turn(session, request[:4000], beam)
-            with _guard:
                 for other in list(_live):
-                    if other is not self and other._owner == owner:
-                        other._turn = None  # superseded, e.g. by an agent rebuild
+                    if other is self or other._owner != owner:
+                        continue
+                    # Transfer only from a still-bound owner. Invalidate its
+                    # turn and relinquish its history before allowing delivery.
+                    if other._binding_matches():
+                        self._recent = other._recent
+                    other._turn = None
+                    other._owner, other._recent = (), Recent()
+                self._turn = _Turn(session, request[:4000], beam)
                 _live.add(self)
         except Exception as exc:
-            self.stop()
             logger.debug("Mnemosyne failure assist start failed: %s", type(exc).__name__)
 
     def transform(
@@ -207,21 +233,33 @@ class FailureAssist:
             return None
 
     def _owns(self, turn: _Turn, session_id: object) -> bool:
+        with _guard:
+            return self._owns_locked(turn, session_id)
+
+    def _binding_matches(self) -> bool:
+        provider = self._provider
+        beam = provider._beam
+        return (
+            self._armed
+            and beam is not None
+            and _owner_key(provider, provider._active_session_id, beam) == self._owner
+        )
+
+    def _owns_locked(self, turn: _Turn, session_id: object) -> bool:
         provider = self._provider
         if (
             self._turn is not turn
             or session_id != turn.session
-            or provider._active_session_id != turn.session
             or provider._beam is not turn.beam
+            or not self._binding_matches()
         ):
             return False
-        # The callback names a session but no profile. If another bank has a
+        # The callback names a session but no profile. If another owner has a
         # live turn under the same id, neither may claim the result.
-        with _guard:
-            return not any(
-                other is not self and getattr(other._turn, "session", None) == turn.session
-                for other in _live
-            )
+        return not any(
+            other is not self and getattr(other._turn, "session", None) == turn.session
+            for other in _live
+        )
 
     def _assist(self, turn, tool_name, args, result, error_type, payload, by_exit):
         evidence = {"error": result} if payload is None else payload
@@ -247,20 +285,21 @@ class FailureAssist:
 
         output = _attach(result, payload, note.strip(), source)
         row = {"content": note}
-        with self._lock:
+        with _guard:
             # The turn may have ended or rotated during the search.
-            if not self._owns(turn, turn.session) or self._recent.repeated(row):
+            if not self._owns_locked(turn, turn.session) or self._recent.repeated(row):
                 return None
             self._recent.remember(row)
         return output
 
     def _search(self, turn: _Turn, query: str) -> list[dict]:
         """Search once per distinct failure, waiting at most the deadline."""
-        found: list[list[dict]] = []
+        found: list[tuple[float, list[dict]]] = []
 
         def run() -> None:
             try:
-                found.append(recall_for(self._provider, query))
+                rows = recall_for(self._provider, query)
+                found.append((monotonic(), rows))
             except Exception as exc:
                 logger.debug("Mnemosyne failure recall failed: %s", type(exc).__name__)
 
@@ -281,16 +320,17 @@ class FailureAssist:
                 name="mnemosyne-failure-assist",
                 daemon=True,
             )
+            deadline = monotonic() + _DEADLINE_SECONDS
             worker.start()
             self._worker = worker
-        worker.join(_DEADLINE_SECONDS)
-        if not found:
+        worker.join(max(0.0, deadline - monotonic()))
+        # A worker can exit after the timed join returns but before this check.
+        # Judge the answer by its completion time, not just thread liveness.
+        if worker.is_alive() or not found or found[0][0] > deadline:
             return []  # not marked answered, so the same failure may try again
-        if worker.is_alive():
-            return []
         with self._lock:
             turn.answered.add(query)
-        return found[0]
+        return found[0][1]
 
 
 def attach(provider) -> FailureAssist:

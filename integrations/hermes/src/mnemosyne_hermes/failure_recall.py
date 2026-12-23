@@ -2,11 +2,12 @@
 
 Safe to call off-thread: the search runs on its own BeamMemory (and so its own
 thread-local SQLite connection), and the provider's Beam lock is held only to
-read its binding and open that instance, never during the search.
+snapshot and recheck its binding, never to open or query the worker.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -91,7 +92,13 @@ def recall_for(provider: Any, query: str) -> list[dict]:
             if bound is None:
                 return []
             beam, session_id, db_path, authors = bound
-            worker = type(beam)(session_id=session_id, db_path=db_path)
+
+        # Opening SQLite may outlast the assist deadline. Never make the next
+        # provider callback wait for it, or search a binding lost during open.
+        worker = type(beam)(session_id=session_id, db_path=db_path)
+        with lock:
+            if _binding(provider) != bound:
+                return []
 
         rows = worker.recall(
             query,
@@ -100,15 +107,36 @@ def recall_for(provider: Any, query: str) -> list[dict]:
             _track_recall=False,
         )
 
+        candidates = []
+        for row in rows:
+            if not _eligible(row, session_id, authors):
+                continue
+            # Beam's ranked projection omits metadata. Its scoped, read-only
+            # get() checks working before episodic, so verify the exact hit.
+            if "tier" in row or hasattr(worker, "get"):
+                stored = worker.get(row["id"])
+                if not stored or not _eligible(stored, session_id, authors):
+                    continue
+                if row.get("tier") != stored.get("memory_store") or any(
+                    stored.get(key) != row[key]
+                    for key in ("id", "content", "source", "author_id", "scope", "veracity")
+                    if key in row
+                ):
+                    continue
+                metadata = stored["metadata"]
+                if isinstance(metadata, str):
+                    metadata = json.loads(metadata)
+                if not isinstance(metadata, dict) or metadata.get("retracted"):
+                    continue
+                row = {**row, "metadata": metadata}
+            candidates.append({**row, "score": float(row.get("score") or 0.0)})
+            if len(candidates) == _TOP_K:
+                break
+
         with lock:
             if _binding(provider) != bound:
                 return []
-
-        return [
-            {**row, "score": float(row.get("score") or 0.0)}
-            for row in rows
-            if _eligible(row, session_id, authors)
-        ][:_TOP_K]
+        return candidates
     except Exception as exc:
         # Type only: exception text can carry query or memory content.
         logger.debug("failure recall failed: %s", type(exc).__name__)
