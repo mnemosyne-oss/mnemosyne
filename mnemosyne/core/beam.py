@@ -6647,8 +6647,11 @@ def _fts_staged_rows(
         return []
 
     match = " OR ".join(expansion_terms)
-    first_batch = next(_recall_id_batches(conn, ordered_ids, reserved=1))
-    if len(first_batch) == len(ordered_ids):
+    # FTS5 takes a rowid constraint into the virtual table and repeats the whole
+    # MATCH once per id (#1518), so rowid pools are always streamed.
+    if id_col != "rowid" and len(
+        next(_recall_id_batches(conn, ordered_ids, reserved=1))
+    ) == len(ordered_ids):
         # Small pools keep the filtered, single-statement lookup.
         rank_rows = _select_recall_rows_by_ids(
             conn,
@@ -6657,8 +6660,8 @@ def _fts_staged_rows(
             ordered_ids, (match,), key=id_col,
         )
     else:
-        # FTS working IDs are UNINDEXED: batching repeats the whole MATCH
-        # scan. Stream it once, retaining at most the selected pool in ranks.
+        # Stream the scan once, retaining at most the selected pool in ranks.
+        # FTS working IDs are UNINDEXED, so batching them would repeat it.
         rank_rows = (
             r for r in conn.execute(
                 f"SELECT {id_col}, rank FROM {table} WHERE {table} MATCH ?", (match,)
