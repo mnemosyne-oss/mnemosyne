@@ -175,7 +175,10 @@ def recall_for(provider: Any, query: str) -> list[dict] | None:
                     continue
                 metadata = stored["metadata"]
                 if isinstance(metadata, str):
-                    metadata = json.loads(metadata)
+                    try:
+                        metadata = json.loads(metadata)
+                    except (ValueError, RecursionError):
+                        continue  # one corrupt row must not fail the lookup
                 if not isinstance(metadata, dict) or metadata.get("retracted"):
                     continue
                 # Deliver and judge the whole note, not recall's capped copy.

@@ -206,6 +206,27 @@ def test_live_row_in_other_tier_does_not_vouch_for_invalid_hit(real_bank, monkey
     assert recall() == []
 
 
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize(
+    "malformed",
+    ["{not json", "", "[" * 100_000],
+    ids=["syntax", "empty", "too-deep"],
+)
+def test_malformed_metadata_drops_only_that_row(real_bank, tier, malformed):
+    provider, remember, recall = real_bank
+    good = remember(NOTE)
+    bad = _store(provider, tier)
+    conn = provider._beam.conn
+    conn.execute(f"UPDATE {tier}_memory SET metadata_json = ? WHERE id = ?", (malformed, bad))
+    conn.commit()
+    native = provider._beam.recall("connection timeout", _track_recall=False)
+    assert {good, bad} <= {row["id"] for row in native}
+
+    rows = recall()
+    assert rows is not None
+    assert [row["id"] for row in rows] == [good]
+
+
 @pytest.mark.parametrize("method", ["recall", "get"])
 def test_failed_read_is_distinct_from_no_match(real_bank, monkeypatch, method):
     from mnemosyne.core.beam import BeamMemory
