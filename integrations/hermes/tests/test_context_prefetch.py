@@ -18,6 +18,7 @@ import re
 import pytest
 from mnemosyne.core.canonical import CanonicalStore
 
+import mnemosyne_hermes
 from mnemosyne_hermes import MnemosyneMemoryProvider
 
 FLAG = "MNEMOSYNE_HERMES_CONTEXT_FILTER"
@@ -232,6 +233,112 @@ def test_canonical_fact_is_preserved(monkeypatch, tmp_path, prompt, ordinary):
     canonical_lines = [line for line in block.splitlines() if "[CANONICAL]" in line]
     assert _contents("header\n" + "\n".join(canonical_lines)) == [USE]
     assert ARTIFACTS in _contents(block)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "source"),
+    [
+        ("[USER] ", "conversation"),
+        ("[IDENTITY] ", "identity"),
+        ("", "conversation"),
+        ("", "identity"),
+    ],
+    ids=["user", "identity", "bare-conversation", "bare-identity"],
+)
+@pytest.mark.parametrize(
+    ("query", "texts"),
+    [
+        (ECHO, [ECHO]),
+        (USE, [DO_NOT_USE]),
+        ("pnpm atlas builds", [USE, DO_NOT_USE]),
+    ],
+    ids=["echo", "opposes-prompt", "opposing-captures"],
+)
+def test_raw_capture_is_left_alone(monkeypatch, prefix, source, query, texts):
+    provider = _provider(*(prefix + text for text in texts), ARTIFACTS)
+    for row in provider._beam.rows[:-1]:
+        row["source"] = source
+
+    off, on = _prefetch_off_and_on(monkeypatch, provider, query)
+
+    assert texts[0] in off
+    assert on == off
+
+
+class CapturingBeam:
+    """Record the writes sync_turn makes, with their real stored form."""
+
+    author_id = "test-author"
+
+    def __init__(self, *, session_id, db_path):
+        self.session_id = session_id
+        self.channel_id = session_id
+        self.writes = []
+
+    def remember(self, **kwargs):
+        self.writes.append(kwargs)
+        return f"capture-{len(self.writes)}"
+
+
+def _captured(monkeypatch, tmp_path, user, assistant):
+    """Return the rows sync_turn stores for one synthetic turn."""
+    from mnemosyne.core.config import MnemosyneConfig
+
+    config_path = tmp_path / "mnemosyne-config.yaml"
+    config_path.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(MnemosyneConfig, "_instance", MnemosyneConfig(config_path=config_path))
+    monkeypatch.delenv("MNEMOSYNE_DISABLE_IDENTITY_CAPTURE", raising=False)
+    monkeypatch.setattr(mnemosyne_hermes, "_get_beam_class", lambda: CapturingBeam)
+    monkeypatch.setattr(MnemosyneMemoryProvider, "_init_audit_log", lambda self: None)
+    provider = MnemosyneMemoryProvider()
+    provider.initialize(
+        "session-1",
+        hermes_home=str(tmp_path),
+        agent_context="primary",
+        auto_sleep=False,
+        sync_roles=["user", "assistant"],
+    )
+    provider._verbatim_ledger = None
+    provider.sync_turn(user, assistant)
+    return [(write["content"], write["source"]) for write in provider._beam.writes]
+
+
+def _prefetch_captures(monkeypatch, captures, query):
+    provider = _provider(*(content for content, _ in captures))
+    for row, (_, source) in zip(provider._beam.rows, captures):
+        row["source"] = source
+    return _prefetch_off_and_on(monkeypatch, provider, query)
+
+
+def test_clipped_sync_turn_capture_is_not_read_as_an_opposite(monkeypatch, tmp_path):
+    said = DO_NOT_USE[:-1] + " unless the mirror is offline."
+    clipped = DO_NOT_USE[:-1]
+    monkeypatch.setenv("MNEMOSYNE_SYNC_TURN_USER_LIMIT", str(len(clipped)))
+    monkeypatch.setenv("MNEMOSYNE_SYNC_TURN_ASSISTANT_LIMIT", str(len(clipped)))
+
+    captures = _captured(monkeypatch, tmp_path, said, said)
+
+    # Stored well below the recall cap, yet the qualification is already gone.
+    assert captures == [
+        (f"[USER] {clipped}", "conversation"),
+        (f"[ASSISTANT] {clipped}", "conversation"),
+    ]
+    for query in (USE, clipped):
+        off, on = _prefetch_captures(monkeypatch, captures, query)
+        assert clipped in off
+        assert on == off
+
+
+def test_short_sync_turn_and_identity_captures_are_not_echo_filtered(monkeypatch, tmp_path):
+    said = "I'm proud that atlas builds use pnpm."
+
+    captures = _captured(monkeypatch, tmp_path, said, "Noted for the atlas builds.")
+
+    assert (f"[USER] {said}", "conversation") in captures
+    assert (f"[IDENTITY] {said}", "identity") in captures
+    off, on = _prefetch_captures(monkeypatch, captures, said)
+    assert said in off
+    assert on == off
 
 
 def test_filter_adds_no_recall_and_does_not_mutate_rows(monkeypatch):

@@ -24,7 +24,6 @@ def _kept(contents, query):
 @pytest.mark.parametrize("echo", [
     USE,
     "  Use pnpm\n for   atlas builds. ",
-    "[USER] Use pnpm for atlas builds.",
 ])
 def test_whole_prompt_echo_is_withheld(echo):
     assert _kept([echo, "Atlas builds run nightly."], USE) == ["Atlas builds run nightly."]
@@ -55,7 +54,6 @@ def test_question_echo_is_kept(question):
     "Don't use pnpm for atlas builds",
     "Don’t use pnpm for atlas builds.",
     "Never use pnpm for atlas builds.",
-    "[USER] do not use pnpm for atlas builds.",
 ])
 def test_direct_opposites_are_both_withheld(negative):
     unrelated = "Atlas builds run nightly."
@@ -124,6 +122,38 @@ def test_potentially_capped_result_cannot_hide_a_note(monkeypatch):
     assert _kept([USE, DO_NOT_USE], ASK) == [USE, DO_NOT_USE]
     assert _kept([DO_NOT_USE], DO_NOT_USE) == [DO_NOT_USE]
     assert _kept([DO_NOT_USE], USE) == [DO_NOT_USE]
+
+
+# Raw captures may be stored clipped (sync_turn and identity limits), so their
+# text is never evidence, however short the stored row is.
+RAW_MARKERS = [
+    ("[USER] ", {}),
+    ("[ASSISTANT] ", {}),
+    ("[IDENTITY] ", {}),
+    ("  [user] ", {}),
+    ("[USER] ", {"source": "conversation"}),
+    ("[ASSISTANT] ", {"source": "conversation"}),
+    ("[IDENTITY] ", {"source": "identity"}),
+    ("", {"source": "conversation"}),
+    ("", {"source": "identity"}),
+]
+
+
+@pytest.mark.parametrize("prefix,extra", RAW_MARKERS)
+def test_raw_capture_is_never_classified(prefix, extra):
+    positive = _row(prefix + USE, **extra)
+    negative = _row(prefix + DO_NOT_USE, **extra)
+
+    # Prompt echo and direct opposite of the prompt.
+    assert filter_context([positive], USE) == [positive]
+    assert filter_context([negative], USE) == [negative]
+    # Opposing raw captures.
+    assert filter_context([positive, negative], ASK) == [positive, negative]
+    # A raw capture is no evidence against an ordinary row either.
+    assert filter_context([_row(USE), negative], ASK) == [_row(USE), negative]
+    assert filter_context([positive, _row(DO_NOT_USE)], ASK) == [positive, _row(DO_NOT_USE)]
+    # Nor does it rescue ordinary rows that oppose each other.
+    assert filter_context([_row(USE), positive, _row(DO_NOT_USE)], ASK) == [positive]
 
 
 def test_empty_inputs():

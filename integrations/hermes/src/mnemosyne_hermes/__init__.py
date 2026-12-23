@@ -3314,6 +3314,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     recall_kwargs.pop("exclude_captures", None)
                     results = beam.recall(**recall_kwargs)
 
+                # Linear recall omits trust; prove it while still in scope.
+                context_filter_enabled = _parse_env_bool("MNEMOSYNE_HERMES_CONTEXT_FILTER", False)
+                trust_by_row: Dict[int, str] = {}
+                if context_filter_enabled:
+                    from .context_filter import resolve_missing_trust
+                    trust_by_row = resolve_missing_trust(results, query, beam)
+
                 canonical_rows: List[Dict[str, Any]] = []
                 try:
                     store = getattr(beam, "canonical", None)
@@ -3369,9 +3376,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 reverse=True,
             )
             # Opt-in; must precede dedup, which can collapse direct opposites.
-            if _parse_env_bool("MNEMOSYNE_HERMES_CONTEXT_FILTER", False):
+            if context_filter_enabled:
                 from .context_filter import filter_context
-                filtered = filter_context(filtered, query)
+                filtered = filter_context(filtered, query, trust_by_row)
             filtered = _semantic_dedup_prefetch(filtered, preserve_canonical_extensions=True)[:_PREFETCH_TOP_K]
             if not filtered:
                 return ""
