@@ -346,6 +346,8 @@ def test_read_only_prompt_preserves_persona(provider_factory, monkeypatch, tmp_p
 @pytest.mark.parametrize("path", ["recall", "prefetch"])
 def test_read_only_cron_records_no_recall_provenance(provider_factory, monkeypatch, path, read_only):
     monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
+    # Only the linear recall path records provenance.
+    monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
     provider, _ = initialized_cron(provider_factory, read_only=read_only)
     sidecar = Path(str(provider._beam.db_path) + ".recall_provenance.jsonl")
 
