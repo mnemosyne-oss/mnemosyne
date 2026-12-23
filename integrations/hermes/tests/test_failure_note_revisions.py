@@ -113,6 +113,51 @@ def test_different_subject_does_not_reopen_earlier_note(first, later):
     assert given(first, later).repeated(row(first, id="later"))
 
 
+@pytest.mark.parametrize(
+    "later",
+    [
+        "Use a local cache instead for connection timeout.",
+        "Use a local cache instead for the connection timeout.",
+        "Use a local cache instead for Connection  Timeout!",
+    ],
+)
+def test_multiword_trailing_topic_allows_return_to_original(later):
+    original = "For connection timeout use exponential backoff."
+    recent = given(original, later)
+    assert not recent.repeated(row(original, id="returning"))
+    recent.remember(row(original, id="returning"))
+    assert recent.repeated(row(original, id="later"))
+
+
+@pytest.mark.parametrize(
+    "topic", ["read timeout", "the connection reset", "database connection timeout"]
+)
+def test_distinct_multiword_trailing_topic_does_not_reopen_note(topic):
+    original = "For connection timeout use exponential backoff."
+    recent = given(original, f"Use a local cache instead for {topic}.")
+    assert recent.repeated(row(original, id="later"))
+
+
+@pytest.mark.parametrize(
+    ("first", "later"),
+    [
+        ("for an hour", "for a day"),
+        ("for half an hour", "for half a day"),
+        ("for 30 seconds", "for 60 seconds"),
+        ("for the next two hours", "for the next five hours"),
+    ],
+)
+def test_trailing_duration_is_a_changed_value_not_a_topic(first, later):
+    note = f"Keep the cache {first}."
+    recent = given(note, f"Keep the cache {later}.")
+    assert not recent.repeated(row(note, id="returning"))
+
+
+def test_long_near_match_is_handled():
+    note = "for " * 1900 + "a.b-" * 50 + " " * 100 + "?"
+    assert given(note).repeated(row(note))
+
+
 def test_shared_condition_word_alone_does_not_reopen_note():
     note = "For timeout retry after failure."
     recent = given(note, "After lunch use a local cache instead.")

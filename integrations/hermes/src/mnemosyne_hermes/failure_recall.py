@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 _TOP_K = 8
 _SURFACE_SESSION = "hermes_shared_surface"
+_TIER_TABLES = {"working": "working_memory", "episodic": "episodic_memory"}
 # Archival and unreviewed sources are not recovery advice.
 _NOISE_SOURCES = frozenset(
     {"history", "conversation_archive", "honcho_message", "sleep_model_refresh_proposal"}
@@ -80,6 +82,39 @@ def _is_capped_copy(projected: Any, content: Any) -> bool:
     return isinstance(content, str) and len(content) > cap and projected == content[:cap]
 
 
+def _still_valid(worker: Any, stored: dict, session_id: str) -> bool:
+    """Whether the exact row get() returned is still current in its own tier.
+
+    No public scoped read exposes valid_until or superseded_by, so this asks the
+    table directly, using native recall's validity rule. Every value is bound
+    and the row must be unchanged since get(). Read errors propagate.
+    """
+    table = _TIER_TABLES.get(stored.get("memory_store"))
+    if table is None:
+        return False
+    found = worker.conn.execute(
+        f"SELECT 1 FROM {table} "
+        "WHERE id = ? AND (session_id = ? OR scope = 'global') "
+        "AND session_id IS ? AND scope IS ? AND author_id IS ? AND source IS ? "
+        "AND veracity IS ? AND content IS ? AND metadata_json IS ? "
+        "AND superseded_by IS NULL "
+        "AND (valid_until IS NULL OR julianday(valid_until) > julianday(?))",
+        (
+            stored["id"],
+            session_id,
+            stored["session_id"],
+            stored["scope"],
+            stored["author_id"],
+            stored["source"],
+            stored["veracity"],
+            stored["content"],
+            stored["metadata"],
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    ).fetchone()
+    return found is not None
+
+
 def recall_for(provider: Any, query: str) -> list[dict] | None:
     """Search the provider's bound private bank.
 
@@ -134,6 +169,9 @@ def recall_for(provider: Any, query: str) -> list[dict] | None:
                     for key in ("id", "content", "source", "author_id", "scope", "veracity")
                     if key in row
                 ):
+                    continue
+                # The note may have been invalidated since it was ranked.
+                if not _still_valid(worker, stored, session_id):
                     continue
                 metadata = stored["metadata"]
                 if isinstance(metadata, str):

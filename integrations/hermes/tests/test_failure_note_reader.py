@@ -125,6 +125,87 @@ def test_note_changed_after_search_is_dropped(real_bank, monkeypatch, changed):
     assert recall() == []
 
 
+def _store(provider, tier, **kwargs):
+    beam = provider._beam
+    if tier == "working":
+        key = beam.remember(
+            LONG_NOTE, source="preference", importance=0.95, veracity="stated", **kwargs
+        )
+    else:
+        key = beam.consolidate_to_episodic(
+            LONG_NOTE, [], source="preference", importance=0.95, veracity="stated", **kwargs
+        )
+    assert key
+    return key
+
+
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize("valid_until", [None, "2999-01-01T00:00:00+00:00"])
+def test_current_note_is_delivered_from_its_tier(real_bank, tier, valid_until):
+    provider, _, recall = real_bank
+    key = _store(provider, tier, valid_until=valid_until)
+    hit = next(row for row in recall() if row["id"] == key)
+    assert (hit["tier"], hit["content"]) == (tier, LONG_NOTE)
+
+
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize("stage", ["recall", "get"])
+@pytest.mark.parametrize("how", ["expired", "replaced", "superseded-only"])
+def test_note_invalidated_after_search_is_dropped(real_bank, monkeypatch, tier, stage, how):
+    from mnemosyne.core.beam import BeamMemory
+
+    provider, remember, recall = real_bank
+    key = _store(provider, tier)
+    replacement = remember("Blue paint dries overnight.")
+    native = getattr(BeamMemory, stage)
+    fired = []
+
+    def read_then_invalidate(self, *args, **kwargs):
+        result = native(self, *args, **kwargs)
+        found = result if stage == "recall" else [result]
+        if not fired and any(row and row["id"] == key for row in found):
+            fired.append(key)
+            # The provider's own connection, as a concurrent writer would use.
+            writer = provider._beam
+            assert writer.conn is not self.conn
+            if how == "superseded-only":
+                writer.conn.execute(
+                    f"UPDATE {tier}_memory SET superseded_by = ? WHERE id = ?",
+                    (replacement, key),
+                )
+                writer.conn.commit()
+            else:
+                assert writer.invalidate(key, replacement if how == "replaced" else None)
+        return result
+
+    monkeypatch.setattr(BeamMemory, stage, read_then_invalidate)
+    rows = recall()
+    assert fired == [key]
+    assert rows is not None
+    assert key not in {row["id"] for row in rows}
+
+
+def test_live_row_in_other_tier_does_not_vouch_for_invalid_hit(real_bank, monkeypatch):
+    from mnemosyne.core.beam import BeamMemory
+
+    provider, _, recall = real_bank
+    key = _store(provider, "working")
+    search = BeamMemory.recall
+
+    def search_then_invalidate(self, *args, **kwargs):
+        rows = search(self, *args, **kwargs)
+        assert any(row["id"] == key and row["tier"] == "working" for row in rows)
+        twin = _store(provider, "episodic")
+        writer = provider._beam
+        writer.conn.execute("UPDATE episodic_memory SET id = ? WHERE id = ?", (key, twin))
+        writer.conn.commit()
+        assert writer.invalidate(key, bank="working_memory")
+        return rows
+
+    monkeypatch.setattr(BeamMemory, "recall", search_then_invalidate)
+    assert recall() == []
+
+
 @pytest.mark.parametrize("method", ["recall", "get"])
 def test_failed_read_is_distinct_from_no_match(real_bank, monkeypatch, method):
     from mnemosyne.core.beam import BeamMemory

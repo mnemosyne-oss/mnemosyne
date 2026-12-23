@@ -28,10 +28,26 @@ _FOR_TOPIC = re.compile(
     r"(?:use|retry|run|set|check|try|switch|avoid|prefer|keep|enable|disable)\b)",
     re.I,
 )
-# A closing "for X" names a subject only as one word, so that durations such as
-# "for five minutes" or "for an hour" are still compared as changed values.
+# A closing "for X" names a subject of at most three words. Each repetition is
+# bounded and separated by whitespace, which keeps backtracking small.
 _TRAILING_TOPIC = re.compile(
-    r"\bfor\s+(?:the\s+)?([^\W\d]\w*(?:[.-]\w+)*)\s*[.!]*\s*$", re.I
+    r"\bfor\s+(?:the\s+)?"
+    r"((?!for\b)[^\W\d]\w*(?:[.-]\w+)*(?:\s+(?!for\b)[^\W\d]\w*(?:[.-]\w+)*){0,2})"
+    r"\s*(?:[.!]+\s*)?$",
+    re.I,
+)
+# Durations such as "for five minutes" or "for an hour" are changed values, and
+# phrases such as "for every request" are not clearly subjects.
+_NOT_TOPIC_START = frozenset(
+    "a an the this that these those every each all any some another next last "
+    "one two three four five six seven eight nine ten eleven twelve fifteen "
+    "twenty thirty forty fifty sixty ninety hundred few several couple half".split()
+)
+_NOT_TOPIC_WORD = frozenset(
+    "ms millisecond milliseconds sec secs second seconds min mins minute minutes "
+    "hr hrs hour hours day days week weeks month months year years moment while "
+    "ever now instead only too also again and or but not no to of in on at by "
+    "with from as than then when if before after unless until".split()
 )
 _CORRECTIVE = frozenset(
     "not no cannot instead now correction corrected updated outdated wrong changed longer".split()
@@ -69,6 +85,17 @@ def _parse(text: str) -> tuple[list[list[str]], str]:
     return [c for c in clauses if c], text
 
 
+def _topic(text: str) -> str:
+    """Return the explicit subject of a note, or "" if none is clear."""
+    if match := _FOR_TOPIC.match(text):
+        return " ".join(match[1].casefold().split())
+    if match := _TRAILING_TOPIC.search(text):
+        words = match[1].casefold().split()
+        if words[0] not in _NOT_TOPIC_START and _NOT_TOPIC_WORD.isdisjoint(words):
+            return " ".join(words)
+    return ""
+
+
 def _signature(row: object):
     """Return (key, words, assigned names, topic), or None if unusable."""
     content = row.get("content") if isinstance(row, dict) else None
@@ -79,8 +106,7 @@ def _signature(row: object):
         canonical, words, subjects = content.strip(), frozenset(), frozenset()
     else:
         clauses, text = _parse(content)
-        if match := _FOR_TOPIC.match(text) or _TRAILING_TOPIC.search(text):
-            topic = " ".join(match[1].casefold().split())
+        topic = _topic(text)
         # "X before Y" and "Before Y, X" are one claim. Only a single
         # condition may move: with more, swapping could re-pair them.
         if len(clauses) == 2 and clauses[1][0] in _CONDITION and clauses[0][0] not in _CONDITION:
