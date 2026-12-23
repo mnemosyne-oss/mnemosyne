@@ -3368,6 +3368,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 key=lambda row: (row.get("_prefetch_canonical_priority", False), _prefetch_adjusted_score(row)),
                 reverse=True,
             )
+            # Opt-in; must precede dedup, which can collapse direct opposites.
+            if _parse_env_bool("MNEMOSYNE_HERMES_CONTEXT_FILTER", False):
+                from .context_filter import filter_context
+                filtered = filter_context(filtered, query)
             filtered = _semantic_dedup_prefetch(filtered, preserve_canonical_extensions=True)[:_PREFETCH_TOP_K]
             if not filtered:
                 return ""
