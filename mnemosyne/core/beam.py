@@ -579,6 +579,230 @@ _VERSION_STRING_RE = re.compile(
     r'([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)\s+v?(\d+\.\d+(?:\.\d+)?)'
 )
 
+_EN_REQUIREMENT_START = r"(?:needs? to|required to)\b"
+# Negation can wrap once within a paragraph, including CRLF and indentation.
+_EN_REQUIREMENT_SPACE = r"(?:[^\S\r\n]*(?:\r\n?|\n)[^\S\r\n]*|[^\S\r\n]+)"
+_EN_NON_REQUIREMENT_PREFIX_RE = re.compile(
+    rf"\b(?:no|not|(?:do|does|did|are|is|was|were)n['’]t)"
+    rf"{_EN_REQUIREMENT_SPACE}(?={_EN_REQUIREMENT_START})",
+    re.IGNORECASE,
+)
+_EN_REQUIREMENT_SUBJECT = (
+    r"(?:(?:i|you|we|they|he|she|it|one)\s+)?"
+    r"(?:(?:am|are|is|was|were)\s+(?=required to\b))?"
+)
+_EN_COORDINATED_REQUIREMENT_RE = re.compile(
+    # "And always" can still be part of the negated obligation.
+    rf"\b(?:and|but|yet)\s+{_EN_REQUIREMENT_SUBJECT}(?=must\b|{_EN_REQUIREMENT_START})"
+    r"|\b(?:but|yet)\s+(?=always\b|never\b)"
+    rf"|\b(?:but|yet)\s+(?:the|a|an|our|your|their)\s+(?:[\w-]+\s+){{1,3}}?"
+    rf"(?=must\b|{_EN_REQUIREMENT_START})",
+    re.IGNORECASE,
+)
+_EN_QUOTE_ENDS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+_EN_QUOTE_RE = re.compile(r"""["'“”‘’]""")
+_EN_DECADE_RE = re.compile(r"[0-9]{2}s\b", re.IGNORECASE)
+_EN_EM_ELISION_RE = re.compile(r"em\b", re.IGNORECASE)
+# These attributions can introduce a capitalized hesitation. A lowercase
+# pronoun can also be the object of the verb, as in "we whispered 'em quietly".
+_EN_EM_SPEECH_TAG_RE = re.compile(
+    r"\b(?:whispered|murmured|muttered|mumbled|sighed|remarked|answered|responded)"
+    r"(?:[^\S\r\n]+[a-z]+ly)?[,:]?\s*\Z",
+    re.IGNORECASE,
+)
+_EN_QUOTE_INTRO_RE = re.compile(
+    r"(?:^|[,:;(\]]|(?P<speech>\b(?:said|wrote|asked|replied|added|quoted|read|shouted)[,:]?))\s*\Z",
+    re.IGNORECASE,
+)
+_EN_AFTER_QUOTE_CLAUSE_RE = re.compile(
+    r"[^\S\r\n]+(?:and|but|or|yet|then)\s+(?:i|you|we|they|he|she|it)\b",
+    re.IGNORECASE,
+)
+_EN_AFTER_QUOTE_ATTRIBUTION_RE = re.compile(
+    r"[^\S\r\n]+(?:before|after|while)\s+[a-z]+ing\b",
+    re.IGNORECASE,
+)
+_EN_MEASUREMENT_MARK_RE = re.compile(
+    r"""(?:['’][^\S\r\n]*[0-9]|["'”’][^\S\r\n]*"""
+    r"(?:long(?![^\S\r\n]+ago\b)|wide|tall|high|deep|across|away)\b)",
+    re.IGNORECASE,
+)
+_EN_QUOTED_NUMBER_RE = re.compile(r"[^\S\r\n]*[+-]?\d+(?:[.,]\d+)*[^\S\r\n]*")
+_EN_NAME_POSSESSIVE_RE = re.compile(
+    r"(?i:\b(?:is|was|are|were|be))\s+[A-Z][\w-]*[sS]\Z",
+)
+
+
+def _english_instruction_matches(pattern: re.Pattern[str], content: str):
+    """Skip non-obligations and resume at a coordinated requirement."""
+    negated_starts = {m.end() for m in _EN_NON_REQUIREMENT_PREFIX_RE.finditer(content)}
+    pos = 0
+    while match := pattern.search(content, pos):
+        pos = match.end()
+        if match.start() not in negated_starts:
+            yield match
+            continue
+        # A greedy match may include a new obligation in the same sentence.
+        following = _EN_COORDINATED_REQUIREMENT_RE.search(content, match.start(), pos)
+        if following:
+            pos = following.end()
+
+
+def _english_quote_spans(content: str):
+    """Pair quote delimiters in one forward scan, keeping outer spans."""
+    pending: dict[str, list[int]] = {end: [] for end in _EN_QUOTE_ENDS.values()}
+    decade_openings: dict[str, int] = {}
+    # Decade openers set aside for a newer quote, in case they close after all.
+    displaced_decades: dict[str, int] = {}
+    ends_by_start: dict[int, int | None] = {}
+    possible_closes: dict[str, tuple[int, int]] = {}
+    previous_opening: tuple[str, int] | None = None
+
+    def introduction_at(start: int) -> re.Match[str] | None:
+        return _EN_QUOTE_INTRO_RE.search(content, max(0, start - 64), start)
+
+    def may_be_closer(opening: int) -> bool:
+        """A straight mark after a sentence end that no word follows."""
+        after = content[opening + 1:opening + 2]
+        return (
+            content[opening] == "'" and content[opening - 1] in ".!?…"
+            and (not after or after.isspace() or after in ")]},;:—–-…\"”")
+        )
+
+    def close(delimiter: str, end: int) -> None:
+        decade = decade_openings.pop(delimiter, None)
+        if decade is not None:
+            ends_by_start[decade] = end
+        for opening in pending[delimiter]:
+            ends_by_start[opening] = end
+        pending[delimiter].clear()
+        possible_closes.pop(delimiter, None)
+
+    for token in _EN_QUOTE_RE.finditer(content):
+        delimiter = token.group()
+        start, end = token.span()
+        preceding_opening = previous_opening
+        previous_opening = None
+        after = content[end:end + 1]
+        before = content[max(0, start - 1):start]
+        after_word = after.isalnum() or after == "_"
+        closing = _EN_QUOTE_ENDS.get(delimiter)
+        if delimiter in "\"'" and (before.isalnum() or before == "_"):
+            closing = None
+        if before.isdecimal() and _EN_MEASUREMENT_MARK_RE.match(content, start):
+            # Keep feet and inch marks inside the surrounding quote. An
+            # adjacent opener around just the number establishes its own quote.
+            if not (
+                preceding_opening is not None
+                and preceding_opening[0] == delimiter
+                and _EN_QUOTED_NUMBER_RE.fullmatch(content, preceding_opening[1], start)
+            ):
+                # An inch-like mark can also end a quoted phrase. Keep it as
+                # a fallback for an opener with text or an introduction.
+                if delimiter in '"”' and pending[delimiter]:
+                    opening = pending[delimiter][0]
+                    if not content[opening + 1].isspace() or introduction_at(opening):
+                        possible_closes.setdefault(delimiter, (0, end))
+                continue
+        # An introduced decade abbreviation is only a tentative quote opener.
+        starts_decade = delimiter in "'‘" and _EN_DECADE_RE.match(content, end) is not None
+        if starts_decade and not introduction_at(start):
+            continue
+        if closing in decade_openings and _EN_EM_ELISION_RE.match(content, end):
+            # Keep an elision inside the quote unless there is a new speech introduction.
+            intro = introduction_at(start)
+            introduces_speech = intro is not None and intro["speech"] is not None
+            if not introduces_speech and not (
+                content.startswith("Em", end)
+                and _EN_EM_SPEECH_TAG_RE.search(content, max(0, start - 64), start)
+            ):
+                continue
+        starts_clause = (
+            delimiter in "'’" and after.isspace()
+            and _EN_AFTER_QUOTE_CLAUSE_RE.match(content, end) is not None
+        )
+        # A new opening ends the search for a clearer close of the old quote.
+        if (closing in possible_closes or closing in decade_openings) and (
+            delimiter in "‘“"
+            or after_word
+            or (
+                (delimiter == '"' or closing in decade_openings) and after and not after.isspace()
+                and (intro := introduction_at(start)) is not None and intro["speech"]
+            )
+        ):
+            if closing in possible_closes:
+                close(closing, possible_closes[closing][1])
+            else:
+                # The earlier decade mark belongs to the surrounding prose,
+                # unless a closing mark is later left over for it.
+                displaced_decades[closing] = decade_openings.pop(closing)
+        if (
+            delimiter in displaced_decades and delimiter not in decade_openings
+            # A straight closer is also held as a tentative opener; only a
+            # real opener may claim this mark first.
+            and all(may_be_closer(opening) for opening in pending.get(delimiter, ()))
+            and before and before in ".!?…" and not after_word
+        ):
+            ends_by_start[displaced_decades.pop(delimiter)] = end
+            continue
+        if pending.get(delimiter) or delimiter in decade_openings:
+            if delimiter not in "'’":
+                close(delimiter, end)
+            elif not after_word:
+                # The apostrophe after a word ending in s can mark possession.
+                if before.lower() == "s":
+                    ends_at_boundary = (
+                        not after.isspace()
+                        or _EN_AFTER_QUOTE_ATTRIBUTION_RE.match(content, end) is not None
+                    )
+                    if _EN_NAME_POSSESSIVE_RE.search(
+                        content, max(0, start - 64), start
+                    ):
+                        # A name at a boundary outranks a possible plural
+                        # possessive before a noun. Prefer a clearer close.
+                        priority = 2 if starts_clause or ends_at_boundary else 0
+                    elif starts_clause:
+                        priority = 4
+                    else:
+                        priority = 3 if ends_at_boundary else 1
+                    previous = possible_closes.get(delimiter)
+                    if previous is None or priority > previous[0]:
+                        possible_closes[delimiter] = (priority, end)
+                else:
+                    close(delimiter, end)
+        if closing is not None:
+            if starts_decade:
+                decade_openings[closing] = start
+            else:
+                pending[closing].append(start)
+            ends_by_start[start] = None
+            previous_opening = closing, end
+
+    for delimiter, (_, end) in list(possible_closes.items()):
+        close(delimiter, end)
+
+    last_end = 0
+    for start, end in ends_by_start.items():
+        if end is not None and start >= last_end:
+            yield start, end
+            last_end = end
+
+
+def _english_preference_matches(pattern: re.Pattern[str], content: str):
+    """Skip matches that start inside quotes, preserving quoted objects."""
+    quotes = _english_quote_spans(content)
+    span = next(quotes, None)
+    pos = 0
+    while match := pattern.search(content, pos):
+        while span is not None and span[1] <= match.start():
+            span = next(quotes, None)
+        if span is not None and span[0] <= match.start():
+            pos = span[1]
+            continue
+        yield match
+        pos = match.end()
+
+
 # On Fly.io and other ephemeral VMs, only ~/.hermes is persisted.
 # Default to the legacy Hermes path so memories survive restarts.
 _DEFAULT_ROOT = Path(
@@ -10249,7 +10473,8 @@ class BeamMemory:
             'instruction_false_positives': ['i think you should leave', 'should behave', 'their work style'],
             'instruction_imperative': 'always|never|remember|use|keep|avoid|ensure|check|verify|run|test|build|deploy|push|pull|merge|commit|close|open|update|install|configure|set|enable|disable|add|remove|create|delete|start|stop|restart|reload|reset|try|implement|write|read|switch|move|copy|rename|send|reply|respond',
             'instruction': r'\b(?:always|never|must|must not|should(?: not)?(?=\s+(?:you|we|i|one)\s+(?:IMPVERBS))|need(?:s)? to(?: not)?|required to|prefer(?: not)? to|want to(?: avoid| ensure| use| keep))\s+([^.,;!?\n]{10,200})',
-            'preference': r'(?:'
+            'preference': (
+                r'(?:'
                 # First person (original) and second person
                 r'(?:I|You|you|YOU)(?: |\')?(?:like|love|prefer|hate|dislike|enjoy|use|stick with|switched to|moved to|changed to|want|need|tend to|usually|would rather|don\'t like|don\'t want|not a fan of|am okay with|am comfortable with|am used to|am happy with|am tired of|am sick of|prefer not to|try to avoid|find it easier to|find it better to|find it useful to)'
                 r'|'
@@ -10259,7 +10484,8 @@ class BeamMemory:
                 # Structural-start verbs (bullet/heading/em-dash clause start)
                 r'(?:(?<=^)|(?<=\n)|(?<=\-\s)|(?<=—\s))(?:Prefers|Likes|Loves|Hates|Dislikes|Wants|Needs|Tends to|Enjoys|Uses)'
                 r')'
-                r'\s+([^.,;!?\n]{10,200})',
+                r'\s+([^.,;!?\n]{10,200})'
+            ),
             'event_keywords': ['meeting', 'call', 'scheduled', 'happened', 'occurred', 'plan to', 'will be on', 'due on', 'release', 'deadline', 'launched', 'deployed', 'released', 'published', 'posted', 'started', 'began', 'finished', 'completed', 'ended', 'event', 'conference', 'workshop', 'appointment'],
             'named_months': r'((?:(?<!\w)\d{1,2}(?:st|nd|rd|th)?\s+(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b(?:(?:,\s*|\s+)\d{4}(?!\w)|(?!,?\s*\d)(?!\w))|(?<!\w)(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b\s+\d{1,2}(?:st|nd|rd|th)?(?:(?:,\s*|\s+)\d{4}(?!\w)|(?!,?\s*\d)(?!\w))))',
         },
@@ -10563,8 +10789,14 @@ class BeamMemory:
             # Instructions (IF support): language-aware
             _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
             _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
-            _instr_re = pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS)
-            for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
+            instr_pattern = _re.compile(
+                pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS), _re.IGNORECASE
+            )
+            instruction_matches = (
+                _english_instruction_matches(instr_pattern, content)
+                if lang == "en" else instr_pattern.finditer(content)
+            )
+            for m in instruction_matches:
                 instr = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
                 # Skip known false positives
@@ -10581,7 +10813,12 @@ class BeamMemory:
                 counts["instruction"] = counts.get("instruction", 0) + 1
 
             # Preferences (PF support): evolving user tastes — language-aware
-            for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
+            pref_pattern = _re.compile(pat['preference'], _re.IGNORECASE)
+            preference_matches = (
+                _english_preference_matches(pref_pattern, content)
+                if lang == "en" else pref_pattern.finditer(content)
+            )
+            for m in preference_matches:
                 pref = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
                 # Extract a clean topic key from the preference for dedup
