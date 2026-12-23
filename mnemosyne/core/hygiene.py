@@ -412,8 +412,10 @@ def _scan_table(
     # may omit optional metadata, but missing required columns are incompatible.
     # Metadata is intentionally excluded so a read-only doctor scan never loads
     # raw metadata.
+    # SQLite matches column names case-insensitively, but table_info returns
+    # them as declared.
     available = {
-        row[1] for row in conn.execute(f"PRAGMA table_info({quoted_table})")
+        row[1].lower() for row in conn.execute(f"PRAGMA table_info({quoted_table})")
     }
     if not {"id", "content"}.issubset(available):
         logger.warning(
@@ -428,7 +430,9 @@ def _scan_table(
         "importance": "0.5",
     }
     selected = [
-        column if column in available else f"{defaults[column]} AS {column}"
+        # The alias pins the result key, which would otherwise keep the
+        # declared spelling (ID, TimeStamp) and be missed by the row lookups.
+        f"{column} AS {column}" if column in available else f"{defaults[column]} AS {column}"
         for column in ("id", "content", "source", "timestamp", "session_id", "importance")
     ]
     base_query = f"SELECT {', '.join(selected)} FROM {quoted_table}"

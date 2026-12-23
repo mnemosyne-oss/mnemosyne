@@ -659,6 +659,30 @@ class TestAuditNoise:
         actual = {c.memory_id: (c.source, c.timestamp, c.importance, c.noise_score) for c in report.candidates}
         assert actual == {"a": ("manual", "2026-01-01", 0.1, 0.5), "b": ("cron", "2026-01-02", 0.9, 0.7)}
 
+    @pytest.mark.parametrize("columns", [
+        "ID TEXT, CONTENT TEXT, source TEXT, timestamp TEXT, session_id TEXT, importance REAL",
+        "Id TEXT, Content TEXT, Source TEXT, TimeStamp TEXT, Session_ID TEXT, Importance REAL",
+        "id TEXT, content TEXT, SOURCE TEXT, TIMESTAMP TEXT, SESSION_ID TEXT, IMPORTANCE REAL",
+    ])
+    def test_audit_column_names_match_regardless_of_case(self, tmp_path, columns):
+        """SQLite column names are case-insensitive, so the audit must be too."""
+        db_path = tmp_path / "cased.db"
+        rows = [
+            (f"row-{i}", "Storage handshake traces retained.", "cron", f"2026-01-0{i + 1}", "session", 0.9)
+            for i in range(3)
+        ]
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute(f"CREATE TABLE cased ({columns})")
+            conn.executemany("INSERT INTO cased VALUES (?, ?, ?, ?, ?, ?)", rows)
+            conn.commit()
+        report = audit_noise(db_path, tables=["cased"], scan_all=True, batch_size=1, min_score=0.0)
+        assert report.total_scanned == 3
+        actual = {
+            c.memory_id: (c.content_preview, c.source, c.timestamp, c.importance)
+            for c in report.candidates
+        }
+        assert actual == {i: (text, source, ts, imp) for i, text, source, ts, _, imp in rows}
+
     def test_audit_offset_and_scan_all(self, temp_db):
         db_path, beam = temp_db
         for idx in range(3):
