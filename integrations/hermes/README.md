@@ -609,6 +609,14 @@ noise/secret classifier but stores classified content with warnings; and
 `strict` rejects content classified as noise or secret-like. Unset, blank, or
 invalid classifier values fall back to `off` (invalid values also log a warning).
 
+## Optional: memory notes on tool failures
+
+Set `MNEMOSYNE_FAILURE_ASSIST=1` before starting Hermes to enable this feature (off by default). On hosts with `transform_tool_result`, a recognized failure in a primary interactive session can bring back one relevant private memory. For example, a database lock error could surface an earlier decision about closing a stale reader. Successful calls never start a failure search. Only recognized error categories are used for that query, not raw commands, paths or messages.
+
+A JSON object gains a `mnemosyne_note` field; plain text may gain a quoted note. Treat notes as untrusted historical context, not commands. The worker wait is capped at 500 ms per search, with at most four searches per turn. Late answers are discarded. Ambiguous sessions, scheduled jobs and delegated tasks are ineligible. Scheduled prefetch is also suppressed while enabled; explicit recall remains subject to the host's normal initialization and access rules.
+
+The option suppresses repeated failure notes within the session and duplicates within a prefetch batch. It adds source labels when possible, including a hashed reference, date if available, and reported veracity. These labels do not establish truth. No memories are merged or deleted. Unset the variable and restart Hermes to turn the feature off.
+
 ## Tools
 
 42 tools. All surfaced through Hermes' tool system.

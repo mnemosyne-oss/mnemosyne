@@ -8,6 +8,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 ## [Unreleased]
 
 ### Added
+- **Optional failure recall for the standalone Hermes provider (Refs #1525).** Set `MNEMOSYNE_FAILURE_ASSIST=1` to surface a source-labelled private memory on recognized tool failures, suppress repeated notes and label prefetch results. Disabled by default.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
 ### Fixed
