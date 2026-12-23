@@ -390,9 +390,15 @@ def test_ineligible_rows_remain_blocked_even_at_cosine_one(tmp_path: Path, monke
             "wrong-veracity",
             BICYCLE_FACT,
             veracity="inferred",
-            timestamp=old_ts,
+            timestamp=recent_ts,
         )
-        _insert_wm(memory, "wrong-type", BICYCLE_FACT, memory_type="preference")
+        _insert_wm(
+            memory,
+            "wrong-type",
+            BICYCLE_FACT,
+            memory_type="preference",
+            timestamp=recent_ts,
+        )
         _insert_wm(memory, "too-old", BICYCLE_FACT, timestamp=old_ts)
 
         all_ids = [
@@ -667,15 +673,47 @@ def test_wm_vec_search_sqlite_rejects_non_finite_and_mismatched_queries(
                 [float("inf")] + [0.0] * (beam_module.EMBEDDING_DIM - 1),
                 dtype=np.float32,
             ),
+            np.array(
+                [float("-inf")] + [0.0] * (beam_module.EMBEDDING_DIM - 1),
+                dtype=np.float32,
+            ),
             np.array([1.0, 0.0], dtype=np.float32),
             np.array([], dtype=np.float32),
+            np.ones((1, beam_module.EMBEDDING_DIM), dtype=np.float32),
         ]
+        where_sql = "wm.superseded_by IS NULL"
         for bad_q in bad_queries:
-            _setup_mock_query_vec(monkeypatch, bad_q)
-            assert memory.recall(PARAPHRASE_QUERY, top_k=5, _track_recall=False) == []
+            assert (
+                beam_module._wm_vec_search_sqlite(
+                    memory.conn,
+                    bad_q,
+                    k=5,
+                    where_sql=where_sql,
+                    verify_gate_cosine=True,
+                )
+                == []
+            )
 
+        direct_hits = beam_module._wm_vec_search_sqlite(
+            memory.conn,
+            good_vec,
+            k=5,
+            where_sql=where_sql,
+            verify_gate_cosine=True,
+        )
+        assert [h["id"] for h in direct_hits] == ["target"]
+
+        fallback_calls = 0
+
+        def _forbid_fallback(*_args, **_kwargs):
+            nonlocal fallback_calls
+            fallback_calls += 1
+            raise AssertionError("_wm_vec_search_fallback must not be called")
+
+        monkeypatch.setattr(beam_module, "_wm_vec_search_fallback", _forbid_fallback)
         _setup_mock_query_vec(monkeypatch, good_vec)
         hits = memory.recall(PARAPHRASE_QUERY, top_k=5, _track_recall=False)
+        assert fallback_calls == 0
         assert [h["id"] for h in hits] == ["target"]
     finally:
         memory.conn.close()

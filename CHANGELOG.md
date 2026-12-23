@@ -10,6 +10,9 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 ### Added
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
+### Changed
+- **Enable working-memory semantic admission by default (#1500).** `MNEMOSYNE_WM_SEM_GATE` now defaults to `EM_VEC_ADMIT` (`0.62` unless `MNEMOSYNE_EM_VEC_ADMIT` is set) instead of `0.0`, so strong semantic paraphrases in working memory qualify alongside lexical matches before hybrid ranking. Set `MNEMOSYNE_WM_SEM_GATE=0` to opt out and restore lexical-only working-memory admission. Enhanced recall refreshes cached results.
+
 ### Fixed
 - **Clarify `hygiene clean --action` errors (follow-up to #1484).** The CLI now reports a missing value or lists the allowed actions for an unknown value instead of reporting `hygiene_clean_failed`.
 - **Extract more explicit date formats into event_date (Refs #1446).** Support DD.MM.YYYY (day-first, including D.M.YYYY), D Month YYYY (full or abbreviated month, optional ordinal suffix), YYYY/MM/DD and Month YYYY (month precision). Ambiguous NN/NN/YYYY interpretation and recall's date filters, which still use write time, are outside this change.
