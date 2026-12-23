@@ -8,8 +8,8 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 ## [Unreleased]
 
 ### Added
-- **Hermes:** optional `MNEMOSYNE_HERMES_CONTEXT_FILTER=1` skips prompt echoes and direct opposite instructions before automatic prefetch deduplication (#1528).
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
+- **Hermes:** optional `MNEMOSYNE_HERMES_CONTEXT_FILTER=1` skips prompt echoes and direct opposite instructions before automatic prefetch deduplication (#1528).
 
 ### Fixed
 - **Preserve relevant long notes with CJK bigram recall (Refs #1491).** The opt-in working-memory scorer uses query coverage when a longer note matches at least two adjacent Han bigrams or complete Katakana terms. The default scorer is unchanged.
