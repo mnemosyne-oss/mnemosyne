@@ -788,6 +788,13 @@ def _english_quote_spans(content: str):
             last_end = end
 
 
+_EN_HEDGE = r"(?:do\s+not|don['’]t)\s+think(?:\s+that)?"
+_EN_PREFERENCE_QUALIFIER = re.compile(
+    rf"\b(?:(?P<condition>if|unless|whether)(?:\s+I\s+{_EN_HEDGE})?|{_EN_HEDGE})\s+\Z", re.I
+)
+_EN_PREFERENCE_CONTRAST = re.compile(r"\bbut\s+(?=I\b)", re.I)
+
+
 def _english_preference_matches(pattern: re.Pattern[str], content: str):
     """Skip matches that start inside quotes, preserving quoted objects."""
     quotes = _english_quote_spans(content)
@@ -799,8 +806,16 @@ def _english_preference_matches(pattern: re.Pattern[str], content: str):
         if span is not None and span[0] <= match.start():
             pos = span[1]
             continue
-        yield match
         pos = match.end()
+        qualifier = _EN_PREFERENCE_QUALIFIER.search(content, max(0, match.start() - 64), match.start())
+        if not qualifier:
+            yield match
+        elif not qualifier['condition']:
+            # Resume the same quote-aware scan at the first direct contrast.
+            for contrast in _EN_PREFERENCE_CONTRAST.finditer(content, match.start(1), match.end()):
+                if pattern.match(content, contrast.end()):
+                    pos = contrast.end()
+                    break
 
 
 # On Fly.io and other ephemeral VMs, only ~/.hermes is persisted.
