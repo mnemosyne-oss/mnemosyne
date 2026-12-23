@@ -4,7 +4,9 @@ Natural Language Temporal Parser for Mnemosyne
 Extracts temporal references from natural language text and resolves
 them to concrete dates. Supports:
 
-- Absolute dates: "May 20, 2026", "2026-05-20", "20/05/2026"
+- Absolute dates: "May 20, 2026", "2026-05-20", "20/05/2026",
+  "02.09.2026" / "2.9.2026" (day-first), "2 September 2026" / "2nd Sep 2026",
+  "2026/09/02", "September 2026" (month precision)
 - Relative dates: "today", "yesterday", "tomorrow"
 - Day references: "last Monday", "this Monday", "next Monday"
 - Week/month/year: "this week", "last month", "next year"
@@ -103,6 +105,162 @@ def _resolve_relative_day(
     return reference.date()
 
 
+# Month names are matched with ASCII-only case folding ("(?a:...)"): under
+# re.IGNORECASE, Unicode folding would also accept look-alikes such as "ſep"
+# (long s) or "Aprıl" (dotless i), which are no month names.
+_MONTH_NAMES_RE = (
+    r"(?a:january|february|march|april|may|june|july|august|"
+    r"september|october|november|december|"
+    r"jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)"
+)
+
+# Month names for the month-only form ("June 2026"). The ambiguous words
+# "may" and "mar" count only with a capital M, as in the month-only branch of
+# parse_nl_date; "march" is unambiguous and listed before "Mar".
+_MONTH_ONLY_NAMES_RE = (
+    r"(?a:january|february|march|(?-i:M)(?:ay|ar)|april|june|july|august|"
+    r"september|october|november|december|"
+    r"jan|feb|apr|jun|jul|aug|sep|oct|nov|dec)"
+)
+
+# What may follow the '-' after a dotted date for the pair to count as a
+# date range (so the range's first date is kept): every absolute form the
+# parser accepts as a range's second date. That is a full dotted date, an
+# ISO date, a slash date, a YYYY/MM/DD date, a day-first month-name date
+# ("11 June", "11. June", "11.June") or a month-precision date
+# ("June 2026"). The dotted form carries the same trailing guards as the
+# dotted-date search itself, and the other numeric forms the same trailing
+# word boundary as their own parsers, so "11.6.2026rc1" or "2026/06/11rc1"
+# does not count as a range continuation. The named groups let
+# _range_continuation_is_valid check the date itself; a day-first month
+# name may carry a year ("11 June 2026") or not ("11 June").
+_RANGE_CONTINUATION_RE = re.compile(
+    r"(?:(?P<dot_d>\d{1,2})\.(?P<dot_m>\d{1,2})\.(?P<dot_y>\d{4})(?!\w)(?!\.\w)"
+    r"|(?P<iso_y>\d{4})-(?P<iso_m>\d{2})-(?P<iso_d>\d{2})\b"
+    r"|(?P<ymd_y>\d{4})/(?P<ymd_m>\d{2})/(?P<ymd_d>\d{2})\b"
+    r"|(?P<sl_a>\d{1,2})/(?P<sl_b>\d{1,2})/(?P<sl_y>\d{2,4})\b"
+    r"|(?P<dm_d>\d{1,2})(?:(?:st|nd|rd|th)?\s+|\.\s*)"
+    r"(?P<dm_m>" + _MONTH_NAMES_RE + r")\b(?:\s+(?P<dm_y>\d{4})\b)?"
+    r"|(?P<my_m>" + _MONTH_ONLY_NAMES_RE + r")\s+(?P<my_y>\d{4})\b)",
+    re.IGNORECASE,
+)
+
+
+def _range_continuation_is_valid(m: "re.Match[str]", first_year: int) -> bool:
+    """Whether a _RANGE_CONTINUATION_RE match is a valid calendar date.
+
+    Each form is read as its own branch of parse_nl_date reads it (the slash
+    form with the same day-first heuristic). A day-first month name without
+    a year ("31 Feb") takes the year of the range's first date.
+    """
+    try:
+        if m.group("dot_d"):
+            date(int(m.group("dot_y")), int(m.group("dot_m")), int(m.group("dot_d")))
+        elif m.group("iso_y"):
+            date(int(m.group("iso_y")), int(m.group("iso_m")), int(m.group("iso_d")))
+        elif m.group("ymd_y"):
+            date(int(m.group("ymd_y")), int(m.group("ymd_m")), int(m.group("ymd_d")))
+        elif m.group("sl_a"):
+            a, b, y = int(m.group("sl_a")), int(m.group("sl_b")), int(m.group("sl_y"))
+            if y < 100:
+                y += 2000
+            if a > 12:
+                date(y, b, a)
+            else:
+                date(y, a, b)
+        elif m.group("dm_d"):
+            month = MONTH_MAP.get(m.group("dm_m").lower())
+            if month is None:
+                return False
+            year = int(m.group("dm_y")) if m.group("dm_y") else first_year
+            date(year, month, int(m.group("dm_d")))
+        else:
+            month = MONTH_MAP.get(m.group("my_m").lower())
+            if month is None:
+                return False
+            date(int(m.group("my_y")), month, 1)
+    except ValueError:
+        return False
+    return True
+
+
+def _day_result(d: date) -> Tuple[date, str, List[str]]:
+    """The (date, "day", tags) result every day-precision branch returns."""
+    week_num = d.isocalendar()[1]
+    return (
+        d,
+        "day",
+        [d.strftime("%Y-%m-%d"), f"week-{week_num}-{d.year}", d.strftime("%A").lower()],
+    )
+
+
+# Month names that are also common English words; see the month-only branch.
+_AMBIGUOUS_MONTH_WORDS = frozenset({"may", "mar"})
+
+# How far back _hyphen_token_has_letter looks: enough for any realistic
+# package or build name, while keeping each check bounded on long input.
+_HYPHEN_TOKEN_SCAN_LIMIT = 64
+
+
+def _hyphen_token_has_letter(text: str, dash_index: int) -> bool:
+    """Whether the hyphen-joined token before text[dash_index] (a '-') has a letter.
+
+    Scans back over word characters (letter/digit/'_') and '-', so every
+    piece of a compound such as "pkg-2-" is seen, stopping at '.' or
+    whitespace. A date range's second date ("10.5.2026-11.6.2026") meets the
+    first date's '.' after only digits, so it does not count as a compound.
+    The scan covers at most _HYPHEN_TOKEN_SCAN_LIMIT characters. A token
+    that runs past that bound counts as having a letter: its start was not
+    seen, and no date range has that long a letter-free piece before a date.
+    """
+    i = dash_index - 1
+    stop = max(-1, dash_index - 1 - _HYPHEN_TOKEN_SCAN_LIMIT)
+    while i > stop and (text[i] in "_-" or text[i].isalnum()):
+        if text[i].isalpha():
+            return True
+        i -= 1
+    # Bound reached inside the token: treat it as a compound.
+    return i == stop and stop >= 0 and (text[i] in "_-" or text[i].isalnum())
+
+
+def _dotted_range_start(text: str, start: int) -> Optional[date]:
+    """The first date of a dotted-date range that the match at `start` ends.
+
+    Returns the dotted date when a valid standalone dotted date sits
+    immediately before `start`, joined by '-': that dotted date is the
+    range's first date and is returned in place of this continuation,
+    mirroring the dotted branch's right-hand range exception. Returning
+    the date itself (rather than deferring to the dotted branch) keeps the
+    range's first date even when the dotted branch stops early on an
+    invalid dotted date elsewhere in the text. Returns None otherwise.
+    Only a short window before `start` is examined: a dotted date plus
+    its '-' is at most 11 characters.
+    """
+    if start < 2 or text[start - 1] != "-":
+        return None
+    window_start = max(0, start - 12)
+    m = re.search(
+        r"(?<![\w.])(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\w)(?!\.\w)-\Z",
+        text[window_start:start],
+    )
+    if not m:
+        return None
+    try:
+        first = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        return None  # Invalid dotted date: not a range start
+    dotted_start = window_start + m.start()
+    # An embedded dotted fragment (letter in the hyphen-joined token before
+    # its own preceding '-') is part of a compound token, not a range start.
+    if (
+        dotted_start > 0
+        and text[dotted_start - 1] == "-"
+        and _hyphen_token_has_letter(text, dotted_start - 1)
+    ):
+        return None
+    return first
+
+
 def parse_nl_date(
     text: str,
     reference: datetime = None,
@@ -124,23 +282,25 @@ def parse_nl_date(
     
     # ---- Absolute dates ----
     # ISO format: 2026-05-20
-    m = re.search(r'\b(\d{4})-(\d{2})-(\d{2})\b', text)
-    if m:
+    for m in re.finditer(r'\b(\d{4})-(\d{2})-(\d{2})\b', text):
+        range_start = _dotted_range_start(text, m.start())
         try:
             d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         except ValueError:
-            d = None  # Invalid date like 2026-02-29
-        if d is not None:
-            week_num = d.isocalendar()[1]
-            return (
-                d,
-                "day",
-                [d.strftime("%Y-%m-%d"), f"week-{week_num}-{d.year}", d.strftime("%A").lower()]
-            )
+            if range_start is not None:
+                # Invalid second date of a dotted range ("10.5.2026-2026-02-29"):
+                # skip it so a later valid date still counts.
+                continue
+            break  # Invalid date like 2026-02-29: fall through
+        # A valid range's second date following a dotted first date
+        # ("10.5.2026-2026-06-11"): return the range's first date instead.
+        if range_start is not None:
+            return _day_result(range_start)
+        return _day_result(d)
     
     # US/EU format: 05/20/2026 or 20/05/2026
-    m = re.search(r'\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b', text)
-    if m:
+    for m in re.finditer(r'\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b', text):
+        range_start = _dotted_range_start(text, m.start())
         try:
             a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
             if y < 100:
@@ -150,14 +310,17 @@ def parse_nl_date(
                 d = date(y, b, a)
             else:
                 d = date(y, a, b)
-            week_num = d.isocalendar()[1]
-            return (
-                d,
-                "day",
-                [d.strftime("%Y-%m-%d"), f"week-{week_num}-{d.year}", d.strftime("%A").lower()]
-            )
         except ValueError:
-            pass  # Invalid date, fall through
+            if range_start is not None:
+                # Invalid second date of a dotted range ("10.5.2026-2/30/2026"):
+                # skip it so a later valid date still counts.
+                continue
+            break  # Invalid date: fall through
+        # Valid range continuation of a dotted first date
+        # ("10.5.2026-11/6/2026"): return the range's first date instead.
+        if range_start is not None:
+            return _day_result(range_start)
+        return _day_result(d)
     
     # Named month + day: "May 20, 2026" or "May 20"
     m = re.search(
@@ -182,6 +345,160 @@ def parse_nl_date(
         except ValueError:
             pass  # Invalid date like Feb 30, fall through
     
+    # A dotted range whose second date is invalid ("10.5.2026-2026-02-29")
+    # is kept only as a last resort: any later valid absolute date wins, and
+    # without one the range's first date is returned as before.
+    invalid_range_first: Optional[date] = None
+    invalid_range_end_at = -1
+    for m in re.finditer(r'(?<![\w.])(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\w)(?!\.\w)', text):
+        if m.start() == invalid_range_end_at:
+            continue  # The invalid dotted second date of the range just seen
+        # Skip a dotted fragment embedded in a hyphenated compound token
+        # (e.g. the version in "pkg-10.5.2026-1"): it is part of that token,
+        # not a standalone date. A trailing sentence period is fine.
+        # Left: '-' immediately before, with a letter anywhere in the
+        # hyphen-joined token before that '-' (e.g. "pkg" in
+        # "pkg-10.5.2026" or "pkg-2-10.5.2026"). The scan stops at '.' or
+        # whitespace and is bounded. A date range's second date
+        # ("10.5.2026-11.6.2026") reaches the first date's '.' after only
+        # digits, so it is kept.
+        if m.start() > 0 and text[m.start() - 1] == "-":
+            if _hyphen_token_has_letter(text, m.start() - 1):
+                continue
+        # Right: '-' + word/digit immediately after, unless what follows
+        # the '-' starts another date (any supported form: a range's
+        # first date is kept). The dotted form requires the usual
+        # trailing guards, so "11.6.2026rc1" is a version token, kept out.
+        continuation = None
+        if (
+            m.end() + 1 < len(text)
+            and text[m.end()] == "-"
+            and (text[m.end() + 1].isalnum() or text[m.end() + 1] == "_")
+        ):
+            continuation = _RANGE_CONTINUATION_RE.match(text, m.end() + 1)
+            if continuation is None:
+                continue
+        try:
+            d = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            break  # Invalid first candidate: stop, fall through to later branches
+        if continuation is not None and not _range_continuation_is_valid(
+            continuation, d.year
+        ):
+            # Invalid second date: no range. Look on for a valid date and
+            # fall back to this first date only if none follows.
+            if invalid_range_first is None:
+                invalid_range_first = d
+            invalid_range_end_at = continuation.start()
+            continue
+        week_num = d.isocalendar()[1]
+        return (
+            d,
+            "day",
+            [d.strftime("%Y-%m-%d"), f"week-{week_num}-{d.year}", d.strftime("%A").lower()]
+        )
+
+    # The month-name branches below match the original text case-insensitively
+    # (ASCII folding only, see _MONTH_NAMES_RE) rather than text_lower: lowercasing can change the length ("İ" becomes
+    # "i" plus a combining dot), so positions in text_lower would not line up
+    # with the original. Range and compound checks and the "May" capital
+    # check therefore all see the original characters.
+    text_stripped = text.strip()
+
+    # Day-first month name: "2 September 2026", "2nd Sep 2026", and the
+    # German-style dotted day "2. September 2026" / "2.September 2026".
+    day_first_matches = list(re.finditer(
+        r'\b(\d{1,2})(?:(?:st|nd|rd|th)?\s+|\.\s*)'
+        r'((?a:january|february|march|april|may|june|july|august|'
+        r'september|october|november|december|'
+        r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec))\s+(\d{4})\b',
+        text_stripped,
+        re.IGNORECASE,
+    ))
+    for m in day_first_matches:
+        # Validate the month name before anything is returned, including a
+        # range start (the regex is ASCII-folded, so this is a safety net).
+        month = MONTH_MAP.get(m.group(2).lower())
+        if month is None:
+            continue
+        try:
+            d = date(int(m.group(3)), month, int(m.group(1)))
+        except ValueError:
+            continue  # Impossible day like "31 November": try the next one
+        # Only a valid second date makes a range; return its first date.
+        range_start = _dotted_range_start(text_stripped, m.start())
+        if range_start is not None:
+            return _day_result(range_start)
+        return _day_result(d)
+
+    for m in re.finditer(r'\b(\d{4})/(\d{2})/(\d{2})\b', text):
+        range_start = _dotted_range_start(text, m.start())
+        try:
+            d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            if range_start is not None:
+                # Invalid second date of a dotted range ("10.5.2026-2026/02/29"):
+                # skip it so a later valid date still counts.
+                continue
+            break  # Invalid date: fall through
+        # Only a valid second date makes a range; return its first date.
+        if range_start is not None:
+            return _day_result(range_start)
+        return _day_result(d)
+
+    # "29. February 2026" is a dotted day; lookbehinds cannot cover variable
+    # whitespace, so record where each digit-dot-whitespace run ends instead.
+    dotted_day_ends = {m.end() for m in re.finditer(r'\d\.\s+', text_stripped)}
+    day_span_idx = 0
+    for m in re.finditer(
+        r'(?<!\d\s)(?<!\d(?:st|nd|rd|th)\s)'
+        r'\b((?a:january|february|march|april|may|june|july|august|'
+        r'september|october|november|december|'
+        r'jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec))\s+(\d{4})\b',
+        text_stripped,
+        re.IGNORECASE,
+    ):
+        # Both match lists are ordered by start; advance past day spans that end
+        # at or before this month so the scan stays linear.
+        while (
+            day_span_idx < len(day_first_matches)
+            and day_first_matches[day_span_idx].end() <= m.start()
+        ):
+            day_span_idx += 1
+        if m.start() in dotted_day_ends:
+            continue
+        if (
+            day_span_idx < len(day_first_matches)
+            and day_first_matches[day_span_idx].start() <= m.start()
+        ):
+            continue
+        month_name = m.group(1).lower()
+        # "may" and "mar" are also ordinary words ("results may 2000 ..."):
+        # as a bare month they need a capital letter.
+        if month_name in _AMBIGUOUS_MONTH_WORDS and not m.group(1)[0].isupper():
+            continue
+        month = MONTH_MAP.get(month_name)
+        if month is None:
+            continue  # Not a known month name (safety net)
+        range_start = _dotted_range_start(text_stripped, m.start())
+        try:
+            d = date(int(m.group(2)), month, 1)
+        except ValueError:
+            if range_start is not None:
+                # Invalid second date of a dotted range ("10.5.2026-June 0000"):
+                # skip it so a later valid date still counts.
+                continue
+            break
+        # Only a valid second date makes a range; return its first date.
+        if range_start is not None:
+            return _day_result(range_start)
+        return (d, "month", [f"{d.year}-{d.month:02d}"])
+
+    # No other absolute date: a dotted range with an invalid second date
+    # still yields its first date.
+    if invalid_range_first is not None:
+        return _day_result(invalid_range_first)
+
     # ---- Relative dates ----
     if re.search(r'\btoday\b', text_lower):
         d = reference.date()

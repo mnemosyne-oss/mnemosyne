@@ -288,12 +288,38 @@ def test_open_readonly_doctor_db_does_not_create_a_missing_path(tmp_path):
     assert not db_path.exists()
 
 
+@pytest.mark.parametrize(
+    ("directory", "expected"),
+    [
+        ("site-packages", ["site-packages/mnemosyne/__init__.py"]),
+        ("source-checkout", ["tree:source-checkout"]),
+        (None, []),
+    ],
+)
+def test_doctor_reports_relative_mnemosyne_load_location(tmp_path, monkeypatch, directory, expected):
+    import mnemosyne
+
+    if directory is None:
+        monkeypatch.delattr(mnemosyne, "__file__")
+    else:
+        monkeypatch.setattr(
+            mnemosyne, "__file__", str(tmp_path / directory / "mnemosyne" / "__init__.py")
+        )
+    db_path = tmp_path / "doctor.db"
+    sqlite3.connect(db_path).close()
+
+    runtime = build_doctor_report("work", db_path).to_dict()["runtime_diagnostics"]
+
+    locations = [check["detail"] for check in runtime["checks"] if check["check"] == "mnemosyne_loaded_from"]
+    assert locations == expected
+
+
 def test_doctor_runtime_dependency_failure_is_safe_and_unknown(tmp_path, monkeypatch):
     db_path = tmp_path / "doctor.db"
     sqlite3.connect(db_path).close()
     raw_secret = "runtime-diagnostics-private-secret"  # nosec - regression fixture
 
-    def fail_runtime_diagnostics():
+    def fail_runtime_diagnostics(**kwargs):
         raise RuntimeError(f"dependency capability failed: password={raw_secret}")
 
     monkeypatch.setattr("mnemosyne.runtime_diagnostics.collect_runtime_diagnostics", fail_runtime_diagnostics)
@@ -329,6 +355,7 @@ def test_runtime_diagnostics_marks_sqlite_vec_available_only_after_loading(monke
             "check": "sqlite_vec_available",
             "status": "YES",
             "detail": "",
+            "scope": "calling_interpreter",
         }
         for check in result["checks"]
     )
@@ -389,7 +416,7 @@ def test_runtime_metadata_is_retained_in_safe_doctor_artifacts(
     }
     monkeypatch.setattr(
         "mnemosyne.runtime_diagnostics.collect_runtime_diagnostics",
-        lambda: {
+        lambda **kwargs: {
             "status": "ok",
             "checks": [
                 {"check": check, "status": "OK", "detail": detail}
@@ -404,6 +431,7 @@ def test_runtime_metadata_is_retained_in_safe_doctor_artifacts(
             "check": check,
             "status": "OK",
             "detail": safe_metadata[check],
+            "scope": "unscoped",
         }
         for check in metadata
     ]

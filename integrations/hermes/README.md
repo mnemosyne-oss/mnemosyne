@@ -135,7 +135,23 @@ This is how Hermes builds memory from what it says *and* what it does.
 
 ### 2. Recall
 
-Explicit `mnemosyne_recall` is intentional — agents decide when to recall, what scope, and how many results. In addition, the provider performs **automatic pre-turn prefetch**: before an LLM call it injects relevant memories into the prompt as a `## Mnemosyne Context` block. Prefetch is deliberately conservative and is not "automatic retrieval dumping context into every prompt." It applies a lexical gate — a memory must share multiple distinctive non-generic terms with the query and meet a minimum query-coverage fraction — before silent injection. Linear recall results must additionally clear per-signal signal and score floors, which favors distilled facts and preferences over raw transcripts. Under `MNEMOSYNE_POLYPHONIC_RECALL=1`, results ranked by the polyphonic engine (RRF over vector/graph/fact/temporal voices) pass the lexical gate without the linear score floors, so raw `[USER]` conversation transcripts surface in prefetch too.
+Explicit `mnemosyne_recall` is intentional — agents decide when to recall, what scope, and how many results. In addition, the provider performs **automatic pre-turn prefetch**: before an LLM call it injects relevant memories into the prompt as a `## Mnemosyne Context` block. Prefetch is deliberately conservative and is not "automatic retrieval dumping context into every prompt." For ordinary working/episodic memories, it applies a lexical gate — a memory must share multiple distinctive non-generic terms with the query and meet a minimum query-coverage fraction — before silent injection. Linear recall results must additionally clear per-signal signal and score floors, which favors distilled facts and preferences over raw transcripts. Under `MNEMOSYNE_POLYPHONIC_RECALL=1`, results ranked by the polyphonic engine (RRF over vector/graph/fact/temporal voices) pass the lexical gate without the linear score floors, so raw `[USER]` conversation transcripts surface in prefetch too.
+
+For explicit `mnemosyne_recall`, nonblank `from_date`, `to_date` and `source`
+filter ordinary memories in the private bank and in the shared bank when
+shared reads are enabled. Dates refer to when the memory was written.
+`to_date` includes the whole final day, and a nonblank `source` matches the
+stored tag verbatim. Structured MEMORIA supplements can still appear in
+filtered results. Standalone Hermes omits canonical enrichment on filtered
+calls. Use `mnemosyne_recall_canonical` to query canonical facts directly.
+
+Automatic **canonical prefetch** has a separate admission and ranking path. Its default generic-token set excludes a bounded German function-word vocabulary, including `für`, `muss`, and the forms `neue`, `neuen`, `neuer`, `neuem`, and `neues`, and a bounded English closed-class vocabulary such as `with`, `that`, `can`, `too`, `not` and contraction stems like `isn` (from `isn't`). These matches do not count as distinctive evidence. English words that double as names, nouns or dates in personal banks (`will`, `may`, `well`, `done`, `mine`, `don`) stay eligible. This is not universal language detection or compound matching: names made entirely of excluded words, such as `Oder` or `Die Neue`, can be omitted from automatic context. Explicit canonical recall/search remains available for those names under its existing defaults.
+
+Admitted canonical facts rank by **owner-local IDF-weighted distinctive query coverage**: terms occurring in many of that owner's canonical facts contribute less evidence, but frequent technical terms remain eligible. Other owners' facts do not affect these weights. Canonical facts covering at least `MNEMOSYNE_PREFETCH_MIN_QUERY_COVERAGE` of the distinctive query terms (default `0.30`, measured without IDF weighting for this priority check) precede ordinary results. Weaker admitted canonical facts compete with ordinary results by adjusted score. Priority and semantic deduplication are applied before the three-candidate canonical limit, so weaker rows with higher IDF scores cannot exclude every qualifying fact before the merge, and near duplicates do not consume slots needed by distinct facts. Within each priority group, the provider's adjusted score, including source quality, orders candidates before deduplication, so a lower-quality prefixed variant cannot displace the better body. Canonical deduplication stops once the requested number of distinct candidates is collected. A rare single-token canonical match can be admitted subject to the rarity/coverage rules below. Its admission coverage counts distinctive query terms only, so excluded generic words cannot carry it over the threshold. Multiple distinctive matches can be admitted below the coverage threshold without receiving priority.
+
+Prefetch then deduplicates and returns up to five memories. Canonical priority preserves a qualifying fact's provenance when a similar ordinary memory has a higher adjusted score. A longer ordinary memory containing a short canonical fact can still retain its additional instructions. When an ordinary question ranks before a longer ordinary answer, prefetch retains the answer's additional fact even if the question's terms are contained in it. This also covers a fact followed by a separate question such as `Can you remember it?`; final question punctuation alone does not make the entire row a question-only duplicate. The bounded separator check accepts a period followed by whitespace, or `。` and `！` with or without whitespace, before the final question. It skips common English titles such as `Dr.` and does not parse grammar. Exact/near duplicates and longer question-only repetitions are removed. Other ordinary-to-ordinary containment and explicit `mnemosyne_recall` deduplication retain their existing behavior.
+
+To tune canonical matching, `MNEMOSYNE_PREFETCH_CANONICAL_GENERIC_TOKENS` completely replaces the generic-token set for both automatic canonical prefetch and explicit canonical lookup; their built-in defaults differ. `MNEMOSYNE_PREFETCH_CANONICAL_EXTRA_GENERIC_TOKENS` adds deployment-specific exclusions only to automatic canonical prefetch. Neither changes ordinary working/episodic prefetch. See the configuration table below for the overlap, coverage and rare-token controls.
 
 When `mnemosyne_recall` fires, Mnemosyne also runs hybrid search: vector similarity finds semantic matches, FTS5 full-text finds keyword matches, and importance scoring boosts what matters. All three weights are tunable per-query so you can bias toward recency, relevance, or both.
 
@@ -197,6 +213,16 @@ can retry. The module first shipped in Core `4.0.0b6`; the standalone `0.7.7` pa
 requires Core `4.0.0` final. Legacy pairs retained through explicit
 adoption can predate that module; their cleanup keeps the fail-soft fallback.
 
+Hermes logs the consolidation outcome, elapsed time, and available counts in
+a `worker finished` message. Non-error outcomes require `INFO` logging.
+A pass can report `outcome=consolidated` with both counts at zero if Core
+lost all source claims during the pass.
+A `consolidation deferred` warning means the worker thread was still alive
+when the caller's join timed out. The worker may log its outcome before or
+after that warning. In the standalone provider, explicit SQLite connection
+cleanup follows the outcome log. If the process exits before the worker
+logs its outcome, there may be no final entry.
+
 ---
 
 ## Standalone release 0.7.7
@@ -209,33 +235,100 @@ Release-artifact acceptance and the #1169 gate remain separate from preparation.
 
 ## Quickstart
 
-**Prerequisites:** Hermes Agent (pipx install), Python 3.10+, no API keys needed.
+Requires Hermes Agent and Python 3.10 or later. The provider works locally
+without API keys.
 
 ### Install
 
+#### Hermes releases with entry-point discovery
+
+Hermes reads the `hermes_agent.memory_providers` entry-point group from its own
+Python environment. For a runtime you manage directly, install the package
+using the interpreter that runs Hermes:
+
 ```bash
-pipx install mnemosyne-hermes
+/path/to/hermes/venv/bin/python -m pip install mnemosyne-hermes
+```
+
+If that interpreter lacks pip, run
+`uv pip install --python /path/to/hermes/venv/bin/python mnemosyne-hermes`.
+For a managed or replaceable runtime, see the
+[wrapper installation guide](../../docs/hermes-integration.md#step-1-install).
+
+#### Older Hermes releases with directory-based discovery
+
+On Linux, macOS or WSL with a Hermes environment you manage directly, install
+or upgrade the provider and Core 4.0.0 or later in the Python that runs Hermes.
+An importable Core 3.x can pass the directory installer's bootstrap check but
+lacks APIs the current provider needs.
+
+```bash
+HERMES_PYTHON=/path/to/hermes/venv/bin/python
+"$HERMES_PYTHON" -m pip install --upgrade 'mnemosyne-memory[embeddings]>=4.0.0' mnemosyne-hermes
+```
+
+If Hermes' Python lacks pip, use
+`uv pip install --python "$HERMES_PYTHON" --upgrade 'mnemosyne-memory[embeddings]>=4.0.0' mnemosyne-hermes`.
+Once package installation succeeds, inspect `plugins/hermes-mnemosyne` in the
+selected Hermes home. The directory installer removes this legacy entry,
+including all contents if it is a directory. Back up any existing legacy
+directory outside `plugins/` before running either installer command below.
+
+Run the directory installer with the same Python. It creates
+`$HERMES_HOME/plugins/mnemosyne`, which these Hermes releases discover as a user
+memory provider.
+
+```bash
+"$HERMES_PYTHON" -m mnemosyne_hermes.install install --python "$HERMES_PYTHON"
+```
+
+To switch an existing Mnemosyne symlink, confirm that the selected Hermes
+home's `plugins/mnemosyne` is the symlink you intend to replace and record its
+resolved destination. Use `--force` together with `--no-profile-links`:
+
+```bash
+"$HERMES_PYTHON" -m mnemosyne_hermes.install --hermes-home /path/to/selected/hermes/home \
+    install --mode symlink --python "$HERMES_PYTHON" --force --no-profile-links
+```
+
+With profile linking enabled, `--force` can replace custom plugin directories
+in opted-in child profiles. The command above preserves those directories and
+unrelated links. It disables automatic profile linking and removes recognized
+Mnemosyne profile symlinks, so check which profiles rely on those links before
+switching.
+
+After every switch, including one that exits with status `0`, verify that the
+selected home's `plugins/mnemosyne` resolves to the new provider. Inspect every
+`profiles/*/plugins/mnemosyne` symlink in that home, including profiles that
+currently select another provider. Compare each resolved destination with the
+new provider's directory. Review any different destination or broken link.
+
+For a home-only install, remove only symlinks you can confirm are stale and
+were created by the Mnemosyne installer. Keep custom plugin directories,
+links intentionally pointing to another installation, and links whose
+ownership you cannot confirm.
+
+If profile cleanup fails, the selected home may already point to the new
+provider. Fix the reported filesystem error and inspect the links before
+retrying. Repeat the same post-switch checks after the retry.
+
+Set `HERMES_HOME` to the selected home and verify it with `hermes memory status`.
+Use `hermes --profile <name> memory status` for each affected profile.
+
+For a replaceable runtime, see the
+[wrapper installation guide](../../docs/hermes-integration.md#step-1-install).
+
+#### Native Windows
+
+The directory installer defaults to wrapper mode. Follow
+[Native Windows local install and recovery](../../docs/hermes-integration.md#native-windows-local-install-and-recovery)
+to install `mnemosyne-hermes` and `mnemosyne-memory[embeddings]` into the
+selected Hermes Python before creating the wrapper.
+
+#### Select the provider and verify
+
+```bash
 hermes config set memory.provider mnemosyne
-hermes memory status
-```
-
-To install only at the selected Hermes home without linking opted-in child
-profiles, use:
-
-```bash
-mnemosyne-hermes install --no-profile-links
-```
-
-The default continues to link opted-in child profiles for backward compatibility.
-
-That's it. The entry point in `mnemosyne-hermes` registers with Hermes' memory
-provider discovery system (`hermes_agent.memory_providers`). No symlinks. No
-directory copying. No plugin.yaml gymnastics. The provider surfaces
-automatically on the next Hermes start.
-
-Verify:
-
-```bash
 hermes memory status
 # Should show:
 #   Provider:  mnemosyne
@@ -406,23 +499,25 @@ always-injected memory tier. Existing user-edited copies are skipped by default;
 
 ### How it works
 
-When you install via pipx, the package registers two entry points:
+The package registers two entry points in the Python environment where it is installed:
 
-- `hermes_agent.memory_providers` - discovered by Hermes' `discover_memory_providers()`
-  so `hermes memory status` sees it as an installed plugin
-- `hermes_agent.plugins` - discovered by Hermes' `PluginManager` for tool and
-  CLI registration
+- `hermes_agent.memory_providers` - makes Mnemosyne available to
+  `hermes memory status` and to profiles selecting `memory.provider: mnemosyne`.
+- `hermes_agent.plugins` - points to `_mnemosyne_hermes_plugin:register`.
+  Provider-aware Hermes versions classify this entry point as exclusive and
+  leave activation to the selected memory provider. Older plugin managers
+  that call `register(ctx)` directly still get tool and CLI registration.
+  Importing the entry-point module alone loads only standard-library modules.
 
-Hermes checks pipx-installed packages alongside directory-based plugins. No
-extra setup steps needed.
+For Hermes releases with directory-based provider discovery, use the
+[directory installer](#older-hermes-releases-with-directory-based-discovery).
 
 ### Development install
 
 ```bash
 git clone https://github.com/mnemosyne-oss/mnemosyne.git
 cd mnemosyne
-pip install -e .
-pipx install -e integrations/hermes   # replaces hook with editable path
+/path/to/hermes/venv/bin/python -m pip install -e . -e integrations/hermes
 ```
 
 ## Configuration
@@ -446,7 +541,7 @@ No required config. Everything defaults to `~/.mnemosyne/`. Optional overrides:
 | `MNEMOSYNE_WRITE_CLASSIFIER` | `off` | Write admission classifier: `off`, `warn`, or `strict` |
 | `MNEMOSYNE_PREFETCH_CONTENT_CHARS` | `0` | Per-memory prefetch content cap (`0` = full content) |
 | `MNEMOSYNE_PREFETCH_MIN_DISTINCTIVE_TOKENS` | `2` | Shared non-generic terms required for automatic prefetch injection |
-| `MNEMOSYNE_PREFETCH_MIN_QUERY_COVERAGE` | `0.30` | Minimum fraction of non-generic query terms covered by a prefetched memory. Exempt for a canonical slot whose entire body is one CJK bigram that also appears in the query, so a short topical fact is reachable from a contextual sentence; separators around that bigram (`。`, `／`, `｡`, quotes, brackets) are removed before the check, so `部署／` qualifies while `部署／計画` still counts as two units. Automatic prefetch also runs the same run-local U+3005 iteration-mark predicate as explicit canonical recall before scoring, so a candidate that clears these thresholds can still be excluded when its iteration-mark evidence does not match a CJK run. Automatic prefetch still applies the rarity cap below, and explicit canonical recall needs no coverage fraction at all |
+| `MNEMOSYNE_PREFETCH_MIN_QUERY_COVERAGE` | `0.30` | Minimum query coverage for ordinary working/episodic prefetch, and unweighted distinctive-query coverage required for canonical priority. Canonical multi-token admission can remain below this threshold and compete by adjusted score. For canonical single-token admission, coverage is exempt for a slot whose entire body is one CJK bigram that also appears in the query, so a short topical fact is reachable from a contextual sentence; separators around that bigram (`。`, `／`, `｡`, quotes, brackets) are removed before the check, so `部署／` qualifies while `部署／計画` still counts as two units. Automatic prefetch also runs the same run-local U+3005 iteration-mark predicate as explicit canonical recall before scoring, so a candidate that clears these thresholds can still be excluded when its iteration-mark evidence does not match a CJK run. Automatic prefetch still applies the rarity cap below, and explicit canonical recall needs no coverage fraction at all |
 | `MNEMOSYNE_POLYPHONIC_RECALL` | `0` | Route recall through the polyphonic engine (RRF over vector/graph/fact/temporal voices); prefetch then admits raw transcripts past the lexical gate without the linear score floors |
 | `MNEMOSYNE_PREFETCH_CANONICAL_RARE_TOKEN_MAX_FREQUENCY` | `1` | Maximum canonical document frequency that permits a one-token match (`0` disables the exception). A whole-body CJK bigram match counts as a one-token match, so it stays subject to this cap |
 | `MNEMOSYNE_PREFETCH_CANONICAL_GENERIC_TOKENS` | path-specific built-in canonical set | Complete replacement for the canonical generic-token set used by automatic and explicit canonical lookup; does not affect working/episodic prefetch |
@@ -456,6 +551,7 @@ No required config. Everything defaults to `~/.mnemosyne/`. Optional overrides:
 | `MNEMOSYNE_CROSS_SESSION_MIN_GAP_HOURS` | `0` | Minimum hour-gap between cross-session candidate pairs before they are flagged for contradiction (relaxed to 0 for independent threads) |
 | `MNEMOSYNE_CROSS_SESSION_MAX_CANDIDATES` | `10000` | Per-bank row cap for the cross-session candidate scan (bounds the pairwise comparison and embedding load); truncation is reported in the tool result |
 | `MNEMOSYNE_CROSS_SESSION_MAX_LLM_VALIDATIONS` | `20` | Per-run cap on pair validations during apply or an explicit LLM preview. A validation may retry its transport; this is not an exact HTTP-request or dollar cap. The tool reports `llm_cap_reached` when the cap was hit (alongside `candidates_truncated` for the row cap), so operators can tell when candidate pairs remain pending for a later explicit run |
+| `MNEMOSYNE_CROSS_SESSION_VERDICT_TTL_DAYS` | `30` | How long an LLM `reject` verdict stays cached for the cross-session resolver. A rejected pair is not re-validated while its verdict is fresh (reported as `skipped_cached` in the tool result); after the TTL elapses the pair is re-adjudicated. Cache writes happen on an explicit apply only |
 
 Both the standalone `mnemosyne_hermes` provider and the bundled
 `hermes_memory_provider` copy expose the same `dry_run`/`llm_eval` resolver

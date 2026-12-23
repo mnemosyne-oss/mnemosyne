@@ -11,10 +11,12 @@ Tests:
 import sys
 import os
 import unittest
+from unittest import mock
 
 # Add mnemosyne to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
+from mnemosyne.core import entities
 from mnemosyne.core.entities import (
     levenshtein_distance,
     similarity,
@@ -22,6 +24,21 @@ from mnemosyne.core.entities import (
     find_similar_entities,
     ENTITY_EXTRACTION_STOP_WORDS,
 )
+
+
+def _reference_edit_distance(left: str, right: str) -> int:
+    """Compute an independent reference using the edit-distance recurrence."""
+    previous = list(range(len(right) + 1))
+    for row_index, left_char in enumerate(left, start=1):
+        row = [row_index]
+        for column, right_char in enumerate(right, start=1):
+            row.append(min(
+                previous[column] + 1,
+                row[-1] + 1,
+                previous[column - 1] + (left_char != right_char),
+            ))
+        previous = row
+    return previous[-1]
 
 
 class TestLevenshtein(unittest.TestCase):
@@ -47,6 +64,48 @@ class TestLevenshtein(unittest.TestCase):
     def test_unicode(self):
         self.assertEqual(levenshtein_distance("café", "cafe"), 1)
         self.assertEqual(levenshtein_distance("日本", "日本語"), 1)
+
+    def test_edit_distance_across_wide_unicode_patterns(self):
+        for width in (63, 64, 127, 128, 129):
+            with self.subTest(width=width):
+                original = "界" * (width - 1) + "末"
+                edited = "界" * (width - 2) + "あ末尾"
+                self.assertEqual(levenshtein_distance(original, edited), 2)
+                self.assertEqual(levenshtein_distance(edited, original), 2)
+
+    def test_varied_unicode_edits_against_reference_near_dispatch_limit(self):
+        for width in (127, 128, 129):
+            original = ("aaé界😀İ🚃a\u0301" * 16)[:width]
+            for position in (0, width // 2, width - 1):
+                prefix = original[:position]
+                suffix = original[position + 1:]
+                cases = {
+                    "insertion": prefix + "Ω" + original[position:],
+                    "deletion": prefix + suffix,
+                    "substitution": prefix + "Ω" + suffix,
+                }
+                for edit, edited in cases.items():
+                    with self.subTest(width=width, position=position, edit=edit):
+                        expected = _reference_edit_distance(original, edited)
+                        self.assertEqual(levenshtein_distance(original, edited), expected)
+                        self.assertEqual(levenshtein_distance(edited, original), expected)
+
+    def test_shorter_argument_selects_the_path_at_128_and_129_characters(self):
+        for width, uses_bit_vector in ((128, True), (129, False)):
+            shorter = ("é界😀" * 43)[:width]
+            longer = shorter + "Ω"
+            for left, right in ((shorter, longer), (longer, shorter)):
+                with self.subTest(width=width, first_length=len(left)):
+                    with mock.patch.object(
+                        entities,
+                        "_bit_vector_edit_distance",
+                        wraps=entities._bit_vector_edit_distance,
+                    ) as bit_vector:
+                        self.assertEqual(levenshtein_distance(left, right), 1)
+                        if uses_bit_vector:
+                            bit_vector.assert_called_once_with(longer, shorter)
+                        else:
+                            bit_vector.assert_not_called()
 
 
 class TestSimilarity(unittest.TestCase):
@@ -164,8 +223,210 @@ class TestRegexEntityExtraction(unittest.TestCase):
         self.assertIn("New York", result)
 
 
+class TestPositionFilter(unittest.TestCase):
+    """MNEMOSYNE_ENTITY_POSITION_FILTER: opt-in drop of single capitalized
+    words capitalized by position rather than as names."""
+
+    def _on(self):
+        return mock.patch.dict(os.environ, {"MNEMOSYNE_ENTITY_POSITION_FILTER": "1"})
+
+    def test_off_by_default_keeps_sentence_initial_subjects(self):
+        # Positive control for the default: a fact that opens with its
+        # subject keeps the name.
+        with mock.patch.dict(os.environ):
+            os.environ.pop("MNEMOSYNE_ENTITY_POSITION_FILTER", None)
+            self.assertEqual(
+                extract_entities_regex("Jane is an architect. Jane uses AutoCAD daily."),
+                ["AutoCAD", "Jane"],
+            )
+            self.assertEqual(extract_entities_regex("Maya went home."), ["Maya"])
+
+    def test_falsy_values_leave_it_off(self):
+        for value in ("", "0", "false", "off", "no"):
+            with mock.patch.dict(
+                os.environ, {"MNEMOSYNE_ENTITY_POSITION_FILTER": value}
+            ):
+                self.assertEqual(extract_entities_regex("Maya went home."), ["Maya"])
+
+    def test_truthy_values_turn_it_on(self):
+        for value in ("1", "true", "YES", " on "):
+            with mock.patch.dict(
+                os.environ, {"MNEMOSYNE_ENTITY_POSITION_FILTER": value}
+            ):
+                self.assertEqual(extract_entities_regex("Maya went home."), [])
+
+    def test_sentence_initial_word_is_dropped(self):
+        with self._on():
+            self.assertEqual(
+                extract_entities_regex(
+                    "Honestly we went out. Guess it works. Sounds good."
+                ),
+                [],
+            )
+            self.assertEqual(extract_entities_regex("I told Maya about it."), ["Maya"])
+            # Multi-word names, @mentions and hashtags are untouched.
+            self.assertEqual(extract_entities_regex("New York is loud."), ["New York"])
+            self.assertEqual(
+                extract_entities_regex("Ping @Maya about #Release."),
+                ["Maya", "Release"],
+            )
+
+    def test_name_after_known_abbreviation_is_retained(self):
+        """The opt-in rule must not treat a name prefix's dot as a sentence end."""
+        cases = [
+            ("I met Dr. Smith yesterday.", ["Dr", "Smith"]),
+            ("I met Mr. Jones yesterday.", ["Jones", "Mr"]),
+            ("I met Mrs. Patel yesterday.", ["Mrs", "Patel"]),
+            ("I visited St. Louis yesterday.", ["Louis", "St"]),
+            ("I met Prof. Weber yesterday.", ["Prof", "Weber"]),
+            ("I met Ms. Chen yesterday.", ["Chen", "Ms"]),
+            ("Dr. Smith arrived.", ["Smith"]),
+            ("I met dr. Smith yesterday.", ["Smith"]),
+            ("I met DR. Smith yesterday.", ["Smith"]),
+            ("I met Dr.\tSmith yesterday.", ["Dr", "Smith"]),
+        ]
+        with self._on():
+            for text, expected in cases:
+                with self.subTest(text=text):
+                    self.assertEqual(extract_entities_regex(text), expected)
+
+    def test_abbreviation_exception_does_not_cross_sentence_boundaries(self):
+        """An unknown word, newline or closing quote must keep the position drop."""
+        cases = [
+            ("I met Alex. Maya waved.", ["Alex"]),
+            ("I met OtherDr. Maya waved.", ["OtherDr"]),
+            ("I met Dr.. Maya waved.", ["Dr"]),
+            ("I met Dr.J. Maya waved.", ["Dr"]),
+            ("I met Dr.\nMaya waved.", ["Dr"]),
+            ("I met Dr.\r\nMaya waved.", ["Dr"]),
+            ("I met Dr. \nMaya waved.", ["Dr"]),
+            ("The tag was 'Dr.' Maya waved.", ["Dr"]),
+            ("I met Dr! Maya waved.", ["Dr"]),
+            ("I met Dr? Maya waved.", ["Dr"]),
+        ]
+        with self._on():
+            for text, expected in cases:
+                with self.subTest(text=text):
+                    self.assertEqual(extract_entities_regex(text), expected)
+
+    def test_sentence_opening_name_is_lost(self):
+        # The accepted cost: a single-word name that only ever opens a
+        # sentence does not extract from that text.
+        with self._on():
+            self.assertEqual(extract_entities_regex("Maya went home."), [])
+            self.assertEqual(
+                extract_entities_regex("Maya went home. We all miss Maya."), ["Maya"]
+            )
+
+    def test_speaker_prefix_is_a_sentence_start(self):
+        with self._on():
+            self.assertEqual(extract_entities_regex("[USER] Guess I did that."), [])
+            self.assertEqual(
+                extract_entities_regex("[USER] I told Maya about it."), ["Maya"]
+            )
+            # A bracket closing mid-sentence is not a speaker prefix.
+            self.assertEqual(
+                extract_entities_regex("[USER] She said [note] Maya was late."),
+                ["Maya"],
+            )
+
+    def test_closed_emphasis_span_is_a_sentence_start(self):
+        with self._on():
+            self.assertEqual(
+                extract_entities_regex("*I smile.* Guess it works."), []
+            )
+
+    def test_contraction_stem_is_dropped(self):
+        with self._on():
+            self.assertEqual(extract_entities_regex("[ASSISTANT] Don't worry."), [])
+            self.assertEqual(extract_entities_regex("and then Haven't we all."), [])
+            # A possessive keeps its name.
+            self.assertEqual(
+                extract_entities_regex("I love Maya's cooking."), ["Maya"]
+            )
+
+    def test_quoted_phrase_accepts_horizontal_whitespace(self):
+        """Extra spaces or tabs must not turn a quoted heading into a name."""
+        cases = [
+            'Read the "Guarded  canonical calls" section first.',
+            'Read the "Guarded\tcanonical calls" section first.',
+            'Read the “Guarded \t canonical calls” section first.',
+        ]
+        with self._on():
+            for text in cases:
+                with self.subTest(text=text):
+                    self.assertEqual(extract_entities_regex(text), [])
+
+    def test_curly_quoted_sentence_openers_match_straight_quotes(self):
+        """Opening typographic quotes must not hide a sentence boundary."""
+        cases = [
+            '“Honestly, we went out.”',
+            '‘Honestly, we went out.’',
+            '[USER] “Honestly, I told Maya.”',
+            '*I smile.* “Guess it works.”',
+        ]
+        expected = [[], [], ["Maya"], []]
+        with self._on():
+            for text, names in zip(cases, expected):
+                with self.subTest(text=text):
+                    self.assertEqual(extract_entities_regex(text), names)
+
+    def test_quote_whitespace_changes_preserve_names_and_line_boundaries(self):
+        """Quoted names, possessives and lists remain separate from headings."""
+        cases = [
+            ('I met “Maya” yesterday.', ["Maya"]),
+            ('I filed “Maya’s notes” yesterday.', ["Maya"]),
+            ('I met “Alice”, “Maya” and “Priya” yesterday.', ["Alice", "Maya", "Priya"]),
+            ('I read "Maya\narrived today" twice.', ["Maya"]),
+            ('I met “Maya,” yesterday.', ["Maya"]),
+        ]
+        with self._on():
+            for text, expected in cases:
+                with self.subTest(text=text):
+                    self.assertEqual(extract_entities_regex(text), expected)
+
+    def test_word_opening_a_quoted_phrase_is_dropped(self):
+        with self._on():
+            # Title case of a quoted heading.
+            self.assertEqual(
+                extract_entities_regex(
+                    'Read the "Guarded canonical calls" section first.'
+                ),
+                [],
+            )
+            self.assertEqual(
+                extract_entities_regex('the word "Python" appears twice.'),
+                ["Python"],
+            )
+            # A quoted name alone, a quoted possessive and a quoted list keep
+            # their names; a name later in the quote does too.
+            self.assertEqual(
+                extract_entities_regex(
+                    "he named the boat 'Alice' and filed \"Maya's notes\" "
+                    "under ['Bob', 'Priya']."
+                ),
+                ["Alice", "Bob", "Maya", "Priya"],
+            )
+            self.assertEqual(
+                extract_entities_regex('The sign read "ask Maya first" twice.'),
+                ["Maya"],
+            )
+            # Accepted cost: a name opening a quoted phrase is lost from
+            # that text.
+            self.assertEqual(
+                extract_entities_regex('The sign read "Maya was here" twice.'), []
+            )
+
+
 class TestFindSimilarEntities(unittest.TestCase):
     """Test fuzzy entity matching against known entities."""
+
+    def test_fuzzy_match_preserves_tie_order_after_unicode_lowercasing(self):
+        names = ["I\u0307pet", "I\u0307pen", "i\u0307pek"]
+        self.assertEqual(
+            find_similar_entities("İpek", names, threshold=0.8),
+            [("i\u0307pek", 1.0), ("I\u0307pet", 0.8), ("I\u0307pen", 0.8)],
+        )
 
     def test_exact_match(self):
         known = ["Abdias", "Maya", "Mnemosyne"]

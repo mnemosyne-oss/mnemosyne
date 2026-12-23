@@ -31,10 +31,77 @@ import threading
 import time
 import unicodedata
 from mnemosyne.core.journal import journal_mode
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 from dataclasses import dataclass
 from pathlib import Path
+
+_EPHEMERAL_STATE_WORDS = frozenset({
+    "restarting",
+    "shutting",
+    "back",
+    "up",
+    "down",
+    "over",
+    "offline",
+    "online",
+    "stuck",
+    "busy",
+    "failing",
+    "starting",
+    "stopping",
+    "stopped",
+    "running",
+    "idle",
+    "ready",
+    "loading",
+    "paused",
+    "resumed",
+    "connected",
+    "disconnected",
+})
+
+
+def _parse_iso_ts(value: Optional[str]) -> Optional[datetime]:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+_WINDOW_OVERLAP_TOLERANCE = timedelta(days=1)
+
+
+def _windows_overlap(
+    first_a: Optional[str],
+    last_a: Optional[str],
+    first_b: Optional[str],
+    last_b: Optional[str],
+) -> bool:
+    """Return True if [first_a, last_a] and [first_b, last_b] overlap within tolerance."""
+    fa, la = _parse_iso_ts(first_a), _parse_iso_ts(last_a)
+    fb, lb = _parse_iso_ts(first_b), _parse_iso_ts(last_b)
+    if fa is None or la is None or fb is None or lb is None:
+        return True
+    return fa <= lb + _WINDOW_OVERLAP_TOLERANCE and fb <= la + _WINDOW_OVERLAP_TOLERANCE
+
+
+def _is_non_contradicting_pair(
+    obj_a: str,
+    first_a: Optional[str],
+    last_a: Optional[str],
+    obj_b: str,
+    first_b: Optional[str],
+    last_b: Optional[str],
+) -> bool:
+    """Exclude lifecycle state sequences and disjoint validity windows from contradictions."""
+    norm_a = obj_a.strip().lower()
+    norm_b = obj_b.strip().lower()
+    if norm_a in _EPHEMERAL_STATE_WORDS and norm_b in _EPHEMERAL_STATE_WORDS:
+        return True
+    return not _windows_overlap(first_a, last_a, first_b, last_b)
 
 
 def compute_fact_id(subject: str, predicate: str, object: str) -> str:
@@ -246,6 +313,30 @@ def aggregate_veracity(source_veracities) -> str:
     return min(most_common, key=lambda v: VERACITY_WEIGHTS[v])
 
 
+def _attributed_mention_counts(
+    sources: object, mention_count: int, stored_counts: Optional[str],
+) -> Optional[Dict[str, int]]:
+    """Return exact counts only when the row accounts for every mention."""
+    if not isinstance(sources, list) or not sources or not all(isinstance(s, str) and s for s in sources):
+        return None
+    unique_sources = set(sources)
+    if stored_counts is None:
+        # Older rows tracked unique IDs. At least one mention came from each.
+        return dict.fromkeys(unique_sources, 1) if mention_count == len(unique_sources) else None
+    try:
+        counts = json.loads(stored_counts)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if (
+        isinstance(counts, dict)
+        and counts.keys() == unique_sources
+        and all(type(count) is int and count > 0 for count in counts.values())
+        and sum(counts.values()) == mention_count
+    ):
+        return counts
+    return None
+
+
 @dataclass
 class ConsolidatedFact:
     """A fact that has been through consolidation."""
@@ -267,6 +358,7 @@ class ConsolidatedFact:
     # legacy-format rows in mixed-format DBs keep their stored IDs as
     # RRF fusion keys instead of being recomputed to the new hash form.
     id: Optional[str] = None
+    all_mentions_attributed: bool = False
 
 
 class VeracityConsolidator:
@@ -280,7 +372,8 @@ class VeracityConsolidator:
     """
     
     def __init__(self, db_path: Path = None, conn=None,
-                 federation_probe: Optional[bool] = None):
+                 federation_probe: Optional[bool] = None, *,
+                 _initialize_schema: bool = True):
         """Build a consolidator.
 
         federation_probe: whether to run the cross-bank federation handshake
@@ -338,10 +431,13 @@ class VeracityConsolidator:
         # /review (Codex structured P2 GATE FAIL) caught the same-conn race.
         self._write_lock = threading.RLock()
 
-        self._init_tables()
+        # A caller reading inside a snapshot must not bootstrap schema there.
+        if _initialize_schema:
+            self._init_tables()
     
     def _init_tables(self):
         """Initialize consolidation schema."""
+        owns_transaction = not self.conn.in_transaction
         cursor = self.conn.cursor()
         
         # Consolidated facts table
@@ -356,12 +452,20 @@ class VeracityConsolidator:
                 first_seen TEXT,
                 last_seen TEXT,
                 sources_json TEXT,
+                source_mentions_json TEXT,
                 veracity TEXT DEFAULT 'unknown',
                 superseded_by TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        if not any(row[1] == "source_mentions_json" for row in cursor.execute("PRAGMA table_info(consolidated_facts)")):
+            try:
+                cursor.execute("ALTER TABLE consolidated_facts ADD COLUMN source_mentions_json TEXT")
+            except sqlite3.OperationalError as exc:
+                # Another initializer may have added the nullable column first.
+                if "duplicate column name: source_mentions_json" not in str(exc).lower():
+                    raise
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_cf_subject ON consolidated_facts(subject)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_cf_predicate ON consolidated_facts(predicate)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_cf_object ON consolidated_facts(object)")
@@ -399,7 +503,8 @@ class VeracityConsolidator:
                 "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
             )
         
-        self.conn.commit()
+        if owns_transaction:
+            self.conn.commit()
     
     @contextlib.contextmanager
     def _serialized_write(self):
@@ -548,18 +653,55 @@ class VeracityConsolidator:
                 new_count = row["mention_count"] + 1
 
                 sources = json.loads(row["sources_json"] or "[]")
+                counts = _attributed_mention_counts(sources, row["mention_count"], row["source_mentions_json"])
                 if source and source not in sources:
                     sources.append(source)
+                if counts is not None and source:
+                    counts[source] = counts.get(source, 0) + 1
+                else:
+                    counts = None
 
                 cursor.execute("""
                     UPDATE consolidated_facts
                     SET confidence = ?, mention_count = ?, last_seen = ?,
-                        sources_json = ?, veracity = ?, updated_at = ?
+                        sources_json = ?, source_mentions_json = ?, veracity = ?, updated_at = ?
                     WHERE id = ?
                 """, (new_confidence, new_count, now, json.dumps(sources),
-                      veracity, now, row["id"]))
+                      json.dumps(counts or {}), veracity, now, row["id"]))
 
-                return ConsolidatedFact(
+                # If advancing last_seen extends this fact's window so it now
+                # overlaps a previously disjoint sibling, enqueue the newly
+                # overlapping contradiction without duplicating recorded pairs.
+                cursor.execute("""
+                    SELECT * FROM consolidated_facts
+                    WHERE subject = ? AND predicate = ? AND object != ?
+                """, (subject, predicate, object))
+                for conflict in cursor.fetchall():
+                    if _is_non_contradicting_pair(
+                        object,
+                        row["first_seen"],
+                        now,
+                        conflict["object"],
+                        conflict["first_seen"],
+                        conflict["last_seen"],
+                    ):
+                        continue
+                    already_recorded = cursor.execute(
+                        """
+                        SELECT 1 FROM conflicts
+                        WHERE min(fact_a_id, fact_b_id) = min(?, ?)
+                          AND max(fact_a_id, fact_b_id) = max(?, ?)
+                        LIMIT 1
+                        """,
+                        (row["id"], conflict["id"], row["id"], conflict["id"]),
+                    ).fetchone()
+                    if already_recorded is None:
+                        self._enqueue_conflict_pair(
+                            cursor, row["id"], conflict["id"], "contradiction",
+                        )
+                        queued_new_pair = True
+
+                result = ConsolidatedFact(
                     subject=subject,
                     predicate=predicate,
                     object=object,
@@ -568,7 +710,8 @@ class VeracityConsolidator:
                     first_seen=row["first_seen"],
                     last_seen=now,
                     sources=sources,
-                    veracity=veracity
+                    veracity=veracity,
+                    all_mentions_attributed=counts is not None,
                 )
 
             else:
@@ -595,10 +738,10 @@ class VeracityConsolidator:
                 cursor.execute("""
                     INSERT INTO consolidated_facts
                     (id, subject, predicate, object, confidence, mention_count,
-                     first_seen, last_seen, sources_json, veracity)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     first_seen, last_seen, sources_json, source_mentions_json, veracity)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (fact_id, subject, predicate, object, base_confidence, 1,
-                      now, now, json.dumps(sources), veracity))
+                      now, now, json.dumps(sources), json.dumps({source: 1} if source else {}), veracity))
 
                 # Queue conflicts, do NOT probe here. Each pair is
                 # enqueued inside this transaction (atomic with the
@@ -607,6 +750,15 @@ class VeracityConsolidator:
                 # _drain_pending_conflict_probes for the lock-scope and
                 # no-lost-contradictions guarantees.
                 for conflict in conflicts:
+                    if _is_non_contradicting_pair(
+                        object,
+                        now,
+                        now,
+                        conflict["object"],
+                        conflict["first_seen"],
+                        conflict["last_seen"],
+                    ):
+                        continue
                     self._enqueue_conflict_pair(
                         cursor, fact_id, conflict["id"], "contradiction",
                     )
@@ -621,7 +773,8 @@ class VeracityConsolidator:
                     first_seen=now,
                     last_seen=now,
                     sources=sources,
-                    veracity=veracity
+                    veracity=veracity,
+                    all_mentions_attributed=bool(source),
                 )
 
         if queued_new_pair:
@@ -822,15 +975,19 @@ class VeracityConsolidator:
 
         Runs on the caller's cursor, inside the caller's transaction: the
         queue row and the fact INSERT commit together, so the
-        contradiction is durable at the moment it is detected. ``INSERT
-        OR IGNORE`` on the pair PK keeps re-queuing idempotent.
+        contradiction is durable at the moment it is detected. The pair PK
+        handles identical inserts. Check the reverse orientation as well
+        so an in-flight probe can settle the original queue entry.
         """
         cursor.execute(self._PENDING_PAIR_TABLE_DDL)
         cursor.execute(
             "INSERT OR IGNORE INTO conflict_probe_pending "
             "(fact_a_id, fact_b_id, conflict_type, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (fact_a_id, fact_b_id, conflict_type, time.time()),
+            "SELECT ?, ?, ?, ? WHERE NOT EXISTS ("
+            "SELECT 1 FROM conflict_probe_pending "
+            "WHERE fact_a_id = ? AND fact_b_id = ? AND conflict_type = ?)",
+            (fact_a_id, fact_b_id, conflict_type, time.time(),
+             fact_b_id, fact_a_id, conflict_type),
         )
 
     def retry_pending_conflicts(self) -> int:
@@ -859,7 +1016,7 @@ class VeracityConsolidator:
         try:
             self.conn.execute(self._PENDING_PAIR_TABLE_DDL)
             queued = self.conn.execute(
-                "SELECT fact_a_id, fact_b_id, conflict_type "
+                "SELECT fact_a_id, fact_b_id, conflict_type, created_at "
                 "FROM conflict_probe_pending ORDER BY created_at"
             ).fetchall()
         except sqlite3.Error:
@@ -873,6 +1030,7 @@ class VeracityConsolidator:
             fact_a_id = item["fact_a_id"]
             fact_b_id = item["fact_b_id"]
             conflict_type = item["conflict_type"]
+            queued_pair = (fact_a_id, fact_b_id, conflict_type, item["created_at"])
             try:
                 decision = self._federation_gate(fact_a_id, fact_b_id)
             except Exception:
@@ -886,25 +1044,38 @@ class VeracityConsolidator:
                 )
                 continue
             try:
+                settled_pair = 0
                 with self._serialized_write():
                     cursor = self.conn.cursor()
-                    if decision is not None:
+                    pending = cursor.execute(
+                        "SELECT EXISTS (SELECT 1 FROM consolidated_facts WHERE id = p.fact_a_id) "
+                        "AND EXISTS (SELECT 1 FROM consolidated_facts WHERE id = p.fact_b_id) "
+                        "FROM conflict_probe_pending AS p WHERE fact_a_id = ? AND fact_b_id = ? "
+                        "AND conflict_type = ? AND created_at = ?",
+                        queued_pair,
+                    ).fetchone()
+                    if pending is None:
+                        continue  # The pair was removed or replaced while probing.
+                    endpoints_exist = bool(pending[0])
+                    if endpoints_exist and decision is not None:
                         self._record_federation_audit(decision)
-                    if decision is None or decision.proceed:
+                    if endpoints_exist and (decision is None or decision.proceed):
                         cursor.execute(
                             "INSERT INTO conflicts "
                             "(fact_a_id, fact_b_id, conflict_type) "
                             "VALUES (?, ?, ?)",
                             (fact_a_id, fact_b_id, conflict_type),
                         )
-                    if decision is None or not decision.refused:
+                    if not endpoints_exist or decision is None or not decision.refused:
                         cursor.execute(
                             "DELETE FROM conflict_probe_pending "
                             "WHERE fact_a_id = ? AND fact_b_id = ? "
-                            "AND conflict_type = ?",
-                            (fact_a_id, fact_b_id, conflict_type),
+                            "AND conflict_type = ? AND created_at = ?",
+                            queued_pair,
                         )
-                        settled += 1
+                        if endpoints_exist:
+                            settled_pair = cursor.rowcount
+                settled += settled_pair
             except sqlite3.Error:
                 logger.warning(
                     "federation handshake: could not settle queued pair "
@@ -1055,6 +1226,8 @@ class VeracityConsolidator:
         
         facts = []
         for row in cursor.fetchall():
+            sources = json.loads(row["sources_json"] or "[]")
+            stored_counts = row["source_mentions_json"] if "source_mentions_json" in row.keys() else None
             facts.append(ConsolidatedFact(
                 subject=row["subject"],
                 predicate=row["predicate"],
@@ -1063,7 +1236,7 @@ class VeracityConsolidator:
                 mention_count=row["mention_count"],
                 first_seen=row["first_seen"],
                 last_seen=row["last_seen"],
-                sources=json.loads(row["sources_json"] or "[]"),
+                sources=sources,
                 veracity=row["veracity"],
                 superseded=row["superseded_by"] is not None,
                 # Preserve the stored id (pre-fix legacy or post-fix
@@ -1071,6 +1244,9 @@ class VeracityConsolidator:
                 # use it for RRF keys instead of recomputing -- keeps
                 # mixed-format DBs internally consistent.
                 id=row["id"],
+                all_mentions_attributed=_attributed_mention_counts(
+                    sources, row["mention_count"], stored_counts,
+                ) is not None,
             ))
         
         return facts
@@ -1098,7 +1274,7 @@ class VeracityConsolidator:
         
         return "\n".join(lines)
     
-    def run_consolidation_pass(self):
+    def run_consolidation_pass(self, pair_budget=None, time_budget_s=None):
         """
         Background consolidation pass.
 
@@ -1106,6 +1282,18 @@ class VeracityConsolidator:
         2. Boost confidence
         3. Detect conflicts
         4. Auto-resolve obvious conflicts (higher confidence wins)
+
+        pair_budget / time_budget_s: optional bounds on the
+        read-decide-resolve loop -- at most ``pair_budget`` pairs
+        resolved, and no pair once ``time_budget_s`` wall-clock
+        seconds (monotonic) have elapsed. ``None`` (default) leaves
+        the loop unbounded; the sleep path forwards the same
+        ``MNEMOSYNE_CONFLICT_PAIR_BUDGET`` /
+        ``MNEMOSYNE_CONFLICT_TIME_BUDGET_S`` bounds the LLM conflict
+        validation uses. Hitting either bound stops the loop cleanly;
+        pairs skipped that way are reconsidered by the next pass.
+
+        Returns the number of pairs resolved this pass.
 
         Concurrency: wrapped in ``_serialized_write`` so a concurrent
         write (e.g., `consolidate_fact` or `resolve_conflict`) doesn't
@@ -1120,6 +1308,12 @@ class VeracityConsolidator:
         peer failure delays a conflict row, it does not lose it.
         """
         self.retry_pending_conflicts()
+        deadline = (
+            time.monotonic() + time_budget_s
+            if time_budget_s is not None
+            else None
+        )
+        resolved = 0
         with self._serialized_write():
             cursor = self.conn.cursor()
 
@@ -1138,38 +1332,74 @@ class VeracityConsolidator:
             primary_rows = cursor.fetchall()
 
             for row in primary_rows:
+                if pair_budget is not None and resolved >= pair_budget:
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+
                 subject = row["subject"]
                 predicate = row["predicate"]
 
-                # Find conflicts
+                # The candidate list is a snapshot. A previous winner in
+                # this pass may already have superseded the current row.
                 cursor.execute(
                     """
                     SELECT * FROM consolidated_facts
                     WHERE subject = ? AND predicate = ? AND object != ?
                     AND superseded_by IS NULL
+                    AND EXISTS (
+                        SELECT 1 FROM consolidated_facts AS winner
+                        WHERE winner.id = ? AND winner.superseded_by IS NULL
+                    )
                     """,
-                    (subject, predicate, row["object"]),
+                    (subject, predicate, row["object"], row["id"]),
                 )
 
                 conflicts = cursor.fetchall()
                 for conflict in conflicts:
+                    if pair_budget is not None and resolved >= pair_budget:
+                        break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
+                    if _is_non_contradicting_pair(
+                        row["object"],
+                        row["first_seen"],
+                        row["last_seen"],
+                        conflict["object"],
+                        conflict["first_seen"],
+                        conflict["last_seen"],
+                    ):
+                        continue
                     # Auto-resolve: higher confidence wins
                     if row["confidence"] > conflict["confidence"]:
                         self.resolve_conflict_by_facts(
                             row["id"], conflict["id"]
                         )
+                        resolved += 1
+        return resolved
 
     def resolve_conflict_by_facts(self, winning_id: str, losing_id: str):
         """Resolve conflict by marking losing fact as superseded.
 
-        Concurrency: this is a single-statement UPDATE so it doesn't
-        have the SELECT-then-write race shape of ``resolve_conflict``.
-        Still wrapped in ``_serialized_write`` for consistency: a
-        concurrent ``resolve_conflict`` on the same losing_id would
-        interleave on the `superseded_by` column, and the wrap makes
-        the override deterministic (later writer wins after the
-        earlier one commits, instead of both racing inside their
-        respective reads).
+        Also stamps the matching ``conflicts`` row(s) resolved, in the
+        same write scope as the supersession: the pair is matched
+        order-normalized via the same 2-arg scalar ``min()``/``max()``
+        expressions the E8 expression index
+        (``idx_conflicts_pair_norm``,
+        ``mnemosyne/migrations/e8_conflict_pair_key.py``) is keyed on,
+        never by orientation; only still-open rows (``resolution IS
+        NULL``) are stamped, first-writer-wins; and the resolution
+        format is the one ``resolve_conflict`` writes, so the operator
+        path and this one agree.
+
+        Concurrency: these are unconditional UPDATEs, so no
+        SELECT-then-write race shape like ``resolve_conflict``. Still
+        wrapped in ``_serialized_write`` for consistency: a concurrent
+        ``resolve_conflict`` on the same losing_id would interleave on
+        the `superseded_by` column, and the wrap makes the override
+        deterministic (later writer wins after the earlier one
+        commits, instead of both racing inside their respective
+        reads). The supersession and the ledger stamp commit together.
         """
         with self._serialized_write():
             now = datetime.now().isoformat()
@@ -1182,6 +1412,23 @@ class VeracityConsolidator:
                 WHERE id = ?
                 """,
                 (winning_id, now, losing_id),
+            )
+
+            # Mark the matching conflict row(s) resolved: same
+            # resolution format `resolve_conflict` writes, matched on
+            # the order-normalized pair (the E8 expression-index key --
+            # the detector does not canonicalize orientation), open
+            # rows only (first-writer-wins).
+            cursor.execute(
+                """
+                UPDATE conflicts
+                SET resolution = ?, resolved_at = ?
+                WHERE resolution IS NULL
+                  AND min(fact_a_id, fact_b_id) = min(?, ?)
+                  AND max(fact_a_id, fact_b_id) = max(?, ?)
+                """,
+                (f"superseded_by_{winning_id}", now,
+                 winning_id, losing_id, winning_id, losing_id),
             )
     
     def get_stats(self) -> Dict:
