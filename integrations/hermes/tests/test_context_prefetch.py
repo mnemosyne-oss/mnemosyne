@@ -291,16 +291,19 @@ def _captured(monkeypatch, tmp_path, user, assistant):
     monkeypatch.setattr(mnemosyne_hermes, "_get_beam_class", lambda: CapturingBeam)
     monkeypatch.setattr(MnemosyneMemoryProvider, "_init_audit_log", lambda self: None)
     provider = MnemosyneMemoryProvider()
-    provider.initialize(
-        "session-1",
-        hermes_home=str(tmp_path),
-        agent_context="primary",
-        auto_sleep=False,
-        sync_roles=["user", "assistant"],
-    )
-    provider._verbatim_ledger = None
-    provider.sync_turn(user, assistant)
-    return [(write["content"], write["source"]) for write in provider._beam.writes]
+    try:
+        provider.initialize(
+            "session-1",
+            hermes_home=str(tmp_path),
+            agent_context="primary",
+            auto_sleep=False,
+            sync_roles=["user", "assistant"],
+        )
+        provider._verbatim_ledger = None
+        provider.sync_turn(user, assistant)
+        return [(write["content"], write["source"]) for write in provider._beam.writes]
+    finally:
+        provider.shutdown()
 
 
 def _prefetch_captures(monkeypatch, captures, query):
