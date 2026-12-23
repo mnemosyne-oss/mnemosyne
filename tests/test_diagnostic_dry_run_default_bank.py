@@ -61,7 +61,7 @@ def _write_sentinel_bank(path: Path) -> None:
         conn.commit()
 
 
-def _make_target_bank(target: Path, monkeypatch) -> None:
+def _make_target_bank(target: Path, monkeypatch, *, backfillable: bool = False) -> None:
     """Create a separate bank with one working row and its stored vector."""
     pytest.importorskip("numpy")
     monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(target.parent / "setup-data"))
@@ -77,6 +77,8 @@ def _make_target_bank(target: Path, monkeypatch) -> None:
     )
     vector = [1.0] + [0.0] * (beam_module.EMBEDDING_DIM - 1)
     beam_module._store_working_embedding(beam.conn, "wm-target", vector)
+    if backfillable:
+        beam.conn.execute("DELETE FROM vec_working")
     beam.conn.commit()
     beam.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     beam.conn.commit()
@@ -96,6 +98,34 @@ def _target_counts(target: Path) -> tuple[int, int, int]:
         )
     finally:
         conn.close()
+
+
+def _run_diag_dry_run(tmp_path: Path, target: Path):
+    return _run_fresh(
+        """
+        import json
+        import os
+        from pathlib import Path
+
+        from mnemosyne import diagnose
+
+        diagnose.LOG_DIR = Path(os.environ["DIAG_LOG_DIR"])
+        summary = diagnose.run_diagnostics(
+            repair_vec_working=True,
+            dry_run=True,
+            db_path=Path(os.environ["TARGET_DB"]),
+        )
+        statuses = {
+            entry["check"]: entry["status"]
+            for entry in summary["entries"]
+            if entry["check"].startswith("vec_working")
+        }
+        print(json.dumps(statuses))
+        """,
+        tmp_path,
+        DIAG_LOG_DIR=str(tmp_path / "logs"),
+        TARGET_DB=str(target),
+    )
 
 
 def test_importing_memory_module_does_not_create_default_bank(tmp_path):
@@ -132,37 +162,37 @@ def test_diagnostic_dry_run_with_separate_target_leaves_default_bank_untouched(
     target_before = _target_counts(target)
     assert target_before == (1, 1, 1)
 
-    result = _run_fresh(
-        """
-        import json
-        import os
-        from pathlib import Path
-
-        from mnemosyne import diagnose
-
-        diagnose.LOG_DIR = Path(os.environ["DIAG_LOG_DIR"])
-        summary = diagnose.run_diagnostics(
-            repair_vec_working=True,
-            dry_run=True,
-            db_path=Path(os.environ["TARGET_DB"]),
-        )
-        statuses = {
-            entry["check"]: entry["status"]
-            for entry in summary["entries"]
-            if entry["check"].startswith("vec_working")
-        }
-        print(json.dumps(statuses))
-        """,
-        tmp_path,
-        DIAG_LOG_DIR=str(tmp_path / "logs"),
-        TARGET_DB=str(target),
-    )
+    result = _run_diag_dry_run(tmp_path, target)
 
     assert result.returncode == 0, result.stderr
     statuses = json.loads(result.stdout.strip().splitlines()[-1])
     assert statuses["vec_working_repair_status"] == "dry_run"
     assert statuses["vec_working_repair_inserted"] == "0"
     assert _target_counts(target) == target_before
+    assert _digest(default_db) == default_before
+
+
+@pytest.mark.parametrize("default_bank", ("absent", "sentinel"))
+def test_diagnostic_dry_run_with_backfillable_target_leaves_default_bank_untouched(
+    tmp_path, monkeypatch, default_bank
+):
+    pytest.importorskip("sqlite_vec")
+    default_db = tmp_path / "data" / "mnemosyne.db"
+    if default_bank == "sentinel":
+        _write_sentinel_bank(default_db)
+    default_before = _digest(default_db)
+
+    target = tmp_path / "target.db"
+    _make_target_bank(target, monkeypatch, backfillable=True)
+    assert _target_counts(target) == (1, 1, 0)
+
+    result = _run_diag_dry_run(tmp_path, target)
+
+    assert result.returncode == 0, result.stderr
+    statuses = json.loads(result.stdout.strip().splitlines()[-1])
+    assert statuses["vec_working_repair_status"] == "dry_run"
+    assert statuses["vec_working_repair_inserted"] == "0"
+    assert _target_counts(target)[:2] == (1, 1)
     assert _digest(default_db) == default_before
 
 
