@@ -8,7 +8,8 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 ## [Unreleased]
 
 ### Fixed
-- **`llm_enabled: false` in `config.yaml` now switches every LLM path off (#1157).** Previously only the environment variable did, so host routing or a configured remote endpoint still received memory text during `sleep()`, including model refresh. Host, remote, local and conflict validation calls are now blocked, and a `true` in one source never overrides a `false` in the other. Restart required. **Upgrade note:** a `config.yaml` seeded by an earlier version may contain `llm_enabled: false`, which now takes effect. Set it to `true` to keep LLM consolidation. Newly seeded files default to `true`.
+- **Upgrade note: check `llm_enabled` in your `config.yaml`.** `llm_enabled: false` now takes effect. Earlier versions could write it without being asked (on first access, `config set` or `config migrate`). If you want LLM consolidation, set it to `true` and restart.
+- **`llm_enabled: false` in `config.yaml` now switches every LLM path off (#1157).** Previously only the environment variable did, so host routing or a configured remote endpoint still received memory text during `sleep()`, including model refresh. Host, remote, local and conflict validation calls are now blocked, and a `true` in one source never overrides a `false` in the other. Restart required. `config set` and `config migrate` no longer write `false` when the setting is unset, new files default to `true`, and `sleep()` warns once when `config.yaml` switches off a configured LLM.
 
 ## [4.2.5] - 2026-12-06
 

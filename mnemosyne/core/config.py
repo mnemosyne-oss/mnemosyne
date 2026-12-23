@@ -839,13 +839,8 @@ def get(key: str, default: Any = None) -> Any:
     return get_config().get(key, default)
 
 
-def peek(key: str, default: Any = None) -> Any:
-    """Read one config value without creating or seeding config.yaml.
-
-    Uses the same YAML key resolution and ``config.yaml > env > default``
-    precedence as :func:`get`. Suitable for import-time lookups because it
-    reads the file directly without initializing the shared config instance.
-    """
+def peek_yaml_values() -> Dict[str, Any]:
+    """Flattened config.yaml contents only, without creating or seeding it."""
     path = _default_config_path()
     try:
         # Path.exists() still propagates EACCES for an unreadable parent;
@@ -853,16 +848,27 @@ def peek(key: str, default: Any = None) -> Any:
         has_file = path.exists()
     except OSError:
         has_file = False
-    if has_file:
-        import yaml
+    if not has_file:
+        return {}
+    import yaml
 
-        try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            values = _flatten_yaml(data) if isinstance(data, dict) else {}
-        except Exception:
-            values = {}
-        if key in values:
-            return values[key]
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return _flatten_yaml(data) if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def peek(key: str, default: Any = None) -> Any:
+    """Read one config value without creating or seeding config.yaml.
+
+    Uses the same YAML key resolution and ``config.yaml > env > default``
+    precedence as :func:`get`. Suitable for import-time lookups because it
+    reads the file directly without initializing the shared config instance.
+    """
+    values = peek_yaml_values()
+    if key in values:
+        return values[key]
     env_var = ENV_VAR_MAP.get(key)
     if env_var:
         val = os.environ.get(env_var)

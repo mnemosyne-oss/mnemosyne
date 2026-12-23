@@ -140,3 +140,95 @@ def test_llm_disabled_blocks_conflict_validation(monkeypatch, remote):
 
     assert llm_conflict_detector._call_conflict_llm_with_retry("synthetic pair") is None
     assert requests == []
+
+
+def _clean_env(tmp_path, data_dir, **extra):
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("MNEMOSYNE_", "HERMES_"))
+    }
+    env.update(
+        HOME=str(tmp_path),
+        PYTHONPATH=str(REPO_ROOT),
+        MNEMOSYNE_DATA_DIR=str(data_dir),
+        MNEMOSYNE_NO_EMBEDDINGS="1",
+        **extra,
+    )
+    return env
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["set", "sleep_batch_size", "100"], ["migrate"]],
+    ids=["set", "migrate"],
+)
+def test_config_writers_do_not_switch_the_llm_off_unasked(tmp_path, command):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    done = subprocess.run(
+        [sys.executable, "-m", "mnemosyne.cli", "config", *command],
+        env=_clean_env(tmp_path, data_dir), cwd=tmp_path,
+        capture_output=True, text=True, timeout=120,
+    )
+
+    assert done.returncode == 0, done.stderr
+    written = (data_dir / "config.yaml").read_text(encoding="utf-8")
+    assert "llm_enabled: false" not in written.splitlines()  # whole line only
+
+
+WARNING_CHILD = """
+import logging, os
+logging.basicConfig(level=logging.WARNING, format="%(message)s")
+from mnemosyne.core import llm_backends
+from mnemosyne.core.beam import BeamMemory
+
+class Backend:
+    name = "stub"
+
+    def complete(self, prompt, **kwargs):
+        return None
+
+if os.environ.get("REGISTER_HOST"):
+    llm_backends.set_host_llm_backend(Backend())
+beam = BeamMemory(session_id="issue-1157")
+beam.remember("The otter note is blue.", source="conversation")
+beam.sleep(force=True)
+beam.sleep(force=True)
+"""
+
+REMOTE_URL = "http://llm.example.invalid:8080/v1"
+
+
+@pytest.mark.parametrize(
+    ("yaml_text", "extra_env", "expected"),
+    [
+        ("llm_enabled: false\n", {"MNEMOSYNE_LLM_BASE_URL": REMOTE_URL}, 1),
+        ("llm_enabled: false\n", {"REGISTER_HOST": "1"}, 1),
+        ("llm_enabled: false\nhost_llm_enabled: false\n", {"MNEMOSYNE_HOST_LLM_ENABLED": "true"}, 1),
+        ("llm_enabled: false\n", {}, 0),
+        ("llm_enabled: true\n", {"MNEMOSYNE_LLM_BASE_URL": REMOTE_URL}, 0),
+        ("", {"MNEMOSYNE_LLM_BASE_URL": REMOTE_URL, "MNEMOSYNE_LLM_ENABLED": "false"}, 0),
+        ("llm_enabled: false\n", {"MNEMOSYNE_LLM_BASE_URL": REMOTE_URL, "MNEMOSYNE_LLM_ENABLED": "false"}, 0),
+    ],
+    ids=["remote", "registered-host", "host-opt-in-env", "nothing-configured",
+         "enabled", "env-off", "both-off"],
+)
+def test_sleep_warns_once_when_config_yaml_switches_a_configured_llm_off(
+    tmp_path, yaml_text, extra_env, expected
+):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "config.yaml").write_text(yaml_text, encoding="utf-8")
+
+    done = subprocess.run(
+        [sys.executable, "-c", WARNING_CHILD],
+        env=_clean_env(tmp_path, data_dir, **extra_env), cwd=tmp_path,
+        capture_output=True, text=True, timeout=120,
+    )
+
+    assert done.returncode == 0, done.stderr
+    warnings = [line for line in done.stderr.splitlines() if "llm_enabled: false" in line]
+    assert len(warnings) == expected, done.stderr
+    assert "example.invalid" not in done.stderr
