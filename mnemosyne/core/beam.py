@@ -661,6 +661,14 @@ def _english_quote_spans(content: str):
     def introduction_at(start: int) -> re.Match[str] | None:
         return _EN_QUOTE_INTRO_RE.search(content, max(0, start - 64), start)
 
+    def may_be_closer(opening: int) -> bool:
+        """A straight mark after a sentence end that no word follows."""
+        after = content[opening + 1:opening + 2]
+        return (
+            content[opening] == "'" and content[opening - 1] in ".!?…"
+            and (not after or after.isspace() or after in ")]},;:")
+        )
+
     def close(delimiter: str, end: int) -> None:
         decade = decade_openings.pop(delimiter, None)
         if decade is not None:
@@ -732,7 +740,7 @@ def _english_quote_spans(content: str):
             delimiter in displaced_decades and delimiter not in decade_openings
             # A straight closer is also held as a tentative opener; only a
             # real opener may claim this mark first.
-            and all(content[opening - 1] in ".!?…" for opening in pending.get(delimiter, ()))
+            and all(may_be_closer(opening) for opening in pending.get(delimiter, ()))
             and before and before in ".!?…" and not after_word
         ):
             ends_by_start[displaced_decades.pop(delimiter)] = end
