@@ -325,12 +325,54 @@ def test_recall_error_keeps_the_result(make, monkeypatch):
     assert _fail(make()) is None
 
 
+def _script_recall(monkeypatch, *answers):
+    """Answer successive searches in order, repeating the last one."""
+    calls = []
+
+    def recall(_provider, query):
+        answer = answers[min(len(calls), len(answers) - 1)]
+        calls.append(query)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(failure_assist, "recall_for", recall)
+    return calls
+
+
+def test_transient_lookup_failure_is_retried_in_the_same_turn(make, monkeypatch):
+    calls = _script_recall(monkeypatch, None, RuntimeError("synthetic"), [_row()])
+    assist = make()
+    assert _fail(assist) is None
+    assert _fail(assist) is None
+    assert NOTE in _fail(assist)
+    assert _fail(assist) is None
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("answer", [None, RuntimeError("synthetic")])
+def test_transient_retries_share_the_turn_limit(make, monkeypatch, answer):
+    calls = _script_recall(monkeypatch, answer)
+    assist = make()
+    for _ in range(failure_assist._MAX_SEARCHES + 2):
+        assert _fail(assist) is None
+    assert _fail(assist, error_type="PermissionError") is None
+    assert len(calls) == failure_assist._MAX_SEARCHES == 4
+
+
+def test_ordinary_miss_is_not_retried_in_the_same_turn(make, monkeypatch):
+    calls = _script_recall(monkeypatch, [], [_row()])
+    assist = make()
+    assert _fail(assist) is None and _fail(assist) is None
+    assert len(calls) == 1
+
+
 def test_hook_registers_only_when_opted_in(tmp_path, monkeypatch):
     hooks = []
     ctx = SimpleNamespace(register_hook=lambda name, callback: hooks.append((name, callback)))
     provider = Provider(tmp_path / "a.db")
     register_hook(ctx, provider)
-    assert hooks == [("transform_tool_result", attach(provider).transform)]
+    assert hooks == [("transform_tool_result", failure_assist.dispatch)]
     monkeypatch.delenv("MNEMOSYNE_FAILURE_ASSIST")
     register_hook(ctx, provider)
     assert len(hooks) == 1

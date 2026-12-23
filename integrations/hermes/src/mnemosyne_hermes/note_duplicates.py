@@ -24,9 +24,14 @@ _FILLER = frozenset({"a", "an", "the", "please", "kindly", "just", "also", "alwa
 _CONDITION = frozenset({"before", "after", "when", "if", "while", "unless", "until"})
 # Only extract an explicit subject, not vocabulary from the remedy.
 _FOR_TOPIC = re.compile(
-    r"^\s*for\s+([\w.-]+(?:\s+[\w.-]+){0,5}?)(?=\s*[:,;]|\s+"
+    r"^\s*for\s+(?:(?:a|an|the)\s+)?([\w.-]+(?:\s+[\w.-]+){0,5}?)(?=\s*[:,;]|\s+"
     r"(?:use|retry|run|set|check|try|switch|avoid|prefer|keep|enable|disable)\b)",
     re.I,
+)
+# A closing "for X" names a subject only as one word, so that durations such as
+# "for five minutes" or "for an hour" are still compared as changed values.
+_TRAILING_TOPIC = re.compile(
+    r"\bfor\s+(?:the\s+)?([^\W\d]\w*(?:[.-]\w+)*)\s*[.!]*\s*$", re.I
 )
 _CORRECTIVE = frozenset(
     "not no cannot instead now correction corrected updated outdated wrong changed longer".split()
@@ -74,7 +79,7 @@ def _signature(row: object):
         canonical, words, subjects = content.strip(), frozenset(), frozenset()
     else:
         clauses, text = _parse(content)
-        if match := _FOR_TOPIC.match(text):
+        if match := _FOR_TOPIC.match(text) or _TRAILING_TOPIC.search(text):
             topic = " ".join(match[1].casefold().split())
         # "X before Y" and "Before Y, X" are one claim. Only a single
         # condition may move: with more, swapping could re-pair them.

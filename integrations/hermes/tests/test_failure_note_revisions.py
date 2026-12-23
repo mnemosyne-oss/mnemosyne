@@ -72,6 +72,47 @@ def test_overlapping_remedies_do_not_change_a_different_subject(other):
     assert given(note, other).repeated(row(note))
 
 
+@pytest.mark.parametrize(
+    ("first", "later"),
+    [
+        ("For timeout use a local cache.", "For the timeout use no local cache."),
+        ("For the timeout use a local cache.", "For timeout use no local cache."),
+        (
+            "Use exponential backoff for timeout.",
+            "Use a local cache instead for timeout.",
+        ),
+        (
+            "Use exponential backoff for the timeout.",
+            "Use a local cache instead for timeout.",
+        ),
+        (A, "Use a local cache instead for timeout."),
+        ("Keep the cache for five minutes.", "Keep the cache for ten minutes."),
+        ("Keep the cache for an hour.", "Keep the cache for a day."),
+    ],
+)
+def test_same_subject_revision_reopens_earlier_note(first, later):
+    assert not given(first, later).repeated(row(first, id="returning"))
+
+
+@pytest.mark.parametrize(
+    ("first", "later"),
+    [
+        (
+            "Use exponential backoff for timeout.",
+            "Use a local cache instead for invoices.",
+        ),
+        ("Use a local cache for timeout.", "Use a local cache instead for invoices."),
+        ("Use a local cache for timeout.", "Use no local cache for the permission."),
+        (
+            "For the timeout use a local cache.",
+            "For the permission use no local cache.",
+        ),
+    ],
+)
+def test_different_subject_does_not_reopen_earlier_note(first, later):
+    assert given(first, later).repeated(row(first, id="later"))
+
+
 def test_shared_condition_word_alone_does_not_reopen_note():
     note = "For timeout retry after failure."
     recent = given(note, "After lunch use a local cache instead.")

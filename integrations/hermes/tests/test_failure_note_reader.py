@@ -1,5 +1,6 @@
 """Failure-note reader regressions using synthetic private banks only."""
 
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -41,6 +42,102 @@ def test_stored_metadata_reaches_match_gate(tmp_path, monkeypatch, metadata, exp
         assert match_note("timeout", rows, "") == expected
     finally:
         provider.shutdown()
+
+
+LONG_NOTE = (
+    "For connection timeout always retry the network endpoint. "
+    + "Record each attempt in the local diagnostics log. " * 11
+    + "Use exponential backoff between attempts."
+)
+
+
+@pytest.fixture
+def real_bank(tmp_path, monkeypatch):
+    """A real provider and BeamMemory on a throwaway bank, without embeddings."""
+    from mnemosyne.core import beam, embeddings
+
+    monkeypatch.setattr(embeddings, "available", lambda: False)
+    monkeypatch.setattr(beam, "RECALL_CONTENT_CAP", 500)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    provider = MnemosyneMemoryProvider()
+    provider.initialize("reader", hermes_home=str(tmp_path), **PRIMARY)
+
+    def remember(note):
+        key = provider._beam.remember(
+            note, source="preference", scope="session", importance=0.95, veracity="stated"
+        )
+        assert key
+        return key
+
+    def recall():
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(recall_for, provider, "connection timeout").result()
+
+    try:
+        yield provider, remember, recall
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    "note, delivered",
+    [
+        (LONG_NOTE, True),
+        # Text past the recall cap must still reach the trust gates.
+        (LONG_NOTE + " This advice is obsolete.", False),
+        (LONG_NOTE + " Then set password: synthetic-value", False),
+        # Over the note bound: rejected whole, never delivered cut short.
+        (LONG_NOTE + " Keep the log." * 60, False),
+    ],
+    ids=["full", "retracted-tail", "sensitive-tail", "oversized"],
+)
+def test_capped_recall_is_judged_on_full_stored_note(real_bank, note, delivered):
+    provider, remember, recall = real_bank
+    key = remember(note)
+    native = provider._beam.recall("connection timeout", _track_recall=False)
+    assert next(row for row in native if row["id"] == key)["content"] == note[:500]
+
+    rows = recall()
+    assert next(row for row in rows if row["id"] == key)["content"] == note
+    assert match_note("timeout", rows, "") == (note if delivered else "")
+
+
+@pytest.mark.parametrize(
+    "changed",
+    ["Changed. " + LONG_NOTE, LONG_NOTE[:100]],
+    ids=["different-prefix", "shortened"],
+)
+def test_note_changed_after_search_is_dropped(real_bank, monkeypatch, changed):
+    from mnemosyne.core.beam import BeamMemory
+
+    provider, remember, recall = real_bank
+    key = remember(LONG_NOTE)
+    search = BeamMemory.recall
+
+    def search_then_change(self, *args, **kwargs):
+        rows = search(self, *args, **kwargs)
+        assert any(row["id"] == key for row in rows)
+        self.conn.execute("UPDATE working_memory SET content = ? WHERE id = ?", (changed, key))
+        self.conn.commit()
+        return rows
+
+    monkeypatch.setattr(BeamMemory, "recall", search_then_change)
+    assert recall() == []
+
+
+@pytest.mark.parametrize("method", ["recall", "get"])
+def test_failed_read_is_distinct_from_no_match(real_bank, monkeypatch, method):
+    from mnemosyne.core.beam import BeamMemory
+
+    _, remember, recall = real_bank
+    assert recall() == []
+    remember(LONG_NOTE)
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(BeamMemory, method, fail)
+    assert recall() is None
 
 
 def test_open_past_deadline_does_not_block_provider_callback(tmp_path, monkeypatch):

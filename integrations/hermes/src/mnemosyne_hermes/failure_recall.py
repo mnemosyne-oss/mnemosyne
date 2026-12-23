@@ -72,8 +72,19 @@ def _binding(provider: Any):
     return beam, session_id, db_path, _authors(provider, beam)
 
 
-def recall_for(provider: Any, query: str) -> list[dict]:
-    """Search the provider's bound private bank; return [] on any doubt.
+def _is_capped_copy(projected: Any, content: Any) -> bool:
+    """True only for the exact prefix native recall returns for longer content."""
+    from mnemosyne.core import beam as beam_module
+
+    cap = beam_module.RECALL_CONTENT_CAP
+    return isinstance(content, str) and len(content) > cap and projected == content[:cap]
+
+
+def recall_for(provider: Any, query: str) -> list[dict] | None:
+    """Search the provider's bound private bank.
+
+    Return [] for no match or any doubt about a row or binding, and None when
+    the read itself failed, so the caller may tell the two apart and retry.
 
     Only rows of the bound session plus that bank's global rows are eligible.
     Shared surface, canonical store and author/channel widening are never
@@ -119,6 +130,7 @@ def recall_for(provider: Any, query: str) -> list[dict]:
                     continue
                 if row.get("tier") != stored.get("memory_store") or any(
                     stored.get(key) != row[key]
+                    and not (key == "content" and _is_capped_copy(row[key], stored.get(key)))
                     for key in ("id", "content", "source", "author_id", "scope", "veracity")
                     if key in row
                 ):
@@ -128,7 +140,8 @@ def recall_for(provider: Any, query: str) -> list[dict]:
                     metadata = json.loads(metadata)
                 if not isinstance(metadata, dict) or metadata.get("retracted"):
                     continue
-                row = {**row, "metadata": metadata}
+                # Deliver and judge the whole note, not recall's capped copy.
+                row = {**row, "content": stored["content"], "metadata": metadata}
             candidates.append({**row, "score": float(row.get("score") or 0.0)})
             if len(candidates) == _TOP_K:
                 break
@@ -140,7 +153,7 @@ def recall_for(provider: Any, query: str) -> list[dict]:
     except Exception as exc:
         # Type only: exception text can carry query or memory content.
         logger.debug("failure recall failed: %s", type(exc).__name__)
-        return []
+        return None
     finally:
         # Never close a handle the provider's own Beam is using on this thread.
         if (

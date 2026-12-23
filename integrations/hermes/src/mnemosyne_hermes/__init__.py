@@ -3281,8 +3281,6 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         injected into that read path (see CWE-200 note below). Return an empty
         string when no eligible context exists or the lifecycle read fails.
         """
-        if _failure_notes.scheduled(self, session_id):
-            return ""
         self._maybe_retry_init()
         if not self._beam or self._agent_context in self._skip_contexts:
             return ""
@@ -3381,7 +3379,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 return ""
             lines = ["## Mnemosyne Context"]
             content_limit = _prefetch_content_char_limit()
-            batch = _failure_notes.Recent() if _failure_notes.enabled() else None
+            # Scheduled runs keep the ordinary prefetch output even when opted in.
+            batch = (
+                _failure_notes.Recent()
+                if _failure_notes.enabled() and not _failure_notes.scheduled(self, session_id)
+                else None
+            )
             for r in filtered:
                 if batch is not None and batch.repeated(r):
                     continue
@@ -5817,7 +5820,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         **kwargs: Any,
     ) -> None:
         """Rebind session-scoped state after Hermes rotates the active session."""
-        _failure_notes.attach(self).disarm()
+        _failure_notes.attach(self).rotate()
         # Capture before deleting: the verbatim-ledger reset below consults
         # both rotation flags.
         ledger_clear = reset or rewound

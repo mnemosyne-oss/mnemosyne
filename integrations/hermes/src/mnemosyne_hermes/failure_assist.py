@@ -3,8 +3,7 @@
 Nothing runs until a call is known to have failed. That call then gets a single
 private-bank search with a hard wait limit; successes are never searched or
 changed. Any doubt about failure, session, profile, result shape or provenance
-leaves the result as it was. Scheduled and delegated runs are never eligible, so
-their recall stays explicit.
+leaves the result as it was. Scheduled and delegated runs are never eligible.
 """
 
 from __future__ import annotations
@@ -61,7 +60,8 @@ _guard = threading.Lock()
 
 
 def scheduled(provider, session_id) -> bool:
-    return enabled() and (
+    """Whether this is a scheduled run, which never gets notes or note labels."""
+    return (
         str(getattr(provider, "_agent_context", "")).strip().lower() == "cron"
         or str(getattr(provider, "_platform", "")).strip().lower() == "cron"
         or any(
@@ -176,6 +176,16 @@ class FailureAssist:
             self._turn = None
             self._owner, self._recent = (), Recent()
 
+    def rotate(self) -> None:
+        """Drop the turn and note history, but keep what initialize() allowed.
+
+        The host rotates sessions without initializing again. The next turn
+        binds, and is checked, against the new session.
+        """
+        with _guard:
+            self._turn = None
+            self._owner, self._recent = (), Recent()
+
     def stop(self) -> None:
         """End the turn; a search still running can no longer deliver."""
         with _guard:
@@ -190,7 +200,7 @@ class FailureAssist:
                     return
                 session = self._provider._active_session_id
                 beam = self._provider._beam
-                if not session or session.strip().lower().startswith("cron_") or beam is None:
+                if not session or beam is None or scheduled(self._provider, session):
                     return
                 owner = _owner_key(self._provider, session, beam)
                 if owner != self._owner:
@@ -212,7 +222,7 @@ class FailureAssist:
     def transform(
         self, tool_name="", args=None, result=None, session_id="", status=None, error_type=None, **_
     ):
-        """``transform_tool_result`` callback; None keeps the original result."""
+        """Handle one result from :func:`dispatch`; None keeps the original."""
         turn = self._turn
         if turn is None or session_id != turn.session or not enabled():
             return None
@@ -293,8 +303,13 @@ class FailureAssist:
         return output
 
     def _search(self, turn: _Turn, query: str) -> list[dict]:
-        """Search once per distinct failure, waiting at most the deadline."""
-        found: list[tuple[float, list[dict]]] = []
+        """Get one answer per distinct failure, waiting at most the deadline.
+
+        An error, a None answer (transient reader failure) or a timeout leaves
+        the failure open for another try this turn, within the search limit. An
+        empty list is an answer.
+        """
+        found: list[tuple[float, list[dict] | None]] = []
 
         def run() -> None:
             try:
@@ -328,9 +343,12 @@ class FailureAssist:
         # Judge the answer by its completion time, not just thread liveness.
         if worker.is_alive() or not found or found[0][0] > deadline:
             return []  # not marked answered, so the same failure may try again
+        rows = found[0][1]
+        if rows is None:
+            return []  # likewise
         with self._lock:
             turn.answered.add(query)
-        return found[0][1]
+        return rows
 
 
 def attach(provider) -> FailureAssist:
@@ -342,12 +360,33 @@ def attach(provider) -> FailureAssist:
         return assist
 
 
+def dispatch(*, session_id="", **call):
+    """``transform_tool_result`` callback shared by every live provider.
+
+    The host keeps only the newest hook from a plugin, so the hook cannot belong
+    to one provider. Exactly one live turn must claim the session; that assist
+    then rechecks its own binding, so a collision or stale turn adds nothing.
+    """
+    if not isinstance(session_id, str) or not session_id or not enabled():
+        return None
+    with _guard:
+        claims = [
+            assist
+            for assist in _live
+            if assist._turn is not None and assist._turn.session == session_id
+        ]
+    if len(claims) != 1:
+        return None
+    return claims[0].transform(session_id=session_id, **call)
+
+
 def register_hook(ctx, provider) -> None:
     """Register on hosts that accept plugin hooks, only when opted in."""
     register = getattr(ctx, "register_hook", None)
     if not enabled() or not callable(register):
         return
     try:
-        register("transform_tool_result", attach(provider).transform)
+        attach(provider)
+        register("transform_tool_result", dispatch)
     except Exception as exc:
         logger.debug("Mnemosyne failure assist registration failed: %s", type(exc).__name__)

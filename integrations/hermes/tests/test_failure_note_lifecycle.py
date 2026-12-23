@@ -136,6 +136,41 @@ class TestFailureNoteLifecycle(unittest.TestCase):
         state.on_recall = None
         self.assertIn(NOTE, _fail(successors[0]) or "")
 
+    def test_rotation_ends_the_turn_but_keeps_eligibility(self):
+        for session in ("s1", "s2"):
+            with self.subTest(session=session):
+                state = _scenario(self)
+                assist = _start()
+                self.assertIn(NOTE, _fail(assist) or "")
+                assist.rotate()
+                assist._provider._active_session_id = session
+                assist._provider._beam.session_id = session
+                self.assertIsNone(_fail(assist, session))
+                self.assertEqual(state.calls, 1)
+                assist.start(REQUEST)
+                self.assertIn(NOTE, _fail(assist, session) or "")
+
+    def test_rotation_never_grants_eligibility(self):
+        state = _scenario(self)
+        assist = _start()
+        assist.arm({"agent_context": "subagent", "platform": "cli"})
+        assist.rotate()
+        assist.start(REQUEST)
+        self.assertIsNone(_fail(assist))
+        assist.arm({"agent_context": "primary", "platform": "cli"})
+        assist.rotate()
+        assist._provider._active_session_id = "cron_nightly"
+        assist.start(REQUEST)
+        self.assertIsNone(_fail(assist, "cron_nightly"))
+        self.assertEqual(state.calls, 0)
+
+    def test_rotation_during_a_search_drops_the_note(self):
+        state = _scenario(self)
+        assist = _start()
+        state.on_recall = assist.rotate
+        self.assertIsNone(_fail(assist))
+        self.assertEqual(state.calls, 1)
+
     def test_worker_finishing_past_deadline_is_dropped_and_can_be_retried(self):
         state = _scenario(self)
         assist = _start()
