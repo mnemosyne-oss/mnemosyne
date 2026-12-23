@@ -473,6 +473,8 @@ def render_bank_source(
     ledger: Any = None,
     active_session_id: str = "",
     lock: Any = None,
+    track_recall: bool = True,
+    skip_provenance: bool = False,
 ) -> str:
     """The built-in memory-bank source: hybrid recall with temporal weighting,
     relevance + low-quality filtering, strictly session-scoped.
@@ -498,6 +500,10 @@ def render_bank_source(
         recall_kwargs["vec_weight"] = profile.vec_weight
     if profile.fts_weight is not None:
         recall_kwargs["fts_weight"] = profile.fts_weight
+    if not track_recall:
+        recall_kwargs["_track_recall"] = False
+    if skip_provenance:
+        recall_kwargs["_skip_provenance"] = True
     # CWE-200 (#914 follow-up): author identity is NEVER injected into
     # the automatic prefetch recall path. A non-empty author_id makes
     # beam.recall() replace session/channel filtering with (1=1),

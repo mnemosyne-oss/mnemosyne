@@ -5,6 +5,9 @@ from __future__ import annotations
 import importlib
 import json
 import sqlite3
+import sys
+import threading
+import types
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -122,6 +125,56 @@ def _table_counts(db_path: Path) -> dict[str, int]:
         }
     finally:
         conn.close()
+
+
+def _table_snapshots(db_path: Path) -> dict[str, list[tuple]]:
+    """Capture full column-by-column row snapshots across all memory tables."""
+    tables = (
+        "working_memory",
+        "episodic_memory",
+        "canonical_facts",
+        "triples",
+        "graph_edges",
+        "scratchpad",
+        "memoria_persona",
+        "memory_validations",
+    )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        existing = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        snapshots: dict[str, list[tuple]] = {}
+        for table in tables:
+            if table in existing:
+                snapshots[table] = conn.execute(
+                    f"SELECT * FROM {table} ORDER BY rowid"
+                ).fetchall()
+            else:
+                snapshots[table] = []
+        return snapshots
+    finally:
+        conn.close()
+
+
+def _recall_metadata(db_path: Path, table: str = "working_memory") -> dict[str, tuple]:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return {
+            row[0]: (row[1], row[2])
+            for row in conn.execute(
+                f"SELECT id, recall_count, last_recalled FROM {table} ORDER BY id"
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+
+
+def _provenance_file(db_path: Path) -> Path:
+    return Path(f"{db_path}.recall_provenance.jsonl")
 
 
 # ---------------------------------------------------------------------------
@@ -389,9 +442,10 @@ def test_primary_can_also_be_placed_in_read_only_contexts(provider, env_home):
 
 
 def test_read_only_cron_allows_prefetch_and_all_read_tools_and_blocks_all_writes(
-    provider_module, env_home, tmp_path
+    provider_module, env_home, tmp_path, monkeypatch
 ):
     shared_db = tmp_path / "shared" / "surface.db"
+    monkeypatch.delenv("MNEMOSYNE_RECALL_PROVENANCE", raising=False)
 
     # Phase 1: Seed real state in a writable primary session.
     writer = provider_module.MnemosyneMemoryProvider()
@@ -483,6 +537,8 @@ def test_read_only_cron_allows_prefetch_and_all_read_tools_and_blocks_all_writes
 
     before_primary_counts = _table_counts(primary_db_path)
     before_shared_counts = _table_counts(shared_db)
+    before_primary_snapshots = _table_snapshots(primary_db_path)
+    before_shared_snapshots = _table_snapshots(shared_db)
     assert before_primary_counts["working_memory"] >= 2
     assert before_primary_counts["canonical_facts"] >= 1
     assert before_primary_counts["triples"] >= 1
@@ -490,8 +546,13 @@ def test_read_only_cron_allows_prefetch_and_all_read_tools_and_blocks_all_writes
     assert before_primary_counts["scratchpad"] >= 1
     assert before_primary_counts["memoria_persona"] >= 1
     assert before_shared_counts["working_memory"] >= 1
+    assert not _provenance_file(primary_db_path).exists()
+    assert not _provenance_file(shared_db).exists()
 
-    # Phase 2: Open a read-only cron session against the same database.
+    # Phase 2: Open a read-only cron session against the same database with
+    # query provenance logging enabled — read-only calls must emit zero DB
+    # row mutations (including recall_count/last_recalled) and zero provenance.
+    monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
     reader = provider_module.MnemosyneMemoryProvider()
     try:
         _init(
@@ -534,6 +595,13 @@ def test_read_only_cron_allows_prefetch_and_all_read_tools_and_blocks_all_writes
         )
         assert recall_res["count"] >= 1
         assert any("brass gears" in r["content"] for r in recall_res["results"])
+
+        # Also exercise merged shared-surface recall through mnemosyne_recall.
+        merged_recall = json.loads(
+            reader.handle_tool_call("mnemosyne_recall", {"query": "maintenance window"})
+        )
+        assert merged_recall["count"] >= 1
+        assert any(r.get("shared_surface") for r in merged_recall["results"])
 
         canon_res = json.loads(
             reader.handle_tool_call(
@@ -703,9 +771,14 @@ def test_read_only_cron_allows_prefetch_and_all_read_tools_and_blocks_all_writes
     finally:
         reader.shutdown()
 
-    # Phase 3: Verify ZERO database mutations across every table!
+    # Phase 3: Verify ZERO database mutations (exact row values, including
+    # recall_count and last_recalled) and ZERO recall provenance logs!
     assert _table_counts(primary_db_path) == before_primary_counts
     assert _table_counts(shared_db) == before_shared_counts
+    assert _table_snapshots(primary_db_path) == before_primary_snapshots
+    assert _table_snapshots(shared_db) == before_shared_snapshots
+    assert not _provenance_file(primary_db_path).exists()
+    assert not _provenance_file(shared_db).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -846,3 +919,688 @@ def test_reinit_clears_read_only_when_removed_from_config_or_kwargs(provider, en
     _init(provider, env_home, session_id="s4", context="cron")
     assert provider._beam is None
     assert provider._read_only_contexts == set()
+
+
+# ---------------------------------------------------------------------------
+# 6. Review regression suite: tracking, provenance, home bindings, pre-init
+# ---------------------------------------------------------------------------
+
+
+def test_read_only_suppresses_tracking_and_provenance_while_writable_preserves_them(
+    provider_module, env_home, tmp_path, monkeypatch
+):
+    shared_db = tmp_path / "shared" / "surface.db"
+    monkeypatch.delenv("MNEMOSYNE_RECALL_PROVENANCE", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+
+    # Seed private + shared memories in a writable primary session.
+    writer = provider_module.MnemosyneMemoryProvider()
+    try:
+        _init(
+            writer,
+            env_home,
+            session_id="tracking-sess",
+            context="primary",
+            shared_surface_path=str(shared_db),
+            shared_surface_read=True,
+        )
+        m_priv = json.loads(
+            writer.handle_tool_call(
+                "mnemosyne_remember",
+                {
+                    "content": "Chronometer quartz crystal resonates at 32768 Hz.",
+                    "importance": 0.9,
+                    "scope": "global",
+                    "extract": False,
+                    "extract_entities": False,
+                },
+            )
+        )
+        assert m_priv["status"] == "stored"
+        priv_id = m_priv["memory_id"]
+
+        m_shared = json.loads(
+            writer.handle_tool_call(
+                "mnemosyne_shared_remember",
+                {
+                    "content": "Shared calibration standard is atomic rubidium clock.",
+                    "kind": "meta",
+                },
+            )
+        )
+        assert m_shared["status"] == "stored_shared"
+        shared_id = m_shared["memory_id"]
+        primary_db = Path(writer._beam.db_path)
+    finally:
+        writer.shutdown()
+
+    assert _recall_metadata(primary_db)[priv_id] == (0, None)
+    assert _recall_metadata(shared_db)[shared_id] == (0, None)
+
+    monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
+
+    # 1. Read-only context (linear + polyphonic): prefetch, private recall,
+    # merged shared recall, and explicit shared recall must NOT mutate
+    # recall_count/last_recalled and must NOT write provenance files.
+    reader = provider_module.MnemosyneMemoryProvider()
+    try:
+        _init(
+            reader,
+            env_home,
+            session_id="tracking-sess",
+            context="cron",
+            read_only_contexts=["cron"],
+            shared_surface_path=str(shared_db),
+            shared_surface_read=True,
+        )
+        pref = reader.prefetch("Chronometer quartz crystal 32768", session_id="tracking-sess")
+        assert "Chronometer" in pref
+
+        priv_res = json.loads(
+            reader.handle_tool_call("mnemosyne_recall", {"query": "Chronometer quartz"})
+        )
+        assert priv_res["count"] >= 1
+
+        merged_res = json.loads(
+            reader.handle_tool_call("mnemosyne_recall", {"query": "rubidium clock"})
+        )
+        assert merged_res["count"] >= 1
+        assert any(r.get("shared_surface") for r in merged_res["results"])
+
+        shared_res = json.loads(
+            reader.handle_tool_call("mnemosyne_shared_recall", {"query": "rubidium clock"})
+        )
+        assert shared_res["count"] >= 1
+
+        # Polyphonic read-only recall must also avoid recall_count/last_recalled writes.
+        monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1")
+        poly_res = json.loads(
+            reader.handle_tool_call("mnemosyne_recall", {"query": "Chronometer quartz"})
+        )
+        assert poly_res["count"] >= 1
+        monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+    finally:
+        reader.shutdown()
+
+    assert _recall_metadata(primary_db)[priv_id] == (0, None)
+    assert _recall_metadata(shared_db)[shared_id] == (0, None)
+    assert not _provenance_file(primary_db).exists()
+    assert not _provenance_file(shared_db).exists()
+
+    # 2. Writable context: recall tracking and provenance MUST still work.
+    writable = provider_module.MnemosyneMemoryProvider()
+    try:
+        _init(
+            writable,
+            env_home,
+            session_id="tracking-sess",
+            context="primary",
+            read_only_contexts=["cron"],
+            shared_surface_path=str(shared_db),
+            shared_surface_read=True,
+        )
+        pref_w = writable.prefetch("Chronometer quartz crystal 32768", session_id="tracking-sess")
+        assert "Chronometer" in pref_w
+
+        priv_w = json.loads(
+            writable.handle_tool_call("mnemosyne_recall", {"query": "Chronometer quartz"})
+        )
+        assert priv_w["count"] >= 1
+
+        shared_w = json.loads(
+            writable.handle_tool_call("mnemosyne_shared_recall", {"query": "rubidium clock"})
+        )
+        assert shared_w["count"] >= 1
+    finally:
+        writable.shutdown()
+
+    priv_count, priv_last = _recall_metadata(primary_db)[priv_id]
+    shared_count, shared_last = _recall_metadata(shared_db)[shared_id]
+    assert priv_count >= 2
+    assert priv_last is not None
+    assert shared_count >= 1
+    assert shared_last is not None
+    assert _provenance_file(primary_db).exists()
+    assert _provenance_file(shared_db).exists()
+    primary_prov_before = _provenance_file(primary_db).read_text(encoding="utf-8")
+    shared_prov_before = _provenance_file(shared_db).read_text(encoding="utf-8")
+    assert "Chronometer" in primary_prov_before
+    assert "rubidium" in shared_prov_before
+
+    # 3. A subsequent read-only session must NOT append to existing provenance
+    # files or bump already-nonzero recall_count/last_recalled values.
+    reader2 = provider_module.MnemosyneMemoryProvider()
+    try:
+        _init(
+            reader2,
+            env_home,
+            session_id="tracking-sess",
+            context="cron",
+            read_only_contexts=["cron"],
+            shared_surface_path=str(shared_db),
+            shared_surface_read=True,
+        )
+        assert "Chronometer" in reader2.prefetch(
+            "Chronometer quartz crystal 32768", session_id="tracking-sess"
+        )
+        assert json.loads(
+            reader2.handle_tool_call("mnemosyne_recall", {"query": "Chronometer quartz"})
+        )["count"] >= 1
+        assert json.loads(
+            reader2.handle_tool_call("mnemosyne_shared_recall", {"query": "rubidium clock"})
+        )["count"] >= 1
+    finally:
+        reader2.shutdown()
+
+    assert _recall_metadata(primary_db)[priv_id] == (priv_count, priv_last)
+    assert _recall_metadata(shared_db)[shared_id] == (shared_count, shared_last)
+    assert _provenance_file(primary_db).read_text(encoding="utf-8") == primary_prov_before
+    assert _provenance_file(shared_db).read_text(encoding="utf-8") == shared_prov_before
+
+
+def test_render_bank_source_non_tracking_and_skip_provenance(tmp_path, monkeypatch):
+    from mnemosyne.core.beam import BeamMemory
+    from mnemosyne.core.prefetch import PrefetchProfile, render_bank_source
+
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
+
+    db_path = tmp_path / "prefetch.db"
+    beam = BeamMemory(session_id="s1", db_path=db_path)
+    try:
+        mem_id = beam.remember(
+            "Barometer calibration uses mercury reference column.",
+            source="fact",
+            importance=0.9,
+            extract=False,
+            extract_entities=False,
+        )
+        profile = PrefetchProfile(name="test-ro")
+
+        block_ro = render_bank_source(
+            beam,
+            "Barometer calibration mercury",
+            "s1",
+            profile,
+            track_recall=False,
+            skip_provenance=True,
+        )
+        assert "Barometer calibration" in block_ro
+        assert _recall_metadata(db_path)[mem_id] == (0, None)
+        assert not _provenance_file(db_path).exists()
+
+        block_rw = render_bank_source(
+            beam,
+            "Barometer calibration mercury",
+            "s1",
+            profile,
+        )
+        assert "Barometer calibration" in block_rw
+        rc, last = _recall_metadata(db_path)[mem_id]
+        assert rc == 1
+        assert last is not None
+        assert _provenance_file(db_path).exists()
+        assert "Barometer" in _provenance_file(db_path).read_text(encoding="utf-8")
+    finally:
+        beam.conn.close()
+
+
+def test_pre_init_refresh_tracks_managed_and_clears_on_removal_preserving_kwargs(
+    provider_module, env_home
+):
+    # Case 1: Pre-init discovery loads read_only_contexts: [primary], then operator
+    # removes the key before initialize() — primary MUST become writable.
+    _write_hermes_config(env_home, {"read_only_contexts": ["primary"]})
+    inst = provider_module.MnemosyneMemoryProvider()
+    try:
+        inst._agent_context = "primary"
+        inst._hermes_home = str(env_home)
+        pre_tools = {s["name"] for s in inst.get_tool_schemas()}
+        assert pre_tools == EXPECTED_READ_ONLY_TOOLS
+        assert inst._read_only_contexts == {"primary"}
+        assert inst._read_only_contexts_managed == {"primary"}
+
+        # Remove key from config.yaml before initialize().
+        _write_hermes_config(env_home, {})
+        _init(inst, env_home, session_id="p-clear-1", context="primary")
+        assert inst._read_only_contexts == set()
+        assert inst._is_read_only_context() is False
+        stored = json.loads(
+            inst.handle_tool_call(
+                "mnemosyne_remember",
+                {
+                    "content": "Primary write succeeds after config removal.",
+                    "extract": False,
+                    "extract_entities": False,
+                },
+            )
+        )
+        assert stored["status"] == "stored"
+    finally:
+        inst.shutdown()
+
+    # Case 2: Pre-init discovery loads config, then key is removed BEFORE initialize();
+    # a subsequent pre-init refresh clears the managed read-only restriction.
+    _write_hermes_config(env_home, {"read_only_contexts": ["primary"]})
+    inst2 = provider_module.MnemosyneMemoryProvider()
+    try:
+        inst2._agent_context = "primary"
+        inst2._hermes_home = str(env_home)
+        assert inst2.has_tool("mnemosyne_remember") is False
+        assert inst2._read_only_contexts == {"primary"}
+
+        _write_hermes_config(env_home, {})
+        assert inst2.has_tool("mnemosyne_remember") is True
+        assert inst2._read_only_contexts == set()
+        assert inst2._read_only_contexts_managed == set()
+    finally:
+        inst2.shutdown()
+
+    # Case 3: Explicit kwargs overrides are preserved across refreshes even when
+    # config.yaml disagrees or has the key removed.
+    _write_hermes_config(env_home, {"read_only_contexts": ["cron"]})
+    inst3 = provider_module.MnemosyneMemoryProvider()
+    try:
+        # Explicit [] overrides config ["cron"] -> cron is skipped (beam=None).
+        _init(
+            inst3,
+            env_home,
+            session_id="kw-empty",
+            context="cron",
+            read_only_contexts=[],
+        )
+        assert inst3._beam is None
+        assert inst3._is_read_only_context() is False
+        assert inst3.has_tool("mnemosyne_remember") is True
+
+        # Explicit ["primary"] survives config key removal.
+        _init(
+            inst3,
+            env_home,
+            session_id="kw-primary",
+            context="primary",
+            read_only_contexts=["primary"],
+        )
+        _write_hermes_config(env_home, {})
+        assert inst3._is_read_only_context() is True
+        assert inst3.has_tool("mnemosyne_remember") is False
+        err = json.loads(
+            inst3.handle_tool_call("mnemosyne_remember", {"content": "blocked"})
+        )
+        _assert_read_only_error(err, "mnemosyne_remember", "primary")
+    finally:
+        inst3.shutdown()
+
+
+def test_mnemosyne_hermes_home_binding_a_b_a_preserves_read_only_policy(
+    tmp_path, monkeypatch
+):
+    from mnemosyne.core.config import MnemosyneConfig
+    import mnemosyne.hermes_config as hermes_config
+    from mnemosyne_hermes import register_memory_provider
+
+    monkeypatch.delenv("MNEMOSYNE_SKIP_CONTEXTS", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_READ_ONLY_CONTEXTS", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_DATA_DIR", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+    getattr(hermes_config, "_CONFIG_CACHE", {}).clear()
+
+    turn = {"home": None, "profile": "profile_a"}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: turn["home"]
+    consts.hermes_home_key = lambda home=None: str(
+        home if home is not None else turn["home"]
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = lambda: turn["profile"]
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    home_c = tmp_path / "home-c-uninitialized"
+    (home_a / ".hermes").mkdir(parents=True)
+    (home_b / ".hermes").mkdir(parents=True)
+
+    # Seed one memory in Home A before opening A as read-only.
+    class _Ctx:
+        def __init__(self):
+            self.providers = []
+
+        def register_memory_provider(self, prov):
+            self.providers.append(prov)
+
+    seeder = register_memory_provider(_Ctx())
+    try:
+        turn["home"] = str(home_a)
+        turn["profile"] = "profile_a"
+        seeder.initialize(
+            "sess-a",
+            hermes_home=str(home_a),
+            agent_context="primary",
+            agent_identity="profile_a",
+            profile_isolation=False,
+            auto_sleep=False,
+        )
+        seeded = json.loads(
+            seeder.handle_tool_call(
+                "mnemosyne_remember",
+                {
+                    "content": "Home A telescope uses sapphire bearings.",
+                    "importance": 0.9,
+                    "scope": "global",
+                    "extract": False,
+                    "extract_entities": False,
+                },
+            )
+        )
+        assert seeded["status"] == "stored"
+        home_a_db = Path(seeder._beam.db_path)
+    finally:
+        seeder.shutdown()
+
+    before_a_snapshots = _table_snapshots(home_a_db)
+    monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
+
+    provider = register_memory_provider(_Ctx())
+    try:
+        # 1. Initialize Home A in primary with read_only_contexts=["primary"].
+        turn["home"] = str(home_a)
+        turn["profile"] = "profile_a"
+        provider.initialize(
+            "sess-a",
+            hermes_home=str(home_a),
+            agent_context="primary",
+            agent_identity="profile_a",
+            profile_isolation=False,
+            auto_sleep=False,
+            read_only_contexts=["primary"],
+        )
+        assert provider._beam is not None
+        assert provider._is_read_only_context() is True
+
+        # 2. Initialize Home B in primary with read_only_contexts=[] (writable).
+        turn["home"] = str(home_b)
+        turn["profile"] = "profile_b"
+        provider.initialize(
+            "sess-b",
+            hermes_home=str(home_b),
+            agent_context="primary",
+            agent_identity="profile_b",
+            profile_isolation=False,
+            auto_sleep=False,
+            read_only_contexts=[],
+        )
+        assert provider._beam is not None
+        assert provider._is_read_only_context() is False
+        home_b_db = Path(provider._beam.db_path)
+
+        # 3. Return to Home A WITHOUT reinitialization — A MUST stay read-only!
+        turn["home"] = str(home_a)
+        turn["profile"] = "profile_a"
+        assert provider._is_read_only_context() is True
+        assert provider._read_only_contexts == {"primary"}
+        assert {s["name"] for s in provider.get_tool_schemas()} == EXPECTED_READ_ONLY_TOOLS
+        assert provider.has_tool("mnemosyne_remember") is False
+        assert "read-only" in provider.system_prompt_block().lower()
+
+        for tool_name, tool_args in (
+            ("mnemosyne_remember", {"content": "must not write to A"}),
+            (
+                "mnemosyne_remember_canonical",
+                {"category": "regression", "name": "leak", "body": "bad"},
+            ),
+            ("mnemosyne_sync_push", {}),
+            ("mnemosyne_persona_promote", {"memory_id": seeded["memory_id"]}),
+        ):
+            resp = json.loads(provider.handle_tool_call(tool_name, tool_args))
+            _assert_read_only_error(resp, tool_name, "primary")
+
+        # Lifecycle hooks on returning A are no-ops.
+        provider.sync_turn(
+            "I'm proud of sneaking a turn into Home A.",
+            "Assistant response that must not persist.",
+            session_id="sess-a",
+        )
+        provider.on_memory_write("add", "user", "Must not mirror into Home A.")
+        sleep_spy = MagicMock()
+        provider._beam.sleep = sleep_spy
+        provider.on_session_end([{"role": "user", "content": "done"}])
+        sleep_spy.assert_not_called()
+
+        # Recall and prefetch on returning A succeed with zero mutation & zero provenance!
+        pref_a = provider.prefetch("sapphire bearings telescope", session_id="sess-a")
+        assert "sapphire bearings" in pref_a
+        rec_a = json.loads(
+            provider.handle_tool_call("mnemosyne_recall", {"query": "sapphire bearings"})
+        )
+        assert rec_a["count"] >= 1
+        assert _table_snapshots(home_a_db) == before_a_snapshots
+        assert not _provenance_file(home_a_db).exists()
+
+        # 4. Switch back to Home B — B remains writable!
+        turn["home"] = str(home_b)
+        turn["profile"] = "profile_b"
+        assert provider._is_read_only_context() is False
+        assert provider.has_tool("mnemosyne_remember") is True
+        stored_b = json.loads(
+            provider.handle_tool_call(
+                "mnemosyne_remember",
+                {
+                    "content": "Home B observatory uses titanium mounts.",
+                    "importance": 0.9,
+                    "scope": "global",
+                    "extract": False,
+                    "extract_entities": False,
+                },
+            )
+        )
+        assert stored_b["status"] == "stored"
+        rec_b = json.loads(
+            provider.handle_tool_call("mnemosyne_recall", {"query": "titanium mounts"})
+        )
+        assert rec_b["count"] >= 1
+        assert _provenance_file(home_b_db).exists()
+        assert _table_snapshots(home_a_db) == before_a_snapshots
+
+        # 5. Uninitialized Home C fails closed as memory_unavailable (never inherits A's read-only!).
+        turn["home"] = str(home_c)
+        turn["profile"] = "profile_c"
+        uninit_resp = json.loads(
+            provider.handle_tool_call("mnemosyne_remember", {"content": "unknown"})
+        )
+        assert uninit_resp["status"] == "memory_unavailable"
+        assert uninit_resp["reason_code"] == "never_initialized"
+
+        # 6. Cross-context A (cron read-only via config) -> B (primary writable) -> A.
+        home_d = tmp_path / "home-d-cron"
+        (home_d / ".hermes").mkdir(parents=True)
+        _write_hermes_config(home_d, {"read_only_contexts": ["cron"]})
+        turn["home"] = str(home_d)
+        turn["profile"] = "profile_d"
+        provider.initialize(
+            "sess-d",
+            hermes_home=str(home_d),
+            agent_context="cron",
+            agent_identity="profile_d",
+            profile_isolation=False,
+            auto_sleep=False,
+        )
+        assert provider._beam is not None
+        assert provider._is_read_only_context() is True
+
+        # Switch to Home B (primary writable), then back to Home D (cron read-only).
+        turn["home"] = str(home_b)
+        turn["profile"] = "profile_b"
+        assert provider._is_read_only_context() is False
+
+        turn["home"] = str(home_d)
+        turn["profile"] = "profile_d"
+        assert provider._is_read_only_context() is True
+        err_d = json.loads(
+            provider.handle_tool_call("mnemosyne_remember", {"content": "blocked"})
+        )
+        _assert_read_only_error(err_d, "mnemosyne_remember", "cron")
+
+        # 7. Out-of-turn ambient fallback stays read-only after a failed init on another home.
+        # Make Home D the live ambient, then trigger a non-transient init failure on Home E.
+        import mnemosyne_hermes as mh
+
+        home_e = tmp_path / "home-e-corrupt"
+        (home_e / ".hermes").mkdir(parents=True)
+        orig_get_beam = mh._get_beam_class
+
+        def _failing_beam_class():
+            base = orig_get_beam()
+
+            class _CorruptForE(base):
+                def __init__(self, *a, db_path=None, **kw):
+                    if db_path is not None and "home-e-corrupt" in str(db_path):
+                        raise sqlite3.OperationalError("simulated corrupt store")
+                    super().__init__(*a, db_path=db_path, **kw)
+
+            return _CorruptForE
+
+        monkeypatch.setattr(mh, "_get_beam_class", _failing_beam_class)
+        turn["home"] = str(home_e)
+        turn["profile"] = "profile_e"
+        provider.initialize(
+            "sess-e",
+            hermes_home=str(home_e),
+            agent_context="primary",
+            agent_identity="profile_e",
+            profile_isolation=False,
+            auto_sleep=False,
+            read_only_contexts=[],
+        )
+        monkeypatch.setattr(mh, "_get_beam_class", orig_get_beam)
+        assert provider._init_error is not None
+
+        # Out-of-turn fallback restores Home D's ambient beam AND preserves D's read-only policy!
+        turn["home"] = None
+        assert provider._beam is not None
+        assert provider._is_read_only_context() is True
+        err_ambient = json.loads(
+            provider.handle_tool_call("mnemosyne_remember", {"content": "blocked"})
+        )
+        _assert_read_only_error(err_ambient, "mnemosyne_remember", "cron")
+    finally:
+        provider.shutdown()
+
+
+def test_concurrent_reinit_to_read_only_blocks_in_flight_write_under_beam_lock(
+    env_home,
+):
+    from mnemosyne_hermes import MnemosyneMemoryProvider
+
+    inst = MnemosyneMemoryProvider()
+    try:
+        _init(inst, env_home, session_id="race-1", context="primary")
+        db_path = Path(inst._beam.db_path)
+        before_counts = _table_counts(db_path)
+
+        # Hold the Beam access lock, let a writable handle_tool_call pass its
+        # pre-lock fast-path guard and block waiting for the lock, then switch
+        # the provider to read-only before releasing the lock.
+        result_holder: dict[str, str] = {}
+        orig_ensure_lock = inst._ensure_beam_access_lock
+        lock = orig_ensure_lock()
+        entering_lock = threading.Event()
+        real_lock_ref = [lock]
+
+        class _NotifyingLock:
+            def __enter__(self):
+                entering_lock.set()
+                real_lock_ref[0].acquire()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                real_lock_ref[0].release()
+                return False
+
+        lock.acquire()
+        try:
+            inst._ensure_beam_access_lock = lambda: _NotifyingLock()
+            worker = threading.Thread(
+                target=lambda: result_holder.__setitem__(
+                    "resp",
+                    inst.handle_tool_call(
+                        "mnemosyne_remember",
+                        {
+                            "content": "In-flight write racing with read-only switch.",
+                            "extract": False,
+                            "extract_entities": False,
+                        },
+                    ),
+                )
+            )
+            worker.start()
+            assert entering_lock.wait(timeout=2.0)
+            # Re-initialize to read-only while holding the Beam lock (re-entrant).
+            inst._ensure_beam_access_lock = orig_ensure_lock
+            _init(
+                inst,
+                env_home,
+                session_id="race-2",
+                context="primary",
+                read_only_contexts=["primary"],
+            )
+        finally:
+            lock.release()
+
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        payload = json.loads(result_holder["resp"])
+        _assert_read_only_error(payload, "mnemosyne_remember", "primary")
+        assert _table_counts(db_path) == before_counts
+
+        # Also verify sync_turn rechecks read-only under the Beam lock.
+        _init(inst, env_home, session_id="race-sync-1", context="primary")
+        before_sync_counts = _table_counts(db_path)
+        sync_entering = threading.Event()
+
+        class _SyncNotifyingLock:
+            def __enter__(self):
+                sync_entering.set()
+                real_lock_ref[0].acquire()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                real_lock_ref[0].release()
+                return False
+
+        lock.acquire()
+        try:
+            inst._ensure_beam_access_lock = lambda: _SyncNotifyingLock()
+            sync_worker = threading.Thread(
+                target=lambda: inst.sync_turn(
+                    "In-flight user turn racing with read-only reinit.",
+                    "In-flight assistant response.",
+                    session_id="race-sync-1",
+                )
+            )
+            sync_worker.start()
+            assert sync_entering.wait(timeout=2.0)
+            inst._ensure_beam_access_lock = orig_ensure_lock
+            _init(
+                inst,
+                env_home,
+                session_id="race-sync-2",
+                context="primary",
+                read_only_contexts=["primary"],
+            )
+        finally:
+            lock.release()
+
+        sync_worker.join(timeout=5.0)
+        assert not sync_worker.is_alive()
+        assert _table_counts(db_path) == before_sync_counts
+    finally:
+        inst.shutdown()

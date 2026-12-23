@@ -2169,7 +2169,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     _ro_raw,
                     sorted(self._read_only_contexts),
                 )
-        elif self._read_only_contexts == getattr(self, "_read_only_contexts_managed", set()):
+        elif getattr(self, "_read_only_contexts", set()) == getattr(
+            self, "_read_only_contexts_managed", set()
+        ):
             self._read_only_contexts = set()
             self._read_only_contexts_managed = set()
         self._read_only_contexts_explicit = _ro_from_kwargs
@@ -2367,6 +2369,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             parsed = self._parse_context_names(raw)
             if parsed is not None:
                 self._read_only_contexts = parsed
+                self._read_only_contexts_managed = set(parsed)
+        elif getattr(self, "_read_only_contexts", set()) == getattr(
+            self, "_read_only_contexts_managed", set()
+        ):
+            self._read_only_contexts = set()
+            self._read_only_contexts_managed = set()
+
+    def _read_only_recall_kwargs(self) -> Dict[str, Any]:
+        """Return non-mutating recall controls when the active context is read-only."""
+        if self._is_read_only_context():
+            return {"_track_recall": False, "_skip_provenance": True}
+        return {}
 
     def _is_read_only_context(self) -> bool:
         ctx = self._normalized_agent_context()
@@ -2918,12 +2932,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         """The built-in memory-bank source: hybrid recall with temporal weighting,
         relevance + low-quality filtering, strictly session-scoped.
         Parameterized by *profile*."""
+        read_only = self._is_read_only_context()
         try:
             return render_bank_source(
                 self._beam, query, session_id, profile,
                 ledger=self._verbatim_ledger,
                 active_session_id=getattr(self, "_active_session_id", ""),
                 lock=self._ensure_beam_access_lock(),
+                track_recall=not read_only,
+                skip_provenance=read_only,
             )
         except Exception as e:
             logger.debug("Mnemosyne prefetch failed: %s", e)
@@ -3068,7 +3085,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     self._active_session_id = ledger_session_id
                 clean_user = _sanitize_hermes_machine_envelope(user_content)
                 beam = self._beam
-                if beam is None:
+                if beam is None or self._is_skipped_context() or self._is_read_only_context():
                     return
                 if clean_user is not None:
                     if "user" in self._sync_roles and clean_user and len(clean_user) > 5:
@@ -3733,12 +3750,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # default" via _normalize_weights; passing 0.0 / 0.5 / etc. when the
         # caller didn't ask for tuning would override that resolution and
         # break MNEMOSYNE_*_WEIGHT env-var deployments. See issue #45.
+        ro_recall_kwargs = self._read_only_recall_kwargs()
         recall_kwargs: Dict[str, Any] = {
             "top_k": top_k,
             "temporal_weight": temporal_weight,
             "query_time": query_time,
             "temporal_halflife": temporal_halflife_hours,
             "explain": explain,
+            **ro_recall_kwargs,
         }
         for weight_key in ("vec_weight", "fts_weight", "importance_weight"):
             if weight_key in args:
@@ -3775,7 +3794,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if self._surface_beam is not None:
                 try:
                     surface_results = self._surface_beam.recall(
-                        query, top_k=top_k, **filter_kwargs
+                        query, top_k=top_k, **filter_kwargs, **ro_recall_kwargs
                     )
                     for r in surface_results:
                         r["shared_surface"] = True
@@ -3900,7 +3919,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return json.dumps({"error": "query is required"})
         top_k = int(args.get("limit", 5))
         results = []
-        for r in self._surface_beam.recall(query, top_k=top_k):
+        for r in self._surface_beam.recall(
+            query, top_k=top_k, **self._read_only_recall_kwargs()
+        ):
             r = dict(r)
             r["shared_surface"] = True
             r["bank"] = self._shared_surface_bank
@@ -5187,6 +5208,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.info("Mnemosyne session end — running consolidation")
             timeout = self.SESSION_END_SLEEP_TIMEOUT_SECONDS
             with self._ensure_beam_access_lock():
+                if self._is_skipped_context() or self._is_read_only_context():
+                    return
                 skip = self._reserve_reflection_budget("session_end")
                 if skip is not None:
                     logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(skip))
@@ -5241,7 +5264,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 policy
             ), self._ensure_beam_access_lock():
                 beam = self._beam
-                if beam is None:
+                if beam is None or self._is_skipped_context() or self._is_read_only_context():
                     return
                 scope = "global" if target == "user" else "session"
                 beam.remember(

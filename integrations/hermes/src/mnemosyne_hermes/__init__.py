@@ -1887,6 +1887,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # turn scope exists; cleared in the finally of _initialize_locked so
         # it can never outlive the init that set it.
         self.__dict__["_init_home"]: Optional[str] = None
+        self.__dict__["_init_binding_key"]: Optional[str] = None
         # Seed property-backed slots on the ambient binding without resolving
         # turn-scoped HERMES_HOME — __init__ runs before initialize() exists.
         _ambient = self._bindings[self._ambient_key]
@@ -1969,6 +1970,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if _skip_env is not None:
             _parsed = {c.strip() for c in _skip_env.split(",") if c.strip()}
             self._skip_contexts = _parsed if _parsed else set()
+        self._initial_skip_contexts: Set[str] = set(self._skip_contexts)
         self._read_only_contexts: Set[str] = set()  # Agent contexts allowed recall/prefetch only
         self._read_only_contexts_explicit: bool = False
         _ro_env = os.environ.get("MNEMOSYNE_READ_ONLY_CONTEXTS")
@@ -2371,16 +2373,42 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if invalid_sync_roles:
             logger.warning(self._INVALID_SYNC_ROLES_WARNING)
 
+        slot = self._policy_binding_slot()
+        in_binding_init = (
+            self.__dict__.get("_init_binding_key") is not None
+            and slot is not None
+            and slot is not _EMPTY_BINDING
+        )
+        if in_binding_init and slot.get("policy_initialized"):
+            prior_skip = set(slot.get("skip_contexts", ()))
+            prior_ro = set(slot.get("read_only_contexts", ()))
+            prior_ro_managed = set(slot.get("read_only_contexts_managed", ()))
+        elif in_binding_init and self._has_initialized_policy_binding():
+            prior_skip = set(
+                getattr(
+                    self,
+                    "_initial_skip_contexts",
+                    {"cron", "flush", "subagent", "background", "skill_loop"},
+                )
+            )
+            prior_ro = set()
+            prior_ro_managed = set()
+        else:
+            prior_skip = set(getattr(self, "_skip_contexts", ()))
+            prior_ro = set(getattr(self, "_read_only_contexts", ()))
+            prior_ro_managed = set(getattr(self, "_read_only_contexts_managed", ()))
+
         # skip_contexts: kwargs > config.yaml > env var (already set in __init__)
+        resolved_skip = set(prior_skip)
         _skip_raw = kwargs.get("skip_contexts")
         if _skip_raw is None:
             _skip_raw = self._read_config_key("skip_contexts")
         if _skip_raw is not None:
             if isinstance(_skip_raw, str):
                 _parsed = {c.strip() for c in _skip_raw.split(",") if c.strip()}
-                self._skip_contexts = _parsed if _parsed else set()
+                resolved_skip = _parsed if _parsed else set()
             elif isinstance(_skip_raw, (list, tuple, set)):
-                self._skip_contexts = set(str(s).strip() for s in _skip_raw if str(s).strip())
+                resolved_skip = set(str(s).strip() for s in _skip_raw if str(s).strip())
 
         # read_only_contexts: kwargs > config.yaml > env var (already set in __init__)
         _ro_raw = kwargs.get("read_only_contexts")
@@ -2390,19 +2418,48 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if _ro_raw is not None:
             _parsed_ro = self._parse_context_names(_ro_raw)
             if _parsed_ro is not None:
-                self._read_only_contexts = _parsed_ro
-                self._read_only_contexts_managed = set(_parsed_ro)
+                resolved_ro = _parsed_ro
+                resolved_ro_managed = set(_parsed_ro)
             else:
+                resolved_ro = set(prior_ro)
+                resolved_ro_managed = set(prior_ro_managed)
                 logger.warning(
                     "Mnemosyne: invalid read_only_contexts type %s (%r); keeping %s",
                     type(_ro_raw).__name__,
                     _ro_raw,
-                    sorted(self._read_only_contexts),
+                    sorted(resolved_ro),
                 )
-        elif self._read_only_contexts == getattr(self, "_read_only_contexts_managed", set()):
-            self._read_only_contexts = set()
-            self._read_only_contexts_managed = set()
-        self._read_only_contexts_explicit = _ro_from_kwargs
+        elif prior_ro == prior_ro_managed:
+            resolved_ro = set()
+            resolved_ro_managed = set()
+        else:
+            resolved_ro = set(prior_ro)
+            resolved_ro_managed = set(prior_ro_managed)
+
+        if in_binding_init:
+            slot["agent_context"] = slot.get(
+                "agent_context",
+                self.__dict__.get("_agent_context_store", "primary"),
+            )
+            slot["skip_contexts"] = set(resolved_skip)
+            slot["read_only_contexts"] = set(resolved_ro)
+            slot["read_only_contexts_managed"] = set(resolved_ro_managed)
+            slot["read_only_contexts_explicit"] = _ro_from_kwargs
+            slot["policy_initialized"] = True
+        self.__dict__["_skip_contexts_store"] = set(resolved_skip)
+        self.__dict__["_read_only_contexts_store"] = set(resolved_ro)
+        self.__dict__["_read_only_contexts_managed_store"] = set(resolved_ro_managed)
+        self.__dict__["_read_only_contexts_explicit_store"] = _ro_from_kwargs
+        if (
+            not in_binding_init
+            and slot is not None
+            and slot is not _EMPTY_BINDING
+            and slot.get("policy_initialized")
+        ):
+            slot["skip_contexts"] = set(resolved_skip)
+            slot["read_only_contexts"] = set(resolved_ro)
+            slot["read_only_contexts_managed"] = set(resolved_ro_managed)
+            slot["read_only_contexts_explicit"] = _ro_from_kwargs
 
         shared_surface_read = kwargs.get("shared_surface_read")
         if shared_surface_read is None:
@@ -2497,7 +2554,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         from mnemosyne.core.config import get_config
 
         # 1. Hermes config (memory.mnemosyne.<key>)
-        val = read_hermes_config_key(getattr(self, "_hermes_home", None), key)
+        val = read_hermes_config_key(self._active_hermes_home(), key)
         if val is not None:
             return val
 
@@ -2562,6 +2619,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         """Resolve read_only_contexts from config before initialize() has run."""
         if getattr(self, "_beam", None) is not None:
             return
+        slot = self._policy_binding_slot()
+        if slot is _EMPTY_BINDING:
+            return
+        if slot is not None and slot.get("policy_initialized"):
+            return
         if getattr(self, "_read_only_contexts_explicit", False):
             return
         try:
@@ -2572,6 +2634,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             parsed = self._parse_context_names(raw)
             if parsed is not None:
                 self._read_only_contexts = parsed
+                self._read_only_contexts_managed = set(parsed)
+        elif getattr(self, "_read_only_contexts", set()) == getattr(
+            self, "_read_only_contexts_managed", set()
+        ):
+            self._read_only_contexts = set()
+            self._read_only_contexts_managed = set()
+
+    def _read_only_recall_kwargs(self) -> Dict[str, Any]:
+        """Return non-mutating recall controls when the active context is read-only."""
+        if self._is_read_only_context():
+            return {"_track_recall": False, "_skip_provenance": True}
+        return {}
 
     def _is_read_only_context(self) -> bool:
         ctx = self._normalized_agent_context()
@@ -3023,6 +3097,137 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _session_id(self, value):
         self._write_slot()["session_id"] = value
 
+    def _has_initialized_policy_binding(self) -> bool:
+        bindings = self.__dict__.get("_bindings")
+        if not isinstance(bindings, dict):
+            return False
+        return any(
+            isinstance(slot, dict) and slot.get("policy_initialized")
+            for slot in bindings.values()
+        )
+
+    def _policy_binding_slot(self) -> Optional[Dict[str, Any]]:
+        """Return the home binding slot governing context policy for this turn."""
+        bindings = self.__dict__.get("_bindings")
+        if not isinstance(bindings, dict):
+            return None
+        init_key = self.__dict__.get("_init_binding_key")
+        if init_key is not None:
+            return bindings.get(init_key)
+        turn_key = self._current_binding_key()
+        if turn_key is None:
+            ambient = self.__dict__.get("_ambient_key", "default")
+            return bindings.get(ambient)
+        slot = bindings.get(turn_key)
+        if slot is not None:
+            return slot
+        if self._has_initialized_policy_binding():
+            return _EMPTY_BINDING
+        return None
+
+    def _active_hermes_home(self) -> Any:
+        slot = self._policy_binding_slot()
+        if slot is _EMPTY_BINDING:
+            return None
+        if slot is not None and "hermes_home" in slot:
+            return slot["hermes_home"] or None
+        return getattr(self, "_hermes_home", None)
+
+    @property
+    def _agent_context(self) -> str:
+        slot = self._policy_binding_slot()
+        if slot is _EMPTY_BINDING:
+            return ""
+        if slot is not None and slot.get("policy_initialized"):
+            return str(slot.get("agent_context", "") or "")
+        return str(self.__dict__.get("_agent_context_store", "") or "")
+
+    @_agent_context.setter
+    def _agent_context(self, value: str) -> None:
+        self.__dict__["_agent_context_store"] = value
+        slot = self._policy_binding_slot()
+        if slot is not None and slot is not _EMPTY_BINDING and (
+            self.__dict__.get("_init_binding_key") is not None
+            or slot.get("policy_initialized")
+        ):
+            slot["agent_context"] = value
+
+    @property
+    def _read_only_contexts(self) -> Set[str]:
+        slot = self._policy_binding_slot()
+        if slot is _EMPTY_BINDING:
+            return set()
+        if slot is not None and slot.get("policy_initialized"):
+            return slot["read_only_contexts"]
+        return self.__dict__.get("_read_only_contexts_store", set())
+
+    @_read_only_contexts.setter
+    def _read_only_contexts(self, value: Set[str]) -> None:
+        self.__dict__["_read_only_contexts_store"] = value
+        slot = self._policy_binding_slot()
+        if slot is not None and slot is not _EMPTY_BINDING and (
+            self.__dict__.get("_init_binding_key") is not None
+            or slot.get("policy_initialized")
+        ):
+            slot["read_only_contexts"] = value
+
+    @property
+    def _read_only_contexts_managed(self) -> Set[str]:
+        slot = self._policy_binding_slot()
+        if slot is _EMPTY_BINDING:
+            return set()
+        if slot is not None and slot.get("policy_initialized"):
+            return slot["read_only_contexts_managed"]
+        return self.__dict__.get("_read_only_contexts_managed_store", set())
+
+    @_read_only_contexts_managed.setter
+    def _read_only_contexts_managed(self, value: Set[str]) -> None:
+        self.__dict__["_read_only_contexts_managed_store"] = value
+        slot = self._policy_binding_slot()
+        if slot is not None and slot is not _EMPTY_BINDING and (
+            self.__dict__.get("_init_binding_key") is not None
+            or slot.get("policy_initialized")
+        ):
+            slot["read_only_contexts_managed"] = value
+
+    @property
+    def _read_only_contexts_explicit(self) -> bool:
+        slot = self._policy_binding_slot()
+        if slot is _EMPTY_BINDING:
+            return False
+        if slot is not None and slot.get("policy_initialized"):
+            return bool(slot.get("read_only_contexts_explicit", False))
+        return bool(self.__dict__.get("_read_only_contexts_explicit_store", False))
+
+    @_read_only_contexts_explicit.setter
+    def _read_only_contexts_explicit(self, value: bool) -> None:
+        self.__dict__["_read_only_contexts_explicit_store"] = bool(value)
+        slot = self._policy_binding_slot()
+        if slot is not None and slot is not _EMPTY_BINDING and (
+            self.__dict__.get("_init_binding_key") is not None
+            or slot.get("policy_initialized")
+        ):
+            slot["read_only_contexts_explicit"] = bool(value)
+
+    @property
+    def _skip_contexts(self) -> Set[str]:
+        slot = self._policy_binding_slot()
+        if slot is _EMPTY_BINDING:
+            return set()
+        if slot is not None and slot.get("policy_initialized"):
+            return slot["skip_contexts"]
+        return self.__dict__.get("_skip_contexts_store", set())
+
+    @_skip_contexts.setter
+    def _skip_contexts(self, value: Set[str]) -> None:
+        self.__dict__["_skip_contexts_store"] = value
+        slot = self._policy_binding_slot()
+        if slot is not None and slot is not _EMPTY_BINDING and (
+            self.__dict__.get("_init_binding_key") is not None
+            or slot.get("policy_initialized")
+        ):
+            slot["skip_contexts"] = value
+
     def _persona_hermes_home(self):
         slot = self._binding_slot()
         if "hermes_home" in slot:
@@ -3063,6 +3268,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     # (#1050 review point 2, `_init_key` residue probe).
                     self.__dict__["_init_home"] = None
                     self.__dict__["_init_profile"] = None
+                    self.__dict__["_init_binding_key"] = None
 
     def _restore_ambient_if_dead(self, previous_ambient: str) -> None:
         """Give the out-of-turn reads back to the previous ambient home.
@@ -3133,6 +3339,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # home's identity mid-init, #1050 review point 2). On failure the
         # half-built slot reads as beam=None, which every entry point already
         # handles — no silent reroute either way.
+        self.__dict__["_init_binding_key"] = init_key
         self.__dict__["_ambient_key"] = init_key
         self._write_slot()["hermes_home"] = self._hermes_home
         self._beam = None
@@ -3424,13 +3631,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if not query.strip():
                 return ""
             with self._beam_session_scope(session_id) as beam:
-                if beam is None:
+                if beam is None or self._is_skipped_context():
                     return ""
                 recall_kwargs: Dict[str, Any] = dict(
                     query=query,
                     top_k=max(_PREFETCH_TOP_K * 2, 16),
                     temporal_weight=0.2,
                     temporal_halflife=48,
+                    **self._read_only_recall_kwargs(),
                 )
                 # CWE-200 (#914 follow-up): author identity is NEVER injected
                 # into the automatic prefetch recall path. A non-empty
@@ -3741,7 +3949,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._beam_session_scope(session_id) as beam:
-                if beam is None:
+                if beam is None or self._is_skipped_context() or self._is_read_only_context():
                     return
                 beam_session_id = getattr(beam, "session_id", None)
                 durable_session_id = getattr(
@@ -4004,6 +4212,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if tool_name == "mnemosyne_batch" and bool(args.get("dry_run", False)):
             # A preview may inspect an active Beam, never initialize or retry one.
             with self._ensure_beam_access_lock():
+                self._refresh_pre_init_read_only_contexts()
+                if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
+                    return self._read_only_tool_error(tool_name)
                 return self._handle_batch(args)
         if tool_name == "mnemosyne_sleep" and self._reflect_disabled_for_cron and (self._agent_context or "").strip().lower() == "cron":
             return json.dumps(self._reflection_skip_response("reflect_disabled_for_cron", "tool"))
@@ -4016,8 +4227,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             # handlers must not prevent adapter invalidation/publication.
             with self._ensure_beam_access_lock():
                 with self._ensure_surface_adapter_lock():
+                    self._refresh_pre_init_read_only_contexts()
+                    if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
+                        return self._read_only_tool_error(tool_name)
                     self._maybe_retry_init()
                     self._ensure_initialized_for_tools()
+                    if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
+                        return self._read_only_tool_error(tool_name)
                     policy_context = (
                         write_policy_operation(self._resolve_effective_write_policy())
                         if tool_name in self._WRITE_POLICY_TOOL_NAMES
@@ -4423,12 +4639,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # default" via _normalize_weights; passing 0.0 / 0.5 / etc. when the
         # caller didn't ask for tuning would override that resolution and
         # break MNEMOSYNE_*_WEIGHT env-var deployments. See issue #45.
+        ro_recall_kwargs = self._read_only_recall_kwargs()
         recall_kwargs: Dict[str, Any] = {
             "top_k": top_k,
             "temporal_weight": temporal_weight,
             "query_time": query_time,
             "temporal_halflife": temporal_halflife_hours,
             "explain": explain,
+            **ro_recall_kwargs,
         }
         for weight_key in ("vec_weight", "fts_weight", "importance_weight"):
             if weight_key in args:
@@ -4485,7 +4703,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if self._surface_beam is not None:
                 try:
                     surface_results = self._surface_beam.recall(
-                        query, top_k=top_k, **filter_kwargs
+                        query, top_k=top_k, **filter_kwargs, **ro_recall_kwargs
                     )
                     for r in surface_results:
                         r["shared_surface"] = True
@@ -4619,7 +4837,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return json.dumps({"error": "query is required"})
         top_k = int(args.get("limit", 5))
         results = []
-        for r in self._surface_beam.recall(query, top_k=top_k):
+        for r in self._surface_beam.recall(
+            query, top_k=top_k, **self._read_only_recall_kwargs()
+        ):
             r = dict(r)
             r["shared_surface"] = True
             r["bank"] = self._shared_surface_bank
@@ -6013,6 +6233,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.info("Mnemosyne session end — running consolidation")
             timeout = self.SESSION_END_SLEEP_TIMEOUT_SECONDS
             with self._ensure_beam_access_lock():
+                if self._is_skipped_context() or self._is_read_only_context():
+                    return
                 skip = self._reserve_reflection_budget_locked("session_end")
                 if skip is not None:
                     logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(skip))
@@ -6076,7 +6298,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._beam_session_scope("") as beam:
-                if beam is None:
+                if beam is None or self._is_skipped_context() or self._is_read_only_context():
                     return
                 scope = "global" if target == "user" else "session"
                 beam.remember(
