@@ -153,14 +153,18 @@ def call_host_llm(
     timeout: float = 15.0,
     provider: Optional[str] = None,
     model: Optional[str] = None,
+    backend: Optional[LLMBackend] = None,
 ) -> Optional[str]:
-    """Convenience wrapper: call the registered backend if any, swallow failures.
+    """Convenience wrapper: call a backend if any, swallow failures.
+
+    Pass ``backend`` to call the adapter that was checked against the opt-in;
+    otherwise the currently registered one is used.
 
     Returns ``None`` when no backend is registered or the backend raises.
     Logging is intentionally minimal here; callers that need provenance
     should log around the call site (and never log the prompt itself).
     """
-    backend = get_host_llm_backend()
+    backend = backend or get_host_llm_backend()
     if backend is None:
         return None
     try:

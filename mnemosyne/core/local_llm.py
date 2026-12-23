@@ -562,8 +562,13 @@ def _try_host_llm(
         from mnemosyne.core.llm_backends import call_host_llm, get_host_llm_backend
     except Exception:
         return (False, None)
-    if get_host_llm_backend() is None or not host_llm_enabled():
+    backend = get_host_llm_backend()
+    if backend is None or not host_llm_enabled():
         return (False, None)
+    if get_host_llm_backend() is not backend:
+        # Another adapter registered during the check, so the answer may not
+        # be about this one. Treat it as a host miss: no remote fallback.
+        return (True, None)
     raw = call_host_llm(
         prompt,
         max_tokens=max_tokens,
@@ -571,6 +576,7 @@ def _try_host_llm(
         timeout=HOST_LLM_TIMEOUT,
         provider=HOST_LLM_PROVIDER,
         model=HOST_LLM_MODEL,
+        backend=backend,
     )
     # NB: do NOT run host output through _clean_output(): that helper exists
     # to scrub local-model prompt-template echoes and bulleted prompt repeats

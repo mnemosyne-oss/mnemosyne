@@ -65,8 +65,11 @@ and proceeds with the existing remote/local fallback chain.
 
 ## Configuration
 
+Mnemosyne replaces `config.yaml` as a whole when it writes it, so the folder
+that holds the file must be writable too, not only the file.
+
 ```bash
-# Required: opt in to the host backend.
+# One way to opt in. The Hermes profile or Core's config.yaml also work.
 MNEMOSYNE_HOST_LLM_ENABLED=true
 
 # Optional: override the host default compression provider/model for
