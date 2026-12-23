@@ -12855,8 +12855,9 @@ class BeamMemory:
     # 30: Apply write-date and source filters to the opt-in fact merge.
     # 31: Filter linear FTS candidates by eligibility before the pool limit.
     # 32: Preserve FTS fallback routing when every ranked match is excluded.
+    # 33: Discount consolidated working rows that crowd out fresh dense hits.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 32
+    _ENHANCED_RECALL_CACHE_VERSION = 33
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
