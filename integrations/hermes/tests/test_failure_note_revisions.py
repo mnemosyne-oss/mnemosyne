@@ -59,6 +59,19 @@ def test_only_shared_generic_instruction_words_do_not_reopen_note(unrelated):
     assert recent.repeated(row("Always use exponential backoff for timeout retries."))
 
 
+@pytest.mark.parametrize(
+    "other",
+    [
+        "For permission use a local administrator instead.",
+        "For permission use a local cache instead.",
+        "For timeout reports use a local cache instead.",
+    ],
+)
+def test_overlapping_remedies_do_not_change_a_different_subject(other):
+    note = "For timeout use a local cache."
+    assert given(note, other).repeated(row(note))
+
+
 def test_shared_condition_word_alone_does_not_reopen_note():
     note = "For timeout retry after failure."
     recent = given(note, "After lunch use a local cache instead.")

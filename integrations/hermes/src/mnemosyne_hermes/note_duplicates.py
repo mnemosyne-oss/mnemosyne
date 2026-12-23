@@ -22,18 +22,11 @@ _MAX_PARSED = 8000  # longer notes match only verbatim; never truncate them
 
 _FILLER = frozenset({"a", "an", "the", "please", "kindly", "just", "also", "always", "you"})
 _CONDITION = frozenset({"before", "after", "when", "if", "while", "unless", "until"})
-# Words that say how advice is phrased rather than what it is about. A
-# corrective plain-prose note only revises an earlier one when they share a
-# word beyond these, so unrelated advice does not reopen old notes.
-_GENERIC = frozenset(
-    """
-    about all also any are as at be because been before but by call can could
-    did do does doing for from get gets got had has have having in into is it
-    its just make may might must not now of on once only or over retry retries
-    retrying run set should so some than that the their then there these they
-    this those to try up use used using was were what when where which while
-    who will with without would
-    """.split()
+# Only extract an explicit subject, not vocabulary from the remedy.
+_FOR_TOPIC = re.compile(
+    r"^\s*for\s+([\w.-]+(?:\s+[\w.-]+){0,5}?)(?=\s*[:,;]|\s+"
+    r"(?:use|retry|run|set|check|try|switch|avoid|prefer|keep|enable|disable)\b)",
+    re.I,
 )
 _CORRECTIVE = frozenset(
     "not no cannot instead now correction corrected updated outdated wrong changed longer".split()
@@ -72,14 +65,17 @@ def _parse(text: str) -> tuple[list[list[str]], str]:
 
 
 def _signature(row: object):
-    """Return (key, words, assigned names) for a row, or None if unusable."""
+    """Return (key, words, assigned names, topic), or None if unusable."""
     content = row.get("content") if isinstance(row, dict) else None
     if not isinstance(content, str) or not content.strip():
         return None
+    topic = ""
     if len(content) > _MAX_PARSED:
         canonical, words, subjects = content.strip(), frozenset(), frozenset()
     else:
         clauses, text = _parse(content)
+        if match := _FOR_TOPIC.match(text):
+            topic = " ".join(match[1].casefold().split())
         # "X before Y" and "Before Y, X" are one claim. Only a single
         # condition may move: with more, swapping could re-pair them.
         if len(clauses) == 2 and clauses[1][0] in _CONDITION and clauses[0][0] not in _CONDITION:
@@ -88,22 +84,22 @@ def _signature(row: object):
         words = frozenset(w for c in clauses for t in c for w in re.findall(r"\w+", t.lower()))
         subjects = frozenset((a or b).lower() for a, b in _SUBJECT.findall(text))
     key = hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).digest()
-    return key, words, subjects
+    return key, words, subjects, topic
 
 
-def _revises(later: tuple, words: frozenset, subjects: frozenset) -> bool:
+def _revises(later: tuple, words: frozenset, subjects: frozenset, topic: str) -> bool:
     """Whether a later note may have changed what an earlier one claimed."""
-    other_words, other_subjects = later
+    other_words, other_subjects, other_topic = later
     if subjects & other_subjects:
         return True
+    if topic and other_topic and topic != other_topic:
+        return False
     shared = words & other_words
     if shared and len(shared) >= 0.5 * len(words | other_words):
         return True
     if not (other_words & _CORRECTIVE):
         return False
-    # Identifiers were the original corrective signal; plain prose needs a
-    # shared topic word that is not just instruction wording.
-    return any("_" in w for w in shared) or bool(shared - _GENERIC - _CORRECTIVE - _CONDITION)
+    return any("_" in w for w in shared) or bool(topic and topic == other_topic)
 
 
 class Recent:
@@ -121,14 +117,14 @@ class Recent:
         signature = _signature(row)
         if signature is None:
             return False
-        key, words, subjects = signature
+        key, words, subjects, topic = signature
         with self._lock:
             if key not in self._seen:
                 return False
             for other, later in reversed(self._seen.items()):
                 if other == key:
                     return True
-                if _revises(later, words, subjects):
+                if _revises(later, words, subjects, topic):
                     return False
         return False
 
@@ -137,9 +133,9 @@ class Recent:
         signature = _signature(row)
         if signature is None:
             return
-        key, words, subjects = signature
+        key, words, subjects, topic = signature
         with self._lock:
-            self._seen[key] = (words, subjects)
+            self._seen[key] = (words, subjects, topic)
             self._seen.move_to_end(key)
             while len(self._seen) > _KEPT:
                 self._seen.popitem(last=False)
