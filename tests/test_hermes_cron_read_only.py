@@ -89,10 +89,21 @@ def select_strategy(monkeypatch, provider, strategy):
     monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda query: vector)
 
 
-def assert_read(provider, path, strategy):
+def assert_read(monkeypatch, provider, path, strategy):
+    real_recall = provider._beam.recall
+    found = []
+
+    def recall(*args, **kwargs):
+        rows = real_recall(*args, **kwargs)
+        found.extend(row.get("content") for row in rows)
+        return rows
+
+    monkeypatch.setattr(provider._beam, "recall", recall)
     answer = read(provider, path)
+    # Recall must run and find the fact, or unchanged records prove nothing.
+    assert FACT in found
     # The legacy provider's prefetch filters on linear-recall signals, which
-    # polyphonic rows lack. The recall still runs, so credit is still checked.
+    # polyphonic rows lack, so the fact does not reach the answer there.
     legacy = type(provider).__module__ == "hermes_memory_provider"
     if not (legacy and path == "prefetch" and strategy == "polyphonic"):
         assert FACT in answer
@@ -103,7 +114,7 @@ def assert_read(provider, path, strategy):
 def test_writable_cron_read_control(provider_factory, monkeypatch, strategy, path):
     provider, before = initialized_cron(provider_factory, read_only=False)
     select_strategy(monkeypatch, provider, strategy)
-    assert_read(provider, path, strategy)
+    assert_read(monkeypatch, provider, path, strategy)
     assert records(provider._beam.conn) != before
 
 
@@ -113,7 +124,7 @@ def test_read_only_cron_reads_without_credit(provider_factory, monkeypatch, stra
     provider, before = initialized_cron(provider_factory, read_only=True)
     select_strategy(monkeypatch, provider, strategy)
     assert records(provider._beam.conn) == before
-    assert_read(provider, path, strategy)
+    assert_read(monkeypatch, provider, path, strategy)
     assert records(provider._beam.conn) == before
 
 
