@@ -19,6 +19,11 @@ _CONNECTION_MODULES = (
     "mnemosyne.core.beam",
 )
 
+# Opening connections triggers periodic full ``gc.collect()`` calls, whose cost
+# grows with the heap, so a late test in a full-suite run can take many times
+# longer than the same test in isolation. These waits only guard against a hang.
+_CHURN_TIMEOUT = 60
+
 
 def _database_fd_count(db_path: Path) -> int:
     """Count descriptors held for one SQLite database and its sidecars."""
@@ -123,6 +128,7 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
     module = importlib.import_module(module_name)
     ready = threading.Event()
     release = threading.Event()
+    release_timed_out = threading.Event()
     errors = []
 
     def churn_connections():
@@ -130,7 +136,8 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
             for index in range(64):
                 module._get_connection(tmp_path / f"database-{index}.db")
             ready.set()
-            release.wait(timeout=5)
+            if not release.wait(timeout=_CHURN_TIMEOUT):
+                release_timed_out.set()
         except Exception as exc:  # pragma: no cover - surfaced by the assertion
             errors.append(exc)
             ready.set()
@@ -140,15 +147,20 @@ def test_live_thread_database_switches_keep_fds_bounded(module_name, tmp_path):
     worker = threading.Thread(target=churn_connections)
     worker.start()
     try:
-        assert ready.wait(timeout=5)
+        assert ready.wait(timeout=_CHURN_TIMEOUT)
         assert not errors
         assert _directory_database_fd_count(tmp_path) <= 20
     finally:
-        release.set()
-        worker.join(timeout=5)
         if gc_was_enabled:
             gc.enable()
+        release.set()
+        worker.join(timeout=_CHURN_TIMEOUT)
         gc.collect()
+        # Checked here so a stuck worker is also reported when the body fails.
+        assert not worker.is_alive(), "churn worker did not exit"
+        # The count only means something if the worker waited to be released.
+        # Read after the join, so the flag cannot still be on its way.
+        assert not release_timed_out.is_set(), "churn worker stopped waiting early"
 
 
 # ── Explicit release contract (mnemosyne#1163) ───────────────────────────────
