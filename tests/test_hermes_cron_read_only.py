@@ -7,7 +7,10 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
+
+from mnemosyne.core import beam as beam_module
 
 QUERY = "violet otter observatory"
 FACT = "The violet otter observatory opens on Thursday."
@@ -66,18 +69,51 @@ def read(provider, path):
     return provider.prefetch(QUERY, session_id="test-cron")
 
 
+def select_strategy(monkeypatch, provider, strategy):
+    """Each recall strategy has its own guard for recall credit."""
+    if strategy == "linear":
+        monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+        return
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1")
+    # The polyphonic voices need a vector to find the seeded fact.
+    vector = np.zeros(beam_module.EMBEDDING_DIM, dtype=np.float32)
+    vector[0] = 1.0
+    conn = provider._beam.conn
+    conn.execute(
+        "INSERT OR REPLACE INTO memory_embeddings (memory_id, embedding_json, model) "
+        "SELECT id, ?, 'test-model' FROM working_memory WHERE content = ?",
+        (json.dumps(vector.tolist()), FACT),
+    )
+    conn.commit()
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda query: vector)
+
+
+def assert_read(provider, path, strategy):
+    answer = read(provider, path)
+    # The legacy provider's prefetch filters on linear-recall signals, which
+    # polyphonic rows lack. The recall still runs, so credit is still checked.
+    legacy = type(provider).__module__ == "hermes_memory_provider"
+    if not (legacy and path == "prefetch" and strategy == "polyphonic"):
+        assert FACT in answer
+
+
+@pytest.mark.parametrize("strategy", ["linear", "polyphonic"])
 @pytest.mark.parametrize("path", ["recall", "prefetch"])
-def test_writable_cron_read_control(provider_factory, path):
+def test_writable_cron_read_control(provider_factory, monkeypatch, strategy, path):
     provider, before = initialized_cron(provider_factory, read_only=False)
-    assert FACT in read(provider, path)
+    select_strategy(monkeypatch, provider, strategy)
+    assert_read(provider, path, strategy)
     assert records(provider._beam.conn) != before
 
 
+@pytest.mark.parametrize("strategy", ["linear", "polyphonic"])
 @pytest.mark.parametrize("path", ["recall", "prefetch"])
-def test_read_only_cron_reads_without_credit(provider_factory, path):
+def test_read_only_cron_reads_without_credit(provider_factory, monkeypatch, strategy, path):
     provider, before = initialized_cron(provider_factory, read_only=True)
+    select_strategy(monkeypatch, provider, strategy)
     assert records(provider._beam.conn) == before
-    assert FACT in read(provider, path)
+    assert_read(provider, path, strategy)
     assert records(provider._beam.conn) == before
 
 
@@ -354,3 +390,16 @@ def test_read_only_cron_records_no_recall_provenance(provider_factory, monkeypat
     assert FACT in read(provider, path)
 
     assert sidecar.exists() is not read_only
+
+
+@pytest.mark.parametrize("path", ["recall", "prefetch"])
+def test_read_only_cron_leaves_existing_provenance_unchanged(provider_factory, monkeypatch, path):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
+    monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+    provider, _ = initialized_cron(provider_factory, read_only=True)
+    sidecar = Path(str(provider._beam.db_path) + ".recall_provenance.jsonl")
+    sidecar.write_text('{"existing": true}\n', encoding="utf-8")
+
+    assert FACT in read(provider, path)
+
+    assert sidecar.read_text(encoding="utf-8") == '{"existing": true}\n'
