@@ -77,7 +77,8 @@ class CallableLLMBackend:
 
 
 _backend: Optional[LLMBackend] = None
-_host_llm_opt_in: ContextVar[Optional[tuple[Optional[str], bool]]] = ContextVar(
+# (hermes_home, Hermes profile value or None, Core value)
+_host_llm_opt_in: ContextVar[Optional[tuple[Optional[str], Optional[bool], bool]]] = ContextVar(
     "host_llm_opt_in", default=None,
 )
 
@@ -97,7 +98,7 @@ def get_host_llm_backend() -> Optional[LLMBackend]:
     return _backend
 
 
-def _resolve_host_llm_enabled(hermes_home: Optional[str] = None) -> bool:
+def _resolve_host_llm_opt_in(hermes_home: Optional[str] = None) -> tuple[Optional[bool], bool]:
     from mnemosyne.core.config import _default_config_path, peek_bool
     from mnemosyne.hermes_config import read_hermes_config_key
 
@@ -111,16 +112,23 @@ def _resolve_host_llm_enabled(hermes_home: Optional[str] = None) -> bool:
             # Standalone Core or a host without a resolved turn home.
             pass
     value = read_hermes_config_key(hermes_home, "host_llm_enabled")
-    if value is not None:
-        return str(value).strip().lower() in ("1", "true", "yes", "on")
+    profile = None if value is None else str(value).strip().lower() in ("1", "true", "yes", "on")
     config_path = _default_config_path(hermes_home) if hermes_home else None
-    return peek_bool("host_llm_enabled", config_path=config_path)
+    return profile, peek_bool("host_llm_enabled", config_path=config_path)
 
 
 def host_llm_enabled() -> bool:
     """Use the operation's opt-in, or resolve it at call time outside Beam."""
     snapshot = _host_llm_opt_in.get()
-    return _resolve_host_llm_enabled() if snapshot is None else snapshot[1]
+    profile, core = _resolve_host_llm_opt_in() if snapshot is None else snapshot[1:]
+    if profile is None:
+        return core
+    # A Hermes profile may always opt out, but its opt-in only covers the
+    # Hermes adapter. Another host's adapter needs the Core setting.
+    backend = get_host_llm_backend()
+    if profile and backend is not None and backend.name != "hermes":
+        return core
+    return profile
 
 
 @contextmanager
@@ -130,7 +138,7 @@ def beam_host_llm_config(hermes_home: Optional[str] = None):
     if snapshot is not None and (not hermes_home or hermes_home == snapshot[0]):
         yield
         return
-    token = _host_llm_opt_in.set((hermes_home, _resolve_host_llm_enabled(hermes_home)))
+    token = _host_llm_opt_in.set((hermes_home, *_resolve_host_llm_opt_in(hermes_home)))
     try:
         yield
     finally:

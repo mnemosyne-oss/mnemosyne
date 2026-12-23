@@ -362,23 +362,36 @@ DEFAULTS: Dict[str, Any] = {
 def _atomic_config_write(path: Path):
     """Replace config.yaml in one step so readers never see a partial file.
 
-    Keeps the mode and, where permitted, the owner. Windows ACL entries and
-    hard links to the previous file are not carried over.
+    Keeps the mode, owner and group, and refuses to write when it cannot keep
+    them or when the file has other hard links. Windows ACL entries are not
+    carried over.
     """
     target = Path(os.path.realpath(path))  # keep a symlinked config a symlink
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     try:
+        previous = target.stat()
+    except FileNotFoundError:
+        previous = None
+    if previous is not None and previous.st_nlink > 1:
+        raise OSError(
+            f"Not writing {target}: it has another hard link, which would keep "
+            "the old settings. Use a symlink to share one config."
+        )
+    try:
         with open(temporary, "x", encoding="utf-8") as handle:
-            try:
-                previous = target.stat()
-            except FileNotFoundError:
-                previous = None
             if previous is not None:
                 if hasattr(os, "chown"):
-                    try:
-                        os.chown(temporary, previous.st_uid, previous.st_gid)
-                    except PermissionError:
-                        logger.debug("Could not keep the owner of %s", target)
+                    for what, uid, gid in (
+                        ("group", -1, previous.st_gid),
+                        ("owner", previous.st_uid, -1),
+                    ):
+                        try:
+                            os.chown(temporary, uid, gid)
+                        except PermissionError as exc:
+                            raise PermissionError(
+                                f"Not writing {target}: the replacement cannot keep its {what}. "
+                                "Run as the file's owner."
+                            ) from exc
                 os.chmod(temporary, stat.S_IMODE(previous.st_mode))
             yield handle
         for attempt in range(5):

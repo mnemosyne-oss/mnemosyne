@@ -602,11 +602,51 @@ def test_config_write_keeps_the_owner_of_the_replaced_file(tmp_path, monkeypatch
     with config_module._atomic_config_write(path) as handle:
         handle.write("host_llm_enabled: true\n")
 
-    [(chowned, uid, gid)] = calls
-    assert (uid, gid) == (owner.st_uid, owner.st_gid)
+    # Separate calls, so a refused owner cannot take the group down with it.
+    assert [(uid, gid) for _, uid, gid in calls] == [(-1, owner.st_gid), (owner.st_uid, -1)]
     # Ownership belongs on the replacement, before it takes the target's place.
-    assert Path(chowned).parent == path.parent
-    assert Path(chowned).suffix == ".tmp"
+    for chowned, _, _ in calls:
+        assert Path(chowned).parent == path.parent
+        assert Path(chowned).suffix == ".tmp"
+
+
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="POSIX ownership")
+@pytest.mark.parametrize("refused", ("group", "owner"))
+def test_config_write_stops_when_ownership_cannot_be_kept(tmp_path, monkeypatch, refused):
+    from mnemosyne.core import config as config_module
+
+    path = tmp_path / "config.yaml"
+    path.write_text("host_llm_enabled: false\n", encoding="utf-8")
+
+    def chown(_target, uid, gid):
+        if (gid if refused == "group" else uid) != -1:
+            raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "chown", chown)
+
+    with pytest.raises(PermissionError, match=f"cannot keep its {refused}"):
+        with config_module._atomic_config_write(path) as handle:
+            handle.write("host_llm_enabled: true\n")
+
+    assert path.read_text(encoding="utf-8") == "host_llm_enabled: false\n"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_config_write_refuses_a_hard_linked_file(tmp_path):
+    from mnemosyne.core import config as config_module
+
+    path = tmp_path / "config.yaml"
+    path.write_text("host_llm_enabled: true\n", encoding="utf-8")
+    peer = tmp_path / "peer.yaml"
+    os.link(path, peer)
+
+    with pytest.raises(OSError, match="hard link"):
+        with config_module._atomic_config_write(path) as handle:
+            handle.write("host_llm_enabled: false\n")
+
+    assert os.path.samefile(path, peer)
+    assert path.read_text(encoding="utf-8") == "host_llm_enabled: true\n"
+    assert sorted(tmp_path.iterdir()) == [path, peer]
 
 
 def test_config_cleanup_failure_does_not_hide_the_write_error(tmp_path, monkeypatch):

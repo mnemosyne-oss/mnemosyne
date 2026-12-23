@@ -31,6 +31,10 @@ Mnemosyne checks the Hermes profile, then Core's `config.yaml`, then
 uses the value resolved at the start of that run for all sessions. Settings
 changed on disk take effect on the next run without restarting Hermes.
 
+An opt-in in the Hermes profile covers the Hermes adapter only. An adapter
+registered by another host needs the setting in Core's `config.yaml` or the
+environment. An opt-out in the profile applies to every adapter.
+
 This needs a `mnemosyne-memory` release newer than 4.2.5. Version 4.2.5 and
 earlier ignore the profile setting and read Core's `config.yaml` or
 `MNEMOSYNE_HOST_LLM_ENABLED` once at startup.

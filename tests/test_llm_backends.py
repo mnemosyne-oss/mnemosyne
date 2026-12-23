@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 
+import pytest
+
 from mnemosyne.core import llm_backends
 from mnemosyne.core.llm_backends import (
     CallableLLMBackend,
@@ -115,5 +117,47 @@ def test_backend_registered_during_a_run_is_used_by_later_calls(tmp_path, monkey
                 llm_backends.CallableLLMBackend("late", lambda *a, **k: "x")
             )
             assert llm_backends.host_llm_enabled() is True
+    finally:
+        llm_backends.set_host_llm_backend(previous)
+
+
+@pytest.mark.parametrize(
+    "backend_name, profile, core, expected",
+    [
+        ("hermes", "true", "false", True),
+        ("hermes", "false", "true", False),
+        # The Hermes profile cannot grant delivery to another host's adapter.
+        ("other-host", "true", "false", False),
+        # An opt-out is honoured whichever adapter is registered.
+        ("other-host", "false", "true", False),
+        ("other-host", "true", "true", True),
+    ],
+)
+def test_profile_opt_in_is_limited_to_the_hermes_adapter(
+    tmp_path, monkeypatch, backend_name, profile, core, expected
+):
+    from mnemosyne.core import llm_backends
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        f"memory:\n  mnemosyne:\n    host_llm_enabled: {profile}\n", encoding="utf-8"
+    )
+    monkeypatch.delenv("MNEMOSYNE_DATA_DIR", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    (home / "mnemosyne").mkdir()
+    (home / "mnemosyne" / "config.yaml").write_text(
+        f"host_llm_enabled: {core}\n", encoding="utf-8"
+    )
+    backend = llm_backends.CallableLLMBackend(backend_name, lambda *a, **k: "x")
+    previous = llm_backends.get_host_llm_backend()
+    try:
+        llm_backends.set_host_llm_backend(backend)
+        assert llm_backends.host_llm_enabled() is expected
+        # The same answer when the adapter registers after the snapshot.
+        llm_backends.set_host_llm_backend(None)
+        with llm_backends.beam_host_llm_config(str(home)):
+            llm_backends.set_host_llm_backend(backend)
+            assert llm_backends.host_llm_enabled() is expected
     finally:
         llm_backends.set_host_llm_backend(previous)
