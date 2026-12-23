@@ -117,15 +117,20 @@ def _resolve_host_llm_opt_in(hermes_home: Optional[str] = None) -> tuple[Optiona
     return profile, peek_bool("host_llm_enabled", config_path=config_path)
 
 
-def host_llm_enabled() -> bool:
-    """Use the operation's opt-in, or resolve it at call time outside Beam."""
+def host_llm_enabled(backend: Optional[LLMBackend] = None) -> bool:
+    """Use the operation's opt-in, or resolve it at call time outside Beam.
+
+    Pass the ``backend`` you are about to call: a Hermes profile opt-in covers
+    only the Hermes adapter. Without it, the registered one is checked.
+    """
     snapshot = _host_llm_opt_in.get()
     profile, core = _resolve_host_llm_opt_in() if snapshot is None else snapshot[1:]
     if profile is None:
         return core
     # A Hermes profile may always opt out, but its opt-in only covers the
     # Hermes adapter. Another host's adapter needs the Core setting.
-    backend = get_host_llm_backend()
+    if backend is None:
+        backend = get_host_llm_backend()
     if profile and backend is not None and backend.name != "hermes":
         return core
     return profile
@@ -164,7 +169,8 @@ def call_host_llm(
     Logging is intentionally minimal here; callers that need provenance
     should log around the call site (and never log the prompt itself).
     """
-    backend = backend or get_host_llm_backend()
+    if backend is None:
+        backend = get_host_llm_backend()
     if backend is None:
         return None
     try:

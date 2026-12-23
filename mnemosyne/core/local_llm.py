@@ -563,12 +563,9 @@ def _try_host_llm(
     except Exception:
         return (False, None)
     backend = get_host_llm_backend()
-    if backend is None or not host_llm_enabled():
+    # Check and call one object: the registry can change in between.
+    if backend is None or not host_llm_enabled(backend):
         return (False, None)
-    if get_host_llm_backend() is not backend:
-        # Another adapter registered during the check, so the answer may not
-        # be about this one. Treat it as a host miss: no remote fallback.
-        return (True, None)
     raw = call_host_llm(
         prompt,
         max_tokens=max_tokens,
@@ -961,6 +958,11 @@ def last_llm_failure() -> Optional[str]:
     return _last_llm_failure
 
 
+def _force_local() -> bool:
+    """True when MNEMOSYNE_FORCE_LOCAL rules out the remote endpoint."""
+    return os.environ.get("MNEMOSYNE_FORCE_LOCAL", "").lower() in ("1", "true", "yes")
+
+
 def _call_remote_llm(prompt: str, temperature: float = 0.3) -> Optional[str]:
     """Call an OpenAI-compatible remote endpoint for summarization.
 
@@ -1065,7 +1067,7 @@ def _summarize_memories(
             return None
 
         # 1. Remote API (skip if MNEMOSYNE_FORCE_LOCAL=1 or remote call fails).
-        if LLM_ENABLED and LLM_BASE_URL and not os.environ.get("MNEMOSYNE_FORCE_LOCAL", "").lower() in ("1", "true", "yes"):
+        if LLM_ENABLED and LLM_BASE_URL and not _force_local():
             raw = _call_remote_llm(prompt)
             if raw:
                 cleaned = _clean_output(raw, preserve_bullets=True)

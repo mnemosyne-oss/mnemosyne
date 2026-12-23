@@ -164,13 +164,20 @@ def test_profile_opt_in_is_limited_to_the_hermes_adapter(
 
 
 @pytest.mark.parametrize(
-    "registered, swapped_in, swap_after_check",
-    [("hermes", "other-host", True), ("other-host", "hermes", False)],
+    "registered, during_check, after_check, expected",
+    [
+        # Replaced after the check: the adapter that passed still gets the call.
+        ("hermes", "hermes", "other-host", ["hermes"]),
+        # Replaced before the check: the answer must be about the captured one.
+        ("other-host", "hermes", "hermes", []),
+        # Replaced and put back while the check runs.
+        ("other-host", "hermes", "other-host", []),
+    ],
 )
 def test_host_call_goes_only_to_an_adapter_the_opt_in_covers(
-    tmp_path, monkeypatch, registered, swapped_in, swap_after_check
+    tmp_path, monkeypatch, registered, during_check, after_check, expected
 ):
-    """Another thread may register a different adapter during the opt-in check."""
+    """Another thread may register a different adapter around the opt-in check."""
     from mnemosyne.core import llm_backends, local_llm
 
     home = tmp_path / "hermes"
@@ -188,22 +195,55 @@ def test_host_call_goes_only_to_an_adapter_the_opt_in_covers(
         name: llm_backends.CallableLLMBackend(
             name, lambda *a, _name=name, **k: called.append(_name) or "text"
         )
-        for name in (registered, swapped_in)
+        for name in ("hermes", "other-host")
     }
     real_check = local_llm.host_llm_enabled
 
-    def check_while_another_host_registers():
-        if not swap_after_check:
-            llm_backends.set_host_llm_backend(backends[swapped_in])
-        enabled = real_check()
-        llm_backends.set_host_llm_backend(backends[swapped_in])
+    def check_while_another_host_registers(*args):
+        llm_backends.set_host_llm_backend(backends[during_check])
+        enabled = real_check(*args)
+        llm_backends.set_host_llm_backend(backends[after_check])
         return enabled
 
     monkeypatch.setattr(local_llm, "host_llm_enabled", check_while_another_host_registers)
     previous = llm_backends.get_host_llm_backend()
     try:
         llm_backends.set_host_llm_backend(backends[registered])
-        local_llm._try_host_llm("prompt", max_tokens=16, temperature=0.0)
-        assert "other-host" not in called
+        attempted, _ = local_llm._try_host_llm("prompt", max_tokens=16, temperature=0.0)
+        assert called == expected
+        assert attempted is bool(expected)
     finally:
         llm_backends.set_host_llm_backend(previous)
+
+
+def test_call_host_llm_keeps_an_explicit_backend_that_is_falsy():
+    class Falsy(CallableLLMBackend):
+        def __bool__(self):
+            return False
+
+    set_host_llm_backend(CallableLLMBackend("other", lambda *a, **k: "other"))
+    try:
+        chosen = Falsy("hermes", lambda *a, **k: "chosen")
+        assert call_host_llm("prompt", max_tokens=16, backend=chosen) == "chosen"
+    finally:
+        set_host_llm_backend(None)
+
+
+@pytest.mark.parametrize("path", ["extraction", "model_refresh"])
+def test_force_local_keeps_fallbacks_off_the_remote_endpoint(monkeypatch, path):
+    from mnemosyne.core import extraction, local_llm, model_refresh
+
+    monkeypatch.setenv("MNEMOSYNE_FORCE_LOCAL", "1")
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
+    monkeypatch.setattr(local_llm, "LLM_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setattr(local_llm, "_try_host_llm", lambda *a, **k: (False, None))
+    monkeypatch.setattr(local_llm, "_load_llm", lambda: None)
+    sent = []
+    monkeypatch.setattr(local_llm, "_call_remote_llm", lambda *a, **k: sent.append(1))
+
+    if path == "extraction":
+        extraction.extract_facts("Alice works at Acme Corp in Berlin since 2020.")
+    else:
+        monkeypatch.setattr(model_refresh, "sleep_model_refresh_enabled", lambda: True)
+        model_refresh.infer_model_update_proposals([{"id": "m1", "content": "Alice likes tea."}])
+    assert sent == []

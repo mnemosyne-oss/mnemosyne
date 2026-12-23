@@ -612,7 +612,7 @@ def _extract_facts_impl(text: str) -> Tuple[List[str], List[Tuple[str, str, str]
     # 1. Remote LLM. Pass temperature=0.0 so the C2 determinism contract
     # holds even on the standalone remote path (where extract_facts shares
     # _call_remote_llm with summarize_memories' default of 0.3).
-    if local_llm.LLM_ENABLED and local_llm.LLM_BASE_URL:
+    if local_llm.LLM_ENABLED and local_llm.LLM_BASE_URL and not local_llm._force_local():
         diag.record_attempt("remote")
         try:
             raw_output = local_llm._call_remote_llm(prompt, temperature=0.0)

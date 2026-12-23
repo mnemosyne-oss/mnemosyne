@@ -70,25 +70,25 @@ that holds the file must be writable too, not only the file.
 
 ```bash
 # One way to opt in. The Hermes profile or Core's config.yaml also work.
-MNEMOSYNE_HOST_LLM_ENABLED=true
+export MNEMOSYNE_HOST_LLM_ENABLED=true
 
 # Optional: override the host default compression provider/model for
 # Mnemosyne calls. Leave unset to inherit Hermes' auxiliary.compression
 # resolution. These are NOT credentials — Hermes still owns auth, OAuth
 # refresh, and transport.
-MNEMOSYNE_HOST_LLM_PROVIDER=openai-codex
-MNEMOSYNE_HOST_LLM_MODEL=gpt-5.1-mini
+export MNEMOSYNE_HOST_LLM_PROVIDER=openai-codex
+export MNEMOSYNE_HOST_LLM_MODEL=gpt-5.1-mini
 
 # Optional: prompt context budget when the host is the chosen path.
 # Default 32000. The existing MNEMOSYNE_LLM_N_CTX (default 2048) is
 # calibrated for the local GGUF model and is far too small for typical Codex/GPT
 # context windows — using it as the host budget produces wastefully many
 # small chunks and lossy multi-chunk summaries.
-MNEMOSYNE_HOST_LLM_N_CTX=32000
+export MNEMOSYNE_HOST_LLM_N_CTX=32000
 
 # Existing global gate. When false, ALL LLM-backed memory operations
 # are disabled, including the host path.
-MNEMOSYNE_LLM_ENABLED=true
+export MNEMOSYNE_LLM_ENABLED=true
 ```
 
 To control the default host model without Mnemosyne-specific overrides,
