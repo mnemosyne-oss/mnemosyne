@@ -1,13 +1,13 @@
 """Release a thread's cached SQLite handles (mnemosyne#1163).
 
 Explicit, opt-in inverse of ``_get_connection``. This module exists so the
-release can be reached without importing ``mnemosyne.core.memory``: that module
-runs ``init_db()`` while it is being imported, which opens a connection for the
-default database and republishes it into this thread's ``mnemosyne.core.beam``
-cache. A release helper that imported it therefore inspected a cache the import
-had already rewritten -- the original worker handle survived while the helper
-reported success (matching default path) or nothing was closed at all
-(different default path).
+release can be reached without importing ``mnemosyne.core.memory``: that
+module's import opened the default database in older releases (newer releases
+initialize lazily), and any import-time work that opens a connection would
+republish it into this thread's ``mnemosyne.core.beam`` cache. A release
+helper that imported it would therefore inspect a cache already rewritten --
+the original worker handle survived while the helper reported success
+(matching default path) or nothing was closed at all (different default path).
 
 Everything here works off caches that already exist, looked up in
 ``sys.modules``, so this import can neither create nor displace a handle. Keep
@@ -78,9 +78,9 @@ def close_thread_connection(db_path=None, *, allow_main_thread: bool = False) ->
     handle a live alias may still use. Only an explicit call from the owner may
     release it (mnemosyne#1163).
 
-    Calling this never imports ``mnemosyne.core.memory``, so cleanup cannot run
-    that module's import-time ``init_db()`` and displace the handle it is about
-    to close.
+    Calling this never imports ``mnemosyne.core.memory``, so cleanup cannot
+    initialize the default database and displace the handle it is about to
+    close.
 
     Args:
         db_path: Database whose cached connection to close. Defaults to the
