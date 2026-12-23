@@ -452,6 +452,7 @@ def test_polyphonic_opt_in_keeps_fresh_match_and_recovers_archive(tmp_path, monk
     [
         pytest.param(2, 0.8, "archive-0", 0.98, id="two-stronger-archive-hits"),
         pytest.param(3, 0.8, "fresh", 0.86, id="three-stronger-archive-hits"),
+        pytest.param(3, 0.93, "archive-0", 0.98, id="two-of-three-archive-hits-stronger"),
         pytest.param(3, 0.0, "archive-0", 0.98, id="zero-fresh-cosine"),
         pytest.param(3, None, "archive-0", 0.98, id="no-fresh-hit"),
     ],
