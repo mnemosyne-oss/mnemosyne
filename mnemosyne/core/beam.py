@@ -666,7 +666,7 @@ def _english_quote_spans(content: str):
         after = content[opening + 1:opening + 2]
         return (
             content[opening] == "'" and content[opening - 1] in ".!?…"
-            and (not after or after.isspace() or after in ")]},;:")
+            and (not after or after.isspace() or after in ")]},;:—–-…\"”")
         )
 
     def close(delimiter: str, end: int) -> None:

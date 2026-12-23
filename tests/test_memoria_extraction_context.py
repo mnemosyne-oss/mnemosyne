@@ -215,6 +215,22 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
         ),
         *(
             pytest.param(
+                f"Morgan said {opening}90s music is timeless. I like the blue dashboard layout. "
+                f"Riley said {opening}Really?{closing}{tail}",
+                [],
+                id=f"inner-closer-before-{mark}-{style}",
+            )
+            for style, opening, closing in [("straight", "'", "'"), ("curly", "‘", "’")]
+            for mark, tail in [
+                ("em-dash", f"—then left.{closing}"),
+                ("en-dash", f"–then left.{closing}"),
+                ("hyphen", f"-then left.{closing}"),
+                ("ellipsis", f"…{closing}"),
+                ("double-quote", f'" and left.{closing}'),
+            ]
+        ),
+        *(
+            pytest.param(
                 f"The crowd shouted {opening}90s slogans. I like the blue dashboard layout. "
                 f"Morgan paused…{opening}hello.{closing}{tail}",
                 ["I like the blue dashboard layout"],
