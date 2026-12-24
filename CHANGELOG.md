@@ -11,6 +11,9 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Upgrade note: check `llm_enabled` in your `config.yaml`.** `llm_enabled: false` now takes effect. Earlier versions could write it without being asked (on first access, `config set` or `config migrate`). If you want LLM consolidation, set it to `true` and restart.
 - **`llm_enabled: false` in `config.yaml` now switches every LLM path off (#1157).** Previously only the environment variable did, so host routing or a configured remote endpoint still received memory text during `sleep()`, including model refresh. Host, remote, local and conflict validation calls are now blocked, and a `true` in one source never overrides a `false` in the other. Restart required. `config set` and `config migrate` no longer write `false` when the setting is unset, new files default to `true`, and `sleep()` warns once when `config.yaml` switches off a configured LLM. `call_host_llm()` returns `None` while the switch is off, and `config.yaml` is rewritten in one step so a process starting during a write cannot miss the setting.
 
+### Changed
+- **The conflict pass in `sleep()` is now off by default (#1523, #1365).** Since 4.2.5 `sleep()` could supersede consolidated facts anywhere in the bank, including facts that do not contradict each other and calls that returned `no_op`. Set `sleep_conflict_pass_enabled: true` in `config.yaml` or `MNEMOSYNE_SLEEP_CONFLICT_PASS_ENABLED=true` to run it again. Facts an earlier version already superseded stay superseded.
+
 ## [4.2.5] - 2026-12-06
 
 ### Deprecated

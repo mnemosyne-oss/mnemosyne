@@ -321,6 +321,7 @@ CONFIG_DESCRIPTIONS = {
 
     # Conflict detection
     "llm_conflict_detection": "Enable LLM-based contradiction detection during sleep.",
+    "sleep_conflict_pass_enabled": "Let `sleep()` run the veracity conflict pass, which supersedes consolidated facts across the whole bank and can hide compatible ones. Off by default.",
     "conflict_llm_base_url": "Base URL for the conflict detection endpoint.",
     "conflict_llm_api_key": "API key for the conflict detection endpoint.",
     "conflict_llm_model": "Model for conflict detection calls.",

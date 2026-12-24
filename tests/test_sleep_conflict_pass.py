@@ -20,6 +20,7 @@ import pytest
 import mnemosyne.core.beam as beam_module
 from mnemosyne.core import llm_conflict_detector as lcd
 from mnemosyne.core.beam import BeamMemory
+from mnemosyne.core.config import MnemosyneConfig
 from mnemosyne.core.veracity_consolidation import VeracityConsolidator
 
 
@@ -29,6 +30,7 @@ def beam(tmp_path, monkeypatch):
     validation, no model-refresh inference."""
     monkeypatch.setenv("MNEMOSYNE_FEDERATION_HANDSHAKE", "0")
     monkeypatch.setenv("MNEMOSYNE_FLEET_CENSUS", "0")
+    monkeypatch.setenv("MNEMOSYNE_SLEEP_CONFLICT_PASS_ENABLED", "1")
     monkeypatch.setattr(lcd, "LLM_CONFLICT_DETECTION_ENABLED", False)
     monkeypatch.setattr(
         "mnemosyne.core.model_refresh.infer_model_update_proposals",
@@ -327,3 +329,63 @@ def test_pass_exception_does_not_fail_sleep(beam, monkeypatch):
     assert beam.conn.execute(
         "SELECT COUNT(*) AS n FROM conflicts WHERE resolution IS NOT NULL"
     ).fetchone()["n"] == 0
+
+
+# ---------------------------------------------------------------------------
+# (f) The pass is off unless switched on (#1523, #1365)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def unswitched(beam, tmp_path, monkeypatch):
+    """The same beam with the switch unset and an isolated config.yaml."""
+    monkeypatch.delenv("MNEMOSYNE_SLEEP_CONFLICT_PASS_ENABLED")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    # Building the beam already bound the shared config to the old path.
+    MnemosyneConfig.reset_instance()
+    return beam
+
+
+def _superseded(beam, fact_id):
+    return beam.conn.execute(
+        "SELECT superseded_by FROM consolidated_facts WHERE id = ?", (fact_id,)
+    ).fetchone()[0]
+
+
+@pytest.mark.parametrize("method", ["sleep", "sleep_all_sessions"])
+def test_sleep_leaves_facts_alone_by_default(unswitched, method):
+    winner, loser = _seed_pair(unswitched.veracity_consolidator, "Eve", "CEO", "VP")
+
+    result = getattr(unswitched, method)(force=True)
+
+    # sleep_all_sessions() reports the pass per session.
+    passes = result.get("session_results", [result])
+    assert [r["veracity_conflict_pass"] for r in passes] == [None]
+    assert _superseded(unswitched, loser) is None
+
+
+def test_empty_session_sleep_leaves_facts_alone_by_default(unswitched):
+    winner, loser = _seed_pair(unswitched.veracity_consolidator, "Eve", "CEO", "VP")
+    unswitched.conn.execute("DELETE FROM working_memory")
+    unswitched.conn.commit()
+
+    result = unswitched.sleep()
+
+    assert result["status"] == "no_op"
+    assert result["veracity_conflict_pass"] is None
+    assert _superseded(unswitched, loser) is None
+
+
+@pytest.mark.parametrize("source", ["env", "yaml"])
+def test_switch_turns_the_pass_on(unswitched, tmp_path, monkeypatch, source):
+    if source == "env":
+        monkeypatch.setenv("MNEMOSYNE_SLEEP_CONFLICT_PASS_ENABLED", "1")
+    else:
+        (tmp_path / "config.yaml").write_text(
+            "sleep_conflict_pass_enabled: true\n", encoding="utf-8"
+        )
+    winner, loser = _seed_pair(unswitched.veracity_consolidator, "Eve", "CEO", "VP")
+
+    result = unswitched.sleep(force=True)
+
+    assert result["veracity_conflict_pass"] == {"resolutions": 1}
+    assert _superseded(unswitched, loser) == winner
