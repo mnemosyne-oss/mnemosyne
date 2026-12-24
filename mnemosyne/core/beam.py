@@ -582,20 +582,38 @@ _VERSION_STRING_RE = re.compile(
 
 # A question states no instruction and no preference (#1527). English and
 # German only: the openers are an inverted verb or a question word.
-# A line that goes on in lower case is a wrapped sentence, not a new one.
-_SENTENCE_END_RE = re.compile(r"[.!?]+(?=\s|$)|\n(?![^\S\n]*[a-zäöüß])")
+# A line that goes on in lower case is a wrapped sentence, not a new one. The
+# lookbehind keeps a long run of punctuation from being rescanned at each mark.
+_SENTENCE_END_RE = re.compile(r"(?<![.!?])[.!?]+(?=\s|$)|\n(?![^\S\n]*[a-zäöüß])")
+# A line that stops on one of these words goes on, whatever follows.
+_DANGLING_WORD_RE = re.compile(
+    r"\b(?:the|a|an|to|of|and|or|my|our|your|their|his|its|for|with"
+    r"|der|die|den|dem|ein|eine|einen|einem|mein|meine|und|oder|zu|mit|für|von)"
+    r"[^\S\n]*\Z",
+    re.IGNORECASE,
+)
 _OPENER_PREFIX = (
     r"\W*(?:(?:and|but|so|or|also|hey|ok|okay|und|aber|also|oder)\b\W+)*"
 )
 _EN_AUXILIARY = (
-    r"(?:do|does|did|should|would|will|can|could|may|might|must|shall"
+    r"(?:do|does|did|should|would|could|can|must|might|will|may|shall"
     r"|am|is|are|have|has)"
 )
-# An auxiliary only asks when its subject follows, so that "Will said ..."
-# stays a statement. A capitalized word counts as a name.
+_EN_NEGATED = (
+    r"(?:(?:do|does|did|should|would|could|must|is|are|have|has)n['’]t"
+    r"|can['’]t|won['’]t)"
+)
+# An auxiliary only counts when it cannot open a command or a statement:
+# "Don't forget", "Have fun" and "Will said" are no questions without a subject.
+# A capitalized word counts as a name.
 _EN_SUBJECT = (
     r"(?:i|you|we|they|he|she|it|the|a|an|this|that|these|those|my|our|your"
     r"|his|her|their|there|any\w+|some\w+|every\w+|(?-i:[A-Z]\w*))"
+)
+# "Do not ..." is a command, so "not" never counts as what follows.
+_EN_OPENER = (
+    rf"(?:(?:will|may|have|{_EN_NEGATED})\s+{_EN_SUBJECT}"
+    rf"|(?!(?:will|may|have)\b){_EN_AUXILIARY}\s+(?!not\b)\w+)"
 )
 _DE_VERB = (
     r"(?:muss|musst|müssen|soll|sollst|sollen|sollte|sollten|darf|darfst|dürfen"
@@ -607,7 +625,7 @@ _QUESTION_WORD = (
     r"|wer|welche[rsnm]?)"
 )
 _QUESTION_OPENER_RE = re.compile(
-    rf"{_OPENER_PREFIX}(?:{_QUESTION_WORD}|{_EN_AUXILIARY}\s+{_EN_SUBJECT}|{_DE_VERB})\b",
+    rf"{_OPENER_PREFIX}(?:{_QUESTION_WORD}|{_EN_OPENER}|{_DE_VERB})\b",
     re.IGNORECASE,
 )
 # An opener with nothing but its subject, as in "Should I, after lunch, ...".
@@ -624,6 +642,9 @@ def _sentence_ends(content: str) -> Tuple[List[int], List[Tuple[int, bool]]]:
     """Sentence boundaries of ``content``: their starts, and (end, is question)."""
     starts, ends = [], []
     for match in _SENTENCE_END_RE.finditer(content):
+        at = match.start()
+        if match.group() == "\n" and _DANGLING_WORD_RE.search(content, max(0, at - 16), at):
+            continue
         starts.append(match.start())
         ends.append((match.end(), "?" in match.group()))
     return starts, ends

@@ -1,5 +1,7 @@
 """A question is not an instruction or a preference (#1527)."""
 
+import time
+
 import pytest
 
 from mnemosyne.core.beam import BeamMemory
@@ -44,6 +46,12 @@ def _extracted(tmp_path, text):
         "Why do I, of all people, never get notifications?",
         "Will you check if I need to archive the draft?",
         "Should Alice always archive finished drafts?",
+        "Do I need to archive the\nAPI draft?",
+        "Muss ich den\nEntwurf immer archivieren?",
+        "Don't I need to archive the draft?",
+        "Don’t I need to archive the draft?",
+        "Can't I just say I need to archive the draft?",
+        "Do people think I need to archive the draft?",
     ],
 )
 def test_question_stores_nothing(tmp_path, text):
@@ -60,6 +68,9 @@ def test_question_stores_nothing(tmp_path, text):
         "When I deploy I need to archive the draft.",
         "Do not forget that I need to archive the draft.",
         "Will said I need to archive the draft, can you help?",
+        "Do NOT forget that I need to archive the draft, can you help?",
+        "Don't forget that I need to archive the draft, ok?",
+        "I need to archive the draft\nDo I need to do more?",
         "Can you help, I need to archive the draft?",
         "Is this right\nI need to archive the draft.",
         "- Should I keep it?\n- I need to archive the draft.",
@@ -98,3 +109,14 @@ def test_sentences_are_split_once_per_message(tmp_path, monkeypatch):
     _extracted(tmp_path, "I need to archive the draft.\n" * 20)
 
     assert len(calls) == 1
+
+
+def test_long_punctuation_run_is_split_in_linear_time():
+    from mnemosyne.core import beam as beam_module
+
+    text = "." * 40000 + "x"
+    started = time.perf_counter()
+    beam_module._sentence_ends(text)
+
+    # Quadratic backtracking took many seconds here; linear is milliseconds.
+    assert time.perf_counter() - started < 2
