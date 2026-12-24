@@ -4,6 +4,7 @@ import errno
 import os
 import struct
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -49,8 +50,6 @@ def config_file(tmp_path):
 
 
 def _rewrite(path):
-    from pathlib import Path
-
     with _atomic_config_write(Path(path)) as handle:
         handle.write("a: 2\n")
 
@@ -116,23 +115,19 @@ def test_temporary_file_starts_closed_to_others(config_file, monkeypatch):
     assert seen == [0o600]
 
 
-def test_acl_is_in_place_before_the_mode_is_widened(config_file, monkeypatch):
-    # chmod first would open the mask of an inherited ACL for a moment.
+def test_an_acl_alone_sets_the_permissions(config_file, monkeypatch):
+    # The ACL carries the permission bits. A chmod with the mode read earlier
+    # could combine two different versions of the permissions.
     xattrs = FakeXattrs(monkeypatch)
     _record_replaced(monkeypatch, xattrs)
     xattrs.values[(config_file, ACCESS)] = b"acl"
-    chmod = os.chmod
-    acl_at_chmod = []
-
-    def observing(path, mode):
-        acl_at_chmod.append(xattrs.values.get((os.fspath(path), ACCESS)))
-        chmod(path, mode)
-
-    monkeypatch.setattr(os, "chmod", observing)
+    applied = []
+    monkeypatch.setattr(os, "chmod", lambda path, mode: applied.append(mode))
 
     _rewrite(config_file)
 
-    assert acl_at_chmod == [b"acl"]
+    assert applied == []
+    assert xattrs.values[(config_file, ACCESS)] == b"acl"
 
 
 @pytest.mark.parametrize(
@@ -189,6 +184,7 @@ def test_real_linux_acl_survives_a_rewrite(config_file):
     _rewrite(config_file)
 
     assert os.getxattr(config_file, ACCESS) == acl
+    assert os.stat(config_file).st_mode & 0o777 == 0o640
 
 
 @pytest.mark.parametrize("change", ["acl", "mode", "acl_removed"])
@@ -249,8 +245,6 @@ def test_platform_without_xattr_calls_keeps_the_mode(config_file, monkeypatch):
 
 @pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
 def test_temporary_file_stays_private_while_it_is_written(config_file, monkeypatch):
-    from pathlib import Path
-
     xattrs = FakeXattrs(monkeypatch)
     _record_replaced(monkeypatch, xattrs)
     xattrs.values[(config_file, ACCESS)] = b"acl"
@@ -262,7 +256,6 @@ def test_temporary_file_stays_private_while_it_is_written(config_file, monkeypat
         assert os.stat(temporary).st_mode & 0o777 == 0o600
         assert (temporary, ACCESS) not in xattrs.values
 
-    assert os.stat(config_file).st_mode & 0o777 == 0o640
     assert xattrs.values[(config_file, ACCESS)] == b"acl"
 
 
@@ -291,4 +284,51 @@ def test_mode_changed_before_the_acl_is_read_is_never_applied(config_file, monke
 
     assert applied == []
     assert (config_file, ACCESS) in xattrs.values
+    assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
+def test_draft_is_unreachable_while_it_carries_the_grants(config_file, monkeypatch):
+    xattrs = FakeXattrs(monkeypatch)
+    _record_replaced(monkeypatch, xattrs)
+    xattrs.values[(config_file, ACCESS)] = b"acl"
+    grant = os.setxattr
+    folders = []
+
+    def observing(path, name, value):
+        folders.append(os.path.dirname(os.fspath(path)))
+        assert os.stat(folders[-1]).st_mode & 0o077 == 0
+        grant(path, name, value)
+
+    monkeypatch.setattr(os, "setxattr", observing)
+
+    _rewrite(config_file)
+
+    assert folders and folders[0] != os.path.dirname(config_file)
+    assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]
+
+
+@pytest.mark.parametrize("field", [4, 5], ids=["owner", "group"])
+def test_changed_owner_or_group_is_refused(config_file, monkeypatch, field):
+    FakeXattrs(monkeypatch)
+    values = list(os.stat(config_file))
+    values[field] += 1
+
+    with pytest.raises(OSError, match="permissions changed"):
+        config_module._check_unchanged(Path(config_file), os.stat_result(values), None)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
+def test_permissions_are_checked_again_before_a_retry(config_file, monkeypatch):
+    def busy(source, target):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(os, "replace", busy)
+    monkeypatch.setattr(config_module.time, "sleep", lambda _: os.chmod(config_file, 0o400))
+
+    with pytest.raises(OSError, match="permissions changed"):
+        _rewrite(config_file)
+
+    with open(config_file, encoding="utf-8") as handle:
+        assert handle.read() == "a: 1\n"
     assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]
