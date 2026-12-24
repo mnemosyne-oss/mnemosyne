@@ -13,11 +13,12 @@ import hashlib
 import logging
 import os
 import sys
+import threading
 import re
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from mnemosyne.core.config import peek, peek_bool, resolve_llm_enabled
+from mnemosyne.core.config import peek, peek_bool, peek_yaml_values, resolve_llm_enabled
 from mnemosyne.core.user_agent import application_user_agent
 
 # --- Config ------------------------------------------------------------------
@@ -743,6 +744,48 @@ def chunk_memories_by_budget(memories: List[str], source: str = "") -> List[List
         chunks.append(current_chunk)
 
     return chunks
+
+
+_disabled_warning_logged = False
+_disabled_warning_lock = threading.Lock()
+
+
+def warn_if_disabled_by_config() -> None:
+    """Warn once when config.yaml switches off an LLM that is configured (#1157).
+
+    Older releases wrote ``llm_enabled: false`` into config.yaml without being
+    asked, so say which setting to change instead of falling back silently. An
+    off-switch set in the environment is deliberate and is not reported.
+    """
+    global _disabled_warning_logged
+    if LLM_ENABLED or _disabled_warning_logged:
+        return
+    true_words = ("1", "true", "yes", "on")
+    env_switch = os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower()
+    yaml_switch = peek_yaml_values().get("llm_enabled")
+    if env_switch not in true_words[:3] or yaml_switch is None:
+        return
+    if str(yaml_switch).strip().lower() in true_words:
+        return
+
+    from mnemosyne.core.llm_backends import get_host_llm_backend
+
+    host_opt_in = os.environ.get("MNEMOSYNE_HOST_LLM_ENABLED", "").strip().lower()
+    if not (
+        LLM_BASE_URL
+        or HOST_LLM_ENABLED
+        or host_opt_in in true_words
+        or get_host_llm_backend() is not None
+    ):
+        return
+    with _disabled_warning_lock:
+        if _disabled_warning_logged:
+            return
+        _disabled_warning_logged = True
+    logger.warning(
+        "An LLM is configured but config.yaml sets llm_enabled: false, so no LLM "
+        "is called. Set llm_enabled: true in config.yaml and restart to use it."
+    )
 
 
 def llm_available() -> bool:

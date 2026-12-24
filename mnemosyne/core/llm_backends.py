@@ -103,12 +103,16 @@ def call_host_llm(
 ) -> Optional[str]:
     """Convenience wrapper: call the registered backend if any, swallow failures.
 
-    Returns ``None`` when no backend is registered or the backend raises.
+    Returns ``None`` when the LLM is switched off (``llm_enabled``), no backend
+    is registered or the backend raises.
     Logging is intentionally minimal here; callers that need provenance
     should log around the call site (and never log the prompt itself).
     """
+    # local_llm resolves the switch once at import, and imports this module.
+    from mnemosyne.core import local_llm
+
     backend = get_host_llm_backend()
-    if backend is None:
+    if backend is None or not local_llm.LLM_ENABLED:
         return None
     try:
         return backend.complete(

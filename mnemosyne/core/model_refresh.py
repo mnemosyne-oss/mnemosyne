@@ -208,6 +208,9 @@ def infer_model_update_proposals(
         from mnemosyne.core import local_llm
     except Exception:
         return []
+    # #1157: the direct remote fallback below does not check the switch itself.
+    if not local_llm.LLM_ENABLED:
+        return []
 
     raw = None
     attempted_host = False

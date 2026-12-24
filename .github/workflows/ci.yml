@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, 'release/**']
 
 # One live run per pull request. Pushing again cancels the superseded run
 # instead of leaving it to finish against a commit nobody will merge. Runs on

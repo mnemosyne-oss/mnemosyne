@@ -20,7 +20,11 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import threading
+import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -47,6 +51,7 @@ REQUIRES_RESTART: Set[str] = {
     "vec_type",
     "llm_repo",
     "llm_file",
+    "llm_enabled",
     "host_llm_enabled",
     "author_id",
     "author_type",
@@ -263,7 +268,9 @@ DEFAULTS: Dict[str, Any] = {
     "tier3_max_chars": 300,
     "degrade_batch": 100,
     # LLM
-    "llm_enabled": False,
+    # Matches the runtime default in resolve_llm_enabled() below. Seeding
+    # a fresh config.yaml must not write an explicit off (#1157).
+    "llm_enabled": True,
     "llm_max_tokens": 512,
     "llm_n_threads": 4,
     "llm_n_ctx": 2048,
@@ -353,6 +360,59 @@ DEFAULTS: Dict[str, Any] = {
     "ignore_patterns": "",
     "write_classifier": "",
 }
+
+
+@contextmanager
+def _atomic_config_write(path: Path):
+    """Replace config.yaml in one step so readers never see a partial file.
+
+    Keeps the mode, owner and group, and refuses to write when it cannot keep
+    them or when the file has other hard links. Windows ACL entries are not
+    carried over.
+    """
+    target = Path(os.path.realpath(path))  # keep a symlinked config a symlink
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        previous = target.stat()
+    except FileNotFoundError:
+        previous = None
+    if previous is not None and previous.st_nlink > 1:
+        raise OSError(
+            f"Not writing {target}: it has another hard link, which would keep "
+            "the old settings. Use a symlink to share one config."
+        )
+    try:
+        with open(temporary, "x", encoding="utf-8") as handle:
+            if previous is not None:
+                if hasattr(os, "chown"):
+                    for what, uid, gid in (
+                        ("group", -1, previous.st_gid),
+                        ("owner", previous.st_uid, -1),
+                    ):
+                        try:
+                            os.chown(temporary, uid, gid)
+                        except PermissionError as exc:
+                            raise PermissionError(
+                                f"Not writing {target}: the replacement cannot keep its {what}. "
+                                "Run as the file's owner."
+                            ) from exc
+                os.chmod(temporary, stat.S_IMODE(previous.st_mode))
+            yield handle
+        for attempt in range(5):
+            try:
+                os.replace(temporary, target)
+                break
+            except PermissionError:
+                # Windows refuses the swap while a reader holds the file open.
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            # Never replace the write error with a cleanup error.
+            logger.warning("Could not remove temporary config file %s", temporary, exc_info=True)
 
 
 def _default_config_path() -> Path:
@@ -483,7 +543,7 @@ class MnemosyneConfig:
                     seed_data[key] = default_val
 
             self._config_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._config_path, "w") as f:
+            with _atomic_config_write(self._config_path) as f:
                 f.write("# Mnemosyne config — edit freely, hot-reload with `mnemosyne config reload`\n")
                 f.write("# Precedence: config.yaml > env vars > hardcoded defaults\n")
                 f.write("# Values below reflect your current env vars where set, otherwise defaults.\n")
@@ -736,7 +796,7 @@ class MnemosyneConfig:
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Write back
-        with open(self._config_path, "w") as f:
+        with _atomic_config_write(self._config_path) as f:
             yaml.dump(existing, f, default_flow_style=False, sort_keys=True)
 
         # Refresh cache
@@ -768,7 +828,7 @@ class MnemosyneConfig:
         existing.update(items)
 
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._config_path, "w") as f:
+        with _atomic_config_write(self._config_path) as f:
             yaml.dump(existing, f, default_flow_style=False, sort_keys=True)
 
         self._yaml_mtime = 0.0
@@ -836,13 +896,8 @@ def get(key: str, default: Any = None) -> Any:
     return get_config().get(key, default)
 
 
-def peek(key: str, default: Any = None) -> Any:
-    """Read one config value without creating or seeding config.yaml.
-
-    Uses the same YAML key resolution and ``config.yaml > env > default``
-    precedence as :func:`get`. Suitable for import-time lookups because it
-    reads the file directly without initializing the shared config instance.
-    """
+def peek_yaml_values() -> Dict[str, Any]:
+    """Flattened config.yaml contents only, without creating or seeding it."""
     path = _default_config_path()
     try:
         # Path.exists() still propagates EACCES for an unreadable parent;
@@ -850,16 +905,27 @@ def peek(key: str, default: Any = None) -> Any:
         has_file = path.exists()
     except OSError:
         has_file = False
-    if has_file:
-        import yaml
+    if not has_file:
+        return {}
+    import yaml
 
-        try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            values = _flatten_yaml(data) if isinstance(data, dict) else {}
-        except Exception:
-            values = {}
-        if key in values:
-            return values[key]
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return _flatten_yaml(data) if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def peek(key: str, default: Any = None) -> Any:
+    """Read one config value without creating or seeding config.yaml.
+
+    Uses the same YAML key resolution and ``config.yaml > env > default``
+    precedence as :func:`get`. Suitable for import-time lookups because it
+    reads the file directly without initializing the shared config instance.
+    """
+    values = peek_yaml_values()
+    if key in values:
+        return values[key]
     env_var = ENV_VAR_MAP.get(key)
     if env_var:
         val = os.environ.get(env_var)
@@ -879,8 +945,19 @@ def peek_bool(key: str, default: bool = False) -> bool:
 
 
 def resolve_llm_enabled() -> bool:
-    """Read the global LLM switch without loading or configuring a backend."""
-    return os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
+    """Resolve the global LLM off-switch, failing closed (#1157).
+
+    Reads it without loading or configuring a backend, so callers that cannot
+    import ``local_llm`` (see ``shmr._call_llm``) get the same answer.
+
+    An explicit ``false`` from either source turns every Mnemosyne LLM path off
+    (host, remote, local and conflict validation): ``llm_enabled: false`` in
+    config.yaml, or ``MNEMOSYNE_LLM_ENABLED=false`` in the process environment.
+    A ``true`` from one source never overrides a ``false`` from the other. With
+    neither set, the historical default stays on. Never seeds config.yaml.
+    """
+    env_enabled = os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
+    return env_enabled and peek_bool("llm_enabled", True)
 
 
 def get_int(key: str, default: int = 0) -> int:
