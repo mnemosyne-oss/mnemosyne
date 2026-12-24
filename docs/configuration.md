@@ -411,7 +411,7 @@ Set `MNEMOSYNE_LLM_MODEL=MiniMax-M2.7` to select the non-default model.
 
 Route consolidation and fact extraction through a host-provided LLM (e.g., Hermes' authenticated `agent.auxiliary_client.call_llm`). Useful for OAuth-backed providers like `openai-codex` that don't fit the URL+API-key remote shape.
 
-For `host_llm_enabled`, the active Hermes profile's `memory.mnemosyne` entry takes precedence over Core's `config.yaml`, then the environment variable, then the default. Changes apply at the start of the next consolidation run.
+For `host_llm_enabled`, a `false` in the active Hermes profile's `memory.mnemosyne` entry always applies, while a `true` there covers the Hermes adapter only. Other adapters follow Core's `config.yaml`, then the environment variable, then the default. Changes apply at the start of the next consolidation run.
 
 | Variable | Default | Description |
 |---|---|---|

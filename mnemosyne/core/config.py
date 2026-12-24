@@ -18,6 +18,7 @@ Usage:
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import stat
@@ -358,13 +359,49 @@ DEFAULTS: Dict[str, Any] = {
 }
 
 
+_ACCESS_ACL = "system.posix_acl_access"
+_NO_ATTRIBUTE = getattr(errno, "ENODATA", None)
+
+
+def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> None:
+    """Give ``temporary`` the permissions of ``target``, ACL included (Linux).
+
+    With an ACL, the group bits of the mode are its mask, so a mode copied
+    without it could grant the owning group access it did not have.
+    """
+    if not hasattr(os, "getxattr"):
+        os.chmod(temporary, stat.S_IMODE(mode))
+        return
+    unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP)
+    try:
+        try:
+            acl = os.getxattr(target, _ACCESS_ACL)
+        except OSError as exc:
+            if exc.errno not in (_NO_ATTRIBUTE, *unsupported):
+                raise
+            acl = None
+            # A default ACL on the folder must not add access the file lacked.
+            try:
+                os.removexattr(temporary, _ACCESS_ACL)
+            except OSError as remove_exc:
+                if remove_exc.errno not in (_NO_ATTRIBUTE, *unsupported):
+                    raise
+        os.chmod(temporary, stat.S_IMODE(mode))
+        if acl is not None:
+            os.setxattr(temporary, _ACCESS_ACL, acl)
+    except OSError as exc:
+        raise OSError(
+            exc.errno, f"Not writing {target}: the replacement cannot keep its access ACL."
+        ) from exc
+
+
 @contextmanager
 def _atomic_config_write(path: Path):
     """Replace config.yaml in one step so readers never see a partial file.
 
-    Keeps the mode, owner and group, and refuses to write when it cannot keep
-    them or when the file has other hard links. Windows ACL entries are not
-    carried over.
+    Keeps the mode, owner, group and Linux POSIX access ACL, and refuses to
+    write when it cannot keep them or when the file has other hard links. macOS
+    and Windows ACL entries are not carried over.
     """
     target = Path(os.path.realpath(path))  # keep a symlinked config a symlink
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
@@ -392,7 +429,7 @@ def _atomic_config_write(path: Path):
                                 f"Not writing {target}: the replacement cannot keep its {what}. "
                                 "Run as the file's owner."
                             ) from exc
-                os.chmod(temporary, stat.S_IMODE(previous.st_mode))
+                _copy_mode_and_acl(target, temporary, previous.st_mode)
             yield handle
         for attempt in range(5):
             try:
