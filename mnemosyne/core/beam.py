@@ -585,7 +585,8 @@ _VERSION_STRING_RE = re.compile(
 # A line that goes on in lower case is a wrapped sentence, not a new one. The
 # lookbehind keeps a long run of punctuation from being rescanned at each mark.
 _SENTENCE_END_RE = re.compile(r"(?<![.!?])[.!?]+(?=\s|$)|\n(?![^\S\n]*[a-zäöüß])")
-# A line that stops on one of these words goes on, whatever follows.
+# A line that stops on one of these words goes on, unless a new item follows.
+_NEW_ITEM_RE = re.compile(r"[^\S\n]*(?:\n|[-*•]\s|\d+[.)]\s)")
 _DANGLING_WORD_RE = re.compile(
     r"\b(?:the|a|an|to|of|and|or|my|our|your|their|his|its|for|with"
     r"|der|die|den|dem|ein|eine|einen|einem|mein|meine|und|oder|zu|mit|für|von)"
@@ -643,7 +644,11 @@ def _sentence_ends(content: str) -> Tuple[List[int], List[Tuple[int, bool]]]:
     starts, ends = [], []
     for match in _SENTENCE_END_RE.finditer(content):
         at = match.start()
-        if match.group() == "\n" and _DANGLING_WORD_RE.search(content, max(0, at - 16), at):
+        if (
+            match.group() == "\n"
+            and _DANGLING_WORD_RE.search(content, max(0, at - 16), at)
+            and not _NEW_ITEM_RE.match(content, at + 1)
+        ):
             continue
         starts.append(match.start())
         ends.append((match.end(), "?" in match.group()))
