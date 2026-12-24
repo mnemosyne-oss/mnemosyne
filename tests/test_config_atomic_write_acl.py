@@ -7,6 +7,7 @@ import sys
 
 import pytest
 
+from mnemosyne.core import config as config_module
 from mnemosyne.core.config import _atomic_config_write
 
 ACCESS = "system.posix_acl_access"
@@ -81,18 +82,57 @@ def test_access_acl_is_carried_to_the_new_file(config_file, monkeypatch):
 def test_inherited_acl_is_dropped_when_the_file_had_none(config_file, monkeypatch):
     xattrs = FakeXattrs(monkeypatch)
     _record_replaced(monkeypatch, xattrs)
-    chown = os.chown
+    copy = config_module._copy_mode_and_acl
 
-    def inheriting(path, uid, gid):
-        chown(path, uid, gid)
+    def inheriting(target, temporary, mode):
         # A default ACL on the folder gives the temporary file one of its own.
-        xattrs.values[(os.fspath(path), ACCESS)] = b"inherited"
+        xattrs.values[(os.fspath(temporary), ACCESS)] = b"inherited"
+        copy(target, temporary, mode)
 
-    monkeypatch.setattr(os, "chown", inheriting)
+    monkeypatch.setattr(config_module, "_copy_mode_and_acl", inheriting)
 
     _rewrite(config_file)
 
     assert (config_file, ACCESS) not in xattrs.values
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
+def test_temporary_file_starts_closed_to_others(config_file, monkeypatch):
+    os.chmod(config_file, 0o600)
+    seen = []
+    copy = config_module._copy_mode_and_acl
+
+    def observing(target, temporary, mode):
+        seen.append(os.stat(temporary).st_mode & 0o777)
+        copy(target, temporary, mode)
+
+    monkeypatch.setattr(config_module, "_copy_mode_and_acl", observing)
+    previous_umask = os.umask(0o022)
+    try:
+        _rewrite(config_file)
+    finally:
+        os.umask(previous_umask)
+
+    assert seen == [0o600]
+
+
+def test_acl_is_in_place_before_the_mode_is_widened(config_file, monkeypatch):
+    # chmod first would open the mask of an inherited ACL for a moment.
+    xattrs = FakeXattrs(monkeypatch)
+    _record_replaced(monkeypatch, xattrs)
+    xattrs.values[(config_file, ACCESS)] = b"acl"
+    chmod = os.chmod
+    acl_at_chmod = []
+
+    def observing(path, mode):
+        acl_at_chmod.append(xattrs.values.get((os.fspath(path), ACCESS)))
+        chmod(path, mode)
+
+    monkeypatch.setattr(os, "chmod", observing)
+
+    _rewrite(config_file)
+
+    assert acl_at_chmod == [b"acl"]
 
 
 @pytest.mark.parametrize(

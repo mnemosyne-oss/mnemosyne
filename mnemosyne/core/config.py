@@ -390,9 +390,10 @@ def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> None:
             except OSError as remove_exc:
                 if remove_exc.errno not in (_NO_ATTRIBUTE, *unsupported):
                     raise
-        os.chmod(temporary, stat.S_IMODE(mode))
+        # ACL first: chmod on an inherited ACL would widen its mask for a moment.
         if acl is not None:
             os.setxattr(temporary, _ACCESS_ACL, acl)
+        os.chmod(temporary, stat.S_IMODE(mode))
     except OSError as exc:
         raise OSError(
             exc.errno, f"Not writing {target}: the replacement cannot keep its access ACL."
@@ -418,8 +419,16 @@ def _atomic_config_write(path: Path):
             f"Not writing {target}: it has another hard link, which would keep "
             "the old settings. Use a symlink to share one config."
         )
+    # A replacement starts closed to everyone else: a reader that opened it
+    # before the permissions were copied would keep its handle.
+    create_mode = 0o666 if previous is None else 0o600
     try:
-        with open(temporary, "x", encoding="utf-8") as handle:
+        with open(
+            temporary,
+            "x",
+            encoding="utf-8",
+            opener=lambda name, flags: os.open(name, flags, create_mode),
+        ) as handle:
             if previous is not None:
                 if hasattr(os, "chown"):
                     for what, uid, gid in (
