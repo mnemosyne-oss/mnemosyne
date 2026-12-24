@@ -114,9 +114,15 @@ def _setup_mock_query_vec(monkeypatch, vec_by_query):
         )
 
 
+@pytest.fixture
+def default_em_vec_admit(monkeypatch):
+    """Pin EM_VEC_ADMIT to its default so shell overrides do not skew default tests."""
+    monkeypatch.setattr(beam_module, "EM_VEC_ADMIT", 0.62)
+
+
 @pytest.mark.parametrize("backend", ["int8", "float32", "bit", "json_fallback"])
 def test_issue_1500_paraphrase_qualifies_by_default_and_unrelated_abstains(
-    tmp_path: Path, monkeypatch, backend: str
+    tmp_path: Path, monkeypatch, default_em_vec_admit, backend: str
 ):
     """Issue #1500: zero-lexical German paraphrase qualifies by default across all backends."""
     monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
@@ -245,7 +251,7 @@ def test_semantic_gate_default_matches_em_vec_admit_and_respects_boundaries(
 
 
 def test_lexical_keyword_match_still_works_without_embeddings_or_with_low_cosine(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, default_em_vec_admit
 ):
     """Exact-term lexical matches still qualify when embeddings are absent or orthogonal."""
     monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
@@ -274,7 +280,7 @@ def test_lexical_keyword_match_still_works_without_embeddings_or_with_low_cosine
 
 
 def test_hybrid_ranking_preserves_exact_term_and_partial_lexical_ordering(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, default_em_vec_admit
 ):
     """Exact-term > partial-lexical+semantic > stronger paraphrase > weaker paraphrase."""
     monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
@@ -346,7 +352,9 @@ def test_hybrid_ranking_preserves_exact_term_and_partial_lexical_ordering(
         memory.conn.close()
 
 
-def test_ineligible_rows_remain_blocked_even_at_cosine_one(tmp_path: Path, monkeypatch):
+def test_ineligible_rows_remain_blocked_even_at_cosine_one(
+    tmp_path: Path, monkeypatch, default_em_vec_admit
+):
     """Scope, expiry, supersession, invalidation, deletion, consolidation, dialog, and filters hold."""
     monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
     monkeypatch.setattr(beam_module, "_wm_vec_available", lambda _conn: False)
@@ -474,7 +482,7 @@ def test_ineligible_rows_remain_blocked_even_at_cosine_one(tmp_path: Path, monke
 
 
 def test_malformed_vectors_and_blank_queries_never_admit_or_crash(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, default_em_vec_admit
 ):
     """Dimension mismatch, zero-norm, NaN/Inf embeddings, and blank queries fail closed."""
     monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
@@ -556,7 +564,7 @@ def test_malformed_vectors_and_blank_queries_never_admit_or_crash(
 
 
 def test_literal_flag_collision_still_rejected_with_cosine_one(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, default_em_vec_admit
 ):
     """Literal CLI flag invariant still blocks bare-component rows despite cosine == 1.0."""
     monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
@@ -580,7 +588,7 @@ def test_literal_flag_collision_still_rejected_with_cosine_one(
 
 
 def test_semantically_admitted_wm_row_records_wm_vec_diagnostics_and_explain(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, default_em_vec_admit
 ):
     """Semantically admitted WM rows attribute to wm_vec in diagnostics and explain."""
     monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
@@ -649,7 +657,7 @@ def test_explicit_sem_gate_guards_partial_fts_blank_query_and_non_finite_sim(
 
 
 def test_wm_vec_search_sqlite_rejects_non_finite_and_mismatched_queries(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, default_em_vec_admit
 ):
     """sqlite-vec working-memory search handles NaN/Inf/zero/empty/mismatched query vectors."""
     pytest.importorskip("sqlite_vec")
