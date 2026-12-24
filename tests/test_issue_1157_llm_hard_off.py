@@ -19,10 +19,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 CHILD = """
 import json
-from mnemosyne.core import llm_backends
+from mnemosyne.core import llm_backends, local_llm
 from mnemosyne.core.beam import BeamMemory
 
 host_calls = []
+local_loads = []
+
+def no_download():
+    local_loads.append(1)
+    raise RuntimeError("no model in tests")
+
+# Count attempts to fetch the local model, past _load_llm()'s own switch check.
+local_llm._model_path = lambda: None
+local_llm._download_model = no_download
 
 class CountingBackend:
     name = "counting"
@@ -36,7 +45,9 @@ beam = BeamMemory(session_id="issue-1157")
 for text in ("The otter note is blue.", "The otter note is round.", "The otter note is new."):
     beam.remember(text, source="conversation")
 result = beam.sleep(force=True)
-print(json.dumps({"host": len(host_calls), "status": result["status"]}))
+print(json.dumps(
+    {"host": len(host_calls), "local": len(local_loads), "status": result["status"]}
+))
 """
 
 
@@ -74,7 +85,8 @@ def remote():
 def _sleep_once(tmp_path, base_url, *, yaml_enabled, extra_env):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
-    (data_dir / "config.yaml").write_text(f"llm_enabled: {yaml_enabled}\n", encoding="utf-8")
+    setting = "" if yaml_enabled is None else f"llm_enabled: {yaml_enabled}\n"
+    (data_dir / "config.yaml").write_text(setting, encoding="utf-8")
     env = {
         key: value
         for key, value in os.environ.items()
@@ -98,21 +110,34 @@ def _sleep_once(tmp_path, base_url, *, yaml_enabled, extra_env):
 
 
 @pytest.mark.parametrize(
-    "extra_env",
+    ("yaml_enabled", "extra_env"),
     [
-        {"MNEMOSYNE_HOST_LLM_ENABLED": "true"},
-        {"MNEMOSYNE_HOST_LLM_ENABLED": "false"},
-        {"MNEMOSYNE_HOST_LLM_ENABLED": "true", "MNEMOSYNE_LLM_ENABLED": "false"},
+        ("false", {"MNEMOSYNE_HOST_LLM_ENABLED": "true"}),
+        ("false", {"MNEMOSYNE_HOST_LLM_ENABLED": "false"}),
+        ("false", {"MNEMOSYNE_HOST_LLM_ENABLED": "true", "MNEMOSYNE_LLM_ENABLED": "false"}),
+        ("true", {"MNEMOSYNE_HOST_LLM_ENABLED": "true", "MNEMOSYNE_LLM_ENABLED": "false"}),
+        ("true", {"MNEMOSYNE_HOST_LLM_ENABLED": "false", "MNEMOSYNE_LLM_ENABLED": "false"}),
     ],
-    ids=["host-routing", "no-host-routing", "host-routing-env-off"],
+    ids=["host-routing", "no-host-routing", "both-off", "env-veto-host", "env-veto-remote"],
 )
-def test_llm_disabled_sends_nothing_during_sleep(tmp_path, remote, extra_env):
+def test_llm_disabled_sends_nothing_during_sleep(tmp_path, remote, yaml_enabled, extra_env):
     base_url, requests = remote
 
-    result = _sleep_once(tmp_path, base_url, yaml_enabled="false", extra_env=extra_env)
+    result = _sleep_once(tmp_path, base_url, yaml_enabled=yaml_enabled, extra_env=extra_env)
 
     assert result["status"] == "consolidated"
-    assert (result["host"], len(requests)) == (0, 0)
+    assert (result["host"], len(requests), result["local"]) == (0, 0, 0)
+
+
+def test_llm_stays_on_when_the_setting_is_unset(tmp_path, remote):
+    base_url, requests = remote
+
+    _sleep_once(
+        tmp_path, base_url, yaml_enabled=None,
+        extra_env={"MNEMOSYNE_HOST_LLM_ENABLED": "false"},
+    )
+
+    assert requests
 
 
 @pytest.mark.parametrize("host_routing", ["true", "false"])
@@ -181,8 +206,12 @@ def test_config_writers_do_not_switch_the_llm_off_unasked(tmp_path, command):
 WARNING_CHILD = """
 import logging, os
 logging.basicConfig(level=logging.WARNING, format="%(message)s")
-from mnemosyne.core import llm_backends
+from mnemosyne.core import llm_backends, local_llm
 from mnemosyne.core.beam import BeamMemory
+
+# Only the warning is under test: no request and no model download.
+local_llm._call_remote_llm = lambda *args, **kwargs: None
+local_llm._load_llm = lambda: None
 
 class Backend:
     name = "stub"
@@ -232,3 +261,77 @@ def test_sleep_warns_once_when_config_yaml_switches_a_configured_llm_off(
     warnings = [line for line in done.stderr.splitlines() if "llm_enabled: false" in line]
     assert len(warnings) == expected, done.stderr
     assert "example.invalid" not in done.stderr
+
+
+def test_direct_host_call_honours_the_off_switch(monkeypatch):
+    from mnemosyne.core import llm_backends, local_llm
+
+    prompts = []
+
+    class Backend:
+        name = "stub"
+
+        def complete(self, prompt, **kwargs):
+            prompts.append(prompt)
+            return "answer"
+
+    monkeypatch.setattr(llm_backends, "_backend", Backend())
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
+    assert llm_backends.call_host_llm("synthetic", max_tokens=8) == "answer"
+
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", False)
+    assert llm_backends.call_host_llm("synthetic", max_tokens=8) is None
+    assert prompts == ["synthetic"]
+
+
+def test_disabled_warning_is_logged_once_by_overlapping_sleeps(monkeypatch, caplog):
+    from mnemosyne.core import local_llm
+
+    both_past_first_check = threading.Barrier(2)
+
+    def slow_yaml_read():
+        both_past_first_check.wait(timeout=10)
+        return {"llm_enabled": False}
+
+    monkeypatch.setattr(local_llm, "LLM_ENABLED", False)
+    monkeypatch.setattr(local_llm, "LLM_BASE_URL", "http://llm.example.invalid/v1")
+    monkeypatch.setattr(local_llm, "_disabled_warning_logged", False)
+    monkeypatch.setattr(local_llm, "peek_yaml_values", slow_yaml_read)
+    monkeypatch.delenv("MNEMOSYNE_LLM_ENABLED", raising=False)
+
+    threads = [threading.Thread(target=local_llm.warn_if_disabled_by_config) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert sum("llm_enabled: false" in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize("writer", ["set", "set_many"])
+def test_config_rewrite_never_exposes_a_partial_file(tmp_path, monkeypatch, writer):
+    # A process starting mid-write must still see the off switch.
+    import yaml
+
+    from mnemosyne.core import config
+
+    path = tmp_path / "config.yaml"
+    path.write_text("llm_enabled: false\n", encoding="utf-8")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    seen = []
+    real_dump = yaml.dump
+
+    def dump_while_a_reader_looks(data, stream, **kwargs):
+        stream.flush()
+        seen.append(config.peek_yaml_values().get("llm_enabled"))
+        return real_dump(data, stream, **kwargs)
+
+    monkeypatch.setattr(yaml, "dump", dump_while_a_reader_looks)
+    instance = config.MnemosyneConfig(path)
+    if writer == "set":
+        instance.set("sleep_batch_size", 100)
+    else:
+        instance.set_many({"sleep_batch_size": 100})
+
+    assert seen == [False]
+    assert config.peek_yaml_values()["llm_enabled"] is False

@@ -13,6 +13,7 @@ import hashlib
 import logging
 import os
 import sys
+import threading
 import re
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -746,6 +747,7 @@ def chunk_memories_by_budget(memories: List[str], source: str = "") -> List[List
 
 
 _disabled_warning_logged = False
+_disabled_warning_lock = threading.Lock()
 
 
 def warn_if_disabled_by_config() -> None:
@@ -776,7 +778,10 @@ def warn_if_disabled_by_config() -> None:
         or get_host_llm_backend() is not None
     ):
         return
-    _disabled_warning_logged = True
+    with _disabled_warning_lock:
+        if _disabled_warning_logged:
+            return
+        _disabled_warning_logged = True
     logger.warning(
         "An LLM is configured but config.yaml sets llm_enabled: false, so no LLM "
         "is called. Set llm_enabled: true in config.yaml and restart to use it."

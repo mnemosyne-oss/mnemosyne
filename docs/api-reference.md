@@ -700,6 +700,8 @@ backend = get_host_llm_backend()
 result = call_host_llm(prompt, max_tokens=256, temperature=0.3, timeout=15.0)
 ```
 
+`call_host_llm` returns `None` without calling the backend while `llm_enabled: false` (`config.yaml`) or `MNEMOSYNE_LLM_ENABLED=false` is in effect.
+
 ### Fallback Chain
 
 When `MNEMOSYNE_HOST_LLM_ENABLED=true`:
