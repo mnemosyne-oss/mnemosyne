@@ -594,7 +594,7 @@ _DANGLING_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 _OPENER_PREFIX = (
-    r"\W*(?:(?:and|but|so|or|also|hey|ok|okay|und|aber|oder)\b\W+)*"
+    r"\W*(?:\d+\)\s+)?(?:(?:and|but|so|or|also|hey|ok|okay|und|aber|oder)\b\W+)*"
 )
 _EN_AUXILIARY = (
     r"(?:do|does|did|should|would|could|can|must|might|will|may|shall"
@@ -649,8 +649,8 @@ _BARE_QUESTION_HEAD_RE = re.compile(
 
 def _sentence_ends(
     content: str,
-) -> Tuple[List[int], List[Tuple[int, bool]], List[int]]:
-    """Sentence starts, (end, is question) pairs and clause separators."""
+) -> Tuple[List[int], List[Tuple[int, bool]], List[int], List[int]]:
+    """Sentence starts, (end, is question) pairs, separators and hard breaks."""
     starts, ends = [], []
     for match in _SENTENCE_END_RE.finditer(content):
         at = match.start()
@@ -662,13 +662,14 @@ def _sentence_ends(
             continue
         starts.append(at)
         ends.append((match.end(), "?" in match.group()))
-    return starts, ends, [m.start() for m in re.finditer(r"[,;:]", content)]
+    separators = [m.start() for m in re.finditer(r"[,;:]", content)]
+    return starts, ends, separators, [at for at in separators if content[at] != ","]
 
 
 def _is_in_question(
     content: str,
     start: int,
-    sentences: Tuple[List[int], List[Tuple[int, bool]], List[int]],
+    sentences: Tuple[List[int], List[Tuple[int, bool]], List[int], List[int]],
 ) -> bool:
     """Whether the match at ``start`` belongs to a question.
 
@@ -676,7 +677,7 @@ def _is_in_question(
     in has to open like a question. "I need to file this, can you help?" keeps
     its statement. Looked up by position: this runs once per match.
     """
-    starts, ends, separators = sentences
+    starts, ends, separators, breaks = sentences
     index = bisect.bisect_left(starts, start)
     if index == len(ends) or not ends[index][1]:
         return False
@@ -686,7 +687,11 @@ def _is_in_question(
     clause = begin
     if before > first:
         clause = separators[before - 1] + 1
-        if _BARE_QUESTION_HEAD_RE.fullmatch(content, begin, separators[first]):
+        # A bare head reaches across commas, not into a new clause after ";" or ":".
+        hard = bisect.bisect_left(breaks, separators[first])
+        if (hard == len(breaks) or breaks[hard] >= start) and (
+            _BARE_QUESTION_HEAD_RE.fullmatch(content, begin, separators[first])
+        ):
             return True
     # A match can open the clause itself, as in "Muss ich ...?".
     return _QUESTION_OPENER_RE.match(content, clause, start + 20) is not None
