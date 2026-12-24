@@ -20,6 +20,7 @@ import itertools
 import logging
 import sqlite3
 import sys
+import bisect
 import json
 import hashlib
 import threading
@@ -581,37 +582,72 @@ _VERSION_STRING_RE = re.compile(
 
 # A question states no instruction and no preference (#1527). English and
 # German only: the openers are an inverted verb or a question word.
-_SENTENCE_END_RE = re.compile(r"[.!?]+(?=\s|$)|\n")
-_QUESTION_OPENER_RE = re.compile(
+# A line that goes on in lower case is a wrapped sentence, not a new one.
+_SENTENCE_END_RE = re.compile(r"[.!?]+(?=\s|$)|\n(?![^\S\n]*[a-zäöüß])")
+_OPENER_PREFIX = (
     r"\W*(?:(?:and|but|so|or|also|hey|ok|okay|und|aber|also|oder)\b\W+)*"
-    r"(?:(?:do|does|did)(?!\s+not\b)|should|would|will|can|could|may|might|must|shall"
-    r"|am|is|are|have|has|why|when|how|what|where|which|who"
-    r"|muss|soll|sollte|darf|kann|brauche|möchte|würde|habe|bin|ist|sind"
-    r"|warum|wieso|weshalb|wann|wie|was|wo|wer|welche[rsnm]?)\b",
+)
+_EN_AUXILIARY = (
+    r"(?:do|does|did|should|would|will|can|could|may|might|must|shall"
+    r"|am|is|are|have|has)"
+)
+# An auxiliary only asks when its subject follows, so that "Will said ..."
+# stays a statement. A capitalized word counts as a name.
+_EN_SUBJECT = (
+    r"(?:i|you|we|they|he|she|it|the|a|an|this|that|these|those|my|our|your"
+    r"|his|her|their|there|any\w+|some\w+|every\w+|(?-i:[A-Z]\w*))"
+)
+_DE_VERB = (
+    r"(?:muss|musst|müssen|soll|sollst|sollen|sollte|sollten|darf|darfst|dürfen"
+    r"|kann|kannst|können|brauche|brauchen|möchte|möchten|würde|würden"
+    r"|habe|haben|wollen|bin|ist|sind)"
+)
+_QUESTION_WORD = (
+    r"(?:why|when|how|what|where|which|who|warum|wieso|weshalb|wann|wie|was|wo"
+    r"|wer|welche[rsnm]?)"
+)
+_QUESTION_OPENER_RE = re.compile(
+    rf"{_OPENER_PREFIX}(?:{_QUESTION_WORD}|{_EN_AUXILIARY}\s+{_EN_SUBJECT}|{_DE_VERB})\b",
+    re.IGNORECASE,
+)
+# An opener with nothing but its subject, as in "Should I, after lunch, ...".
+# It still governs the clause after the parenthesis.
+_BARE_QUESTION_HEAD_RE = re.compile(
+    rf"{_OPENER_PREFIX}(?:{_QUESTION_WORD}\s+)?"
+    rf"(?:{_EN_AUXILIARY}\s+(?:i|you|we|they|he|she|it)"
+    rf"|{_DE_VERB}\s+(?:ich|du|er|sie|es|wir|ihr|man))\s*",
     re.IGNORECASE,
 )
 
 
-def _is_in_question(content: str, start: int) -> bool:
+def _sentence_ends(content: str) -> Tuple[List[int], List[Tuple[int, bool]]]:
+    """Sentence boundaries of ``content``: their starts, and (end, is question)."""
+    starts, ends = [], []
+    for match in _SENTENCE_END_RE.finditer(content):
+        starts.append(match.start())
+        ends.append((match.end(), "?" in match.group()))
+    return starts, ends
+
+
+def _is_in_question(
+    content: str, start: int, sentences: Tuple[List[int], List[Tuple[int, bool]]]
+) -> bool:
     """Whether the match at ``start`` belongs to a question.
 
     The sentence has to end with a question mark, and the clause the match is
     in has to open like a question. "I need to file this, can you help?" keeps
     its statement.
     """
-    begin = 0
-    ends_in_question = False
-    for end in _SENTENCE_END_RE.finditer(content):
-        if end.start() < start:
-            begin = end.end()
-        else:
-            ends_in_question = "?" in end.group()
-            break
-    if not ends_in_question:
+    starts, ends = sentences
+    index = bisect.bisect_left(starts, start)
+    if index == len(ends) or not ends[index][1]:
         return False
-    clause = re.split(r"[,;:]", content[begin:start])[-1]
+    begin = ends[index - 1][0] if index else 0
+    clauses = re.split(r"[,;:]", content[begin:start])
+    if len(clauses) > 1 and _BARE_QUESTION_HEAD_RE.fullmatch(clauses[0]):
+        return True
     # A match can open the clause itself, as in "Muss ich ...?".
-    return _QUESTION_OPENER_RE.match(clause + content[start:start + 20]) is not None
+    return _QUESTION_OPENER_RE.match(clauses[-1] + content[start:start + 20]) is not None
 
 
 # On Fly.io and other ephemeral VMs, only ~/.hermes is persisted.
@@ -10620,6 +10656,8 @@ class BeamMemory:
             counts["sequence"] += 1
 
         if not _env_truthy("MNEMOSYNE_DISABLE_REGEX_EXTRACTION"):
+            sentences = _sentence_ends(content) if lang in ("en", "de") else None
+
             # Instructions (IF support): language-aware
             _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
             _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
@@ -10627,7 +10665,7 @@ class BeamMemory:
             for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
                 instr = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
-                if lang in ("en", "de") and _is_in_question(content, m.start()):
+                if sentences and _is_in_question(content, m.start(), sentences):
                     continue
                 # Skip known false positives
                 _instr_lower = instr.lower()
@@ -10644,7 +10682,7 @@ class BeamMemory:
 
             # Preferences (PF support): evolving user tastes — language-aware
             for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
-                if lang in ("en", "de") and _is_in_question(content, m.start()):
+                if sentences and _is_in_question(content, m.start(), sentences):
                     continue
                 pref = m.group(0).strip()
                 topic = m.group(1).strip()[:60]

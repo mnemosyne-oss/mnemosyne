@@ -7,7 +7,12 @@ from mnemosyne.core.beam import BeamMemory
 
 def _extracted(tmp_path, text):
     beam = BeamMemory(session_id="t", db_path=tmp_path / "m.db")
-    beam.remember(text, source="conversation")
+    memory_id = beam.remember(text, source="conversation")
+    stored = beam.conn.execute(
+        "SELECT content FROM working_memory WHERE id = ?", (memory_id,)
+    ).fetchone()
+    # Skipping the extraction must never drop the conversation itself.
+    assert stored[0] == text
 
     def column(sql):
         return [row[0] for row in beam.conn.execute(sql)]
@@ -32,6 +37,13 @@ def _extracted(tmp_path, text):
         "- Do I need to archive the draft?",
         "Muss ich den Entwurf archivieren?",
         "Warum muss ich den Entwurf immer archivieren?",
+        "Do I need to archive the draft\nbefore the meeting?",
+        "Müssen wir immer die Entwürfe archivieren?",
+        "Sollen wir immer die Entwürfe archivieren?",
+        "Should I, after the meeting, always archive finished drafts?",
+        "Why do I, of all people, never get notifications?",
+        "Will you check if I need to archive the draft?",
+        "Should Alice always archive finished drafts?",
     ],
 )
 def test_question_stores_nothing(tmp_path, text):
@@ -47,6 +59,10 @@ def test_question_stores_nothing(tmp_path, text):
         "I need to archive the draft but how do I start?",
         "When I deploy I need to archive the draft.",
         "Do not forget that I need to archive the draft.",
+        "Will said I need to archive the draft, can you help?",
+        "Can you help, I need to archive the draft?",
+        "Is this right\nI need to archive the draft.",
+        "- Should I keep it?\n- I need to archive the draft.",
     ],
 )
 def test_statement_is_still_extracted(tmp_path, text):
@@ -68,3 +84,17 @@ def test_statement_after_a_question_is_still_extracted(tmp_path):
 
     assert instructions == ["need to delete the old copy"]
     assert preferences == ["I need to delete the old copy"]
+
+
+def test_sentences_are_split_once_per_message(tmp_path, monkeypatch):
+    from mnemosyne.core import beam as beam_module
+
+    calls = []
+    split = beam_module._sentence_ends
+    monkeypatch.setattr(
+        beam_module, "_sentence_ends", lambda content: calls.append(1) or split(content)
+    )
+
+    _extracted(tmp_path, "I need to archive the draft.\n" * 20)
+
+    assert len(calls) == 1
