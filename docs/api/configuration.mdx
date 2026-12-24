@@ -1,7 +1,7 @@
 ---
 title: "Configuration"
 version: 4.2.5
-config_key_count: 117
+config_key_count: 118
 env_only_count: 53
 generated_at: "auto"
 ---
@@ -23,13 +23,13 @@ and `wm_max_items` are equivalent.
 Keys marked **restart** are read once at startup. Changing them at runtime warns
 and does not take effect until the process restarts.
 
-There are **117 configuration keys**. A further
+There are **118 configuration keys**. A further
 **53 environment variables** are read directly from the
 environment and are **not** settable in `config.yaml`; they are listed separately below.
 
 ---
 
-## Configuration keys (117)
+## Configuration keys (118)
 
 | Config key | Environment variable | Default | Restart | Description |
 |------------|----------------------|---------|---------|-------------|
@@ -70,7 +70,7 @@ environment and are **not** settable in `config.yaml`; they are listed separatel
 | `llm_api_key` | `MNEMOSYNE_LLM_API_KEY` | *(unset)* | no | API key for the remote chat endpoint. |
 | `llm_base_url` | `MNEMOSYNE_LLM_BASE_URL` | *(unset)* | no | Base URL of an OpenAI-compatible chat endpoint. |
 | `llm_conflict_detection` | `MNEMOSYNE_LLM_CONFLICT_DETECTION` | `false` | no | Enable LLM-based contradiction detection during sleep. |
-| `llm_enabled` | `MNEMOSYNE_LLM_ENABLED` | `true` | **yes** | Global gate for host, remote and local LLM calls, including conflict validation. Fails closed: `false` in either `config.yaml` or the environment switches all of them off, and `true` in one never overrides `false` in the other. |
+| `llm_enabled` | `MNEMOSYNE_LLM_ENABLED` | `true` | **yes** | Global gate for host, remote and local LLM calls, including conflict validation. Fails closed: `false` in either `config.yaml` or the environment switches all of them off, and `true` in one never overrides `false` in the other. A `config.yaml` that cannot be read or parsed switches them off too. |
 | `llm_fallback_api_key` | `MNEMOSYNE_LLM_FALLBACK_API_KEY` | *(unset)* | no | API key for the fallback chat endpoint. |
 | `llm_fallback_base_url` | `MNEMOSYNE_LLM_FALLBACK_BASE_URL` | *(unset)* | no | Base URL for the fallback chat endpoint. |
 | `llm_fallback_models` | `MNEMOSYNE_LLM_FALLBACK_MODELS` | *(unset)* | no | Comma separated models to try if the primary fails. |
@@ -116,6 +116,7 @@ environment and are **not** settable in `config.yaml`; they are listed separatel
 | `skip_contexts` | `MNEMOSYNE_SKIP_CONTEXTS` | `cron,flush,subagent,background,skill_loop` | no | Comma separated host context names that should not write memories. |
 | `skip_embeddings` | `MNEMOSYNE_SKIP_EMBEDDINGS` | `false` | no | Alias for `no_embeddings`. |
 | `sleep_batch` | `MNEMOSYNE_SLEEP_BATCH` | `5000` | no | Working memory rows processed per sleep cycle. |
+| `sleep_conflict_pass_enabled` | `MNEMOSYNE_SLEEP_CONFLICT_PASS_ENABLED` | `false` | no | Let `sleep()` run the veracity conflict pass, which supersedes consolidated facts across the whole bank and can hide compatible ones. Off by default. |
 | `sleep_model_refresh_auto_apply` | `MNEMOSYNE_SLEEP_MODEL_REFRESH_AUTO_APPLY` | `true` | no | Apply high-confidence proposals without review. |
 | `sleep_model_refresh_auto_apply_min_confidence` | `MNEMOSYNE_SLEEP_MODEL_REFRESH_AUTO_APPLY_MIN_CONFIDENCE` | `0.90` [^sleep_model_refresh_auto_apply_min_confidence] (declared `0.7`) | no | Minimum confidence to auto-apply a proposal. |
 | `sleep_model_refresh_categories` | `MNEMOSYNE_SLEEP_MODEL_REFRESH_CATEGORIES` | `user,workflow,project` | no | Comma separated canonical categories eligible for refresh. |

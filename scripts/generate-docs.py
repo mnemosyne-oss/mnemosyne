@@ -287,7 +287,7 @@ CONFIG_DESCRIPTIONS = {
     "degrade_batch": "Rows degraded per maintenance pass.",
 
     # LLM
-    "llm_enabled": "Global gate for host, remote and local LLM calls, including conflict validation. Fails closed: `false` in either `config.yaml` or the environment switches all of them off, and `true` in one never overrides `false` in the other.",
+    "llm_enabled": "Global gate for host, remote and local LLM calls, including conflict validation. Fails closed: `false` in either `config.yaml` or the environment switches all of them off, and `true` in one never overrides `false` in the other. A `config.yaml` that cannot be read or parsed switches them off too.",
     "llm_max_tokens": "Maximum output tokens per LLM summary.",
     "llm_n_threads": "CPU threads for local GGUF inference.",
     "llm_n_ctx": "Context window for local GGUF inference.",
@@ -321,6 +321,7 @@ CONFIG_DESCRIPTIONS = {
 
     # Conflict detection
     "llm_conflict_detection": "Enable LLM-based contradiction detection during sleep.",
+    "sleep_conflict_pass_enabled": "Let `sleep()` run the veracity conflict pass, which supersedes consolidated facts across the whole bank and can hide compatible ones. Off by default.",
     "conflict_llm_base_url": "Base URL for the conflict detection endpoint.",
     "conflict_llm_api_key": "API key for the conflict detection endpoint.",
     "conflict_llm_model": "Model for conflict detection calls.",

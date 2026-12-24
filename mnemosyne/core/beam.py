@@ -14162,9 +14162,14 @@ class BeamMemory:
         return result
 
     def _run_sleep_maintenance(self, dry_run: bool) -> Dict:
-        """Retry queued conflicts and degrade episodic rows independently of working rows."""
+        """Run the opt-in conflict pass and degrade episodic rows independently of working rows."""
+        from mnemosyne.core.config import get_config
+
         veracity_conflict_pass = None
-        if not dry_run and self.veracity_consolidator is not None:
+        # Off by default: the pass works across the whole bank and can hide
+        # facts that do not contradict each other (#1523, #1365).
+        if (not dry_run and self.veracity_consolidator is not None
+                and get_config().get_bool("sleep_conflict_pass_enabled", False)):
             try:
                 resolutions = self.veracity_consolidator.run_consolidation_pass(
                     pair_budget=_CONFLICT_PAIR_BUDGET,
@@ -14212,9 +14217,9 @@ class BeamMemory:
         sleep_all_sessions, which runs this method once per session and
         therefore takes the census once for the whole pass instead of N times.
 
-        Conflict-ledger drain (additive): a non-dry-run sleep also runs the
-        veracity consolidator's documented conflict pass once
-        (``run_consolidation_pass``), bounded by the same
+        Conflict-ledger drain (opt-in, ``sleep_conflict_pass_enabled``): a
+        non-dry-run sleep also runs the veracity consolidator's documented
+        conflict pass once (``run_consolidation_pass``), bounded by the same
         MNEMOSYNE_CONFLICT_PAIR_BUDGET / MNEMOSYNE_CONFLICT_TIME_BUDGET_S
         limits as LLM conflict validation and recorded under
         ``veracity_conflict_pass`` in the result. Best-effort: a pass

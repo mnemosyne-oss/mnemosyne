@@ -158,6 +158,7 @@ ENV_VAR_MAP: Dict[str, str] = {
     "media_allow_private_urls": "MNEMOSYNE_MEDIA_ALLOW_PRIVATE_URLS",
     # Conflict detection
     "llm_conflict_detection": "MNEMOSYNE_LLM_CONFLICT_DETECTION",
+    "sleep_conflict_pass_enabled": "MNEMOSYNE_SLEEP_CONFLICT_PASS_ENABLED",
     "conflict_llm_base_url": "MNEMOSYNE_CONFLICT_LLM_BASE_URL",
     "conflict_llm_api_key": "MNEMOSYNE_CONFLICT_LLM_API_KEY",
     "conflict_llm_model": "MNEMOSYNE_CONFLICT_LLM_MODEL",
@@ -308,6 +309,7 @@ DEFAULTS: Dict[str, Any] = {
     "media_allow_private_urls": False,
     # Conflict detection
     "llm_conflict_detection": False,
+    "sleep_conflict_pass_enabled": False,
     "conflict_llm_base_url": "",
     "conflict_llm_api_key": "",
     "conflict_llm_model": "",
@@ -987,24 +989,53 @@ def get(key: str, default: Any = None) -> Any:
     return get_config().get(key, default)
 
 
-def peek_yaml_values() -> Dict[str, Any]:
-    """Flattened config.yaml contents only, without creating or seeding it."""
-    path = _default_config_path()
+def _has_dangling_symlink(path: Path) -> bool:
+    """Whether ``path`` is missing because it, or a parent, links to nowhere.
+
+    Such a config cannot be read, which is different from there being none.
+    An error while checking counts as dangling.
+    """
     try:
-        # Path.exists() still propagates EACCES for an unreadable parent;
-        # read-only callers must not fail on a config they cannot reach.
-        has_file = path.exists()
+        for candidate in (path, *path.parents):
+            if candidate.exists():
+                return False
+            if candidate.is_symlink():
+                return True
+        return False
     except OSError:
-        has_file = False
-    if not has_file:
-        return {}
+        return True
+
+
+def _read_yaml_values(path: Path) -> Optional[Dict[str, Any]]:
+    """Flattened config.yaml contents, or ``None`` when it cannot be read.
+
+    A missing or empty file is ``{}``. ``None`` means a file may be there but
+    what it says is unknown: it cannot be opened, decoded or parsed, or it is
+    not a mapping.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return None if _has_dangling_symlink(path) else {}
+    except (OSError, UnicodeError):
+        return None
     import yaml
 
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        return _flatten_yaml(data) if isinstance(data, dict) else {}
+        data = yaml.safe_load(text)
+        if data is None:
+            # Empty and comment-only files have no value. A written-out
+            # ``null`` or ``~`` is a document that is not a mapping.
+            node = yaml.compose(text, Loader=yaml.SafeLoader)
+            return {} if node is None or node.value == "" else None
+        return _flatten_yaml(data) if isinstance(data, dict) else None
     except Exception:
-        return {}
+        return None
+
+
+def peek_yaml_values() -> Dict[str, Any]:
+    """Flattened config.yaml contents only, without creating or seeding it."""
+    return _read_yaml_values(_default_config_path()) or {}
 
 
 def peek(key: str, default: Any = None) -> Any:
@@ -1027,12 +1058,19 @@ def peek(key: str, default: Any = None) -> Any:
 
 def peek_bool(key: str, default: bool = False) -> bool:
     """Boolean variant of :func:`peek`; never seeds config.yaml."""
-    val = peek(key)
+    return _as_bool(peek(key), default)
+
+
+def _as_bool(val: Any, default: bool) -> bool:
     if val is None:
         return default
     if isinstance(val, bool):
         return val
     return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+_unreadable_configs_logged: Set[Path] = set()
+_unreadable_configs_lock = threading.Lock()
 
 
 def resolve_llm_enabled() -> bool:
@@ -1046,9 +1084,26 @@ def resolve_llm_enabled() -> bool:
     config.yaml, or ``MNEMOSYNE_LLM_ENABLED=false`` in the process environment.
     A ``true`` from one source never overrides a ``false`` from the other. With
     neither set, the historical default stays on. Never seeds config.yaml.
+
+    A config.yaml that cannot be read or parsed also turns the switch off,
+    since what the user chose is unknown.
     """
+    path = _default_config_path()
+    # One read decides both whether the file is readable and what it says.
+    values = _read_yaml_values(path)
+    if values is None:
+        with _unreadable_configs_lock:
+            first_report = path not in _unreadable_configs_logged
+            _unreadable_configs_logged.add(path)
+        if first_report:
+            # Only the path: parser errors quote the file, which can hold keys.
+            logger.error(
+                "Cannot read or parse %s, so no LLM is called. Fix the file and restart.",
+                path,
+            )
+        return False
     env_enabled = os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
-    return env_enabled and peek_bool("llm_enabled", True)
+    return env_enabled and _as_bool(values.get("llm_enabled"), True)
 
 
 def get_int(key: str, default: int = 0) -> int:
