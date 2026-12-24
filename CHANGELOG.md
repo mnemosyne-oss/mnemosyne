@@ -13,6 +13,9 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **A `config.yaml` that cannot be read or parsed now switches the LLM off (#1157).** The setting used to be skipped, which left the LLM on. An error names the file; fix it and restart. A missing or empty file keeps the default. Only the LLM switch is affected.
 - **Upgrade note: some config writes are now refused.** `config set` and `config migrate` raise an error instead of writing when `config.yaml` has another hard link, or when its owner or group cannot be kept. Use a symlink to share one config, or run as the file's owner.
 
+### Changed
+- **The conflict pass in `sleep()` is now off by default (#1523, #1365).** Since 4.2.5 `sleep()` could supersede consolidated facts anywhere in the bank, including facts that do not contradict each other and calls that returned `no_op`. Set `sleep_conflict_pass_enabled: true` in `config.yaml` or `MNEMOSYNE_SLEEP_CONFLICT_PASS_ENABLED=true` to run it again. Facts an earlier version already superseded stay superseded.
+
 ## [4.2.5] - 2026-12-06
 
 ### Deprecated

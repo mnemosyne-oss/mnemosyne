@@ -157,6 +157,7 @@ ENV_VAR_MAP: Dict[str, str] = {
     "media_allow_private_urls": "MNEMOSYNE_MEDIA_ALLOW_PRIVATE_URLS",
     # Conflict detection
     "llm_conflict_detection": "MNEMOSYNE_LLM_CONFLICT_DETECTION",
+    "sleep_conflict_pass_enabled": "MNEMOSYNE_SLEEP_CONFLICT_PASS_ENABLED",
     "conflict_llm_base_url": "MNEMOSYNE_CONFLICT_LLM_BASE_URL",
     "conflict_llm_api_key": "MNEMOSYNE_CONFLICT_LLM_API_KEY",
     "conflict_llm_model": "MNEMOSYNE_CONFLICT_LLM_MODEL",
@@ -307,6 +308,7 @@ DEFAULTS: Dict[str, Any] = {
     "media_allow_private_urls": False,
     # Conflict detection
     "llm_conflict_detection": False,
+    "sleep_conflict_pass_enabled": False,
     "conflict_llm_base_url": "",
     "conflict_llm_api_key": "",
     "conflict_llm_model": "",
