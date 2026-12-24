@@ -672,7 +672,7 @@ _BARE_QUESTION_HEAD_RES = {
         ),
         (
             "de",
-            _DE_QUESTION_WORD,
+            rf"(?:{_DE_QUESTION_WORD}|{_EN_QUESTION_WORD})",
             rf"(?:{_DE_VERB}|{_DE_SUBJECT_FORM})\s+{_DE_PRONOUN}"
             rf"|{_EN_PRONOUN_QUESTION}",
         ),

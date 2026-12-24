@@ -277,3 +277,9 @@ def test_space_before_the_comma_keeps_a_german_question(tmp_path, space):
     text = f"Muss ich{space}, nach dem Essen, immer einen Ersatzschlüssel mitnehmen?"
 
     assert _extracted(tmp_path, text) == ([], [])
+
+
+def test_english_question_word_before_a_parenthetical_read_as_german(tmp_path):
+    text = "Why do you, after lunch, think I will need to archive the draft before I die?"
+
+    assert _extracted(tmp_path, text) == ([], [])
