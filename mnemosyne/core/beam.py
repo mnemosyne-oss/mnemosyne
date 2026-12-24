@@ -4386,6 +4386,7 @@ def _fact_match_tokens(text: str) -> Set[str]:
 
 
 _HAN_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
+_KATAKANA_TERM_RE = re.compile(r"[ァ-ヺー]{2,}")
 
 
 def _is_han_char(ch: str) -> bool:
@@ -4431,14 +4432,23 @@ def _wm_sem_gate() -> float:
 
 
 def _wm_cjk_bigram_enabled() -> bool:
-    """Whether CJK lexical fallback uses character-bigram Jaccard (``MNEMOSYNE_WM_CJK_BIGRAM``)."""
+    """Whether the working-memory lexical fallback uses CJK bigrams."""
     return _env_truthy("MNEMOSYNE_WM_CJK_BIGRAM")
 
 
+def _cjk_lexical_terms(text: str) -> set[str]:
+    """Extract adjacent Han bigrams and complete Katakana terms."""
+    han_bigrams = {a + b for run in _HAN_RUN_RE.findall(text) for a, b in zip(run, run[1:])}
+    return han_bigrams.union(_KATAKANA_TERM_RE.findall(text))
+
+
 def _cjk_bigram_score(
-    q_chars: FrozenSet[str], q_bigrams: FrozenSet[str], content_lower: str
+    q_chars: FrozenSet[str],
+    q_bigrams: FrozenSet[str],
+    content_lower: str,
+    q_lexical_terms: FrozenSet[str],
 ) -> float:
-    """Score ``content_lower`` against precomputed query CJK character and bigram sets."""
+    """Score CJK overlap with a query coverage floor for corroborated lexical matches."""
     if not q_chars:
         return 0.0
     c_chars = [ch for ch in content_lower if _is_cjk_char(ch)]
@@ -4448,11 +4458,17 @@ def _cjk_bigram_score(
         c_set = set(c_chars)
         return len(q_chars & c_set) / len(q_chars | c_set)
     c_bg = {c_chars[i] + c_chars[i + 1] for i in range(len(c_chars) - 1)}
-    return len(q_bigrams & c_bg) / len(q_bigrams | c_bg)
+    jaccard = len(q_bigrams & c_bg) / len(q_bigrams | c_bg)
+    if len(c_bg) <= len(q_bigrams) or len(q_lexical_terms) < 2:
+        return jaccard
+    matches = len(q_lexical_terms & _cjk_lexical_terms(content_lower))
+    # A note with more distinct bigrams than the query can dilute a relevant
+    # passage. Require two complete lexical matches before crediting query coverage.
+    return max(jaccard, matches / len(q_lexical_terms)) if matches >= 2 else jaccard
 
 
 def _cjk_bigram_relevance(query_lower: str, content_lower: str) -> float:
-    """Character-bigram Jaccard similarity over CJK characters in [0.0, 1.0].
+    """Character-bigram similarity over CJK characters in [0.0, 1.0].
 
     Replaces the unigram character-set overlap fallback when
     ``MNEMOSYNE_WM_CJK_BIGRAM`` is enabled, preventing common kana/particles
@@ -4466,7 +4482,9 @@ def _cjk_bigram_relevance(query_lower: str, content_lower: str) -> float:
         if len(q_chars) >= 2
         else frozenset()
     )
-    return _cjk_bigram_score(frozenset(q_chars), q_bg, content_lower)
+    return _cjk_bigram_score(
+        frozenset(q_chars), q_bg, content_lower, frozenset(_cjk_lexical_terms(query_lower)),
+    )
 
 
 def _cjk_fts_terms(text: str) -> List[str]:
@@ -4512,6 +4530,7 @@ class _LexicalQuery:
     query_cjk: FrozenSet[str]
     cjk_bigram_chars: Optional[FrozenSet[str]]
     cjk_bigrams: FrozenSet[str]
+    cjk_lexical_terms: FrozenSet[str]
     short_han_terms: FrozenSet[str]
     short_stems: FrozenSet[str]
     has_hangul: bool
@@ -4631,6 +4650,7 @@ def _prepare_lexical_query(
     has_hangul = _has_hangul(query_lower)
     cjk_bigram_chars: Optional[FrozenSet[str]] = None
     cjk_bigrams: FrozenSet[str] = frozenset()
+    cjk_lexical_terms: FrozenSet[str] = frozenset()
     if query_cjk and cjk_bigram:
         cjk_bigram_query = query_lower
         if has_hangul:
@@ -4646,6 +4666,7 @@ def _prepare_lexical_query(
             cjk_bigrams = frozenset(
                 q_chars[i] + q_chars[i + 1] for i in range(len(q_chars) - 1)
             )
+            cjk_lexical_terms = frozenset(_cjk_lexical_terms(cjk_bigram_query))
     return _LexicalQuery(
         query_lower=query_lower,
         tokens=tuple(query_tokens),
@@ -4656,6 +4677,7 @@ def _prepare_lexical_query(
         query_cjk=frozenset(query_cjk),
         cjk_bigram_chars=cjk_bigram_chars,
         cjk_bigrams=cjk_bigrams,
+        cjk_lexical_terms=cjk_lexical_terms,
         short_han_terms=short_han_terms,
         short_stems=short_stems,
         has_hangul=has_hangul,
@@ -4848,7 +4870,7 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
         if query_cjk:
             if query.cjk_bigram_chars is not None:
                 score = _cjk_bigram_score(
-                    query.cjk_bigram_chars, query.cjk_bigrams, content_lower
+                    query.cjk_bigram_chars, query.cjk_bigrams, content_lower, query.cjk_lexical_terms,
                 )
             else:
                 content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
@@ -6660,8 +6682,11 @@ def _fts_staged_rows(
         return []
 
     match = " OR ".join(expansion_terms)
-    first_batch = next(_recall_id_batches(conn, ordered_ids, reserved=1))
-    if len(first_batch) == len(ordered_ids):
+    # FTS5 takes a rowid constraint into the virtual table and repeats the whole
+    # MATCH once per id (#1518), so rowid pools are always streamed.
+    if id_col != "rowid" and len(
+        next(_recall_id_batches(conn, ordered_ids, reserved=1))
+    ) == len(ordered_ids):
         # Small pools keep the filtered, single-statement lookup.
         rank_rows = _select_recall_rows_by_ids(
             conn,
@@ -6670,8 +6695,8 @@ def _fts_staged_rows(
             ordered_ids, (match,), key=id_col,
         )
     else:
-        # FTS working IDs are UNINDEXED: batching repeats the whole MATCH
-        # scan. Stream it once, retaining at most the selected pool in ranks.
+        # Stream the scan once, retaining at most the selected pool in ranks.
+        # FTS working IDs are UNINDEXED, so batching them would repeat it.
         rank_rows = (
             r for r in conn.execute(
                 f"SELECT {id_col}, rank FROM {table} WHERE {table} MATCH ?", (match,)
@@ -12844,8 +12869,9 @@ class BeamMemory:
     # 30: Apply write-date and source filters to the opt-in fact merge.
     # 31: Filter linear FTS candidates by eligibility before the pool limit.
     # 32: Preserve FTS fallback routing when every ranked match is excluded.
+    # 33: Preserve relevant long notes when opt-in CJK bigram scoring is enabled.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 32
+    _ENHANCED_RECALL_CACHE_VERSION = 33
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
