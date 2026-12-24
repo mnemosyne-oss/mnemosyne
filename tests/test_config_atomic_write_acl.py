@@ -245,3 +245,50 @@ def test_platform_without_xattr_calls_keeps_the_mode(config_file, monkeypatch):
     assert os.stat(config_file).st_mode & 0o777 == 0o640
     with open(config_file, encoding="utf-8") as handle:
         assert handle.read() == "a: 2\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
+def test_temporary_file_stays_private_while_it_is_written(config_file, monkeypatch):
+    from pathlib import Path
+
+    xattrs = FakeXattrs(monkeypatch)
+    _record_replaced(monkeypatch, xattrs)
+    xattrs.values[(config_file, ACCESS)] = b"acl"
+    os.chmod(config_file, 0o640)
+
+    with _atomic_config_write(Path(config_file)) as handle:
+        handle.write("a: 2\n")
+        temporary = os.path.realpath(handle.name)
+        assert os.stat(temporary).st_mode & 0o777 == 0o600
+        assert (temporary, ACCESS) not in xattrs.values
+
+    assert os.stat(config_file).st_mode & 0o777 == 0o640
+    assert xattrs.values[(config_file, ACCESS)] == b"acl"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
+def test_mode_changed_before_the_acl_is_read_is_never_applied(config_file, monkeypatch):
+    xattrs = FakeXattrs(monkeypatch)
+    xattrs.values[(config_file, ACCESS)] = b"acl"
+    os.chmod(config_file, 0o660)
+    read = os.getxattr
+    chmod = os.chmod
+    applied = []
+
+    def lowering(path, name):
+        chmod(config_file, 0o640)  # the mask is tightened under our feet
+        return read(path, name)
+
+    def recording(path, mode):
+        applied.append(mode)
+        chmod(path, mode)
+
+    monkeypatch.setattr(os, "getxattr", lowering)
+    monkeypatch.setattr(os, "chmod", recording)
+
+    with pytest.raises(OSError, match="permissions changed"):
+        _rewrite(config_file)
+
+    assert applied == []
+    assert (config_file, ACCESS) in xattrs.values
+    assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]

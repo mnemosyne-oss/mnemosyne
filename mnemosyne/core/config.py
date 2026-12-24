@@ -386,12 +386,19 @@ def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[byt
     With an ACL, the group bits of the mode are its mask, so a mode copied
     without it could grant the owning group access it did not have.
     """
+    unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP)
+    cannot_keep = f"Not writing {target}: the replacement cannot keep its access ACL."
+    try:
+        acl = _read_acl(target)
+    except OSError as exc:
+        raise OSError(exc.errno, cannot_keep) from exc
+    # The mode and the ACL have to belong together before either is applied.
+    if target.stat().st_mode != mode:
+        raise OSError(f"Not writing {target}: its permissions changed while writing.")
     if not hasattr(os, "getxattr"):
         os.chmod(temporary, stat.S_IMODE(mode))
         return None
-    unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP)
     try:
-        acl = _read_acl(target)
         if acl is None:
             # A default ACL on the folder must not add access the file lacked.
             try:
@@ -404,9 +411,7 @@ def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[byt
             os.setxattr(temporary, _ACCESS_ACL, acl)
         os.chmod(temporary, stat.S_IMODE(mode))
     except OSError as exc:
-        raise OSError(
-            exc.errno, f"Not writing {target}: the replacement cannot keep its access ACL."
-        ) from exc
+        raise OSError(exc.errno, cannot_keep) from exc
     return acl
 
 
@@ -464,8 +469,10 @@ def _atomic_config_write(path: Path):
                                 f"Not writing {target}: the replacement cannot keep its {what}. "
                                 "Run as the file's owner."
                             ) from exc
-                acl = _copy_mode_and_acl(target, temporary, previous.st_mode)
             yield handle
+        # Permissions come last: the file stays private while it is written.
+        if previous is not None:
+            acl = _copy_mode_and_acl(target, temporary, previous.st_mode)
         for attempt in range(5):
             # Checked right before the swap. No call compares and replaces in
             # one step, so a change in that instant still goes unnoticed.
