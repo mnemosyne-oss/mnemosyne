@@ -896,6 +896,23 @@ def get(key: str, default: Any = None) -> Any:
     return get_config().get(key, default)
 
 
+def _has_dangling_symlink(path: Path) -> bool:
+    """Whether ``path`` is missing because it, or a parent, links to nowhere.
+
+    Such a config cannot be read, which is different from there being none.
+    An error while checking counts as dangling.
+    """
+    try:
+        for candidate in (path, *path.parents):
+            if candidate.exists():
+                return False
+            if candidate.is_symlink():
+                return True
+        return False
+    except OSError:
+        return True
+
+
 def _read_yaml_values(path: Path) -> Optional[Dict[str, Any]]:
     """Flattened config.yaml contents, or ``None`` when it cannot be read.
 
@@ -906,8 +923,7 @@ def _read_yaml_values(path: Path) -> Optional[Dict[str, Any]]:
     try:
         text = path.read_text(encoding="utf-8")
     except (FileNotFoundError, NotADirectoryError):
-        # A symlink to nowhere is a config that cannot be read, not no config.
-        return None if path.is_symlink() else {}
+        return None if _has_dangling_symlink(path) else {}
     except (OSError, UnicodeError):
         return None
     import yaml
@@ -915,7 +931,10 @@ def _read_yaml_values(path: Path) -> Optional[Dict[str, Any]]:
     try:
         data = yaml.safe_load(text)
         if data is None:
-            return {}
+            # Empty and comment-only files have no value. A written-out
+            # ``null`` or ``~`` is a document that is not a mapping.
+            node = yaml.compose(text, Loader=yaml.SafeLoader)
+            return {} if node is None or node.value == "" else None
         return _flatten_yaml(data) if isinstance(data, dict) else None
     except Exception:
         return None
@@ -946,7 +965,10 @@ def peek(key: str, default: Any = None) -> Any:
 
 def peek_bool(key: str, default: bool = False) -> bool:
     """Boolean variant of :func:`peek`; never seeds config.yaml."""
-    val = peek(key)
+    return _as_bool(peek(key), default)
+
+
+def _as_bool(val: Any, default: bool) -> bool:
     if val is None:
         return default
     if isinstance(val, bool):
@@ -955,6 +977,7 @@ def peek_bool(key: str, default: bool = False) -> bool:
 
 
 _unreadable_configs_logged: Set[Path] = set()
+_unreadable_configs_lock = threading.Lock()
 
 
 def resolve_llm_enabled() -> bool:
@@ -973,9 +996,13 @@ def resolve_llm_enabled() -> bool:
     since what the user chose is unknown.
     """
     path = _default_config_path()
-    if _read_yaml_values(path) is None:
-        if path not in _unreadable_configs_logged:
+    # One read decides both whether the file is readable and what it says.
+    values = _read_yaml_values(path)
+    if values is None:
+        with _unreadable_configs_lock:
+            first_report = path not in _unreadable_configs_logged
             _unreadable_configs_logged.add(path)
+        if first_report:
             # Only the path: parser errors quote the file, which can hold keys.
             logger.error(
                 "Cannot read or parse %s, so no LLM is called. Fix the file and restart.",
@@ -983,7 +1010,7 @@ def resolve_llm_enabled() -> bool:
             )
         return False
     env_enabled = os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
-    return env_enabled and peek_bool("llm_enabled", True)
+    return env_enabled and _as_bool(values.get("llm_enabled"), True)
 
 
 def get_int(key: str, default: int = 0) -> int:

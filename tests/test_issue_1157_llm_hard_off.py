@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -428,3 +429,95 @@ def test_unreadable_config_sends_nothing_during_sleep(tmp_path, remote):
 
     assert result["status"] == "consolidated"
     assert (result["host"], len(requests), result["local"]) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("content", ["null\n", "~\n", "--- null\n"], ids=["null", "tilde", "marked-null"])
+def test_explicit_null_config_switches_the_llm_off(tmp_path, monkeypatch, content):
+    from mnemosyne.core import config
+
+    (tmp_path / "config.yaml").write_text(content, encoding="utf-8")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("MNEMOSYNE_LLM_ENABLED", raising=False)
+
+    assert config.resolve_llm_enabled() is False
+
+
+def test_bare_document_marker_is_an_empty_config(tmp_path, monkeypatch):
+    from mnemosyne.core import config
+
+    (tmp_path / "config.yaml").write_text("---\n", encoding="utf-8")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("MNEMOSYNE_LLM_ENABLED", raising=False)
+
+    assert config.resolve_llm_enabled() is True
+
+
+def test_dangling_parent_symlink_switches_the_llm_off(tmp_path, monkeypatch):
+    from mnemosyne.core import config
+
+    data_dir = tmp_path / "data"
+    data_dir.symlink_to(tmp_path / "gone")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("MNEMOSYNE_LLM_ENABLED", raising=False)
+
+    assert config.resolve_llm_enabled() is False
+
+
+def test_missing_file_under_a_live_symlinked_folder_keeps_the_llm_on(tmp_path, monkeypatch):
+    from mnemosyne.core import config
+
+    (tmp_path / "real").mkdir()
+    data_dir = tmp_path / "data"
+    data_dir.symlink_to(tmp_path / "real")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("MNEMOSYNE_LLM_ENABLED", raising=False)
+
+    assert config.resolve_llm_enabled() is True
+
+
+def test_failing_symlink_check_switches_the_llm_off(tmp_path, monkeypatch):
+    from mnemosyne.core import config
+
+    def denied(self):
+        raise PermissionError("denied")
+
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("MNEMOSYNE_LLM_ENABLED", raising=False)
+    monkeypatch.setattr(Path, "is_symlink", denied)
+
+    assert config.resolve_llm_enabled() is False
+
+
+def test_switch_is_decided_from_a_single_read(tmp_path, monkeypatch):
+    from mnemosyne.core import config
+
+    reads = iter(["llm_enabled: false\n"])
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("MNEMOSYNE_LLM_ENABLED", raising=False)
+    # A writer breaks the file right after the first read.
+    monkeypatch.setattr(Path, "read_text", lambda self, **kwargs: next(reads, "[\n"))
+
+    assert config.resolve_llm_enabled() is False
+
+
+def test_overlapping_calls_log_an_unreadable_config_once(tmp_path, monkeypatch, caplog):
+    from mnemosyne.core import config
+
+    class SlowSet(set):
+        def __contains__(self, item):
+            found = super().__contains__(item)
+            time.sleep(0.2)
+            return found
+
+    (tmp_path / "config.yaml").write_text("[\n", encoding="utf-8")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "_unreadable_configs_logged", SlowSet())
+
+    with caplog.at_level("ERROR"):
+        threads = [threading.Thread(target=config.resolve_llm_enabled) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
