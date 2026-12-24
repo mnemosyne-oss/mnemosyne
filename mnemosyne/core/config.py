@@ -896,24 +896,34 @@ def get(key: str, default: Any = None) -> Any:
     return get_config().get(key, default)
 
 
-def peek_yaml_values() -> Dict[str, Any]:
-    """Flattened config.yaml contents only, without creating or seeding it."""
-    path = _default_config_path()
+def _read_yaml_values(path: Path) -> Optional[Dict[str, Any]]:
+    """Flattened config.yaml contents, or ``None`` when it cannot be read.
+
+    A missing or empty file is ``{}``. ``None`` means a file may be there but
+    what it says is unknown: it cannot be opened, decoded or parsed, or it is
+    not a mapping.
+    """
     try:
-        # Path.exists() still propagates EACCES for an unreadable parent;
-        # read-only callers must not fail on a config they cannot reach.
-        has_file = path.exists()
-    except OSError:
-        has_file = False
-    if not has_file:
-        return {}
+        text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        # A symlink to nowhere is a config that cannot be read, not no config.
+        return None if path.is_symlink() else {}
+    except (OSError, UnicodeError):
+        return None
     import yaml
 
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        return _flatten_yaml(data) if isinstance(data, dict) else {}
+        data = yaml.safe_load(text)
+        if data is None:
+            return {}
+        return _flatten_yaml(data) if isinstance(data, dict) else None
     except Exception:
-        return {}
+        return None
+
+
+def peek_yaml_values() -> Dict[str, Any]:
+    """Flattened config.yaml contents only, without creating or seeding it."""
+    return _read_yaml_values(_default_config_path()) or {}
 
 
 def peek(key: str, default: Any = None) -> Any:
@@ -944,6 +954,9 @@ def peek_bool(key: str, default: bool = False) -> bool:
     return str(val).strip().lower() in ("1", "true", "yes", "on")
 
 
+_unreadable_configs_logged: Set[Path] = set()
+
+
 def resolve_llm_enabled() -> bool:
     """Resolve the global LLM off-switch, failing closed (#1157).
 
@@ -955,7 +968,20 @@ def resolve_llm_enabled() -> bool:
     config.yaml, or ``MNEMOSYNE_LLM_ENABLED=false`` in the process environment.
     A ``true`` from one source never overrides a ``false`` from the other. With
     neither set, the historical default stays on. Never seeds config.yaml.
+
+    A config.yaml that cannot be read or parsed also turns the switch off,
+    since what the user chose is unknown.
     """
+    path = _default_config_path()
+    if _read_yaml_values(path) is None:
+        if path not in _unreadable_configs_logged:
+            _unreadable_configs_logged.add(path)
+            # Only the path: parser errors quote the file, which can hold keys.
+            logger.error(
+                "Cannot read or parse %s, so no LLM is called. Fix the file and restart.",
+                path,
+            )
+        return False
     env_enabled = os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
     return env_enabled and peek_bool("llm_enabled", True)
 

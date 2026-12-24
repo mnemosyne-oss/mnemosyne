@@ -335,3 +335,96 @@ def test_config_rewrite_never_exposes_a_partial_file(tmp_path, monkeypatch, writ
 
     assert seen == [False]
     assert config.peek_yaml_values()["llm_enabled"] is False
+
+
+def _write_broken_config(path, kind):
+    if kind == "bad-yaml":
+        path.write_text("llm_enabled: [\nsync_key: secret-value\n", encoding="utf-8")
+    elif kind == "not-a-mapping":
+        path.write_text("- llm_enabled: true\n", encoding="utf-8")
+    elif kind == "not-utf8":
+        path.write_bytes(b"llm_enabled: true\n# \xff\xfe\n")
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "dangling-symlink":
+        path.symlink_to(path.with_name("gone.yaml"))
+
+
+BROKEN = ["bad-yaml", "not-a-mapping", "not-utf8", "directory", "dangling-symlink"]
+
+
+@pytest.mark.parametrize("kind", BROKEN)
+def test_unreadable_config_switches_the_llm_off(tmp_path, monkeypatch, caplog, kind):
+    from mnemosyne.core import config
+
+    path = tmp_path / "config.yaml"
+    _write_broken_config(path, kind)
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "true")
+
+    with caplog.at_level("ERROR"):
+        assert config.resolve_llm_enabled() is False
+        assert config.resolve_llm_enabled() is False
+
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert str(path) in errors[0]
+    assert "secret-value" not in caplog.text
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs POSIX permissions"
+)
+@pytest.mark.parametrize("locked", ["file", "directory"])
+def test_config_without_read_permission_switches_the_llm_off(tmp_path, monkeypatch, locked):
+    from mnemosyne.core import config
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    path = data_dir / "config.yaml"
+    path.write_text("llm_enabled: true\n", encoding="utf-8")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("MNEMOSYNE_LLM_ENABLED", raising=False)
+    target = path if locked == "file" else data_dir
+    mode = target.stat().st_mode
+    target.chmod(0)
+    try:
+        assert config.resolve_llm_enabled() is False
+    finally:
+        target.chmod(mode)
+
+
+@pytest.mark.parametrize("content", [None, "", "# only a comment\n"], ids=["missing", "empty", "comment"])
+def test_missing_or_empty_config_keeps_the_llm_on(tmp_path, monkeypatch, caplog, content):
+    from mnemosyne.core import config
+
+    if content is not None:
+        (tmp_path / "config.yaml").write_text(content, encoding="utf-8")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("MNEMOSYNE_LLM_ENABLED", raising=False)
+
+    with caplog.at_level("ERROR"):
+        assert config.resolve_llm_enabled() is True
+    assert caplog.records == []
+
+
+def test_unreadable_config_leaves_other_settings_alone(tmp_path, monkeypatch):
+    from mnemosyne.core import config
+
+    (tmp_path / "config.yaml").write_text("llm_enabled: [\n", encoding="utf-8")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
+
+    assert config.peek_bool("host_llm_enabled", False) is True
+
+
+def test_unreadable_config_sends_nothing_during_sleep(tmp_path, remote):
+    base_url, requests = remote
+
+    result = _sleep_once(
+        tmp_path, base_url, yaml_enabled="[",
+        extra_env={"MNEMOSYNE_HOST_LLM_ENABLED": "true"},
+    )
+
+    assert result["status"] == "consolidated"
+    assert (result["host"], len(requests), result["local"]) == (0, 0, 0)
