@@ -600,7 +600,7 @@ _OPENER_PREFIX = (
 )
 _EN_AUXILIARY = (
     r"(?:do|does|did|should|would|could|can|must|might|will|may|shall"
-    r"|am|is|are|were|have|has)"
+    r"|am|is|are|have|has)"
 )
 _EN_NEGATED = (
     r"(?:(?:do|does|did|should|would|could|must|is|are|was|were|have|has)n['’]t"
@@ -619,25 +619,30 @@ _EN_SUBJECT = (
 _EN_DO_COMMAND = (
     r"(?:(?:not|remember|forget|let|be|please|always|never)\b"
     r"|(?:make|note|keep|check|tell|take|remind|use|avoid|ensure|verify|run|test"
-    r"|add|send|read|write|update)\s+(?:that|the|a|an|this|these|those|it|them"
+    r"|add|send|read|write|update|confirm|mention|explain|include|review)\s+(?:that|the|a|an|this|these|those|it|them"
     r"|me|us|my|our|your|to|in|sure|not"
     r"|i|you|we|they|he|she|if|whether|how|what|when|why|where)\b)"
 )
 # "Must" heads bare directives ("Must archive ..."), so it needs a subject too,
-# and so does "was" ("Was told ..." is a statement).
+# and so do "was" and "were" ("Were told ..." is a statement).
 _EN_OPENER = (
-    rf"(?:(?:was|will|may|have|must|{_EN_NEGATED})\s+{_EN_SUBJECT}"
+    rf"(?:(?:was|were|will|may|have|must|{_EN_NEGATED})\s+{_EN_SUBJECT}"
     rf"|do\s+(?!{_EN_DO_COMMAND})\w+"
     rf"|(?!(?:will|may|have|must|do)\b){_EN_AUXILIARY}\s+(?!not\b)\w+)"
 )
 _DE_VERB = (
     r"(?:muss|musst|müssen|soll|sollst|sollen|sollte|sollten|darf|darfst|dürfen"
     r"|kann|kannst|können|brauchen|möchte|möchten|würde|würden"
-    r"|haben|wollen|bin|ist|sind|war|warst|waren|wart)"
+    r"|haben|wollen|bin|ist|sind)"
 )
 _DE_PRONOUN = r"(?:ich|du|er|sie|es|wir|ihr|man)"
-# These also open an imperative ("Habe immer ... dabei"), so they need a subject.
-_DE_IMPERATIVE_FORM = r"(?:habe|brauche)"
+# These also open an imperative ("Habe immer ... dabei") or a statement without
+# its subject ("War immer der Meinung ..."), so they need one.
+_DE_SUBJECT_FORM = r"(?:habe|brauche|war|warst|waren|wart)"
+# An auxiliary before an English pronoun is English whatever was detected.
+_EN_PRONOUN_QUESTION = (
+    rf"(?:{_EN_AUXILIARY}|{_EN_NEGATED}|was|were)\s+(?:i|you|we|they|he|she|it)"
+)
 _EN_QUESTION_WORD = r"(?:why|when|how|what|where|which|who)"
 _DE_QUESTION_WORD = r"(?:warum|wieso|weshalb|wann|wie|was|wo|wer|welche[rsnm]?)"
 # Openers are chosen by the language whose patterns extract: the English
@@ -648,8 +653,10 @@ _QUESTION_OPENER_RES = {
         ("en", rf"{_EN_QUESTION_WORD}|{_EN_OPENER}"),
         (
             "de",
-            rf"{_DE_QUESTION_WORD}|{_DE_VERB}|{_DE_IMPERATIVE_FORM}"
-            rf"(?:\s+(?:auch|denn|nicht|eigentlich|jetzt))*\s+{_DE_PRONOUN}",
+            rf"{_DE_QUESTION_WORD}|{_DE_VERB}|{_DE_SUBJECT_FORM}"
+            rf"(?:\s+(?:auch|denn|nicht|eigentlich|jetzt))*\s+{_DE_PRONOUN}"
+            # Language detection reads "will" and "die" as German.
+            rf"|{_EN_QUESTION_WORD}|{_EN_PRONOUN_QUESTION}",
         ),
     )
 }
@@ -661,12 +668,13 @@ _BARE_QUESTION_HEAD_RES = {
         (
             "en",
             _EN_QUESTION_WORD,
-            rf"(?:{_EN_AUXILIARY}|{_EN_NEGATED}|was)\s+(?:i|you|we|they|he|she|it)",
+            _EN_PRONOUN_QUESTION,
         ),
         (
             "de",
             _DE_QUESTION_WORD,
-            rf"(?:{_DE_VERB}|{_DE_IMPERATIVE_FORM})\s+{_DE_PRONOUN}",
+            rf"(?:{_DE_VERB}|{_DE_SUBJECT_FORM})\s+{_DE_PRONOUN}"
+            rf"|{_EN_PRONOUN_QUESTION}",
         ),
     )
 }

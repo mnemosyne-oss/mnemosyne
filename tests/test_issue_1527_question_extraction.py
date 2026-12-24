@@ -236,3 +236,37 @@ def test_command_or_english_statement_keeps_exact_result(tmp_path, text):
         ["need to archive the draft"],
         ["I need to archive the draft"],
     )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Will the team say I need to archive the draft?",
+        "Were the notes clear that I need to archive the draft?",
+        # English questions that language detection reads as German.
+        "Do you think I will need to archive the draft before I die?",
+        "Should I, after lunch, do what I will need to do before I die?",
+    ],
+)
+def test_english_question_stores_nothing(tmp_path, text):
+    assert _extracted(tmp_path, text) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Were told I need to archive the draft, can you help?",
+        "Do confirm that I need to archive the draft, can you help?",
+    ],
+)
+def test_english_statement_keeps_exact_result(tmp_path, text):
+    assert _extracted(tmp_path, text) == (
+        ["need to archive the draft"],
+        ["I need to archive the draft"],
+    )
+
+
+def test_german_statement_without_subject_keeps_exact_result(tmp_path):
+    text = "War immer der Meinung ich muss den Entwurf archivieren, kannst du helfen?"
+
+    assert _extracted(tmp_path, text) == (["immer der Meinung ich muss den Entwurf archivieren"], [])
