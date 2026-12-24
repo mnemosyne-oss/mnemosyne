@@ -87,7 +87,7 @@ def test_inherited_acl_is_dropped_when_the_file_had_none(config_file, monkeypatc
     def inheriting(target, temporary, mode):
         # A default ACL on the folder gives the temporary file one of its own.
         xattrs.values[(os.fspath(temporary), ACCESS)] = b"inherited"
-        copy(target, temporary, mode)
+        return copy(target, temporary, mode)
 
     monkeypatch.setattr(config_module, "_copy_mode_and_acl", inheriting)
 
@@ -104,7 +104,7 @@ def test_temporary_file_starts_closed_to_others(config_file, monkeypatch):
 
     def observing(target, temporary, mode):
         seen.append(os.stat(temporary).st_mode & 0o777)
-        copy(target, temporary, mode)
+        return copy(target, temporary, mode)
 
     monkeypatch.setattr(config_module, "_copy_mode_and_acl", observing)
     previous_umask = os.umask(0o022)
@@ -189,3 +189,106 @@ def test_real_linux_acl_survives_a_rewrite(config_file):
     _rewrite(config_file)
 
     assert os.getxattr(config_file, ACCESS) == acl
+
+
+@pytest.mark.parametrize("change", ["acl", "mode", "acl_removed"])
+def test_write_is_refused_when_permissions_change_meanwhile(config_file, monkeypatch, change):
+    xattrs = FakeXattrs(monkeypatch)
+    _record_replaced(monkeypatch, xattrs)
+    xattrs.values[(config_file, ACCESS)] = b"acl"
+    copy = config_module._copy_mode_and_acl
+
+    def changing(target, temporary, mode):
+        copied = copy(target, temporary, mode)
+        # Someone else edits the permissions while the new file is written.
+        if change == "acl":
+            xattrs.values[(config_file, ACCESS)] = b"tightened"
+        elif change == "acl_removed":
+            del xattrs.values[(config_file, ACCESS)]
+        else:
+            os.chmod(config_file, 0o400)
+        return copied
+
+    monkeypatch.setattr(config_module, "_copy_mode_and_acl", changing)
+
+    with pytest.raises(OSError, match="permissions changed"):
+        _rewrite(config_file)
+
+    with open(config_file, encoding="utf-8") as handle:
+        assert handle.read() == "a: 1\n"
+    assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]
+
+
+def test_write_is_refused_when_an_inherited_acl_cannot_be_removed(config_file, monkeypatch):
+    FakeXattrs(monkeypatch)
+
+    def refused(*args):
+        raise OSError(errno.EPERM, "not permitted")
+
+    monkeypatch.setattr(os, "removexattr", refused)
+
+    with pytest.raises(OSError, match="access ACL"):
+        _rewrite(config_file)
+
+    with open(config_file, encoding="utf-8") as handle:
+        assert handle.read() == "a: 1\n"
+    assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
+def test_platform_without_xattr_calls_keeps_the_mode(config_file, monkeypatch):
+    monkeypatch.delattr(os, "getxattr", raising=False)
+    os.chmod(config_file, 0o640)
+
+    _rewrite(config_file)
+
+    assert os.stat(config_file).st_mode & 0o777 == 0o640
+    with open(config_file, encoding="utf-8") as handle:
+        assert handle.read() == "a: 2\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
+def test_temporary_file_stays_private_while_it_is_written(config_file, monkeypatch):
+    from pathlib import Path
+
+    xattrs = FakeXattrs(monkeypatch)
+    _record_replaced(monkeypatch, xattrs)
+    xattrs.values[(config_file, ACCESS)] = b"acl"
+    os.chmod(config_file, 0o640)
+
+    with _atomic_config_write(Path(config_file)) as handle:
+        handle.write("a: 2\n")
+        temporary = os.path.realpath(handle.name)
+        assert os.stat(temporary).st_mode & 0o777 == 0o600
+        assert (temporary, ACCESS) not in xattrs.values
+
+    assert os.stat(config_file).st_mode & 0o777 == 0o640
+    assert xattrs.values[(config_file, ACCESS)] == b"acl"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
+def test_mode_changed_before_the_acl_is_read_is_never_applied(config_file, monkeypatch):
+    xattrs = FakeXattrs(monkeypatch)
+    xattrs.values[(config_file, ACCESS)] = b"acl"
+    os.chmod(config_file, 0o660)
+    read = os.getxattr
+    chmod = os.chmod
+    applied = []
+
+    def lowering(path, name):
+        chmod(config_file, 0o640)  # the mask is tightened under our feet
+        return read(path, name)
+
+    def recording(path, mode):
+        applied.append(mode)
+        chmod(path, mode)
+
+    monkeypatch.setattr(os, "getxattr", lowering)
+    monkeypatch.setattr(os, "chmod", recording)
+
+    with pytest.raises(OSError, match="permissions changed"):
+        _rewrite(config_file)
+
+    assert applied == []
+    assert (config_file, ACCESS) in xattrs.values
+    assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]

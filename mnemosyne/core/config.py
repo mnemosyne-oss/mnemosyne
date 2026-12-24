@@ -363,23 +363,39 @@ _ACCESS_ACL = "system.posix_acl_access"
 _NO_ATTRIBUTE = getattr(errno, "ENODATA", None)
 
 
-def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> None:
+def _read_acl(target: Path) -> Optional[bytes]:
+    """The Linux access ACL of ``target``, or None where there is none."""
+    if not hasattr(os, "getxattr"):
+        return None
+    try:
+        return os.getxattr(target, _ACCESS_ACL)
+    except OSError as exc:
+        if exc.errno not in (_NO_ATTRIBUTE, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        return None
+
+
+def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[bytes]:
     """Give ``temporary`` the permissions of ``target``, ACL included (Linux).
+    Returns the ACL that was copied.
 
     With an ACL, the group bits of the mode are its mask, so a mode copied
     without it could grant the owning group access it did not have.
     """
+    unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP)
+    cannot_keep = f"Not writing {target}: the replacement cannot keep its access ACL."
+    try:
+        acl = _read_acl(target)
+    except OSError as exc:
+        raise OSError(exc.errno, cannot_keep) from exc
+    # The mode and the ACL have to belong together before either is applied.
+    if target.stat().st_mode != mode:
+        raise OSError(f"Not writing {target}: its permissions changed while writing.")
     if not hasattr(os, "getxattr"):
         os.chmod(temporary, stat.S_IMODE(mode))
-        return
-    unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP)
+        return None
     try:
-        try:
-            acl = os.getxattr(target, _ACCESS_ACL)
-        except OSError as exc:
-            if exc.errno not in (_NO_ATTRIBUTE, *unsupported):
-                raise
-            acl = None
+        if acl is None:
             # A default ACL on the folder must not add access the file lacked.
             try:
                 os.removexattr(temporary, _ACCESS_ACL)
@@ -391,9 +407,20 @@ def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> None:
             os.setxattr(temporary, _ACCESS_ACL, acl)
         os.chmod(temporary, stat.S_IMODE(mode))
     except OSError as exc:
-        raise OSError(
-            exc.errno, f"Not writing {target}: the replacement cannot keep its access ACL."
-        ) from exc
+        raise OSError(exc.errno, cannot_keep) from exc
+    return acl
+
+
+def _check_unchanged(target: Path, previous: os.stat_result, acl: Optional[bytes]) -> None:
+    """Refuse to publish permissions that ``target`` no longer has."""
+    current = target.stat()
+    if (current.st_mode, current.st_uid, current.st_gid, _read_acl(target)) != (
+        previous.st_mode,
+        previous.st_uid,
+        previous.st_gid,
+        acl,
+    ):
+        raise OSError(f"Not writing {target}: its permissions changed while writing.")
 
 
 @contextmanager
@@ -438,9 +465,15 @@ def _atomic_config_write(path: Path):
                                 f"Not writing {target}: the replacement cannot keep its {what}. "
                                 "Run as the file's owner."
                             ) from exc
-                _copy_mode_and_acl(target, temporary, previous.st_mode)
             yield handle
+        # Permissions come last: the file stays private while it is written.
+        if previous is not None:
+            acl = _copy_mode_and_acl(target, temporary, previous.st_mode)
         for attempt in range(5):
+            # Checked right before the swap. No call compares and replaces in
+            # one step, so a change in that instant still goes unnoticed.
+            if previous is not None:
+                _check_unchanged(target, previous, acl)
             try:
                 os.replace(temporary, target)
                 break
