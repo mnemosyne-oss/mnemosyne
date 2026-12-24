@@ -663,7 +663,7 @@ _QUESTION_OPENER_RES = {
 # An opener with nothing but its subject, as in "Should I, after lunch, ...".
 # It still governs the clause after the parenthesis.
 _BARE_QUESTION_HEAD_RES = {
-    lang: re.compile(rf"{_OPENER_PREFIX}(?:{word}\s+)?{head}\s*", re.IGNORECASE)
+    lang: re.compile(rf"{_OPENER_PREFIX}(?:{word}\s+)?(?:{head})\s*", re.IGNORECASE)
     for lang, word, head in (
         (
             "en",

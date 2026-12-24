@@ -270,3 +270,10 @@ def test_german_statement_without_subject_keeps_exact_result(tmp_path):
     text = "War immer der Meinung ich muss den Entwurf archivieren, kannst du helfen?"
 
     assert _extracted(tmp_path, text) == (["immer der Meinung ich muss den Entwurf archivieren"], [])
+
+
+@pytest.mark.parametrize("space", ["", " "])
+def test_space_before_the_comma_keeps_a_german_question(tmp_path, space):
+    text = f"Muss ich{space}, nach dem Essen, immer einen Ersatzschlüssel mitnehmen?"
+
+    assert _extracted(tmp_path, text) == ([], [])
