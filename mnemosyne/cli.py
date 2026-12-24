@@ -53,8 +53,7 @@ def _usage(message: str, exit_code: int = 2) -> NoReturn:
 def _require_value(rest, i, flag, parser):
     """Extract a value for a CLI flag at position i. Returns (parsed_value, i+2).
 
-    Raises SystemExit if the flag is at the end of the argument list (missing
-    value). Used by hygiene audit/status/restore parsers.
+    Raises SystemExit if the flag is last or followed by another long option.
     """
     if i + 1 >= len(rest) or rest[i + 1].startswith("--"):
         _fail(f"{flag} requires a value")
@@ -1709,6 +1708,8 @@ def cmd_hygiene(args):
     """hygiene audit|clean|restore — noise detection and safe cleanup (issue #428)."""
 
     from mnemosyne.core.hygiene import (
+        ACTION_OVERRIDE_ERROR,
+        DELETE_OVERRIDE_ERROR,
         NoiseCandidate,
         audit_noise,
         clean_noise,
@@ -1847,9 +1848,8 @@ def cmd_hygiene(args):
 
         i = 0
         while i < len(rest):
-            if rest[i] == "--action" and i + 1 < len(rest):
-                action = rest[i + 1]
-                i += 2
+            if rest[i] == "--action":
+                action, i = _require_value(rest, i, "--action", lambda value, _: value)
             elif rest[i] == "--confirm":
                 confirm = True
                 dry_run = False
@@ -1923,9 +1923,9 @@ def cmd_hygiene(args):
             _fail("hygiene_clean_failed", exit_code=1)
 
         if result.errors:
-            from mnemosyne.core.hygiene import DELETE_OVERRIDE_ERROR
-            if DELETE_OVERRIDE_ERROR in result.errors:
-                _fail(DELETE_OVERRIDE_ERROR, exit_code=1)
+            for message in (DELETE_OVERRIDE_ERROR, ACTION_OVERRIDE_ERROR):
+                if message in result.errors:
+                    _fail(message, exit_code=1)
             _fail("hygiene_clean_failed", exit_code=1)
 
         mode = "DRY RUN" if dry_run else "APPLIED"

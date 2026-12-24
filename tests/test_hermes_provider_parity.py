@@ -89,6 +89,45 @@ def _config_schema(module):
 
 
 @pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
+def test_cjk_bigram_prefetch_keeps_only_the_relevant_long_note(
+    provider_modules, provider_name, tmp_path, monkeypatch,
+):
+    from mnemosyne.core.beam import BeamMemory
+
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    query = "定時実行のバッチが前回の処理と重なって二重に動かないようにするには、どんな方法がありますか？"
+    relevant = (
+        "cronジョブの重複実行対策として、ジョブ開始時にファイルロックを使い排他制御を行う。"
+        "ロック取得に失敗した場合は前回の実行が残っているとみなし、そのまま終了してログに警告を出力する。"
+        "実行時間が長引くケースに備え、タイムアウトは三十分に設定する。"
+        "定義は毎日二時に起動し、同一ホストで複数台が動く場合は対象ホストを限定すること。"
+    )
+    unrelated = (
+        "蘭の栽培では日照と通風を確保し、鉢土の表面が乾いてから水を与える。"
+        "春になると植え替えを行い、鉢底の石を入れ替える。温室では新芽が傷つかないように棚の位置や照明を調整する。",
+        "博物館の展示室には陶器や木彫の資料が多数並べられ、入口では来場者に案内図を配布する。"
+        "展示替えの前には保存状態を確認し、照明の明るさと湿度を記録する。解説文の翻訳は学芸員が確認する。",
+    )
+    provider = provider_modules[provider_name].MnemosyneMemoryProvider()
+    memory = BeamMemory(session_id="cjk-prefetch", db_path=tmp_path / "prefetch.db")
+    provider._beam = memory
+    try:
+        target = memory.remember(relevant, source="fact", scope="session", importance=0.9)
+        assert target
+        for note in unrelated:
+            assert memory.remember(note, source="fact", scope="session", importance=0.9)
+
+        block = provider.prefetch(query)
+        assert "ファイルロック" in block
+        assert "蘭の栽培" not in block
+        assert "博物館の展示室" not in block
+        assert provider.prefetch("月面の養蜂場で使う耐火レンガの選定") == ""
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
 def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, tmp_path):
     from mnemosyne.core.beam import BeamMemory
 
