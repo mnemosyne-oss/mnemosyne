@@ -57,6 +57,9 @@ def _extracted(tmp_path, text):
         "Do people think I need to archive the draft?",
         "Don't I, after lunch, always archive finished drafts?",
         "Habe ich immer einen Ersatzschlüssel dabei?",
+        "Brauche auch ich immer einen Ersatzschlüssel?",
+        "Do test results mean I need to archive the draft?",
+        "Must I always archive finished drafts?",
         "I know who this is addressed to\n2) Do I need to archive the draft?",
         "2) Should I, after lunch, always archive finished drafts?",
     ],
@@ -81,6 +84,7 @@ def test_question_stores_nothing(tmp_path, text):
         "Should I, after lunch, call the team; I need to archive the draft, can you help?",
         "Should I, after lunch, call the team: I need to archive the draft, can you help?",
         "2) I need to archive the draft, can you help?",
+        "Must archive the draft, can you help? I need to archive the draft.",
         "Can you help, I need to archive the draft?",
         "Is this right\nI need to archive the draft.",
         "- Should I keep it?\n- I need to archive the draft.",
@@ -169,6 +173,36 @@ def test_many_matches_in_one_sentence_are_classified_quickly(head):
     sentences = beam_module._sentence_ends(text)
     started = time.perf_counter()
     for index in range(20000):
+        beam_module._is_in_question(text, len(head) + index * len(unit) + 2, sentences)
+
+    assert time.perf_counter() - started < 2
+
+
+def test_statement_after_a_quoted_question_is_extracted(tmp_path):
+    text = '"Do I need to archive the draft?" I need to save the notes, can you help?'
+
+    assert _extracted(tmp_path, text) == (
+        ["need to save the notes"],
+        ["I need to save the notes"],
+    )
+
+
+def test_bare_directive_before_a_question_is_kept(tmp_path):
+    instructions, _ = _extracted(tmp_path, "Must archive the draft, can you help?")
+
+    assert instructions == ["Must archive the draft"]
+
+
+@pytest.mark.parametrize("comma", [" ", ", "])
+def test_long_head_shared_by_many_matches_is_classified_once(comma):
+    from mnemosyne.core import beam as beam_module
+
+    head = "also " * 3000
+    unit = "I need to archive the draft" + comma
+    text = head + unit * 3000 + "?"
+    sentences = beam_module._sentence_ends(text)
+    started = time.perf_counter()
+    for index in range(3000):
         beam_module._is_in_question(text, len(head) + index * len(unit) + 2, sentences)
 
     assert time.perf_counter() - started < 2

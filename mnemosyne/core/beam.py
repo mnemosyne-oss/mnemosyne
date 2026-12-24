@@ -584,7 +584,9 @@ _VERSION_STRING_RE = re.compile(
 # German only: the openers are an inverted verb or a question word.
 # A line that goes on in lower case is a wrapped sentence, not a new one. The
 # lookbehind keeps a long run of punctuation from being rescanned at each mark.
-_SENTENCE_END_RE = re.compile(r"(?<![.!?])[.!?]+(?=\s|$)|\n(?![^\S\n]*[a-zäöüß])")
+_SENTENCE_END_RE = re.compile(
+    r"""(?<![.!?])[.!?]+(?=["'”’“»)\]]*(?:\s|$))|\n(?![^\S\n]*[a-zäöüß])"""
+)
 # A line that stops on one of these words goes on, unless a new item follows.
 _NEW_ITEM_RE = re.compile(r"[^\S\n]*(?:\n|[-*•]\s|\d+[.)]\s)")
 _DANGLING_WORD_RE = re.compile(
@@ -611,15 +613,20 @@ _EN_SUBJECT = (
     r"(?:i|you|we|they|he|she|it|the|a|an|this|that|these|those|my|our|your"
     r"|his|her|their|there|any\w+|some\w+|every\w+|(?-i:[A-Z]\w*))"
 )
-# "Do remember ..." and "Do not ..." are commands, not "Do people ...?".
+# "Do remember ..." and "Do not ..." are commands, not "Do people ...?". A verb
+# that can also be a noun only commands when an object follows it, so that
+# "Do test results ..." stays a question.
 _EN_DO_COMMAND = (
-    r"(?:not|remember|forget|make|note|keep|check|let|be|tell|please|take|remind"
-    r"|always|never|use|avoid|ensure|verify|run|test|add|send|read|write|update)"
+    r"(?:(?:not|remember|forget|let|be|please|always|never)\b"
+    r"|(?:make|note|keep|check|tell|take|remind|use|avoid|ensure|verify|run|test"
+    r"|add|send|read|write|update)\s+(?:that|the|a|an|this|these|those|it|them"
+    r"|me|us|my|our|your|to|in|sure|not)\b)"
 )
+# "Must" heads bare directives ("Must archive ..."), so it needs a subject too.
 _EN_OPENER = (
-    rf"(?:(?:will|may|have|{_EN_NEGATED})\s+{_EN_SUBJECT}"
-    rf"|do\s+(?!{_EN_DO_COMMAND}\b)\w+"
-    rf"|(?!(?:will|may|have|do)\b){_EN_AUXILIARY}\s+(?!not\b)\w+)"
+    rf"(?:(?:will|may|have|must|{_EN_NEGATED})\s+{_EN_SUBJECT}"
+    rf"|do\s+(?!{_EN_DO_COMMAND})\w+"
+    rf"|(?!(?:will|may|have|must|do)\b){_EN_AUXILIARY}\s+(?!not\b)\w+)"
 )
 _DE_VERB = (
     r"(?:muss|musst|müssen|soll|sollst|sollen|sollte|sollten|darf|darfst|dürfen"
@@ -634,7 +641,7 @@ _QUESTION_WORD = (
     r"|wer|welche[rsnm]?)"
 )
 _QUESTION_OPENER_RE = re.compile(
-    rf"{_OPENER_PREFIX}(?:{_QUESTION_WORD}|{_EN_OPENER}|{_DE_VERB}|{_DE_IMPERATIVE_FORM}\s+{_DE_PRONOUN})\b",
+    rf"{_OPENER_PREFIX}(?:{_QUESTION_WORD}|{_EN_OPENER}|{_DE_VERB}|{_DE_IMPERATIVE_FORM}(?:\s+(?:auch|denn|nicht|eigentlich|jetzt))*\s+{_DE_PRONOUN})\b",
     re.IGNORECASE,
 )
 # An opener with nothing but its subject, as in "Should I, after lunch, ...".
@@ -649,8 +656,9 @@ _BARE_QUESTION_HEAD_RE = re.compile(
 
 def _sentence_ends(
     content: str,
-) -> Tuple[List[int], List[Tuple[int, bool]], List[int], List[int]]:
-    """Sentence starts, (end, is question) pairs, separators and hard breaks."""
+) -> Tuple[List[int], List[Tuple[int, bool]], List[int], List[int], Dict]:
+    """Sentence starts, (end, is question) pairs, separators, hard breaks and
+    a cache of the heads already classified."""
     starts, ends = [], []
     for match in _SENTENCE_END_RE.finditer(content):
         at = match.start()
@@ -663,13 +671,14 @@ def _sentence_ends(
         starts.append(at)
         ends.append((match.end(), "?" in match.group()))
     separators = [m.start() for m in re.finditer(r"[,;:]", content)]
-    return starts, ends, separators, [at for at in separators if content[at] != ","]
+    hard = [at for at in separators if content[at] != ","]
+    return starts, ends, separators, hard, {}
 
 
 def _is_in_question(
     content: str,
     start: int,
-    sentences: Tuple[List[int], List[Tuple[int, bool]], List[int], List[int]],
+    sentences: Tuple[List[int], List[Tuple[int, bool]], List[int], List[int], Dict],
 ) -> bool:
     """Whether the match at ``start`` belongs to a question.
 
@@ -677,7 +686,7 @@ def _is_in_question(
     in has to open like a question. "I need to file this, can you help?" keeps
     its statement. Looked up by position: this runs once per match.
     """
-    starts, ends, separators, breaks = sentences
+    starts, ends, separators, breaks, heads = sentences
     index = bisect.bisect_left(starts, start)
     if index == len(ends) or not ends[index][1]:
         return False
@@ -687,14 +696,23 @@ def _is_in_question(
     clause = begin
     if before > first:
         clause = separators[before - 1] + 1
-        # A bare head reaches across commas, not into a new clause after ";" or ":".
         hard = bisect.bisect_left(breaks, separators[first])
-        if (hard == len(breaks) or breaks[hard] >= start) and (
-            _BARE_QUESTION_HEAD_RE.fullmatch(content, begin, separators[first])
-        ):
-            return True
-    # A match can open the clause itself, as in "Muss ich ...?".
-    return _QUESTION_OPENER_RE.match(content, clause, start + 20) is not None
+        if hard == len(breaks) or breaks[hard] >= start:
+            key = ("bare", begin)
+            if key not in heads:
+                heads[key] = bool(
+                    _BARE_QUESTION_HEAD_RE.fullmatch(content, begin, separators[first])
+                )
+            if heads[key]:
+                return True
+    key = ("opener", clause)
+    if key not in heads:
+        # A match can open the clause itself, as in "Muss ich ...?". The opener
+        # never reaches past the next separator.
+        after = bisect.bisect_left(separators, clause)
+        limit = separators[after] if after < len(separators) else ends[index][0]
+        heads[key] = bool(_QUESTION_OPENER_RE.match(content, clause, limit))
+    return heads[key]
 
 
 # On Fly.io and other ephemeral VMs, only ~/.hermes is persisted.
