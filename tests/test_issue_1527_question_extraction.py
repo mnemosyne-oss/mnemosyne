@@ -8,6 +8,7 @@ from mnemosyne.core.beam import BeamMemory
 
 
 def _extracted(tmp_path, text):
+    tmp_path.mkdir(exist_ok=True)
     beam = BeamMemory(session_id="t", db_path=tmp_path / "m.db")
     memory_id = beam.remember(text, source="conversation")
     stored = beam.conn.execute(
@@ -283,3 +284,35 @@ def test_english_question_word_before_a_parenthetical_read_as_german(tmp_path):
     text = "Why do you, after lunch, think I will need to archive the draft before I die?"
 
     assert _extracted(tmp_path, text) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Do I need to archive the draft for Dr. Smith?",
+        "Do I need to compare it, e.g. with the old draft?",
+        "Muss ich den Entwurf z.B. immer archivieren?",
+    ],
+)
+def test_abbreviation_does_not_end_a_question(tmp_path, text):
+    assert _extracted(tmp_path, text) == ([], [])
+
+
+@pytest.mark.parametrize("pronoun", ["I", "i"])
+def test_lowercase_question_on_its_own_line_adds_nothing(tmp_path, pronoun):
+    text = f"I need to archive the draft\ndo {pronoun} need to delete the notes?"
+
+    assert _extracted(tmp_path, text) == (
+        ["need to archive the draft"],
+        ["I need to archive the draft"],
+    )
+
+
+def test_lowercase_german_question_on_its_own_line_adds_nothing(tmp_path):
+    text = "Ich muss den Entwurf immer archivieren\nmuss ich die Notizen immer löschen?"
+    plain = _extracted(tmp_path, "Ich muss den Entwurf immer archivieren")
+
+    assert plain[0]
+    instructions, _ = _extracted(tmp_path / "second", text)
+
+    assert not any("löschen" in instruction for instruction in instructions)

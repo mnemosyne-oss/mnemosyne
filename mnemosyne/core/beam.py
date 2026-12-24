@@ -584,8 +584,21 @@ _VERSION_STRING_RE = re.compile(
 # German only: the openers are an inverted verb or a question word.
 # A line that goes on in lower case is a wrapped sentence, not a new one. The
 # lookbehind keeps a long run of punctuation from being rescanned at each mark.
+# The period of these does not end a sentence.
+_ABBREVIATIONS = ("Dr", "Mr", "Mrs", "Ms", "Prof", "vs", "e\\.g", "i\\.e", "z\\.B", "bzw")
+_NOT_ABBREVIATION = (
+    "(?!" + "|".join(rf"(?<=\b{word})\.[^\S\n]" for word in _ABBREVIATIONS) + ")"
+)
+# A lowercase line goes on with the one before, unless it starts a question.
+_NEW_LINE_END = (
+    r"\n(?:(?![^\S\n]*[a-zäöüß])"
+    r"|(?=[^\S\n]*(?:(?:do|does|did|can|could|should|would|will|am|is|are)"
+    r"\s+(?:[iI]|you|we|they|he|she|it)|(?:muss|soll|kann|darf)\s+(?:ich|man|wir))\b))"
+)
 _SENTENCE_END_RE = re.compile(
-    r"""(?<![.!?])[.!?]+(?=["'”’“»)\]]*(?:\s|$))|\n(?![^\S\n]*[a-zäöüß])"""
+    rf"(?<![.!?]){_NOT_ABBREVIATION}"
+    r"""[.!?]+(?=["'”’“»)\]]*(?:\s|$))|"""
+    + _NEW_LINE_END
 )
 # A line that stops on one of these words goes on, unless a new item follows.
 _NEW_ITEM_RE = re.compile(r"[^\S\n]*(?:\n|[-*•]\s|\d+[.)]\s)")
