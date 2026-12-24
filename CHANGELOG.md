@@ -11,6 +11,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
 ### Fixed
+- **A question is no longer stored as an instruction or a preference (#1527).** “Do I need to archive the draft?” was saved as both and could come back as the user's preference. English and German questions that end with a question mark are now skipped. Entries already stored are not removed.
 - **Preserve relevant long notes with CJK bigram recall (Refs #1491).** The opt-in working-memory scorer uses query coverage when a longer note matches at least two adjacent Han bigrams or complete Katakana terms. The default scorer is unchanged.
 - **Recall no longer repeats the episode full-text search once per candidate (#1518).** The final rank pass streams a single `MATCH`, which cuts seconds off recall for long queries. Returned rows and ranks are unchanged.
 - **Clarify `hygiene clean --action` errors (follow-up to #1484).** The CLI now reports a missing value or lists the allowed actions for an unknown value instead of reporting `hygiene_clean_failed`.
