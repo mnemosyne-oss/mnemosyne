@@ -206,3 +206,33 @@ def test_long_head_shared_by_many_matches_is_classified_once(comma):
         beam_module._is_in_question(text, len(head) + index * len(unit) + 2, sentences)
 
     assert time.perf_counter() - started < 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Were you wrong to say I need to archive the draft?",
+        "Weren't you the one saying I need to archive the draft?",
+        "Was I wrong to say I need to archive the draft?",
+        "War ich immer der Meinung ich muss den Entwurf archivieren?",
+        "Waren wir nicht immer dafür dass ich nie ohne Schlüssel gehe?",
+    ],
+)
+def test_past_tense_question_stores_nothing(tmp_path, text):
+    assert _extracted(tmp_path, text) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Do note I need to archive the draft, can you help?",
+        "Do check if I need to archive the draft, can you help?",
+        # "was" is a German question word, but no opener of an English statement.
+        "Was told I need to archive the draft, can you help?",
+    ],
+)
+def test_command_or_english_statement_keeps_exact_result(tmp_path, text):
+    assert _extracted(tmp_path, text) == (
+        ["need to archive the draft"],
+        ["I need to archive the draft"],
+    )

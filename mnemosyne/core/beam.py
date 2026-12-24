@@ -600,10 +600,10 @@ _OPENER_PREFIX = (
 )
 _EN_AUXILIARY = (
     r"(?:do|does|did|should|would|could|can|must|might|will|may|shall"
-    r"|am|is|are|have|has)"
+    r"|am|is|are|were|have|has)"
 )
 _EN_NEGATED = (
-    r"(?:(?:do|does|did|should|would|could|must|is|are|have|has)n['’]t"
+    r"(?:(?:do|does|did|should|would|could|must|is|are|was|were|have|has)n['’]t"
     r"|can['’]t|won['’]t)"
 )
 # An auxiliary only counts when it cannot open a command or a statement:
@@ -620,38 +620,56 @@ _EN_DO_COMMAND = (
     r"(?:(?:not|remember|forget|let|be|please|always|never)\b"
     r"|(?:make|note|keep|check|tell|take|remind|use|avoid|ensure|verify|run|test"
     r"|add|send|read|write|update)\s+(?:that|the|a|an|this|these|those|it|them"
-    r"|me|us|my|our|your|to|in|sure|not)\b)"
+    r"|me|us|my|our|your|to|in|sure|not"
+    r"|i|you|we|they|he|she|if|whether|how|what|when|why|where)\b)"
 )
-# "Must" heads bare directives ("Must archive ..."), so it needs a subject too.
+# "Must" heads bare directives ("Must archive ..."), so it needs a subject too,
+# and so does "was" ("Was told ..." is a statement).
 _EN_OPENER = (
-    rf"(?:(?:will|may|have|must|{_EN_NEGATED})\s+{_EN_SUBJECT}"
+    rf"(?:(?:was|will|may|have|must|{_EN_NEGATED})\s+{_EN_SUBJECT}"
     rf"|do\s+(?!{_EN_DO_COMMAND})\w+"
     rf"|(?!(?:will|may|have|must|do)\b){_EN_AUXILIARY}\s+(?!not\b)\w+)"
 )
 _DE_VERB = (
     r"(?:muss|musst|müssen|soll|sollst|sollen|sollte|sollten|darf|darfst|dürfen"
     r"|kann|kannst|können|brauchen|möchte|möchten|würde|würden"
-    r"|haben|wollen|bin|ist|sind)"
+    r"|haben|wollen|bin|ist|sind|war|warst|waren|wart)"
 )
 _DE_PRONOUN = r"(?:ich|du|er|sie|es|wir|ihr|man)"
 # These also open an imperative ("Habe immer ... dabei"), so they need a subject.
 _DE_IMPERATIVE_FORM = r"(?:habe|brauche)"
-_QUESTION_WORD = (
-    r"(?:why|when|how|what|where|which|who|warum|wieso|weshalb|wann|wie|was|wo"
-    r"|wer|welche[rsnm]?)"
-)
-_QUESTION_OPENER_RE = re.compile(
-    rf"{_OPENER_PREFIX}(?:{_QUESTION_WORD}|{_EN_OPENER}|{_DE_VERB}|{_DE_IMPERATIVE_FORM}(?:\s+(?:auch|denn|nicht|eigentlich|jetzt))*\s+{_DE_PRONOUN})\b",
-    re.IGNORECASE,
-)
+_EN_QUESTION_WORD = r"(?:why|when|how|what|where|which|who)"
+_DE_QUESTION_WORD = r"(?:warum|wieso|weshalb|wann|wie|was|wo|wer|welche[rsnm]?)"
+# Openers are chosen by the language whose patterns extract: the English
+# statement "was told ..." must not count as the German "was ...?".
+_QUESTION_OPENER_RES = {
+    lang: re.compile(rf"{_OPENER_PREFIX}(?:{openers})\b", re.IGNORECASE)
+    for lang, openers in (
+        ("en", rf"{_EN_QUESTION_WORD}|{_EN_OPENER}"),
+        (
+            "de",
+            rf"{_DE_QUESTION_WORD}|{_DE_VERB}|{_DE_IMPERATIVE_FORM}"
+            rf"(?:\s+(?:auch|denn|nicht|eigentlich|jetzt))*\s+{_DE_PRONOUN}",
+        ),
+    )
+}
 # An opener with nothing but its subject, as in "Should I, after lunch, ...".
 # It still governs the clause after the parenthesis.
-_BARE_QUESTION_HEAD_RE = re.compile(
-    rf"{_OPENER_PREFIX}(?:{_QUESTION_WORD}\s+)?"
-    rf"(?:(?:{_EN_AUXILIARY}|{_EN_NEGATED})\s+(?:i|you|we|they|he|she|it)"
-    rf"|(?:{_DE_VERB}|{_DE_IMPERATIVE_FORM})\s+{_DE_PRONOUN})\s*",
-    re.IGNORECASE,
-)
+_BARE_QUESTION_HEAD_RES = {
+    lang: re.compile(rf"{_OPENER_PREFIX}(?:{word}\s+)?{head}\s*", re.IGNORECASE)
+    for lang, word, head in (
+        (
+            "en",
+            _EN_QUESTION_WORD,
+            rf"(?:{_EN_AUXILIARY}|{_EN_NEGATED}|was)\s+(?:i|you|we|they|he|she|it)",
+        ),
+        (
+            "de",
+            _DE_QUESTION_WORD,
+            rf"(?:{_DE_VERB}|{_DE_IMPERATIVE_FORM})\s+{_DE_PRONOUN}",
+        ),
+    )
+}
 
 
 def _sentence_ends(
@@ -679,6 +697,7 @@ def _is_in_question(
     content: str,
     start: int,
     sentences: Tuple[List[int], List[Tuple[int, bool]], List[int], List[int], Dict],
+    lang: str = "en",
 ) -> bool:
     """Whether the match at ``start`` belongs to a question.
 
@@ -701,7 +720,7 @@ def _is_in_question(
             key = ("bare", begin)
             if key not in heads:
                 heads[key] = bool(
-                    _BARE_QUESTION_HEAD_RE.fullmatch(content, begin, separators[first])
+                    _BARE_QUESTION_HEAD_RES[lang].fullmatch(content, begin, separators[first])
                 )
             if heads[key]:
                 return True
@@ -711,7 +730,7 @@ def _is_in_question(
         # never reaches past the next separator.
         after = bisect.bisect_left(separators, clause)
         limit = separators[after] if after < len(separators) else ends[index][0]
-        heads[key] = bool(_QUESTION_OPENER_RE.match(content, clause, limit))
+        heads[key] = bool(_QUESTION_OPENER_RES[lang].match(content, clause, limit))
     return heads[key]
 
 
@@ -10730,7 +10749,7 @@ class BeamMemory:
             for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
                 instr = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
-                if sentences and _is_in_question(content, m.start(), sentences):
+                if sentences and _is_in_question(content, m.start(), sentences, lang):
                     continue
                 # Skip known false positives
                 _instr_lower = instr.lower()
@@ -10747,7 +10766,7 @@ class BeamMemory:
 
             # Preferences (PF support): evolving user tastes — language-aware
             for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
-                if sentences and _is_in_question(content, m.start(), sentences):
+                if sentences and _is_in_question(content, m.start(), sentences, lang):
                     continue
                 pref = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
