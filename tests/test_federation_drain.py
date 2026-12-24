@@ -1,0 +1,244 @@
+"""A drain of the pending conflict pairs walks the fleet once, not once per pair."""
+import os
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from mnemosyne.core import federation_handshake, fleet_census
+from mnemosyne.core import veracity_consolidation as vc
+from mnemosyne.core.veracity_consolidation import VeracityConsolidator
+
+
+@pytest.fixture
+def fleet(tmp_path, monkeypatch):
+    for name in ("MNEMOSYNE_FLEET_ROOT", "MNEMOSYNE_HOME", "MNEMOSYNE_SHARED_DB_PATH",
+                 "MNEMOSYNE_FEDERATION_HANDSHAKE", "MNEMOSYNE_FEDERATION_TOTAL_BUDGET_MS"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "profiles").mkdir()
+    db = tmp_path / "mnemosyne" / "data" / "mnemosyne.db"
+    db.parent.mkdir(parents=True)
+    walks = []
+    real = fleet_census.discover_banks
+
+    def counted(root):
+        walks.append(root)
+        return real(root)
+
+    monkeypatch.setattr(fleet_census, "discover_banks", counted)
+    consolidator = VeracityConsolidator(db_path=db)
+    consolidator.conn.execute(consolidator._PENDING_PAIR_TABLE_DDL)
+    consolidator.conn.commit()
+    yield consolidator, walks
+    consolidator.conn.close()
+
+
+def queue(consolidator, n):
+    """Queue one pair whose two facts exist, so the drain settles it."""
+    columns = list(consolidator.conn.execute("PRAGMA table_info(consolidated_facts)"))
+    for fact in (f"a{n}", f"b{n}"):
+        row = {c[1]: fact if c[1] in ("id", "subject", "object") else 0
+               for c in columns if c[3] or c[5]}
+        consolidator.conn.execute(
+            f"INSERT INTO consolidated_facts ({','.join(row)}) "
+            f"VALUES ({','.join('?' * len(row))})", list(row.values()))
+    consolidator.conn.execute(
+        "INSERT INTO conflict_probe_pending VALUES (?, ?, 'contradiction', ?)",
+        (f"a{n}", f"b{n}", n))
+    consolidator.conn.commit()
+
+
+def count(consolidator, table):
+    return consolidator.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def test_one_walk_per_drain(fleet):
+    consolidator, walks = fleet
+    for n in range(5):
+        queue(consolidator, n)
+    assert consolidator.retry_pending_conflicts() == 5
+    assert len(walks) == 1
+    assert count(consolidator, "conflicts") == 5
+
+
+def test_empty_queue_does_not_walk(fleet):
+    consolidator, walks = fleet
+    assert consolidator.retry_pending_conflicts() == 0
+    assert walks == []
+
+
+def test_disabled_handshake_does_not_walk(fleet, monkeypatch):
+    consolidator, walks = fleet
+    monkeypatch.setenv("MNEMOSYNE_FEDERATION_HANDSHAKE", "0")
+    queue(consolidator, 0)
+    assert consolidator.retry_pending_conflicts() == 1
+    assert walks == []
+
+
+def test_a_walk_slower_than_the_budget_still_settles(fleet, monkeypatch):
+    consolidator, _ = fleet
+    counted = fleet_census.discover_banks
+    monkeypatch.setattr(fleet_census, "discover_banks",
+                        lambda root: time.sleep(0.3) or counted(root))
+    monkeypatch.setenv("MNEMOSYNE_FEDERATION_TOTAL_BUDGET_MS", "200")
+    queue(consolidator, 0)
+    assert consolidator.retry_pending_conflicts() == 1
+    assert count(consolidator, "conflict_probe_pending") == 0
+
+
+def test_unreadable_peer_still_fails_closed(fleet, tmp_path):
+    consolidator, _ = fleet
+    (tmp_path / "broken.db").write_bytes(b"not a database" * 100)
+    queue(consolidator, 0)
+    assert consolidator.retry_pending_conflicts() == 0
+    assert count(consolidator, "conflict_probe_pending") == 1
+    assert count(consolidator, "conflicts") == 0
+
+
+def test_concurrent_caller_joins_the_running_drain(fleet, monkeypatch):
+    consolidator, walks = fleet
+    queue(consolidator, 0)
+    entered, release = threading.Event(), threading.Event()
+    probed = []
+    real_probe = federation_handshake.probe_fleet
+
+    def slow_probe(pair, *args, **kwargs):
+        probed.append(pair)
+        entered.set()
+        assert release.wait(10)
+        return real_probe(pair, *args, **kwargs)
+
+    monkeypatch.setattr(federation_handshake, "probe_fleet", slow_probe)
+    results = []
+
+    def drain():
+        other = VeracityConsolidator(db_path=consolidator.db_path)
+        try:
+            results.append(other.retry_pending_conflicts())
+        finally:
+            other.conn.close()
+
+    first = threading.Thread(target=drain)
+    first.start()
+    assert entered.wait(10)
+    queue(consolidator, 1)  # arrives after the running drain read the queue
+    assert consolidator.retry_pending_conflicts() == 0
+    release.set()
+    first.join(20)
+
+    assert results == [2]
+    assert probed == [("a0", "b0"), ("a1", "b1")]
+    assert count(consolidator, "conflict_probe_pending") == 0
+    assert vc._DRAINS == {}
+
+
+def test_a_failing_drain_releases_the_bank(fleet, monkeypatch):
+    consolidator, _ = fleet
+
+    def boom(attempted):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(consolidator, "_drain_pending_conflicts", boom)
+    with pytest.raises(KeyboardInterrupt):
+        consolidator.retry_pending_conflicts()
+    assert vc._DRAINS == {}
+
+
+@pytest.mark.parametrize("walk", [lambda root: [], lambda root: (_ for _ in ()).throw(ValueError("x"))],
+                         ids=["empty", "raises"])
+def test_unusable_enumeration_yields_no_shared_list(fleet, monkeypatch, walk):
+    consolidator, _ = fleet
+    queue(consolidator, 0)
+    monkeypatch.setattr(fleet_census, "discover_banks", walk)
+    assert consolidator._enumerate_fleet_banks() is None
+
+
+def test_a_peer_that_holds_the_pair_still_federates(fleet, tmp_path):
+    consolidator, _ = fleet
+    peer_db = tmp_path / "profiles" / "other" / "mnemosyne" / "data" / "mnemosyne.db"
+    peer_db.parent.mkdir(parents=True)
+    peer = VeracityConsolidator(db_path=peer_db, federation_probe=False)
+    peer.conn.execute(peer._PENDING_PAIR_TABLE_DDL)
+    peer.conn.commit()
+    queue(peer, 0)
+    assert peer.retry_pending_conflicts() == 1
+    peer.conn.close()
+    queue(consolidator, 0)
+    assert consolidator.retry_pending_conflicts() == 1
+    assert count(consolidator, "conflicts") == 0
+
+
+def test_caller_in_a_transaction_drains_inline(fleet, monkeypatch):
+    consolidator, _ = fleet
+    monkeypatch.setitem(vc._DRAINS, (os.path.realpath(consolidator.db_path), None), False)
+    consolidator.conn.execute("BEGIN")
+    seen = []
+    monkeypatch.setattr(consolidator, "_drain_pending_conflicts", lambda attempted: seen.append(1) or 0)
+    consolidator.retry_pending_conflicts()
+    consolidator.conn.rollback()
+    assert seen == [1]
+
+
+def test_reruns_are_capped(fleet, monkeypatch):
+    consolidator, _ = fleet
+    passes = []
+
+    def keeps_being_asked(attempted):
+        passes.append(1)
+        assert consolidator.retry_pending_conflicts() == 0
+        return 0
+
+    monkeypatch.setattr(consolidator, "_drain_pending_conflicts", keeps_being_asked)
+    consolidator.retry_pending_conflicts()
+    assert len(passes) == 1 + vc._DRAIN_MAX_RERUNS
+    assert vc._DRAINS == {}
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_forked_child_does_not_inherit_a_drain(fleet, monkeypatch):
+    monkeypatch.setitem(vc._DRAINS, ("bank", None), False)
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0 if not vc._DRAINS else 1)
+    assert os.waitpid(pid, 0)[1] == 0
+
+
+def test_a_long_pass_re_enumerates(fleet, monkeypatch):
+    consolidator, walks = fleet
+    for n in range(3):
+        queue(consolidator, n)
+    now = [0.0]
+    monkeypatch.setattr(vc, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+    real_probe = federation_handshake.probe_fleet
+
+    def slow_probe(pair, *args, **kwargs):
+        now[0] += 100  # the walk itself takes no time on this clock
+        return real_probe(pair, *args, **kwargs)
+
+    monkeypatch.setattr(federation_handshake, "probe_fleet", slow_probe)
+    assert consolidator.retry_pending_conflicts() == 3
+    assert len(walks) == 3
+
+
+def test_a_caller_arriving_as_the_owner_finishes_is_not_lost(fleet, monkeypatch):
+    consolidator, _ = fleet
+    real_guard = threading.Lock()
+    releases, passes = [], []
+
+    class Guard:
+        def __enter__(self):
+            real_guard.acquire()
+
+        def __exit__(self, *exc):
+            real_guard.release()
+            releases.append(1)
+            if len(releases) == 2:  # the owner has just decided to stop
+                consolidator.retry_pending_conflicts()
+
+    monkeypatch.setattr(vc, "_DRAIN_GUARD", Guard())
+    monkeypatch.setattr(consolidator, "_drain_pending_conflicts",
+                        lambda attempted: passes.append(1) or 0)
+    consolidator.retry_pending_conflicts()
+    assert len(passes) == 2
+    assert vc._DRAINS == {}

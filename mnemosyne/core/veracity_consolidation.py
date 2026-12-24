@@ -25,6 +25,7 @@ Conflict resolution:
 import contextlib
 import hashlib
 import logging
+import os
 import sqlite3
 import json
 import threading
@@ -336,6 +337,30 @@ def _attributed_mention_counts(
         return counts
     return None
 
+
+#: Banks being drained in this process -> another pass was requested.
+_DRAINS: dict = {}
+_DRAIN_GUARD = threading.Lock()
+
+#: Extra passes one drain makes for callers that arrived while it ran. Rows
+#: past the cap stay queued for the next drain, so one caller's latency is
+#: bounded under a steady stream of writes.
+_DRAIN_MAX_RERUNS = 2
+
+#: A pass re-enumerates once its bank list is older than this, or ten times
+#: the walk that built it if that is longer.
+_DRAIN_SCOPE_MAX_AGE_S = 5.0
+
+
+def _reset_drains_after_fork() -> None:
+    """A forked child has no thread to finish an inherited drain."""
+    global _DRAIN_GUARD
+    _DRAIN_GUARD = threading.Lock()
+    _DRAINS.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_drains_after_fork)
 
 @dataclass
 class ConsolidatedFact:
@@ -793,7 +818,8 @@ class VeracityConsolidator:
 
         return result
 
-    def _federation_gate(self, fact_a_id: str, fact_b_id: str):
+    def _federation_gate(self, fact_a_id: str, fact_b_id: str,
+                         banks: Optional[List[Path]] = None):
         """Probe the fleet for this conflict pair before it is persisted.
 
         Policy v3 R3 §(e)–(i), R7, R8 — the engineering handoff whose module
@@ -804,9 +830,12 @@ class VeracityConsolidator:
 
         Enabled unless ``MNEMOSYNE_FEDERATION_HANDSHAKE`` is falsy or this
         instance was built with ``federation_probe=False``. Nothing about the
-        probe scope is cached: R3 §(e) makes the expanded probe permanent, and
-        the fleet is re-enumerated at call time so the scope cannot drift from
-        the census's enumeration.
+        probe scope is cached across calls: R3 §(e) makes the expanded probe
+        permanent, and the fleet is re-enumerated at call time so the scope
+        cannot drift from the census's enumeration. A queue drain is the one
+        caller that passes ``banks``: it enumerates once per pass and shares
+        that list between pairs, refreshing it on a long pass, so a new bank can
+        be missed for the life of one list.
         """
         enabled = self._federation_probe
         if enabled is not None and not enabled:
@@ -817,8 +846,35 @@ class VeracityConsolidator:
         if enabled is None and not federation_handshake.probe_enabled():
             return None
         return federation_handshake.probe_fleet(
-            (fact_a_id, fact_b_id), Path(self.db_path)
+            (fact_a_id, fact_b_id), Path(self.db_path), banks=banks
         )
+
+    def _enumerate_fleet_banks(self) -> Optional[List[Path]]:
+        """The census walk for one drain pass, or ``None`` to let each probe walk.
+
+        ``None`` whenever the gate would not walk anyway (disabled, no fleet)
+        and when the walk itself fails, so the per-probe path classifies the
+        error and stays fail-closed.
+        """
+        if self._federation_probe is not None and not self._federation_probe:
+            return None
+        if not self.db_path or str(self.db_path) == ":memory:":
+            return None
+        from mnemosyne.core import federation_handshake, fleet_census
+        if self._federation_probe is None and not federation_handshake.probe_enabled():
+            return None
+        try:
+            root = federation_handshake.resolve_fleet_root(Path(self.db_path).resolve())
+            if root is None:
+                return None
+            # An empty list is a root that vanished mid-walk, not a fleet with
+            # no peers; passed on as banks=[] it would skip every profile.
+            return fleet_census.discover_banks(root.resolve()) or None
+        except Exception:
+            logger.warning(
+                "federation handshake: fleet enumeration failed", exc_info=True
+            )
+            return None
 
     #: Same DDL the Hermes provider's audit log uses
     #: (integrations/hermes/src/mnemosyne_hermes/audit.py) — the table is
@@ -991,7 +1047,46 @@ class VeracityConsolidator:
         )
 
     def retry_pending_conflicts(self) -> int:
-        """Probe every queued conflict pair and settle what the fleet allows.
+        """Drain the pending-pair queue, one drain per bank in this process.
+
+        A caller that arrives while another thread is draining the same bank
+        does not probe the same pairs again: it asks that drain for one more
+        pass over whatever it has not attempted yet, and returns 0. Its pair
+        is therefore settled after this call returns, not before; it waits for
+        a later drain if the running one has used its reruns. A caller inside
+        its own transaction drains inline, because no other connection can see
+        its uncommitted rows. Separate processes are not coordinated.
+        """
+        if (not self.db_path or str(self.db_path) == ":memory:"
+                or self.conn.in_transaction):
+            return self._drain_pending_conflicts(set())
+        key = (os.path.realpath(self.db_path), self._federation_probe)
+        with _DRAIN_GUARD:
+            if key in _DRAINS:
+                _DRAINS[key] = True
+                return 0
+            _DRAINS[key] = False
+        settled, attempted, passes, owner = 0, set(), 0, True
+        try:
+            while True:
+                settled += self._drain_pending_conflicts(attempted)
+                passes += 1
+                with _DRAIN_GUARD:
+                    if passes > _DRAIN_MAX_RERUNS or not _DRAINS.get(key):
+                        _DRAINS.pop(key, None)
+                        owner = False
+                        return settled
+                    _DRAINS[key] = False
+        finally:
+            if owner:  # only when a pass raised
+                with _DRAIN_GUARD:
+                    _DRAINS.pop(key, None)
+
+    def _drain_pending_conflicts(self, attempted: set) -> int:
+        """Probe queued conflict pairs and settle what the fleet allows.
+
+        ``attempted`` holds the pairs already tried by this drain; they are
+        skipped, and newly tried pairs are added.
 
         The handshake runs OUTSIDE the home bank's write transaction; only
         the short settling write (audit rows + conflict row when the
@@ -1026,13 +1121,31 @@ class VeracityConsolidator:
             )
             return settled
 
+        queued = [item for item in queued if tuple(item) not in attempted]
+        if not queued:
+            return settled
+        attempted.update(tuple(item) for item in queued)
+        # Pairs share a walk; a long pass refreshes it. Walking per pair costs the tree size
+        # times the queue length, and on a large tree the walk alone spends
+        # each probe's budget, so no pair ever settles.
+        banks, walked_at, walk_s = None, None, 0.0
+
         for item in queued:
+            now = time.monotonic()
+            if walked_at is None or now - walked_at > max(_DRAIN_SCOPE_MAX_AGE_S, 10 * walk_s):
+                banks = self._enumerate_fleet_banks()
+                walked_at = time.monotonic()
+                walk_s = walked_at - now
             fact_a_id = item["fact_a_id"]
             fact_b_id = item["fact_b_id"]
             conflict_type = item["conflict_type"]
             queued_pair = (fact_a_id, fact_b_id, conflict_type, item["created_at"])
             try:
-                decision = self._federation_gate(fact_a_id, fact_b_id)
+                decision = (
+                    self._federation_gate(fact_a_id, fact_b_id)
+                    if banks is None
+                    else self._federation_gate(fact_a_id, fact_b_id, banks=banks)
+                )
             except Exception:
                 # The handshake contract is to classify, not to raise;
                 # anything escaping it is a defect, and the queue -- not
