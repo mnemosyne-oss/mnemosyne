@@ -606,8 +606,10 @@ def test_config_write_keeps_the_owner_of_the_replaced_file(tmp_path, monkeypatch
     assert [(uid, gid) for _, uid, gid in calls] == [(-1, owner.st_gid), (owner.st_uid, -1)]
     # Ownership belongs on the replacement, before it takes the target's place.
     for chowned, _, _ in calls:
-        assert Path(chowned).parent == path.parent
-        assert Path(chowned).suffix == ".tmp"
+        # The draft sits in a staging folder of its own next to the target.
+        staging = Path(chowned).parent
+        assert staging.parent == path.parent
+        assert staging.suffix == ".tmp"
 
 
 @pytest.mark.skipif(not hasattr(os, "chown"), reason="POSIX ownership")
@@ -666,5 +668,6 @@ def test_config_cleanup_failure_does_not_hide_the_write_error(tmp_path, monkeypa
         with config_module._atomic_config_write(path):
             raise RuntimeError("write failed")
 
-    assert [attempt.suffix for attempt in attempts] == [".tmp"]
+    # Removed once, then once more with the read-only bit cleared.
+    assert [attempt.parent.suffix for attempt in attempts] == [".tmp", ".tmp"]
     assert path.read_text(encoding="utf-8") == "host_llm_enabled: false\n"

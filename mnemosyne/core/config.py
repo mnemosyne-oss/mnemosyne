@@ -395,17 +395,18 @@ def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[byt
         os.chmod(temporary, stat.S_IMODE(mode))
         return None
     try:
-        if acl is None:
+        if acl is not None:
+            # The ACL sets the permission bits itself. A chmod with the mode
+            # read earlier could mix two versions of the permissions.
+            os.setxattr(temporary, _ACCESS_ACL, acl)
+        else:
             # A default ACL on the folder must not add access the file lacked.
             try:
                 os.removexattr(temporary, _ACCESS_ACL)
             except OSError as remove_exc:
                 if remove_exc.errno not in (_NO_ATTRIBUTE, *unsupported):
                     raise
-        # ACL first: chmod on an inherited ACL would widen its mask for a moment.
-        if acl is not None:
-            os.setxattr(temporary, _ACCESS_ACL, acl)
-        os.chmod(temporary, stat.S_IMODE(mode))
+            os.chmod(temporary, stat.S_IMODE(mode))
     except OSError as exc:
         raise OSError(exc.errno, cannot_keep) from exc
     return acl
@@ -429,10 +430,12 @@ def _atomic_config_write(path: Path):
 
     Keeps the mode, owner, group and Linux POSIX access ACL, and refuses to
     write when it cannot keep them or when the file has other hard links. macOS
-    and Windows ACL entries are not carried over.
+    and Windows ACL entries are not carried over. A permission change made in
+    the instant between the last check and the swap goes unnoticed: no call
+    compares and replaces in one step.
     """
     target = Path(os.path.realpath(path))  # keep a symlinked config a symlink
-    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    staging = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     try:
         previous = target.stat()
     except FileNotFoundError:
@@ -445,7 +448,14 @@ def _atomic_config_write(path: Path):
     # A replacement starts closed to everyone else: a reader that opened it
     # before the permissions were copied would keep its handle.
     create_mode = 0o666 if previous is None else 0o600
+    # An existing config is rewritten inside a folder only the owner can enter,
+    # so a grant on the draft, even a just revoked one, cannot be used before
+    # the file is published. Windows would keep the folder's ACL on the file.
+    private = previous is not None and os.name != "nt"
+    temporary = staging / target.name if private else staging
     try:
+        if private:
+            os.mkdir(staging, 0o700)
         with open(
             temporary,
             "x",
@@ -484,10 +494,17 @@ def _atomic_config_write(path: Path):
                 time.sleep(0.05)
     finally:
         try:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except PermissionError:
+                # Windows does not delete a read-only file.
+                os.chmod(temporary, stat.S_IREAD | stat.S_IWRITE)
+                temporary.unlink(missing_ok=True)
+            if private and staging.is_dir():
+                staging.rmdir()
         except OSError:
             # Never replace the write error with a cleanup error.
-            logger.warning("Could not remove temporary config file %s", temporary, exc_info=True)
+            logger.warning("Could not remove temporary config file %s", staging, exc_info=True)
 
 
 def _default_config_path(hermes_home: Optional[str] = None) -> Path:
