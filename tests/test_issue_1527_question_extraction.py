@@ -55,6 +55,8 @@ def _extracted(tmp_path, text):
         "Don’t I need to archive the draft?",
         "Can't I just say I need to archive the draft?",
         "Do people think I need to archive the draft?",
+        "Don't I, after lunch, always archive finished drafts?",
+        "Habe ich immer einen Ersatzschlüssel dabei?",
     ],
 )
 def test_question_stores_nothing(tmp_path, text):
@@ -73,7 +75,7 @@ def test_question_stores_nothing(tmp_path, text):
         "Will said I need to archive the draft, can you help?",
         "Do NOT forget that I need to archive the draft, can you help?",
         "Don't forget that I need to archive the draft, ok?",
-        "I need to archive the draft\nDo I need to do more?",
+        "Do remember that I need to archive the draft, can you help?",
         "Can you help, I need to archive the draft?",
         "Is this right\nI need to archive the draft.",
         "- Should I keep it?\n- I need to archive the draft.",
@@ -122,4 +124,45 @@ def test_long_punctuation_run_is_split_in_linear_time():
     beam_module._sentence_ends(text)
 
     # Quadratic backtracking took many seconds here; linear is milliseconds.
+    assert time.perf_counter() - started < 2
+
+
+def test_question_after_a_statement_on_its_own_line_adds_nothing(tmp_path):
+    assert _extracted(tmp_path, "I need to archive the draft\nDo I need to do more?") == (
+        ["need to archive the draft"],
+        ["I need to archive the draft"],
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Habe immer einen Ersatzschlüssel dabei, ja?", "Habe immer einen Ersatzschlüssel dabei."],
+)
+def test_german_imperative_is_still_extracted(tmp_path, text):
+    instructions, _ = _extracted(tmp_path, text)
+
+    assert instructions == ["immer einen Ersatzschlüssel dabei"]
+
+
+def test_repeated_filler_words_do_not_backtrack():
+    from mnemosyne.core import beam as beam_module
+
+    text = "also " * 22 + "I need to archive the draft?"
+    sentences = beam_module._sentence_ends(text)
+    started = time.perf_counter()
+    beam_module._is_in_question(text, text.index("need"), sentences)
+
+    assert time.perf_counter() - started < 2
+
+
+def test_many_matches_in_one_sentence_are_classified_quickly():
+    from mnemosyne.core import beam as beam_module
+
+    unit = "I need it and "
+    text = unit * 20000 + "?"
+    sentences = beam_module._sentence_ends(text)
+    started = time.perf_counter()
+    for index in range(20000):
+        beam_module._is_in_question(text, index * len(unit) + 2, sentences)
+
     assert time.perf_counter() - started < 2

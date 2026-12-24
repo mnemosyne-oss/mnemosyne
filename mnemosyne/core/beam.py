@@ -594,7 +594,7 @@ _DANGLING_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 _OPENER_PREFIX = (
-    r"\W*(?:(?:and|but|so|or|also|hey|ok|okay|und|aber|also|oder)\b\W+)*"
+    r"\W*(?:(?:and|but|so|or|also|hey|ok|okay|und|aber|oder)\b\W+)*"
 )
 _EN_AUXILIARY = (
     r"(?:do|does|did|should|would|could|can|must|might|will|may|shall"
@@ -611,36 +611,46 @@ _EN_SUBJECT = (
     r"(?:i|you|we|they|he|she|it|the|a|an|this|that|these|those|my|our|your"
     r"|his|her|their|there|any\w+|some\w+|every\w+|(?-i:[A-Z]\w*))"
 )
-# "Do not ..." is a command, so "not" never counts as what follows.
+# "Do remember ..." and "Do not ..." are commands, not "Do people ...?".
+_EN_DO_COMMAND = (
+    r"(?:not|remember|forget|make|note|keep|check|let|be|tell|please|take|remind"
+    r"|always|never|use|avoid|ensure|verify|run|test|add|send|read|write|update)"
+)
 _EN_OPENER = (
     rf"(?:(?:will|may|have|{_EN_NEGATED})\s+{_EN_SUBJECT}"
-    rf"|(?!(?:will|may|have)\b){_EN_AUXILIARY}\s+(?!not\b)\w+)"
+    rf"|do\s+(?!{_EN_DO_COMMAND}\b)\w+"
+    rf"|(?!(?:will|may|have|do)\b){_EN_AUXILIARY}\s+(?!not\b)\w+)"
 )
 _DE_VERB = (
     r"(?:muss|musst|müssen|soll|sollst|sollen|sollte|sollten|darf|darfst|dürfen"
-    r"|kann|kannst|können|brauche|brauchen|möchte|möchten|würde|würden"
-    r"|habe|haben|wollen|bin|ist|sind)"
+    r"|kann|kannst|können|brauchen|möchte|möchten|würde|würden"
+    r"|haben|wollen|bin|ist|sind)"
 )
+_DE_PRONOUN = r"(?:ich|du|er|sie|es|wir|ihr|man)"
+# These also open an imperative ("Habe immer ... dabei"), so they need a subject.
+_DE_IMPERATIVE_FORM = r"(?:habe|brauche)"
 _QUESTION_WORD = (
     r"(?:why|when|how|what|where|which|who|warum|wieso|weshalb|wann|wie|was|wo"
     r"|wer|welche[rsnm]?)"
 )
 _QUESTION_OPENER_RE = re.compile(
-    rf"{_OPENER_PREFIX}(?:{_QUESTION_WORD}|{_EN_OPENER}|{_DE_VERB})\b",
+    rf"{_OPENER_PREFIX}(?:{_QUESTION_WORD}|{_EN_OPENER}|{_DE_VERB}|{_DE_IMPERATIVE_FORM}\s+{_DE_PRONOUN})\b",
     re.IGNORECASE,
 )
 # An opener with nothing but its subject, as in "Should I, after lunch, ...".
 # It still governs the clause after the parenthesis.
 _BARE_QUESTION_HEAD_RE = re.compile(
     rf"{_OPENER_PREFIX}(?:{_QUESTION_WORD}\s+)?"
-    rf"(?:{_EN_AUXILIARY}\s+(?:i|you|we|they|he|she|it)"
-    rf"|{_DE_VERB}\s+(?:ich|du|er|sie|es|wir|ihr|man))\s*",
+    rf"(?:(?:{_EN_AUXILIARY}|{_EN_NEGATED})\s+(?:i|you|we|they|he|she|it)"
+    rf"|(?:{_DE_VERB}|{_DE_IMPERATIVE_FORM})\s+{_DE_PRONOUN})\s*",
     re.IGNORECASE,
 )
 
 
-def _sentence_ends(content: str) -> Tuple[List[int], List[Tuple[int, bool]]]:
-    """Sentence boundaries of ``content``: their starts, and (end, is question)."""
+def _sentence_ends(
+    content: str,
+) -> Tuple[List[int], List[Tuple[int, bool]], List[int]]:
+    """Sentence starts, (end, is question) pairs and clause separators."""
     starts, ends = [], []
     for match in _SENTENCE_END_RE.finditer(content):
         at = match.start()
@@ -650,30 +660,36 @@ def _sentence_ends(content: str) -> Tuple[List[int], List[Tuple[int, bool]]]:
             and not _NEW_ITEM_RE.match(content, at + 1)
         ):
             continue
-        starts.append(match.start())
+        starts.append(at)
         ends.append((match.end(), "?" in match.group()))
-    return starts, ends
+    return starts, ends, [m.start() for m in re.finditer(r"[,;:]", content)]
 
 
 def _is_in_question(
-    content: str, start: int, sentences: Tuple[List[int], List[Tuple[int, bool]]]
+    content: str,
+    start: int,
+    sentences: Tuple[List[int], List[Tuple[int, bool]], List[int]],
 ) -> bool:
     """Whether the match at ``start`` belongs to a question.
 
     The sentence has to end with a question mark, and the clause the match is
     in has to open like a question. "I need to file this, can you help?" keeps
-    its statement.
+    its statement. Looked up by position: this runs once per match.
     """
-    starts, ends = sentences
+    starts, ends, separators = sentences
     index = bisect.bisect_left(starts, start)
     if index == len(ends) or not ends[index][1]:
         return False
     begin = ends[index - 1][0] if index else 0
-    clauses = re.split(r"[,;:]", content[begin:start])
-    if len(clauses) > 1 and _BARE_QUESTION_HEAD_RE.fullmatch(clauses[0]):
-        return True
+    first = bisect.bisect_left(separators, begin)
+    before = bisect.bisect_left(separators, start)
+    clause = begin
+    if before > first:
+        clause = separators[before - 1] + 1
+        if _BARE_QUESTION_HEAD_RE.fullmatch(content, begin, separators[first]):
+            return True
     # A match can open the clause itself, as in "Muss ich ...?".
-    return _QUESTION_OPENER_RE.match(clauses[-1] + content[start:start + 20]) is not None
+    return _QUESTION_OPENER_RE.match(content, clause, start + 20) is not None
 
 
 # On Fly.io and other ephemeral VMs, only ~/.hermes is persisted.
