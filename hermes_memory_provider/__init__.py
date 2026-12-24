@@ -2157,6 +2157,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         _ro_from_kwargs = _ro_raw is not None
         if _ro_raw is None:
             _ro_raw = self._read_config_key("read_only_contexts")
+        if _ro_raw is None:
+            _ro_raw = os.environ.get("MNEMOSYNE_READ_ONLY_CONTEXTS")
         if _ro_raw is not None:
             _parsed_ro = self._parse_context_names(_ro_raw)
             if _parsed_ro is not None:
@@ -2365,6 +2367,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             raw = self._read_config_key("read_only_contexts")
         except Exception:
             return
+        if raw is None:
+            raw = os.environ.get("MNEMOSYNE_READ_ONLY_CONTEXTS")
         if raw is not None:
             parsed = self._parse_context_names(raw)
             if parsed is not None:
@@ -3312,8 +3316,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 def _sleep_isolated():
                     started = time.perf_counter()
                     try:
-                        BeamClass = _get_beam_class()
                         with beam_lock:
+                            if self._is_skipped_context() or self._is_read_only_context():
+                                logger.debug(
+                                    "Mnemosyne auto-sleep aborted: active context is skipped or read-only"
+                                )
+                                return
+                            BeamClass = _get_beam_class()
                             sleep_beam = BeamClass(**sleep_args)
                             result = sleep_beam.sleep()
                     except Exception as inner:
@@ -3483,6 +3492,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
             while True:
                 with self._ensure_surface_adapter_lock():
+                    self._refresh_pre_init_read_only_contexts()
+                    if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
+                        return self._read_only_tool_error(tool_name)
                     adapter = getattr(self, "_sync_adapter", None)
                     if adapter is not None:
                         return adapter.handle_tool_call(tool_name, args)
@@ -3492,6 +3504,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
                 candidate = SyncAdapter(surface_beam, {})
                 with self._ensure_surface_adapter_lock():
+                    self._refresh_pre_init_read_only_contexts()
+                    if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
+                        candidate.shutdown()
+                        return self._read_only_tool_error(tool_name)
                     if (
                         generation != getattr(self, "_surface_generation", 0)
                         or self._surface_beam is not surface_beam
@@ -3512,21 +3528,22 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             })
 
     def _handle_persona_tool(self, tool_name: str, args: Dict[str, Any]) -> str:
-        self._refresh_pre_init_read_only_contexts()
-        if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
-            return self._read_only_tool_error(tool_name)
-        try:
-            adapter = getattr(self, "_persona_adapter", None)
-            if adapter is None:
-                from hermes_memory_provider.persona_adapter import PersonaAdapter
-                adapter = PersonaAdapter(self._beam, {})
-                self._persona_adapter = adapter
-            return adapter.handle_tool_call(tool_name, args)
-        except Exception as exc:
-            return json.dumps({
-                "status": "error",
-                "error": f"Persona adapter unavailable: {exc}",
-            })
+        with self._ensure_beam_access_lock():
+            self._refresh_pre_init_read_only_contexts()
+            if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
+                return self._read_only_tool_error(tool_name)
+            try:
+                adapter = getattr(self, "_persona_adapter", None)
+                if adapter is None:
+                    from hermes_memory_provider.persona_adapter import PersonaAdapter
+                    adapter = PersonaAdapter(self._beam, {})
+                    self._persona_adapter = adapter
+                return adapter.handle_tool_call(tool_name, args)
+            except Exception as exc:
+                return json.dumps({
+                    "status": "error",
+                    "error": f"Persona adapter unavailable: {exc}",
+                })
 
     def _handle_remember(self, args: Dict[str, Any]) -> str:
         # Import at call-site so the provider module loads even when
@@ -5233,6 +5250,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 started = time.perf_counter()
                 try:
                     with beam_lock:
+                        if self._is_skipped_context() or self._is_read_only_context():
+                            logger.debug(
+                                "Mnemosyne session-end sleep aborted: active context is skipped or read-only"
+                            )
+                            return
                         BeamClass = _get_beam_class()
                         sleep_beam = BeamClass(**sleep_args)
                         result = sleep_beam.sleep()

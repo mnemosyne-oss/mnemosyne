@@ -1604,3 +1604,633 @@ def test_concurrent_reinit_to_read_only_blocks_in_flight_write_under_beam_lock(
         assert _table_counts(db_path) == before_sync_counts
     finally:
         inst.shutdown()
+
+
+def test_env_read_only_contexts_survives_released_core_without_env_var_map(
+    provider_module, env_home, monkeypatch
+):
+    """Released Core 4.0.0-4.2.5 lacks read_only_contexts in ENV_VAR_MAP/DEFAULTS."""
+    import mnemosyne.core.config as core_config
+
+    monkeypatch.delitem(core_config.ENV_VAR_MAP, "read_only_contexts", raising=False)
+    monkeypatch.delitem(core_config.DEFAULTS, "read_only_contexts", raising=False)
+    core_config.MnemosyneConfig.reset_instance()
+
+    # 1. MNEMOSYNE_READ_ONLY_CONTEXTS=primary must survive pre-init refresh AND initialize()
+    # even when Core's ENV_VAR_MAP has no read_only_contexts entry (_read_config_key -> None).
+    monkeypatch.setenv("MNEMOSYNE_READ_ONLY_CONTEXTS", "primary")
+    inst = provider_module.MnemosyneMemoryProvider()
+    try:
+        inst._agent_context = "primary"
+        inst._hermes_home = str(env_home)
+        assert inst._read_config_key("read_only_contexts") is None
+        assert inst._read_only_contexts == {"primary"}
+
+        # Pre-init refresh must NOT clear the env-sourced read-only restriction.
+        assert inst.has_tool("mnemosyne_remember") is False
+        assert {s["name"] for s in inst.get_tool_schemas()} == EXPECTED_READ_ONLY_TOOLS
+        assert inst._read_only_contexts == {"primary"}
+
+        # initialize() must NOT clear it either.
+        _init(inst, env_home, session_id="old-core-env", context="primary")
+        assert inst._is_read_only_context() is True
+        assert inst._read_only_contexts == {"primary"}
+        blocked = json.loads(
+            inst.handle_tool_call("mnemosyne_remember", {"content": "must stay blocked"})
+        )
+        _assert_read_only_error(blocked, "mnemosyne_remember", "primary")
+
+        # Explicit YAML override (read_only_contexts: []) still wins over env var.
+        _write_hermes_config(env_home, {"read_only_contexts": []})
+        _init(inst, env_home, session_id="old-core-yaml-override", context="primary")
+        assert inst._is_read_only_context() is False
+        assert inst._read_only_contexts == set()
+
+        # Removing YAML key falls back to env var again.
+        _write_hermes_config(env_home, {})
+        _init(inst, env_home, session_id="old-core-env-restored", context="primary")
+        assert inst._is_read_only_context() is True
+        assert inst._read_only_contexts == {"primary"}
+
+        # Explicit kwarg override still wins over env var.
+        _init(
+            inst,
+            env_home,
+            session_id="old-core-kwarg-override",
+            context="primary",
+            read_only_contexts=[],
+        )
+        assert inst._is_read_only_context() is False
+
+        # Unsetting the env var clears managed read_only_contexts on initialize().
+        monkeypatch.delenv("MNEMOSYNE_READ_ONLY_CONTEXTS", raising=False)
+        _init(inst, env_home, session_id="old-core-env-unset", context="primary")
+        assert inst._is_read_only_context() is False
+        assert inst._read_only_contexts == set()
+    finally:
+        inst.shutdown()
+
+    # 2. Direct mock where _read_config_key returns None: pre-init refresh keeps env var,
+    # and unsetting env var clears managed pre-init restriction.
+    monkeypatch.setenv("MNEMOSYNE_READ_ONLY_CONTEXTS", "primary")
+    inst2 = provider_module.MnemosyneMemoryProvider()
+    try:
+        inst2._agent_context = "primary"
+        inst2._hermes_home = str(env_home)
+        monkeypatch.setattr(inst2, "_read_config_key", lambda _k: None)
+        assert inst2.has_tool("mnemosyne_remember") is False
+        assert inst2._read_only_contexts == {"primary"}
+
+        monkeypatch.delenv("MNEMOSYNE_READ_ONLY_CONTEXTS", raising=False)
+        assert inst2.has_tool("mnemosyne_remember") is True
+        assert inst2._read_only_contexts == set()
+    finally:
+        inst2.shutdown()
+
+
+def test_mnemosyne_hermes_init_reads_target_home_profile_isolation_yaml(
+    tmp_path, monkeypatch
+):
+    """Initializing Home B reads Home B's YAML profile_isolation before _init_binding_key exists."""
+    from mnemosyne.core.config import MnemosyneConfig
+    import mnemosyne.hermes_config as hermes_config
+    from mnemosyne_hermes import _p1b_binding_key, register_memory_provider
+
+    monkeypatch.delenv("MNEMOSYNE_SKIP_CONTEXTS", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_READ_ONLY_CONTEXTS", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_DATA_DIR", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+    getattr(hermes_config, "_CONFIG_CACHE", {}).clear()
+
+    turn = {"home": None, "profile": "profile_a"}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: turn["home"]
+    consts.hermes_home_key = lambda home=None: str(
+        home if home is not None else turn["home"]
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = lambda: turn["profile"]
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    home_c = tmp_path / "home-c"
+    _write_hermes_config(home_a, {"profile_isolation": False})
+    _write_hermes_config(home_b, {"profile_isolation": True})
+    _write_hermes_config(
+        home_c, {"profile_isolation": True, "read_only_contexts": ["primary"]}
+    )
+
+    class _Ctx:
+        def register_memory_provider(self, _prov):
+            pass
+
+    provider = register_memory_provider(_Ctx())
+    try:
+        # 1. Initialize Home A with isolation OFF (from YAML, no kwarg).
+        turn["home"] = str(home_a)
+        turn["profile"] = "profile_a"
+        provider.initialize(
+            "sess-a",
+            hermes_home=str(home_a),
+            agent_context="primary",
+            agent_identity="profile_a",
+            auto_sleep=False,
+        )
+        assert provider._profile_isolation_enabled is False
+        assert str(home_a) in provider._bindings
+
+        # 2. Initialize Home B OUT-OF-TURN with profile_isolation: true in YAML (no kwarg).
+        # Before fix, _resolve_profile_isolation() read Home A's config before _init_binding_key
+        # was set, creating a non-isolated slot for Home B and causing canonical_owner_mismatch.
+        turn["home"] = None
+        turn["profile"] = "profile_b"
+        provider.initialize(
+            "sess-b",
+            hermes_home=str(home_b),
+            agent_context="primary",
+            agent_identity="profile_b",
+            auto_sleep=False,
+        )
+        isolated_b_key = _p1b_binding_key(str(home_b), "profile_b", True)
+        assert provider._profile_isolation_enabled is True
+        assert isolated_b_key in provider._bindings
+        assert str(home_b) not in provider._bindings
+        slot_b = provider._bindings[isolated_b_key]
+        assert slot_b["beam"] is not None
+        assert slot_b["agent_identity"] == "profile_b"
+        assert slot_b.get("policy_initialized") is True
+
+        # Canonical write in-turn for Home B must succeed (no canonical_owner_mismatch).
+        turn["home"] = str(home_b)
+        turn["profile"] = "profile_b"
+        canon_resp = json.loads(
+            provider.handle_tool_call(
+                "mnemosyne_remember_canonical",
+                {
+                    "category": "identity",
+                    "name": "observatory_home_b",
+                    "body": "Home B isolated canonical fact.",
+                },
+            )
+        )
+        assert canon_resp.get("reason_code") != "canonical_owner_mismatch"
+        assert canon_resp.get("status") in ("stored", "created", "updated", "ok")
+
+        # 3. Also test IN-TURN init for Home C when Home A was previously initialized
+        # (isolation off -> Home C YAML isolation on + read_only_contexts: [primary]).
+        # First re-init Home A so _profile_isolation_enabled is False again.
+        turn["home"] = str(home_a)
+        turn["profile"] = "profile_a"
+        provider.initialize(
+            "sess-a-2",
+            hermes_home=str(home_a),
+            agent_context="primary",
+            agent_identity="profile_a",
+            auto_sleep=False,
+        )
+        assert provider._profile_isolation_enabled is False
+
+        turn["home"] = str(home_c)
+        turn["profile"] = "profile_c"
+        provider.initialize(
+            "sess-c",
+            hermes_home=str(home_c),
+            agent_context="primary",
+            agent_identity="profile_c",
+            auto_sleep=False,
+        )
+        isolated_c_key = _p1b_binding_key(str(home_c), "profile_c", True)
+        assert provider._profile_isolation_enabled is True
+        assert isolated_c_key in provider._bindings
+        assert str(home_c) not in provider._bindings
+        assert provider._bindings[isolated_c_key]["agent_identity"] == "profile_c"
+        assert provider._is_read_only_context() is True
+        blocked_c = json.loads(
+            provider.handle_tool_call("mnemosyne_remember", {"content": "blocked on C"})
+        )
+        _assert_read_only_error(blocked_c, "mnemosyne_remember", "primary")
+    finally:
+        provider.shutdown()
+
+
+def test_persona_and_sync_direct_handlers_recheck_read_only_under_lock(
+    provider_module, env_home, monkeypatch
+):
+    """Direct persona and sync handlers must synchronize read-only checks with initialize()."""
+    mod_name = provider_module.__name__
+    inst = provider_module.MnemosyneMemoryProvider()
+    try:
+        _init(inst, env_home, session_id="lock-persona-1", context="primary")
+
+        persona_calls: list[tuple[str, dict]] = []
+
+        class _FakePersonaAdapter:
+            def __init__(self, beam_instance=None, *_args, **_kwargs):
+                self.beam = beam_instance
+
+            def handle_tool_call(self, tool_name, args):
+                persona_calls.append((tool_name, args))
+                return json.dumps({"status": "ok"})
+
+        fake_persona_mod = types.ModuleType(f"{mod_name}.persona_adapter")
+        setattr(fake_persona_mod, "PersonaAdapter", _FakePersonaAdapter)
+        monkeypatch.setitem(sys.modules, f"{mod_name}.persona_adapter", fake_persona_mod)
+
+        # 1. _handle_persona_tool must acquire _ensure_beam_access_lock() across read-only
+        # check, adapter construction, and dispatch.
+        orig_beam_lock = inst._ensure_beam_access_lock
+        real_beam_lock = orig_beam_lock()
+        entering_persona_lock = threading.Event()
+        persona_resp: dict[str, str] = {}
+
+        class _NotifyingBeamLock:
+            def __enter__(self):
+                entering_persona_lock.set()
+                real_beam_lock.acquire()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                real_beam_lock.release()
+                return False
+
+        real_beam_lock.acquire()
+        try:
+            inst._ensure_beam_access_lock = lambda: _NotifyingBeamLock()
+            worker = threading.Thread(
+                target=lambda: persona_resp.__setitem__(
+                    "resp",
+                    inst._handle_persona_tool(
+                        "mnemosyne_persona_promote", {"memory_id": "m1"}
+                    ),
+                )
+            )
+            worker.start()
+            assert entering_persona_lock.wait(timeout=2.0), (
+                "_handle_persona_tool did not acquire _ensure_beam_access_lock()"
+            )
+            inst._ensure_beam_access_lock = orig_beam_lock
+            _init(
+                inst,
+                env_home,
+                session_id="lock-persona-2",
+                context="primary",
+                read_only_contexts=["primary"],
+            )
+        finally:
+            real_beam_lock.release()
+
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        _assert_read_only_error(
+            json.loads(persona_resp["resp"]), "mnemosyne_persona_promote", "primary"
+        )
+        assert persona_calls == []
+
+        # 2. _handle_sync_tool must recheck read-only under _ensure_surface_adapter_lock()
+        # before dispatching so a concurrent read-only re-init blocks in-flight writes.
+        _init(inst, env_home, session_id="lock-sync-1", context="primary")
+        sync_calls: list[tuple[str, dict]] = []
+
+        class _FakeSyncAdapter:
+            def __init__(self, beam, *_args, **_kwargs):
+                self.beam = beam
+
+            def handle_tool_call(self, tool_name, args):
+                sync_calls.append((tool_name, args))
+                return json.dumps({"status": "ok"})
+
+            def shutdown(self):
+                pass
+
+        fake_sync_mod = types.ModuleType(f"{mod_name}.sync_adapter")
+        setattr(fake_sync_mod, "SyncAdapter", _FakeSyncAdapter)
+        monkeypatch.setitem(sys.modules, f"{mod_name}.sync_adapter", fake_sync_mod)
+
+        orig_surface_lock = inst._ensure_surface_adapter_lock
+        real_surface_lock = orig_surface_lock()
+        entering_surface_lock = threading.Event()
+        sync_resp: dict[str, str] = {}
+
+        class _NotifyingSurfaceLock:
+            def __enter__(self):
+                entering_surface_lock.set()
+                real_surface_lock.acquire()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                real_surface_lock.release()
+                return False
+
+        real_surface_lock.acquire()
+        try:
+            inst._ensure_surface_adapter_lock = lambda: _NotifyingSurfaceLock()
+            sync_worker = threading.Thread(
+                target=lambda: sync_resp.__setitem__(
+                    "resp", inst._handle_sync_tool("mnemosyne_sync_push", {})
+                )
+            )
+            sync_worker.start()
+            assert entering_surface_lock.wait(timeout=2.0)
+            inst._ensure_surface_adapter_lock = orig_surface_lock
+            _init(
+                inst,
+                env_home,
+                session_id="lock-sync-2",
+                context="primary",
+                read_only_contexts=["primary"],
+            )
+        finally:
+            real_surface_lock.release()
+
+        sync_worker.join(timeout=5.0)
+        assert not sync_worker.is_alive()
+        _assert_read_only_error(
+            json.loads(sync_resp["resp"]), "mnemosyne_sync_push", "primary"
+        )
+        assert sync_calls == []
+
+        # 3. Legacy module-level persona & sync closures in mnemosyne_hermes.
+        if mod_name == "mnemosyne_hermes":
+            _init(inst, env_home, session_id="lock-legacy-1", context="primary")
+            monkeypatch.setattr(provider_module, "_provider", inst)
+            monkeypatch.setattr(provider_module, "_persona_adapter", None)
+            monkeypatch.setattr(provider_module, "_sync_adapter", None)
+
+            legacy_persona_handler = provider_module._get_persona_handler(
+                "mnemosyne_persona_promote"
+            )
+            entering_legacy_persona = threading.Event()
+            legacy_persona_resp: dict[str, str] = {}
+
+            class _NotifyingLegacyBeamLock:
+                def __enter__(self):
+                    entering_legacy_persona.set()
+                    real_beam_lock.acquire()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    real_beam_lock.release()
+                    return False
+
+            real_beam_lock.acquire()
+            try:
+                inst._ensure_beam_access_lock = lambda: _NotifyingLegacyBeamLock()
+                lp_worker = threading.Thread(
+                    target=lambda: legacy_persona_resp.__setitem__(
+                        "resp", legacy_persona_handler({"memory_id": "m2"})
+                    )
+                )
+                lp_worker.start()
+                assert entering_legacy_persona.wait(timeout=2.0), (
+                    "legacy _get_persona_handler did not acquire _ensure_beam_access_lock()"
+                )
+                inst._ensure_beam_access_lock = orig_beam_lock
+                _init(
+                    inst,
+                    env_home,
+                    session_id="lock-legacy-2",
+                    context="primary",
+                    read_only_contexts=["primary"],
+                )
+            finally:
+                real_beam_lock.release()
+
+            lp_worker.join(timeout=5.0)
+            assert not lp_worker.is_alive()
+            _assert_read_only_error(
+                json.loads(legacy_persona_resp["resp"]),
+                "mnemosyne_persona_promote",
+                "primary",
+            )
+            assert persona_calls == []
+            assert provider_module._persona_adapter is None
+
+            # Legacy _get_sync_handler also rechecks read-only under surface adapter lock.
+            _init(inst, env_home, session_id="lock-legacy-sync-1", context="primary")
+            legacy_sync_handler = provider_module._get_sync_handler("mnemosyne_sync_push")
+            entering_legacy_sync = threading.Event()
+            legacy_sync_resp: dict[str, str] = {}
+
+            class _NotifyingLegacySurfaceLock:
+                def __enter__(self):
+                    entering_legacy_sync.set()
+                    real_surface_lock.acquire()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    real_surface_lock.release()
+                    return False
+
+            real_surface_lock.acquire()
+            try:
+                inst._ensure_surface_adapter_lock = lambda: _NotifyingLegacySurfaceLock()
+                ls_worker = threading.Thread(
+                    target=lambda: legacy_sync_resp.__setitem__(
+                        "resp", legacy_sync_handler({})
+                    )
+                )
+                ls_worker.start()
+                assert entering_legacy_sync.wait(timeout=2.0)
+                inst._ensure_surface_adapter_lock = orig_surface_lock
+                _init(
+                    inst,
+                    env_home,
+                    session_id="lock-legacy-sync-2",
+                    context="primary",
+                    read_only_contexts=["primary"],
+                )
+            finally:
+                real_surface_lock.release()
+
+            ls_worker.join(timeout=5.0)
+            assert not ls_worker.is_alive()
+            _assert_read_only_error(
+                json.loads(legacy_sync_resp["resp"]), "mnemosyne_sync_push", "primary"
+            )
+            assert sync_calls == []
+    finally:
+        inst.shutdown()
+
+
+def test_consolidation_workers_abort_if_reinitialized_read_only_before_acquiring_lock(
+    provider_module, env_home, monkeypatch
+):
+    """Scheduled session-end and auto-sleep workers must abort if context flips read-only/skipped."""
+    inst = provider_module.MnemosyneMemoryProvider()
+    try:
+        _init(inst, env_home, session_id="cons-race-1", context="primary")
+        stored = json.loads(
+            inst.handle_tool_call(
+                "mnemosyne_remember",
+                {
+                    "content": "Consolidation race memory payload.",
+                    "importance": 0.8,
+                    "scope": "global",
+                    "extract": False,
+                    "extract_entities": False,
+                },
+            )
+        )
+        assert stored["status"] == "stored"
+        db_path = Path(inst._beam.db_path)
+
+        # Helper: capture deferred worker thread instead of running it immediately so we
+        # deterministically model the window before the worker acquires beam_lock.
+        captured_workers: list[tuple] = []
+
+        class _DeferredThread:
+            def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+                self._target = target
+                self._args = args
+                self._kwargs = kwargs or {}
+                self.daemon = daemon
+
+            def start(self):
+                captured_workers.append((self._target, self._args, self._kwargs))
+
+            def join(self, timeout=None):
+                pass
+
+            def is_alive(self):
+                return False
+
+        # 1. on_session_end scheduled while writable -> re-init read-only before worker runs.
+        with monkeypatch.context() as mp:
+            mp.setattr(provider_module.threading, "Thread", _DeferredThread)
+            inst.on_session_end([{"role": "user", "content": "done"}])
+        assert len(captured_workers) == 1
+
+        _init(
+            inst,
+            env_home,
+            session_id="cons-race-ro",
+            context="primary",
+            read_only_contexts=["primary"],
+        )
+        before_ro_snapshots = _table_snapshots(db_path)
+
+        sleep_calls: list[dict] = []
+
+        class _SpyBeam:
+            def __init__(self, **kwargs):
+                sleep_calls.append(kwargs)
+
+            def sleep(self):
+                sleep_calls.append({"called_sleep": True})
+                return {}
+
+        target, args, kwargs = captured_workers.pop()
+        with monkeypatch.context() as mp:
+            mp.setattr(provider_module, "_get_beam_class", lambda: _SpyBeam)
+            t = threading.Thread(target=target, args=args, kwargs=kwargs)
+            t.start()
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+        assert sleep_calls == [], f"session-end worker ran after read-only re-init: {sleep_calls}"
+        assert _table_snapshots(db_path) == before_ro_snapshots
+
+        # 2. on_session_end scheduled while writable -> re-init skipped context before worker runs.
+        _init(inst, env_home, session_id="cons-race-2", context="primary")
+        with monkeypatch.context() as mp:
+            mp.setattr(provider_module.threading, "Thread", _DeferredThread)
+            inst.on_session_end([{"role": "user", "content": "done"}])
+        assert len(captured_workers) == 1
+
+        _init(inst, env_home, session_id="cons-race-skip", context="subagent")
+        assert inst._is_skipped_context() is True
+        target, args, kwargs = captured_workers.pop()
+        with monkeypatch.context() as mp:
+            mp.setattr(provider_module, "_get_beam_class", lambda: _SpyBeam)
+            t = threading.Thread(target=target, args=args, kwargs=kwargs)
+            t.start()
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+        assert sleep_calls == [], f"session-end worker ran after skipped re-init: {sleep_calls}"
+
+        # 3. _maybe_auto_sleep scheduled while writable -> re-init read-only before worker runs.
+        _init(inst, env_home, session_id="cons-auto-1", context="primary")
+        inst._auto_sleep_threshold = 0
+        monkeypatch.setattr(inst._beam, "get_working_stats", lambda: {"total": 10})
+        monkeypatch.setattr(inst._beam, "_count_unconsolidated_before", lambda _c: 5)
+        with monkeypatch.context() as mp:
+            mp.setattr(provider_module.threading, "Thread", _DeferredThread)
+            inst._maybe_auto_sleep()
+        assert len(captured_workers) == 1
+
+        _init(
+            inst,
+            env_home,
+            session_id="cons-auto-ro",
+            context="primary",
+            read_only_contexts=["primary"],
+        )
+        target, args, kwargs = captured_workers.pop()
+        with monkeypatch.context() as mp:
+            mp.setattr(provider_module, "_get_beam_class", lambda: _SpyBeam)
+            t = threading.Thread(target=target, args=args, kwargs=kwargs)
+            t.start()
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+        assert sleep_calls == [], f"auto-sleep worker ran after read-only re-init: {sleep_calls}"
+
+        # 4. Multi-home out-of-turn case (mnemosyne_hermes): Home A schedules session-end
+        # consolidation while writable, Home A is re-initialized as read-only, then Home B
+        # is initialized as writable (moving _ambient_key to Home B) -> Home A's worker
+        # must STILL abort instead of writing to Home A!
+        if provider_module.__name__ == "mnemosyne_hermes":
+            consts = types.ModuleType("hermes_constants")
+            consts.get_hermes_home = lambda: None  # out-of-turn
+            consts.hermes_home_key = lambda home=None: str(home)
+            monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+
+            home_a = env_home.parent / "cons-home-a"
+            home_b = env_home.parent / "cons-home-b"
+            (home_a / ".hermes").mkdir(parents=True, exist_ok=True)
+            (home_b / ".hermes").mkdir(parents=True, exist_ok=True)
+            inst._reflect_calls_this_session = 0
+            _init(inst, home_a, session_id="cons-a-1", context="primary")
+            with monkeypatch.context() as mp:
+                mp.setattr(provider_module.threading, "Thread", _DeferredThread)
+                inst.on_session_end([{"role": "user", "content": "done"}])
+            assert len(captured_workers) == 1
+
+            _init(
+                inst,
+                home_a,
+                session_id="cons-a-ro",
+                context="primary",
+                read_only_contexts=["primary"],
+            )
+            _init(
+                inst,
+                home_b,
+                session_id="cons-b-rw",
+                context="primary",
+                read_only_contexts=[],
+            )
+            assert str(home_a) in inst._bindings and str(home_b) in inst._bindings
+            assert inst.__dict__["_ambient_key"] == str(home_b)
+            assert inst._is_read_only_context() is False  # ambient is now writable Home B
+
+            target, args, kwargs = captured_workers.pop()
+            with monkeypatch.context() as mp:
+                mp.setattr(provider_module, "_get_beam_class", lambda: _SpyBeam)
+                t = threading.Thread(target=target, args=args, kwargs=kwargs)
+                t.start()
+                t.join(timeout=5.0)
+                assert not t.is_alive()
+            assert sleep_calls == [], (
+                f"Home A session-end worker ran after Home A became read-only: {sleep_calls}"
+            )
+    finally:
+        inst.shutdown()
+

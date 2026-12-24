@@ -1888,6 +1888,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # it can never outlive the init that set it.
         self.__dict__["_init_home"]: Optional[str] = None
         self.__dict__["_init_binding_key"]: Optional[str] = None
+        self.__dict__["_initializing_binding"]: bool = False
         # Seed property-backed slots on the ambient binding without resolving
         # turn-scoped HERMES_HOME — __init__ runs before initialize() exists.
         _ambient = self._bindings[self._ambient_key]
@@ -2415,6 +2416,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         _ro_from_kwargs = _ro_raw is not None
         if _ro_raw is None:
             _ro_raw = self._read_config_key("read_only_contexts")
+        if _ro_raw is None:
+            _ro_raw = os.environ.get("MNEMOSYNE_READ_ONLY_CONTEXTS")
         if _ro_raw is not None:
             _parsed_ro = self._parse_context_names(_ro_raw)
             if _parsed_ro is not None:
@@ -2630,6 +2633,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             raw = self._read_config_key("read_only_contexts")
         except Exception:
             return
+        if raw is None:
+            raw = os.environ.get("MNEMOSYNE_READ_ONLY_CONTEXTS")
         if raw is not None:
             parsed = self._parse_context_names(raw)
             if parsed is not None:
@@ -2667,6 +2672,30 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         skip = {
             str(c).strip().lower()
             for c in getattr(self, "_skip_contexts", ())
+            if c is not None and str(c).strip()
+        }
+        return ctx in skip
+
+    @staticmethod
+    def _slot_blocks_writes(slot: Optional[Dict[str, Any]]) -> bool:
+        """Return True if a captured home-binding slot is currently skipped or read-only."""
+        if not isinstance(slot, dict) or slot is _EMPTY_BINDING:
+            return False
+        if not slot.get("policy_initialized"):
+            return False
+        ctx = str(slot.get("agent_context", "") or "").strip().lower()
+        if not ctx:
+            return False
+        read_only = {
+            str(c).strip().lower()
+            for c in slot.get("read_only_contexts", ())
+            if c is not None and str(c).strip()
+        }
+        if ctx in read_only:
+            return True
+        skip = {
+            str(c).strip().lower()
+            for c in slot.get("skip_contexts", ())
             if c is not None and str(c).strip()
         }
         return ctx in skip
@@ -3126,6 +3155,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         return None
 
     def _active_hermes_home(self) -> Any:
+        init_home = self.__dict__.get("_init_home")
+        if init_home is not None:
+            return init_home
+        if self.__dict__.get("_initializing_binding"):
+            return getattr(self, "_hermes_home", None) or None
         slot = self._policy_binding_slot()
         if slot is _EMPTY_BINDING:
             return None
@@ -3269,6 +3303,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     self.__dict__["_init_home"] = None
                     self.__dict__["_init_profile"] = None
                     self.__dict__["_init_binding_key"] = None
+                    self.__dict__["_initializing_binding"] = False
 
     def _restore_ambient_if_dead(self, previous_ambient: str) -> None:
         """Give the out-of-turn reads back to the previous ambient home.
@@ -3320,28 +3355,32 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # per-agent correct even when construction runs outside turn scope).
         init_home = kwargs.get("hermes_home") or None
         self.__dict__["_init_home"] = init_home
+        self.__dict__["_initializing_binding"] = True
         self._hermes_home = kwargs.get("hermes_home", "")
-        # Resolve isolation before the first slot write: the active profile is
-        # part of the binding key for same-home multiplexing (#1188).
-        self._profile_isolation_enabled = self._resolve_profile_isolation(kwargs)
-        # Only the host's own profile getter can key both init and call time;
-        # an agent_identity hint without that getter would make the keys diverge.
-        init_profile = _p1b_active_profile()
-        self.__dict__["_init_profile"] = init_profile
-        init_key = _p1b_binding_key(
-            _p1b_home_key(init_home),
-            init_profile,
-            self._profile_isolation_enabled,
-        )
-        # Align reads with these writes from the first line: mirror the home
-        # under construction into the ambient key so paired getters resolve to
-        # the same slot the setters target (instead of inheriting the previous
-        # home's identity mid-init, #1050 review point 2). On failure the
-        # half-built slot reads as beam=None, which every entry point already
-        # handles — no silent reroute either way.
-        self.__dict__["_init_binding_key"] = init_key
-        self.__dict__["_ambient_key"] = init_key
-        self._write_slot()["hermes_home"] = self._hermes_home
+        try:
+            # Resolve isolation before the first slot write: the active profile is
+            # part of the binding key for same-home multiplexing (#1188).
+            self._profile_isolation_enabled = self._resolve_profile_isolation(kwargs)
+            # Only the host's own profile getter can key both init and call time;
+            # an agent_identity hint without that getter would make the keys diverge.
+            init_profile = _p1b_active_profile()
+            self.__dict__["_init_profile"] = init_profile
+            init_key = _p1b_binding_key(
+                _p1b_home_key(init_home),
+                init_profile,
+                self._profile_isolation_enabled,
+            )
+            # Align reads with these writes from the first line: mirror the home
+            # under construction into the ambient key so paired getters resolve to
+            # the same slot the setters target (instead of inheriting the previous
+            # home's identity mid-init, #1050 review point 2). On failure the
+            # half-built slot reads as beam=None, which every entry point already
+            # handles — no silent reroute either way.
+            self.__dict__["_init_binding_key"] = init_key
+            self.__dict__["_ambient_key"] = init_key
+            self._write_slot()["hermes_home"] = self._hermes_home
+        finally:
+            self.__dict__["_initializing_binding"] = False
         self._beam = None
         self._init_error = None
         self._unavailable_reason_code = "never_initialized"
@@ -4135,6 +4174,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         try:
             with self._ensure_beam_access_lock():
                 snapshot = self._auto_sleep_snapshot_locked(expected_session_id)
+                policy_slot = self._policy_binding_slot()
             if snapshot is not None:
                 (
                     working,
@@ -4153,8 +4193,17 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 def _sleep_isolated():
                     started = time.perf_counter()
                     try:
-                        BeamClass = _get_beam_class()
                         with beam_lock:
+                            if (
+                                self._is_skipped_context()
+                                or self._is_read_only_context()
+                                or self._slot_blocks_writes(policy_slot)
+                            ):
+                                logger.debug(
+                                    "Mnemosyne auto-sleep aborted: active context is skipped or read-only"
+                                )
+                                return
+                            BeamClass = _get_beam_class()
                             sleep_beam = BeamClass(
                                 **sleep_args,
                             )
@@ -4370,6 +4419,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
             while True:
                 with self._ensure_surface_adapter_lock():
+                    self._refresh_pre_init_read_only_contexts()
+                    if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
+                        return self._read_only_tool_error(tool_name)
                     adapter = getattr(self, "_provider_sync_adapter", None)
                     if adapter is not None:
                         return adapter.handle_tool_call(tool_name, args)
@@ -4379,6 +4431,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
                 candidate = SyncAdapter(surface_beam, {})
                 with self._ensure_surface_adapter_lock():
+                    self._refresh_pre_init_read_only_contexts()
+                    if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
+                        candidate.shutdown()
+                        return self._read_only_tool_error(tool_name)
                     if (
                         generation != getattr(self, "_surface_generation", 0)
                         or self._surface_beam is not surface_beam
@@ -4396,18 +4452,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return json.dumps({"status": "error", "error": f"Sync adapter unavailable: {exc}"})
 
     def _handle_persona_tool(self, tool_name: str, args: Dict[str, Any]) -> str:
-        self._refresh_pre_init_read_only_contexts()
-        if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
-            return self._read_only_tool_error(tool_name)
-        try:
-            adapter = getattr(self, "_provider_persona_adapter", None)
-            if adapter is None:
-                from mnemosyne_hermes.persona_adapter import PersonaAdapter
-                adapter = PersonaAdapter(self._beam, {})
-                self._provider_persona_adapter = adapter
-            return adapter.handle_tool_call(tool_name, args)
-        except Exception as exc:
-            return json.dumps({"status": "error", "error": f"Persona adapter unavailable: {exc}"})
+        with self._ensure_beam_access_lock():
+            self._refresh_pre_init_read_only_contexts()
+            if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
+                return self._read_only_tool_error(tool_name)
+            try:
+                adapter = getattr(self, "_provider_persona_adapter", None)
+                if adapter is None:
+                    from mnemosyne_hermes.persona_adapter import PersonaAdapter
+                    adapter = PersonaAdapter(self._beam, {})
+                    self._provider_persona_adapter = adapter
+                return adapter.handle_tool_call(tool_name, args)
+            except Exception as exc:
+                return json.dumps({"status": "error", "error": f"Persona adapter unavailable: {exc}"})
 
     def _handle_remember(self, args: Dict[str, Any]) -> str:
         # Import at call-site so the provider module loads even when
@@ -6258,11 +6315,21 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     getattr(self, "_agent_context", "primary"),
                 )
                 beam_lock = self._ensure_beam_access_lock()
+                policy_slot = self._policy_binding_slot()
 
             def _sleep_with_logging():
                 started = time.perf_counter()
                 try:
                     with beam_lock:
+                        if (
+                            self._is_skipped_context()
+                            or self._is_read_only_context()
+                            or self._slot_blocks_writes(policy_slot)
+                        ):
+                            logger.debug(
+                                "Mnemosyne session-end sleep aborted: active context is skipped or read-only"
+                            )
+                            return
                         BeamClass = _get_beam_class()
                         sleep_beam = BeamClass(**sleep_args)
                         sleep_beam.canonical_owner_id = canonical_owner_id
@@ -6521,6 +6588,13 @@ def _get_sync_handler(tool_name: str, provider=None):
                 with provider._ensure_surface_adapter_lock():
                     if _provider is not provider:
                         continue
+                    refresh = getattr(provider, "_refresh_pre_init_read_only_contexts", None)
+                    if callable(refresh):
+                        refresh()
+                    is_ro = getattr(provider, "_is_read_only_context", None)
+                    ro_tools = getattr(provider, "_READ_ONLY_TOOL_NAMES", ())
+                    if callable(is_ro) and is_ro() and tool_name not in ro_tools:
+                        return provider._read_only_tool_error(tool_name)
                     if _sync_adapter is not None:
                         return _sync_adapter.handle_tool_call(tool_name, args)
                     provider._ensure_surface_beam_locked()
@@ -6529,9 +6603,19 @@ def _get_sync_handler(tool_name: str, provider=None):
 
                 candidate = SA(surface_beam)
                 with provider._ensure_surface_adapter_lock():
+                    if _provider is not provider:
+                        candidate.shutdown()
+                        continue
+                    refresh = getattr(provider, "_refresh_pre_init_read_only_contexts", None)
+                    if callable(refresh):
+                        refresh()
+                    is_ro = getattr(provider, "_is_read_only_context", None)
+                    ro_tools = getattr(provider, "_READ_ONLY_TOOL_NAMES", ())
+                    if callable(is_ro) and is_ro() and tool_name not in ro_tools:
+                        candidate.shutdown()
+                        return provider._read_only_tool_error(tool_name)
                     if (
-                        _provider is not provider
-                        or generation != getattr(provider, "_surface_generation", 0)
+                        generation != getattr(provider, "_surface_generation", 0)
                         or provider._surface_beam is not surface_beam
                     ):
                         candidate.shutdown()
@@ -6563,29 +6647,36 @@ def _get_persona_handler(tool_name: str, provider=None):
     def _handler(args: dict) -> str:
         global _persona_adapter
         provider_ref = _provider
-        if provider_ref is not None:
-            refresh = getattr(provider_ref, "_refresh_pre_init_read_only_contexts", None)
-            if callable(refresh):
-                refresh()
-            is_ro = getattr(provider_ref, "_is_read_only_context", None)
-            ro_tools = getattr(provider_ref, "_READ_ONLY_TOOL_NAMES", ())
-            if callable(is_ro) and is_ro() and tool_name not in ro_tools:
-                return provider_ref._read_only_tool_error(tool_name)
-        if _persona_adapter is None:
-            try:
-                from mnemosyne_hermes.persona_adapter import PersonaAdapter as PA
-                # Try to bind to the active provider's beam instance.
-                beam = None
+        ensure_lock = (
+            getattr(provider_ref, "_ensure_beam_access_lock", None)
+            if provider_ref is not None
+            else None
+        )
+        lock_ctx = ensure_lock() if callable(ensure_lock) else nullcontext()
+        with lock_ctx:
+            if provider_ref is not None:
+                refresh = getattr(provider_ref, "_refresh_pre_init_read_only_contexts", None)
+                if callable(refresh):
+                    refresh()
+                is_ro = getattr(provider_ref, "_is_read_only_context", None)
+                ro_tools = getattr(provider_ref, "_READ_ONLY_TOOL_NAMES", ())
+                if callable(is_ro) and is_ro() and tool_name not in ro_tools:
+                    return provider_ref._read_only_tool_error(tool_name)
+            if _persona_adapter is None:
                 try:
-                    if _provider is not None and getattr(_provider, '_beam', None) is not None:
-                        beam = _provider._beam
-                except Exception:
+                    from mnemosyne_hermes.persona_adapter import PersonaAdapter as PA
+                    # Try to bind to the active provider's beam instance.
                     beam = None
-                _persona_adapter = PA(beam_instance=beam)
-            except Exception as exc:
-                return json.dumps({
-                    "status": "error",
-                    "error": f"Persona adapter unavailable: {exc}",
-                })
-        return _persona_adapter.handle_tool_call(tool_name, args)
+                    try:
+                        if provider_ref is not None and getattr(provider_ref, "_beam", None) is not None:
+                            beam = provider_ref._beam
+                    except Exception:
+                        beam = None
+                    _persona_adapter = PA(beam_instance=beam)
+                except Exception as exc:
+                    return json.dumps({
+                        "status": "error",
+                        "error": f"Persona adapter unavailable: {exc}",
+                    })
+            return _persona_adapter.handle_tool_call(tool_name, args)
     return _handler
