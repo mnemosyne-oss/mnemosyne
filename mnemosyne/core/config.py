@@ -18,6 +18,7 @@ Usage:
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import stat
@@ -364,16 +365,83 @@ DEFAULTS: Dict[str, Any] = {
 }
 
 
+_ACCESS_ACL = "system.posix_acl_access"
+_NO_ATTRIBUTE = getattr(errno, "ENODATA", None)
+
+
+def _read_acl(target: Path) -> Optional[bytes]:
+    """The Linux access ACL of ``target``, or None where there is none."""
+    if not hasattr(os, "getxattr"):
+        return None
+    try:
+        return os.getxattr(target, _ACCESS_ACL)
+    except OSError as exc:
+        if exc.errno not in (_NO_ATTRIBUTE, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        return None
+
+
+def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[bytes]:
+    """Give ``temporary`` the permissions of ``target``, ACL included (Linux).
+    Returns the ACL that was copied.
+
+    With an ACL, the group bits of the mode are its mask, so a mode copied
+    without it could grant the owning group access it did not have.
+    """
+    unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP)
+    cannot_keep = f"Not writing {target}: the replacement cannot keep its access ACL."
+    try:
+        acl = _read_acl(target)
+    except OSError as exc:
+        raise OSError(exc.errno, cannot_keep) from exc
+    # The mode and the ACL have to belong together before either is applied.
+    if target.stat().st_mode != mode:
+        raise OSError(f"Not writing {target}: its permissions changed while writing.")
+    if not hasattr(os, "getxattr"):
+        os.chmod(temporary, stat.S_IMODE(mode))
+        return None
+    try:
+        if acl is not None:
+            # The ACL sets the permission bits itself. A chmod with the mode
+            # read earlier could mix two versions of the permissions.
+            os.setxattr(temporary, _ACCESS_ACL, acl)
+        else:
+            # A default ACL on the folder must not add access the file lacked.
+            try:
+                os.removexattr(temporary, _ACCESS_ACL)
+            except OSError as remove_exc:
+                if remove_exc.errno not in (_NO_ATTRIBUTE, *unsupported):
+                    raise
+            os.chmod(temporary, stat.S_IMODE(mode))
+    except OSError as exc:
+        raise OSError(exc.errno, cannot_keep) from exc
+    return acl
+
+
+def _check_unchanged(target: Path, previous: os.stat_result, acl: Optional[bytes]) -> None:
+    """Refuse to publish permissions that ``target`` no longer has."""
+    current = target.stat()
+    if (current.st_mode, current.st_uid, current.st_gid, _read_acl(target)) != (
+        previous.st_mode,
+        previous.st_uid,
+        previous.st_gid,
+        acl,
+    ):
+        raise OSError(f"Not writing {target}: its permissions changed while writing.")
+
+
 @contextmanager
 def _atomic_config_write(path: Path):
     """Replace config.yaml in one step so readers never see a partial file.
 
-    Keeps the mode, owner and group, and refuses to write when it cannot keep
-    them or when the file has other hard links. Windows ACL entries are not
-    carried over.
+    Keeps the mode, owner, group and Linux POSIX access ACL, and refuses to
+    write when it cannot keep them or when the file has other hard links. macOS
+    and Windows ACL entries are not carried over. A permission change made in
+    the instant between the last check and the swap goes unnoticed: no call
+    compares and replaces in one step.
     """
     target = Path(os.path.realpath(path))  # keep a symlinked config a symlink
-    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    staging = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     try:
         previous = target.stat()
     except FileNotFoundError:
@@ -383,8 +451,23 @@ def _atomic_config_write(path: Path):
             f"Not writing {target}: it has another hard link, which would keep "
             "the old settings. Use a symlink to share one config."
         )
+    # A replacement starts closed to everyone else: a reader that opened it
+    # before the permissions were copied would keep its handle.
+    create_mode = 0o666 if previous is None else 0o600
+    # An existing config is rewritten inside a folder only the owner can enter,
+    # so a grant on the draft, even a just revoked one, cannot be used before
+    # the file is published. Windows would keep the folder's ACL on the file.
+    private = previous is not None and os.name != "nt"
+    temporary = staging / target.name if private else staging
     try:
-        with open(temporary, "x", encoding="utf-8") as handle:
+        if private:
+            os.mkdir(staging, 0o700)
+        with open(
+            temporary,
+            "x",
+            encoding="utf-8",
+            opener=lambda name, flags: os.open(name, flags, create_mode),
+        ) as handle:
             if previous is not None:
                 if hasattr(os, "chown"):
                     for what, uid, gid in (
@@ -398,9 +481,15 @@ def _atomic_config_write(path: Path):
                                 f"Not writing {target}: the replacement cannot keep its {what}. "
                                 "Run as the file's owner."
                             ) from exc
-                os.chmod(temporary, stat.S_IMODE(previous.st_mode))
             yield handle
+        # Permissions come last: the file stays private while it is written.
+        if previous is not None:
+            acl = _copy_mode_and_acl(target, temporary, previous.st_mode)
         for attempt in range(5):
+            # Checked right before the swap. No call compares and replaces in
+            # one step, so a change in that instant still goes unnoticed.
+            if previous is not None:
+                _check_unchanged(target, previous, acl)
             try:
                 os.replace(temporary, target)
                 break
@@ -412,9 +501,11 @@ def _atomic_config_write(path: Path):
     finally:
         try:
             temporary.unlink(missing_ok=True)
+            if private and staging.is_dir():
+                staging.rmdir()
         except OSError:
             # Never replace the write error with a cleanup error.
-            logger.warning("Could not remove temporary config file %s", temporary, exc_info=True)
+            logger.warning("Could not remove temporary config file %s", staging, exc_info=True)
 
 
 def _default_config_path() -> Path:
