@@ -510,3 +510,29 @@ def test_failed_binding_keeps_writable_peers_llm_lease(tmp_path, fake_host, monk
     finally:
         provider.shutdown()
         set_host_llm_backend(previous_backend)
+
+
+@pytest.mark.parametrize(
+    "a_context, b_context, b_read_only",
+    [("cron", "subagent", False), ("primary", "cron", True)],
+)
+def test_initialize_takes_read_only_policy_from_the_new_home(
+    tmp_path, fake_host, a_context, b_context, b_read_only
+):
+    """Home B's skip/open decision must not follow home A's still-active turn."""
+    home_a = _seed_home(tmp_path, "policy-home-a")
+    home_b = _seed_home(tmp_path, "policy-home-b")
+    provider = register_memory_provider(_RegisteringCtx())
+
+    fake_host["home"] = str(home_a)
+    provider.initialize(
+        "sess-a", hermes_home=str(home_a), agent_context=a_context,
+        read_only_contexts="cron",
+    )
+    provider.initialize(
+        "sess-b", hermes_home=str(home_b), agent_context=b_context,
+        read_only_contexts="cron",
+    )
+
+    slot = provider.__dict__["_bindings"][str(home_b)]
+    assert (slot.get("beam") is not None) is b_read_only

@@ -3157,7 +3157,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._agent_context = agent_context
         read_only_contexts = self._resolve_read_only_contexts(kwargs.get("read_only_contexts"))
         self._write_slot()["read_only_contexts"] = read_only_contexts
-        read_only_context = self._is_read_only_context()
+        # The active turn may belong to another home, so decide from these values.
+        read_only_context = agent_context.strip().lower() in read_only_contexts
 
         # Re-init rebinds the verbatim ledger: entries recorded under a
         # previous session must never leak their exclusion into the new one.
