@@ -15070,11 +15070,12 @@ class BeamMemory:
             return contextlib.nullcontext()
         return self.veracity_consolidator.conflict_retry_scope(sweep)
 
-    @staticmethod
-    def _federation_retry_status(sweep) -> Dict:
+    def _federation_retry_status(self, sweep, *, dry_run: bool) -> Dict:
         """Deferred flag and aggregate retry counts for one sweep."""
         return {
-            "federation_deferred": sweep.deferred if sweep is not None else False,
+            "federation_deferred": (
+                not dry_run and sweep is not None and sweep.deferred(self.conn)
+            ),
             "federation_retry_counts": sweep.counts() if sweep is not None else {},
         }
 
@@ -15849,7 +15850,7 @@ class BeamMemory:
                 "model_refresh": {"proposals": 0, "applied": 0},
                 "session_results": [],
                 **maintenance,
-                **self._federation_retry_status(retry_sweep),
+                **self._federation_retry_status(retry_sweep, dry_run=dry_run),
             })
 
         session_results = []
@@ -15938,7 +15939,7 @@ class BeamMemory:
             },
             "session_results": session_results,
             "degradation": degrade_result,
-            **self._federation_retry_status(retry_sweep),
+            **self._federation_retry_status(retry_sweep, dry_run=dry_run),
         }
         # One census for the whole maintenance pass: the per-session
         # beam.sleep() calls above ran with _fleet_census=False.

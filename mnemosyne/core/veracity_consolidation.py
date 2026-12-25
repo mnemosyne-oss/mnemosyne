@@ -414,7 +414,6 @@ class ConflictRetrySweep:
 
     def __init__(self):
         self.stopped = False
-        self.queue_unreadable = False
         self.settled = 0
         self.refused = 0
         self.errors = 0
@@ -432,13 +431,25 @@ class ConflictRetrySweep:
         self._attempted.add(identity)
         return True
 
-    @property
-    def deferred(self) -> bool:
-        """True when this sweep left queued work for a later run."""
-        return bool(
-            self.refused or self.errors or self._not_attempted
-            or self.queue_unreadable
-        )
+    @staticmethod
+    def deferred(conn: sqlite3.Connection) -> bool:
+        """Snapshot the bank queue, not this sweep's historical counters.
+
+        Another drain can own the work or have settled it since our last
+        attempt. Do not wait for its probes or create the queue on a read.
+        """
+        try:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='conflict_probe_pending'"
+            ).fetchone():
+                return False  # The queue is created lazily.
+            return conn.execute(
+                "SELECT 1 FROM conflict_probe_pending LIMIT 1"
+            ).fetchone() is not None
+        except sqlite3.Error:
+            # An unreadable queue cannot be reported as empty.
+            return True
 
     def counts(self) -> Dict[str, int]:
         """Aggregate counters only: no pair, bank or path identities."""
@@ -1170,9 +1181,6 @@ class VeracityConsolidator:
                 "federation handshake: could not read the pending-pair queue",
                 exc_info=True,
             )
-            sweep = getattr(self._retry_scope, "sweep", None)
-            if sweep is not None:
-                sweep.queue_unreadable = True
             return 0
         if (in_caller_transaction or not self.db_path
                 or str(self.db_path) == ":memory:"):
@@ -1273,11 +1281,7 @@ class VeracityConsolidator:
                 "federation handshake: could not read the pending-pair queue",
                 exc_info=True,
             )
-            if sweep is not None:
-                sweep.queue_unreadable = True
             return settled
-        if sweep is not None:
-            sweep.queue_unreadable = False
 
         bank = os.path.realpath(self.db_path) if self.db_path else None
         if bank is None or str(self.db_path) == ":memory:":

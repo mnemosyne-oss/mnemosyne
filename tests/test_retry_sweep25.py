@@ -1,6 +1,8 @@
 """sleep_all_sessions shares one queued-conflict retry state per sweep."""
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -181,6 +183,70 @@ def test_next_run_probes_afresh_and_recovers(beam, fleet):
     }
 
 
+def _drain_bank(path):
+    other = VeracityConsolidator(db_path=path)
+    try:
+        return other.retry_pending_conflicts()
+    finally:
+        other.conn.close()
+
+
+def test_no_sessions_reports_pending_during_active_drain(beam, fleet):
+    beam.conn.execute("DELETE FROM working_memory")
+    beam.conn.commit()
+    fleet.mode = "clean"
+    probing, release = Event(), Event()
+
+    def pause(pair):
+        probing.set()
+        assert release.wait(10)
+
+    fleet.on_probe = pause
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        owner = pool.submit(_drain_bank, beam.db_path)
+        try:
+            assert probing.wait(10)
+            result = beam.sleep_all_sessions(force=True)
+            assert result["sessions_scanned"] == 0
+            assert result["federation_retry_counts"]["attempted"] == 0
+            assert _queue(beam)
+            assert result["federation_deferred"] is True
+        finally:
+            release.set()
+        assert owner.result() == len(PAIRS)
+    assert fleet.calls == PAIRS
+
+
+def test_later_drain_clears_deferred_but_preserves_refusals(beam, fleet, monkeypatch):
+    beam.conn.execute("DELETE FROM working_memory")
+    beam.conn.commit()
+    original = beam.degrade_episodic
+
+    def recover(**kwargs):
+        # Maintenance has released the drain guard, but hasn't reported yet.
+        fleet.mode = "clean"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(_drain_bank, beam.db_path).result() == len(PAIRS)
+        return original(**kwargs)
+
+    monkeypatch.setattr(beam, "degrade_episodic", recover)
+    result = beam.sleep_all_sessions(force=True)
+    assert _queue(beam) == []
+    assert result["federation_retry_counts"]["refused"] == 1
+    assert result["federation_retry_counts"]["not_attempted"] == 2
+    assert result["federation_deferred"] is False
+
+
+def test_deferred_distinguishes_absent_queue_from_unreadable_bank():
+    conn = sqlite3.connect(":memory:")
+    try:
+        assert ConflictRetrySweep.deferred(conn) is False
+        assert conn.execute("SELECT name FROM sqlite_master").fetchall() == []
+    finally:
+        conn.close()
+    assert ConflictRetrySweep.deferred(conn) is True
+
+
 def test_dry_run_probes_and_writes_nothing(beam, fleet):
     before = _queue(beam)
 
@@ -238,7 +304,7 @@ def test_pair_detected_after_the_stop_is_queued_unprobed(beam, fleet):
 
     assert fleet.calls == [PAIRS[0]]
     assert len(_queue(beam)) == 4
-    assert sweep.deferred is True
+    assert sweep.deferred(beam.conn) is True
     assert sweep.counts()["not_attempted"] == 3
 
     fleet.mode = "clean"
