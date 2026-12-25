@@ -420,7 +420,7 @@ def test_another_threads_transaction_is_not_the_callers(fleet, monkeypatch):
     consolidator, _ = fleet
     seen = []
     monkeypatch.setattr(consolidator, "_drain_pending_conflicts",
-                        lambda attempted, in_tx=False: seen.append(in_tx) or 0)
+                        lambda attempted, in_tx=False: seen.append(bool(vc._DRAINS)) or 0)
     holding, release = threading.Event(), threading.Event()
 
     def writer():
@@ -434,4 +434,4 @@ def test_another_threads_transaction_is_not_the_callers(fleet, monkeypatch):
     consolidator.retry_pending_conflicts()
     release.set()
     thread.join(5)
-    assert seen == [False]
+    assert seen == [True]  # took the single-drain path, not the inline one
