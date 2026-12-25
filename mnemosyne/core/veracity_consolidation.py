@@ -356,10 +356,9 @@ _REFUSAL_WAIT_MAX_S = 900.0
 #: bounded under a steady stream of writes.
 _DRAIN_MAX_RERUNS = 2
 
-#: Pairs probed between two enumerations. After the second walk each clean
-#: pair is probed once more, just before it is settled, so neither a bank that
-#: appeared nor a peer that wrote during the batch is skipped.
-_DRAIN_BATCH = 8
+#: A drain re-enumerates once its bank list is older than this, or ten times
+#: the walk that built it if that is longer.
+_DRAIN_SCOPE_MAX_AGE_S = 5.0
 
 
 def _reset_drains_after_fork() -> None:
@@ -845,8 +844,8 @@ class VeracityConsolidator:
         permanent, and the fleet is re-enumerated at call time so the scope
         cannot drift from the census's enumeration. A queue drain is the one
         caller that passes ``banks``: it enumerates once per pass and shares
-        that list between pairs, then walks again and re-probes each clean pair
-        just before settling it.
+        that list between pairs, refreshing it on a long drain, so a bank created
+        mid-drain can be missed for the life of one list.
         """
         enabled = self._federation_probe
         if enabled is not None and not enabled:
@@ -1174,42 +1173,20 @@ class VeracityConsolidator:
         attempted.update(tuple(item) for item in queued)
         # Pairs share a walk. Walking per pair costs the tree size times the
         # queue length, and on a large tree the walk alone spends each probe's
-        # budget, so no pair ever settles.
-        banks = self._enumerate_fleet_banks()
-        probed = []
+        # budget, so no pair ever settles. Each pair is still settled before
+        # the next one is probed. A bank created after the walk is not seen
+        # until the list is refreshed; the age counts from the end of the walk.
+        banks, walked_at, walk_s = None, None, 0.0
 
-        def confirmed():
-            """Yield the probed batch, re-checked against banks new since its walk."""
-            nonlocal banks
-            batch = probed[:]
-            probed.clear()
-            # A lone pair was probed straight after the walk: nothing to redo.
-            if (banks is None or len(queued) == 1
-                    or not any(d is not None and d.proceed for _, d in batch)):
-                yield from batch
-                return
-            fresh = self._enumerate_fleet_banks()
-            for item, decision in batch:
-                if decision is not None and decision.proceed:
-                    # Again, against every bank there is now: a peer may have
-                    # recorded the pair since the first probe. A failed walk
-                    # passes None, so this probe walks for itself.
-                    decision = self._probe_queued(item, fresh)
-                    if decision is _PROBE_FAILED:
-                        continue
-                yield item, decision  # settled before the next probe
-            if fresh is not None:
-                banks = fresh
-
-        def decisions():
-            for position, item in enumerate(queued, 1):
-                decision = self._probe_queued(item, banks)
-                if decision is not _PROBE_FAILED:
-                    probed.append((item, decision))
-                if position % _DRAIN_BATCH == 0 or position == len(queued):
-                    yield from confirmed()
-
-        for item, decision in decisions():
+        for item in queued:
+            now = time.monotonic()
+            if walked_at is None or now - walked_at > max(_DRAIN_SCOPE_MAX_AGE_S, 10 * walk_s):
+                banks = self._enumerate_fleet_banks()
+                walked_at = time.monotonic()
+                walk_s = walked_at - now
+            decision = self._probe_queued(item, banks)
+            if decision is _PROBE_FAILED:
+                continue
             fact_a_id = item["fact_a_id"]
             fact_b_id = item["fact_b_id"]
             conflict_type = item["conflict_type"]
