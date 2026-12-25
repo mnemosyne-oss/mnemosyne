@@ -500,7 +500,12 @@ def _atomic_config_write(path: Path):
                 time.sleep(0.05)
     finally:
         try:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except PermissionError:
+                # Windows does not delete a read-only file.
+                os.chmod(temporary, stat.S_IREAD | stat.S_IWRITE)
+                temporary.unlink(missing_ok=True)
             if private and staging.is_dir():
                 staging.rmdir()
         except OSError:

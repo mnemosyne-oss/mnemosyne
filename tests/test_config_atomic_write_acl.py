@@ -332,3 +332,27 @@ def test_permissions_are_checked_again_before_a_retry(config_file, monkeypatch):
     with open(config_file, encoding="utf-8") as handle:
         assert handle.read() == "a: 1\n"
     assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="stands in for Windows")
+def test_read_only_draft_is_still_removed_after_a_refused_swap(config_file, monkeypatch):
+    # Windows will not replace a read-only config, nor delete a read-only draft.
+    os.chmod(config_file, 0o400)
+    unlink = Path.unlink
+
+    def windows_unlink(path, missing_ok=False):
+        if path.exists() and not os.stat(path).st_mode & 0o200:
+            raise PermissionError("read-only file")
+        unlink(path, missing_ok=missing_ok)
+
+    def refused(source, target):
+        raise PermissionError("read-only target")
+
+    monkeypatch.setattr(Path, "unlink", windows_unlink)
+    monkeypatch.setattr(os, "replace", refused)
+    monkeypatch.setattr(config_module.time, "sleep", lambda _: None)
+
+    with pytest.raises(PermissionError, match="read-only target"):
+        _rewrite(config_file)
+
+    assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]
