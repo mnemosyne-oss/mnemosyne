@@ -1005,6 +1005,119 @@ def test_linear_fts_filters_veracity_and_memory_type_before_pool_limit(temp_db, 
     assert [row["id"] for row in by_type] == [target]
 
 
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize(
+    "stored_form",
+    ["тёмную", "темную"],
+    ids=["exact-prefix", "yo-folded-variant"],
+)
+def test_cyrillic_like_fallback_filters_veracity_and_memory_type_before_pool_limit(
+    temp_db, monkeypatch, tier, stored_form,
+):
+    """Inflected Cyrillic rows excluded by veracity/memory_type must not crowd out eligible rows."""
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    table = "working_memory" if tier == "working" else "episodic_memory"
+    filler_count = 260 if tier == "working" else 120
+
+    filler_rows = [
+        (
+            f"cyr-{idx:04d}",
+            f"Пользователь выбрал {stored_form} тему интерфейса номер {idx}",
+            "decision",
+            "2026-06-01T12:00:00",
+            0.7,
+            "test",
+            "global",
+            "inferred",
+            "artifact",
+        )
+        for idx in range(filler_count)
+    ]
+    target_id = "cyr-zzzz-target"
+    target_row = (
+        target_id,
+        f"Всегда используй {stored_form} тему консоли для отчёта.",
+        "decision",
+        "2026-06-01T12:05:00",
+        0.9,
+        "test",
+        "global",
+        "stated",
+        "instruction",
+    )
+    with memory.conn:
+        memory.conn.executemany(
+            f"INSERT INTO {table} "
+            "(id, content, source, timestamp, importance, session_id, scope, veracity, memory_type) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            filler_rows + [target_row],
+        )
+
+    # Query nominative "тёмная" while stored rows hold inflected "тёмную": FTS5 misses
+    # and routes into _cyrillic_like_search with a 250-row (WM) / 100-row (EM) pool cap.
+    by_veracity = memory.recall("тёмная", top_k=5, veracity="stated", _track_recall=False)
+    assert [row["id"] for row in by_veracity] == [target_id]
+
+    by_type = memory.recall("тёмная", top_k=5, memory_type="instruction", _track_recall=False)
+    assert [row["id"] for row in by_type] == [target_id]
+
+
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+def test_cjk_like_fallback_filters_veracity_and_memory_type_before_pool_limit(
+    temp_db, monkeypatch, tier,
+):
+    """CJK LIKE fallback rows excluded by veracity/memory_type must not crowd out eligible rows."""
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    memory = BeamMemory(session_id="test", db_path=temp_db)
+    table = "working_memory" if tier == "working" else "episodic_memory"
+    filler_count = 260 if tier == "working" else 120
+
+    filler_rows = [
+        (
+            f"cjk-{idx:04d}",
+            f"アイスコーヒー専門店メモ{idx}",
+            "decision",
+            "2026-06-01T12:00:00",
+            0.7,
+            "test",
+            "global",
+            "inferred",
+            "artifact",
+        )
+        for idx in range(filler_count)
+    ]
+    target_id = "cjk-zzzz-target"
+    target_row = (
+        target_id,
+        "アイスコーヒー抽出手順を必ず記録する",
+        "decision",
+        "2026-06-01T12:05:00",
+        0.9,
+        "test",
+        "global",
+        "stated",
+        "instruction",
+    )
+    with memory.conn:
+        memory.conn.executemany(
+            f"INSERT INTO {table} "
+            "(id, content, source, timestamp, importance, session_id, scope, veracity, memory_type) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            filler_rows + [target_row],
+        )
+
+    # Substring katakana query "コーヒー" misses unicode61 FTS5 on compound token
+    # "アイスコーヒー..." and falls back to _cjk_like_search.
+    by_veracity = memory.recall("コーヒー", top_k=5, veracity="stated", _track_recall=False)
+    assert [row["id"] for row in by_veracity] == [target_id]
+
+    by_type = memory.recall("コーヒー", top_k=5, memory_type="instruction", _track_recall=False)
+    assert [row["id"] for row in by_type] == [target_id]
+
+
 class TestBeamSchema:
     def test_init_creates_tables(self, temp_db):
         init_beam(temp_db)

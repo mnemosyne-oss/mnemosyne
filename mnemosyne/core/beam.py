@@ -6329,7 +6329,15 @@ def _has_cjk(text: str) -> bool:
     return any(_is_cjk_char(ch) for ch in text)
 
 
-def _cjk_like_search(conn: sqlite3.Connection, query: str, k: int = 20, working: bool = False) -> List[Dict]:
+def _cjk_like_search(
+    conn: sqlite3.Connection,
+    query: str,
+    k: int = 20,
+    working: bool = False,
+    *,
+    where_sql: Optional[str] = None,
+    where_params: Tuple[Any, ...] = (),
+) -> List[Dict]:
     """Fallback LIKE search for CJK text.
 
     The default unicode61 FTS5 tokenizer does not index CJK characters
@@ -6342,7 +6350,7 @@ def _cjk_like_search(conn: sqlite3.Connection, query: str, k: int = 20, working:
     this function can be removed.
     """
     cjk_chars = sorted(set(ch for ch in query if _is_cjk_char(ch)))
-    if not cjk_chars:
+    if not cjk_chars or k <= 0:
         return []
 
     if working:
@@ -6355,11 +6363,13 @@ def _cjk_like_search(conn: sqlite3.Connection, query: str, k: int = 20, working:
     # Build parameterized LIKE clauses for each CJK character
     conditions = " OR ".join("content LIKE ? ESCAPE '\\'" for _ in cjk_chars)
     params = [f"%{ch}%" for ch in cjk_chars]
+    eligibility = f" AND ({where_sql})" if where_sql else ""
+    elig_params = tuple(where_params) if where_sql else ()
     # Also search for mixed CJK+ASCII: any of the CJK chars must be present
     try:
         all_rows = conn.execute(
-            f"SELECT {id_col}, content FROM {table} WHERE {conditions} LIMIT ?",
-            params + [k * 5]
+            f"SELECT {id_col}, content FROM {table} WHERE ({conditions}){eligibility} LIMIT ?",
+            (*params, *elig_params, k * 5),
         ).fetchall()
     except Exception:
         return []
@@ -6481,7 +6491,13 @@ def _cyrillic_score(query: str, content: str, n: int = 3) -> float:
 
 
 def _cyrillic_like_search(
-    conn: sqlite3.Connection, query: str, k: int = 20, working: bool = False,
+    conn: sqlite3.Connection,
+    query: str,
+    k: int = 20,
+    working: bool = False,
+    *,
+    where_sql: Optional[str] = None,
+    where_params: Tuple[Any, ...] = (),
 ) -> List[Dict]:
     """LIKE-based FTS5 fallback for Russian/Cyrillic text.
 
@@ -6543,17 +6559,19 @@ def _cyrillic_like_search(
     )
     original_params = [f"%{w[:4]}%" for w in original_words]
     folded_params = [f"%{w[:4]}%" for w in q_words]
+    eligibility = f" AND ({where_sql})" if where_sql else ""
+    elig_params = tuple(where_params) if where_sql else ()
     try:
         original_rows = conn.execute(
-            f"SELECT {id_col}, content FROM {table} WHERE {original_conditions}"
+            f"SELECT {id_col}, content FROM {table} WHERE ({original_conditions}){eligibility}"
             f" ORDER BY {id_col} LIMIT ?",
-            original_params + [budget],
+            (*original_params, *elig_params, budget),
         ).fetchall()
         original_count = min(len(original_rows), budget // 2)
         variant_rows = conn.execute(
             f"SELECT {id_col}, content FROM {table} WHERE ({folded_conditions})"
-            f" AND NOT ({original_conditions}) ORDER BY {id_col} LIMIT ?",
-            folded_params + original_params + [budget - original_count],
+            f" AND NOT ({original_conditions}){eligibility} ORDER BY {id_col} LIMIT ?",
+            (*folded_params, *original_params, *elig_params, budget - original_count),
         ).fetchall()
     except Exception:
         return []
@@ -6756,14 +6774,20 @@ def _fts_search(
         # CJK text produces zero FTS terms on builds without tokenchars.
         # Fall back to LIKE-based CJK search.
         if _has_cjk(query):
-            return _cjk_like_search(conn, query, k=k, working=False)
+            return _cjk_like_search(
+                conn, query, k=k, working=False,
+                where_sql=where_sql, where_params=where_params,
+            )
         # Cyrillic text (Russian) also produces zero FTS terms because
         # the default unicode61 tokenizer has no built-in stemmer for
         # inflected Cyrillic surface forms.
         # NOTE: CJK is checked first — if a query contains both CJK and
         # Cyrillic (unlikely), the CJK fallback takes precedence.
         if _has_cyrillic(query):
-            return _cyrillic_like_search(conn, query, k=k, working=False)
+            return _cyrillic_like_search(
+                conn, query, k=k, working=False,
+                where_sql=where_sql, where_params=where_params,
+            )
         return []
     rows, only_excluded = _fts_primary_rows(
         conn, "fts_episodes", "rowid", query, k, terms,
@@ -6772,9 +6796,15 @@ def _fts_search(
     )
     if not rows and not only_excluded:
         if _has_cjk(query):
-            return _cjk_like_search(conn, query, k=k, working=False)
+            return _cjk_like_search(
+                conn, query, k=k, working=False,
+                where_sql=where_sql, where_params=where_params,
+            )
         if _has_cyrillic(query):
-            return _cyrillic_like_search(conn, query, k=k, working=False)
+            return _cyrillic_like_search(
+                conn, query, k=k, working=False,
+                where_sql=where_sql, where_params=where_params,
+            )
     rows = _supplement_kana_episodic(
         conn, query, rows, k, where_sql, where_params, vector_rowids, only_excluded=only_excluded,
     )
@@ -6997,9 +7027,15 @@ def _fts_search_working(
     terms = _fts_query_terms(query)
     if not terms:
         if _has_cjk(query):
-            return _cjk_like_search(conn, query, k=k + like_overfetch, working=True)
+            return _cjk_like_search(
+                conn, query, k=k + like_overfetch, working=True,
+                where_sql=where_sql, where_params=where_params,
+            )
         if _has_cyrillic(query):
-            return _cyrillic_like_search(conn, query, k=k + like_overfetch, working=True)
+            return _cyrillic_like_search(
+                conn, query, k=k + like_overfetch, working=True,
+                where_sql=where_sql, where_params=where_params,
+            )
         return []
     rows, only_excluded = _fts_primary_rows(
         conn, "fts_working", "id", query, k, terms,
@@ -7008,9 +7044,15 @@ def _fts_search_working(
     )
     if not rows and not only_excluded:
         if _has_cjk(query):
-            return _cjk_like_search(conn, query, k=k + like_overfetch, working=True)
+            return _cjk_like_search(
+                conn, query, k=k + like_overfetch, working=True,
+                where_sql=where_sql, where_params=where_params,
+            )
         if _has_cyrillic(query):
-            return _cyrillic_like_search(conn, query, k=k + like_overfetch, working=True)
+            return _cyrillic_like_search(
+                conn, query, k=k + like_overfetch, working=True,
+                where_sql=where_sql, where_params=where_params,
+            )
     rows = _supplement_cjk_working(
         conn, query, rows, k, terms, where_sql=where_sql, where_params=where_params, only_excluded=only_excluded,
         scope_sql=scope_sql, scope_params=scope_params,

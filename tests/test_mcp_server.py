@@ -739,6 +739,15 @@ class TestToolHandlers:
         assert {r["id"] for r in by_type["results"]} == {kept, wrong_veracity}
         assert {r["id"] for r in combined["results"]} == {kept}
 
+    def test_recall_schema_qualifies_structured_memoria_supplements(self):
+        """MCP mnemosyne_recall schema documents that MEMORIA supplements stay eligible."""
+        recall_tool = next(t for t in TOOLS if t["name"] == "mnemosyne_recall")
+        desc = recall_tool["description"].lower()
+        props = recall_tool["input_schema"]["properties"]
+        assert "memoria" in desc
+        assert "memoria" in props["veracity"]["description"].lower()
+        assert "memoria" in props["memory_type"]["description"].lower()
+
     def test_handle_recall_normalizes_blank_query_time(self, mock_mnemosyne):
         """Blank query_time reaches Mnemosyne.recall() as unset, not as "" (#555).
 
