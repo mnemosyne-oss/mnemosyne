@@ -7020,7 +7020,7 @@ def _supplement_cjk_working(
 def _fts_search_working(
     conn: sqlite3.Connection, query: str, k: int = 20,
     *, where_sql: Optional[str] = None, where_params: Tuple[Any, ...] = (),
-    filter_before_limit: bool = False, like_overfetch: int = 0,
+    filter_before_limit: bool = False,
     scope_sql: Optional[str] = None, scope_params: Tuple[Any, ...] = (),
 ) -> List[Dict]:
     """Search FTS5 working memory and return ids with ranks."""
@@ -7028,12 +7028,12 @@ def _fts_search_working(
     if not terms:
         if _has_cjk(query):
             return _cjk_like_search(
-                conn, query, k=k + like_overfetch, working=True,
+                conn, query, k=k, working=True,
                 where_sql=where_sql, where_params=where_params,
             )
         if _has_cyrillic(query):
             return _cyrillic_like_search(
-                conn, query, k=k + like_overfetch, working=True,
+                conn, query, k=k, working=True,
                 where_sql=where_sql, where_params=where_params,
             )
         return []
@@ -7045,12 +7045,12 @@ def _fts_search_working(
     if not rows and not only_excluded:
         if _has_cjk(query):
             return _cjk_like_search(
-                conn, query, k=k + like_overfetch, working=True,
+                conn, query, k=k, working=True,
                 where_sql=where_sql, where_params=where_params,
             )
         if _has_cyrillic(query):
             return _cyrillic_like_search(
-                conn, query, k=k + like_overfetch, working=True,
+                conn, query, k=k, working=True,
                 where_sql=where_sql, where_params=where_params,
             )
     rows = _supplement_cjk_working(
@@ -11702,7 +11702,6 @@ class BeamMemory:
                 self.conn, query, k=wm_fts_budget,
                 where_sql=wm_where, where_params=tuple(wm_params),
                 filter_before_limit=filter_fts_before_limit,
-                like_overfetch=_echo_overfetch if filter_fts_before_limit else 0,
                 scope_sql=fts_scope_sql if filter_fts_before_limit else None,
                 scope_params=fts_scope_params if filter_fts_before_limit else (),
             )
