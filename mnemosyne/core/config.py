@@ -22,10 +22,11 @@ import errno
 import logging
 import os
 import stat
+import struct
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -518,6 +519,217 @@ def _atomic_config_write(path: Path):
             logger.warning("Could not remove temporary config file %s", staging, exc_info=True)
 
 
+# How long a writer waits for the others. A save normally takes milliseconds,
+# and a few tenths of a second when Windows has to retry the swap, so ten
+# seconds means that a writer is stuck, not that there is a queue.
+_CONFIG_LOCK_TIMEOUT_SECONDS = 10.0
+_CONFIG_LOCK_POLL_SECONDS = 0.01
+
+# Entry types of a Linux POSIX ACL.
+_ACL_OWNER, _ACL_USER, _ACL_GROUP, _ACL_NAMED_GROUP = 0x01, 0x02, 0x04, 0x08
+_ACL_MASK, _ACL_OTHERS = 0x10, 0x20
+_ACL_NO_ID = 0xFFFFFFFF
+
+
+class ConfigLockError(OSError):
+    """config.yaml was not written because its lock could not be taken."""
+
+
+def _share_lock_file(fd: int, folder: Path) -> None:
+    """Open a new lock file to everyone who may write in ``folder``.
+
+    A config write replaces the file, which takes write permission on the
+    folder, so the folder says who the writers are. Anyone else is kept out:
+    whoever can open the file can hold the lock and block every save. The
+    umask is overridden, or the first writer could lock out the others.
+    """
+    if os.name == "nt":
+        return  # the file inherits the access of the folder
+    parent = folder.stat()
+    for uid, gid in ((-1, parent.st_gid), (parent.st_uid, -1)):
+        # Only root can hand the file to the folder's owner.
+        with suppress(OSError):
+            os.fchown(fd, uid, gid)
+    lock = os.fstat(fd)
+    acl = _read_acl(folder)
+    if acl is not None:
+        entries = list(struct.iter_unpack("<HHI", acl[4:]))
+    else:
+        bits = parent.st_mode
+        entries = [
+            (_ACL_OWNER, bits >> 6 & 7, _ACL_NO_ID),
+            (_ACL_GROUP, bits >> 3 & 7, _ACL_NO_ID),
+            (_ACL_OTHERS, bits & 7, _ACL_NO_ID),
+        ]
+    mask = next((granted for tag, granted, _ in entries if tag == _ACL_MASK), 7)
+    writes = {}
+    for tag, granted, who in entries:
+        if tag not in (_ACL_OWNER, _ACL_OTHERS):
+            granted &= mask
+        writes[tag, who] = bool(granted & 2)
+    group = writes[_ACL_GROUP, _ACL_NO_ID]
+    others = writes[_ACL_OTHERS, _ACL_NO_ID]
+    named = {key: may for key, may in writes.items() if key[0] in (_ACL_USER, _ACL_NAMED_GROUP)}
+    # The folder's owner and group keep their access by name when the lock
+    # file could not be handed to them.
+    if lock.st_uid != parent.st_uid:
+        named[_ACL_USER, parent.st_uid] = writes[_ACL_OWNER, _ACL_NO_ID]
+    if lock.st_gid != parent.st_gid:
+        key = (_ACL_NAMED_GROUP, parent.st_gid)
+        named[key] = group or named.get(key, False)
+        group = others  # the lock file's own group is nobody special here
+    if named and hasattr(os, "setxattr"):
+        shared = {
+            (_ACL_OWNER, _ACL_NO_ID): True,
+            **named,
+            (_ACL_GROUP, _ACL_NO_ID): group,
+            (_ACL_MASK, _ACL_NO_ID): True,
+            (_ACL_OTHERS, _ACL_NO_ID): others,
+        }
+        packed = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, 6 if may else 0, who)
+            for (tag, who), may in sorted(shared.items())
+        )
+        try:
+            os.setxattr(fd, _ACCESS_ACL, packed)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+    if hasattr(os, "removexattr"):
+        # A default ACL on the folder must not add access of its own.
+        try:
+            os.removexattr(fd, _ACCESS_ACL)
+        except OSError as exc:
+            if exc.errno not in (_NO_ATTRIBUTE, errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+    os.fchmod(fd, 0o600 | (0o060 if group else 0) | (0o006 if others else 0))
+
+
+def _open_lock_file(lock_path: Path) -> int:
+    """Open the lock file, creating it if needed. Its content is never used."""
+    # A planted link is not followed, and a planted pipe cannot block the open.
+    # os.open() already keeps the descriptor out of child programs.
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        try:
+            fd = os.open(lock_path, os.O_RDWR | flags)
+        except PermissionError:
+            # Reading is enough to lock, except on NFS.
+            fd = os.open(lock_path, os.O_RDONLY | flags)
+    except FileNotFoundError:
+        # Created in a separate step: Linux can refuse O_CREAT on a file that
+        # belongs to someone else in a sticky folder.
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o600)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            raise ConfigLockError(
+                exc.errno, f"cannot create the lock file: {exc.strerror}", str(lock_path)
+            ) from exc
+        try:
+            _share_lock_file(fd, lock_path.parent)
+        except OSError:
+            # Still a working lock for this user; others get a clear error.
+            logger.warning("Could not share lock file %s", lock_path, exc_info=True)
+        return fd
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ConfigLockError(errno.EINVAL, "the lock file is not a regular file", str(lock_path))
+    return fd
+
+
+def _try_lock(fd: int) -> None:
+    """Lock ``fd`` without waiting. Raises EACCES or EAGAIN when it is held."""
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _acquire_config_lock(target: Path) -> int:
+    lock_path = target.with_name(target.name + ".lock")
+    retry = (errno.EACCES, errno.EAGAIN, errno.EEXIST, errno.ENOENT)
+    deadline = time.monotonic() + _CONFIG_LOCK_TIMEOUT_SECONDS
+    while True:
+        fd = None
+        held = False
+        reason = "another writer is holding it"
+        try:
+            fd = _open_lock_file(lock_path)
+            _try_lock(fd)
+            # Someone may have deleted the file while we waited, and a lock on
+            # a deleted file stops nobody. Windows does not delete open files.
+            held = os.name == "nt" or os.path.samestat(os.fstat(fd), os.stat(lock_path))
+            if held:
+                return fd
+        except ConfigLockError as exc:
+            raise ConfigLockError(
+                exc.errno, f"Not writing {target}: {exc.strerror} ({lock_path})."
+            ) from exc
+        except OSError as exc:
+            if exc.errno not in retry:
+                raise ConfigLockError(
+                    exc.errno, f"Not writing {target}: cannot lock {lock_path}: {exc.strerror}."
+                ) from exc
+            if fd is None and isinstance(exc, PermissionError):
+                # Also seen for an instant while another user creates the file.
+                reason = "this user may not open it"
+        finally:
+            if fd is not None and not held:
+                os.close(fd)
+        if time.monotonic() >= deadline:
+            raise ConfigLockError(
+                errno.ETIMEDOUT,
+                f"Not writing {target}: could not lock {lock_path} within "
+                f"{_CONFIG_LOCK_TIMEOUT_SECONDS:g} seconds, {reason}. The change was not saved.",
+            )
+        time.sleep(_CONFIG_LOCK_POLL_SECONDS)
+
+
+@contextmanager
+def _config_write_lock(path: Path):
+    """Let one writer at a time read, change and replace config.yaml.
+
+    Yields the resolved config path; read and write that one. The lock is a
+    separate file next to it, because every write swaps config.yaml itself.
+    Every call opens the lock file anew, so the lock also holds between threads
+    and instances of one process. It is not reentrant: do not nest it.
+
+    Raises ConfigLockError instead of going on without the lock.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = Path(os.path.realpath(path))  # one lock for all symlinks to it
+    fd = _acquire_config_lock(target)
+    try:
+        yield target
+    finally:
+        # The lock file stays: deleting it would split waiting writers between
+        # the old file and a new one. The explicit unlock also releases a copy
+        # of the descriptor that a forked child may have inherited.
+        try:
+            with suppress(OSError):
+                _unlock(fd)
+        finally:
+            os.close(fd)
+
+
 class ConfigReadError(OSError):
     """config.yaml was not written because its current content is unreadable."""
 
@@ -625,6 +837,8 @@ class MnemosyneConfig:
         Idempotent: an existing file is left untouched. Values come from the
         current env where set, otherwise the hardcoded defaults, so the file
         records what is already running instead of overriding it.
+
+        Raises ConfigLockError when another writer keeps the file locked.
         """
         if self._config_path.exists():
             return
@@ -654,9 +868,6 @@ class MnemosyneConfig:
         Does NOT overwrite an existing file.
         Returns without error if the file already exists.
         """
-        if self._config_path.exists():
-            return
-
         import yaml
         try:
             # Build the seed data: env var value if set, otherwise default
@@ -683,17 +894,23 @@ class MnemosyneConfig:
                 else:
                     seed_data[key] = default_val
 
-            self._config_path.parent.mkdir(parents=True, exist_ok=True)
-            with _atomic_config_write(self._config_path) as f:
-                f.write("# Mnemosyne config — edit freely, hot-reload with `mnemosyne config reload`\n")
-                f.write("# Precedence: config.yaml > env vars > hardcoded defaults\n")
-                f.write("# Values below reflect your current env vars where set, otherwise defaults.\n")
-                f.write("# Run `mnemosyne config migrate` to re-export env vars at any time.\n\n")
-                yaml.dump(seed_data, f, default_flow_style=False, sort_keys=True)
+            with _config_write_lock(self._config_path) as target:
+                # Another writer may have created it since the caller looked.
+                if target.exists():
+                    return
+                with _atomic_config_write(target) as f:
+                    f.write("# Mnemosyne config — edit freely, hot-reload with `mnemosyne config reload`\n")
+                    f.write("# Precedence: config.yaml > env vars > hardcoded defaults\n")
+                    f.write("# Values below reflect your current env vars where set, otherwise defaults.\n")
+                    f.write("# Run `mnemosyne config migrate` to re-export env vars at any time.\n\n")
+                    yaml.dump(seed_data, f, default_flow_style=False, sort_keys=True)
 
             env_count = sum(1 for k in seed_data if ENV_VAR_MAP.get(k, "") in os.environ)
             logger.info("Seeded config.yaml at %s (%d keys, %d from env vars)",
                          self._config_path, len(seed_data), env_count)
+        except ConfigLockError:
+            # Not a missing seed to shrug off: the caller must not write either.
+            raise
         except Exception as e:
             logger.warning("Failed to seed config.yaml: %s", e)
 
@@ -918,48 +1135,26 @@ class MnemosyneConfig:
 
         Creates the file if it doesn't exist.
         """
-        self._load_yaml()
-
-        import yaml
-        existing = _read_for_update(self._config_path)
-
-        # Set the key (flat structure for now)
-        existing[key] = value
-
-        # Ensure parent dir
-        self._config_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Write back
-        with _atomic_config_write(self._config_path) as f:
-            yaml.dump(existing, f, default_flow_style=False, sort_keys=True)
-
-        # Refresh cache
-        self._yaml_mtime = 0.0
-        self._load_yaml()
-
-        # Warn about requires_restart
-        if key in REQUIRES_RESTART:
-            logger.warning(
-                "Config key '%s' requires restart to take effect.", key
-            )
+        self.set_many({key: value})
 
     def set_many(self, items: Dict[str, Any]) -> None:
         """Write multiple config values to config.yaml in a single read-modify-write.
 
-        Avoids the per-key overhead of calling set() in a loop.
+        Avoids the per-key overhead of calling set() in a loop. Writers in
+        other processes wait until it is done. Raises ConfigLockError, with
+        nothing written, when the lock cannot be taken.
         """
-        self._load_yaml()
-
         import yaml
-        existing = _read_for_update(self._config_path)
-        existing.update(items)
 
-        self._config_path.parent.mkdir(parents=True, exist_ok=True)
-        with _atomic_config_write(self._config_path) as f:
-            yaml.dump(existing, f, default_flow_style=False, sort_keys=True)
+        with _config_write_lock(self._config_path) as target:
+            existing = _read_for_update(target)
+            existing.update(items)
 
-        self._yaml_mtime = 0.0
-        self._load_yaml()
+            with _atomic_config_write(target) as f:
+                yaml.dump(existing, f, default_flow_style=False, sort_keys=True)
+
+            self._yaml_mtime = 0.0
+            self._load_yaml()
 
         for key in items:
             if key in REQUIRES_RESTART:
@@ -972,18 +1167,20 @@ class MnemosyneConfig:
 
         Reads all MNEMOSYNE_* env vars and writes their values to config.yaml.
         Does not unset the env vars — they remain as lower-priority fallbacks.
+        All of them are written at once, or none.
 
         Returns list of keys that were migrated.
         """
-        migrated = []
+        values = {}
         for config_key, env_var in ENV_VAR_MAP.items():
             val = os.environ.get(env_var)
             if val is not None and val != "":
-                self.set(config_key, val)
-                migrated.append(config_key)
+                values[config_key] = val
+        if values:
+            self.set_many(values)
 
-        logger.info("Migrated %d env vars to config.yaml", len(migrated))
-        return migrated
+        logger.info("Migrated %d env vars to config.yaml", len(values))
+        return list(values)
 
     def _yaml_to_config_key(self, yaml_key: str) -> Optional[str]:
         """Map a YAML key (possibly dot-separated) to a config key."""
