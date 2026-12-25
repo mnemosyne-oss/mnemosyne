@@ -181,23 +181,29 @@ def root_db_path(fleet_root: Path) -> Path:
     return Path(mnemosyne_home) / "data" / "mnemosyne.db"
 
 
-def _spellings(path: Path) -> List[Path]:
-    """``path`` as written, with ``~`` expanded, and as resolved."""
-    found = [path]
-    for variant in (path.expanduser, path.resolve, path.expanduser().resolve):
-        try:
-            found.append(variant())
-        except (OSError, RuntimeError):
-            pass
-    return [Path(os.path.abspath(p)) for p in found]
-
-
 def _below(path: Path, resolved_root: Path) -> Path:
     """Return ``path`` relative to the root, under any spelling of the root."""
     for ancestor in reversed(path.parents):
         if ancestor.exists() and os.path.samefile(ancestor, resolved_root):
             return path.relative_to(ancestor)
     raise ValueError("not below the fleet root")
+
+
+def _spellings(path: Path, resolved_root: Path) -> List[Path]:
+    """``path`` as written, with ``~`` expanded, resolved, and under the root."""
+    found = [Path(os.path.abspath(path))]
+    try:
+        expanded = Path(os.path.abspath(path.expanduser()))
+        found.append(expanded)
+        # Re-rooted before resolving: a symlinked bank still marks its directory.
+        found.append(resolved_root / _below(expanded, resolved_root))
+    except (OSError, RuntimeError, ValueError):
+        pass
+    try:
+        found.append(path.expanduser().resolve())
+    except (OSError, RuntimeError):
+        pass
+    return found
 
 
 def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> List[str]:
@@ -216,11 +222,17 @@ def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> Li
         resolved_root = Path(root).expanduser().resolve()
     except (OSError, RuntimeError):
         return []
+    try:
+        banks = (root_db_path(resolved_root), shared_db_path(resolved_root), *keep)
+    except (OSError, RuntimeError) as exc:
+        # Without knowing what must stay searched, exclude nothing.
+        logger.warning("fleet discovery: ignoring %s (%s)", FLEET_EXCLUDE_ENV, type(exc).__name__)
+        return []
     protected = [
         spelling
-        for bank in (root_db_path(resolved_root), shared_db_path(resolved_root), *keep)
+        for bank in banks
         if bank is not None
-        for spelling in _spellings(Path(bank))
+        for spelling in _spellings(Path(bank), resolved_root)
     ]
     kept = set()
     for entry in filter(None, entries):

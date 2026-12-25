@@ -150,3 +150,30 @@ def test_explicit_banks_are_neither_filtered_nor_reported(fleet, monkeypatch):
     home = fleet / "profiles" / "keeper" / "mnemosyne" / "data" / "mnemosyne.db"
     decision = federation_handshake.probe_fleet(("a", "b"), home, fleet_root=fleet, banks=[bank])
     assert decision.federated and decision.excluded_dirs == []
+
+
+@pytest.mark.parametrize("how", ["alias-and-symlinked-out", "explicit-symlinked-out"])
+def test_a_symlinked_bank_still_protects_its_directory(fleet, tmp_path, monkeypatch, how):
+    outside = make_bank(tmp_path / "outside.db")
+    (fleet / "surface").mkdir()
+    link = fleet / "surface" / "mnemosyne.db"
+    link.symlink_to(outside)
+    exclude(monkeypatch, "surface")
+    home = fleet / "profiles" / "keeper" / "mnemosyne" / "data" / "mnemosyne.db"
+    if how == "explicit-symlinked-out":
+        decision = federation_handshake.probe_fleet(("a", "b"), home, fleet_root=fleet, shared_db=link)
+        assert decision.excluded_dirs == []
+    else:
+        alias = tmp_path / "alias"
+        alias.symlink_to(fleet, target_is_directory=True)
+        monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(alias / "surface" / "mnemosyne.db"))
+        assert fleet_census.resolve_exclusions(fleet) == []
+
+
+@pytest.mark.parametrize("name", ["MNEMOSYNE_HOME", "MNEMOSYNE_SHARED_DB_PATH"])
+def test_an_unexpandable_bank_setting_excludes_nothing_without_raising(fleet, monkeypatch, name):
+    monkeypatch.setenv(name, "~no-such-user-for-this-test/x")
+    exclude(monkeypatch, "profiles/keeper/browser")
+    applied = fleet_census.resolve_exclusions(fleet)
+    # MNEMOSYNE_HOME is used unexpanded, so only the shared path cannot be named.
+    assert applied == ([] if name == "MNEMOSYNE_SHARED_DB_PATH" else ["profiles/keeper/browser"])

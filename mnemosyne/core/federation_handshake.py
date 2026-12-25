@@ -783,6 +783,7 @@ def _probe_scope(
     surface = shared_db if shared_db is not None else (
         fleet_census.shared_db_path(fleet_root) if fleet_root is not None else None
     )
+    named = (surface, root_bank)  # as spelled, before symlinks are followed
     surface = _resolve(surface) if surface is not None else None
     root_bank = _resolve(root_bank) if root_bank is not None else None
 
@@ -790,7 +791,7 @@ def _probe_scope(
         raw_candidates = [_resolve(Path(b)) for b in banks]
     elif fleet_root is not None:
         walk_root = _resolve(fleet_root)
-        applied = fleet_census.resolve_exclusions(walk_root, keep=(surface, root_bank))
+        applied = fleet_census.resolve_exclusions(walk_root, keep=named)
         if excluded is not None:
             excluded.extend(applied)
         raw_candidates = sorted({_resolve(Path(b)) for b in fleet_census.discover_banks(walk_root, exclude=applied)})
