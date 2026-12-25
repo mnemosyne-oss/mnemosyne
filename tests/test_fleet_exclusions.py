@@ -177,3 +177,27 @@ def test_an_unexpandable_bank_setting_excludes_nothing_without_raising(fleet, mo
     applied = fleet_census.resolve_exclusions(fleet)
     # MNEMOSYNE_HOME is used unexpanded, so only the shared path cannot be named.
     assert applied == ([] if name == "MNEMOSYNE_SHARED_DB_PATH" else ["profiles/keeper/browser"])
+
+
+@pytest.mark.parametrize("hops", [1, 2])
+def test_a_bank_behind_a_linked_folder_and_file_protects_every_folder_on_the_way(
+        fleet, tmp_path, monkeypatch, hops):
+    target = make_bank(tmp_path / "outside.db")
+    folders = ["surface", "middle"][:hops]
+    for name in reversed(folders):
+        (fleet / name).mkdir()
+        (fleet / name / "mnemosyne.db").symlink_to(target)
+        target = fleet / name / "mnemosyne.db"
+    (fleet / "surface-alias").symlink_to(fleet / "surface", target_is_directory=True)
+    monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(fleet / "surface-alias" / "mnemosyne.db"))
+    for name in folders:
+        exclude(monkeypatch, name)
+        assert fleet_census.resolve_exclusions(fleet) == []
+
+
+def test_whitespace_is_part_of_a_folder_name(fleet, monkeypatch):
+    make_bank(fleet / "browser" / "real.db")
+    (fleet / "browser ").mkdir()
+    exclude(monkeypatch, "browser ", "   ")
+    assert fleet_census.resolve_exclusions(fleet) == ["browser "]
+    assert "browser/real.db" in found(fleet)

@@ -66,7 +66,8 @@ the census and the federation handshake. Use it for a subtree you know is not
 Mnemosyne's, such as a browser profile whose locked SQLite files would
 otherwise be reported as unreadable and refuse every probe. It is empty by
 default. List directories relative to the fleet root, or absolute paths under
-it, separated by `os.pathsep` (`:` on Linux and macOS, `;` on Windows):
+it, separated by `os.pathsep`
+(entries are taken exactly, including any surrounding spaces) (`:` on Linux and macOS, `;` on Windows):
 
 ```bash
 MNEMOSYNE_FLEET_EXCLUDE="profiles/work/browser-profile:downloads"

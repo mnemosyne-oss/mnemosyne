@@ -199,10 +199,18 @@ def _spellings(path: Path, resolved_root: Path) -> List[Path]:
         found.append(resolved_root / _below(expanded, resolved_root))
     except (OSError, RuntimeError, ValueError):
         pass
-    try:
-        found.append(path.expanduser().resolve())
-    except (OSError, RuntimeError):
-        pass
+    # Follow the file's own links one at a time: each folder they pass through,
+    # however it was spelled, is part of the way to the bank.
+    step = found[-1]
+    for _ in range(40):  # the usual kernel limit; also ends a link loop
+        try:
+            step = step.parent.resolve() / step.name
+            found.append(step)
+            if not step.is_symlink():
+                break
+            step = Path(os.path.abspath(step.parent / os.readlink(step)))
+        except (OSError, RuntimeError):
+            break
     return found
 
 
@@ -215,8 +223,9 @@ def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> Li
     directory strictly below the root, a path through a directory symlink, or
     a directory holding the root bank, the shared bank or a path in ``keep``.
     """
-    entries = [e.strip() for e in os.environ.get(FLEET_EXCLUDE_ENV, "").split(os.pathsep)]
-    if not any(entries):
+    # Not stripped: "browser " and "browser" can be two different folders.
+    entries = [e for e in os.environ.get(FLEET_EXCLUDE_ENV, "").split(os.pathsep) if e.strip()]
+    if not entries:
         return []
     try:
         resolved_root = Path(root).expanduser().resolve()
@@ -235,7 +244,7 @@ def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> Li
         for spelling in _spellings(Path(bank), resolved_root)
     ]
     kept = set()
-    for entry in filter(None, entries):
+    for entry in entries:
         try:
             path = Path(entry).expanduser()
             if any(c in entry for c in "*?["):
