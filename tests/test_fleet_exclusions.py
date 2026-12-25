@@ -177,9 +177,9 @@ def test_protected_bank_directory_cannot_be_excluded_through_an_alias(fleet, mon
     shared = make_bank(fleet / "surface" / "nested" / "bank.db")
     alias_directory_stat(monkeypatch, fleet / "Surface", shared.parent.parent)
     monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(fleet / "Surface" / "nested" / "bank.db"))
-    exclude(monkeypatch, "surface")
+    exclude(monkeypatch, "surface", "profiles/keeper/browser")
     report = fleet_census.census(fleet)
-    assert report["excluded"] == []
+    assert report["excluded"] == ["profiles/keeper/browser"]
     assert str(shared) in {bank["path"] for bank in report["banks"]}
 
 
@@ -198,8 +198,9 @@ def test_excluding_a_case_only_link_leaves_its_target_in_scope(fleet, monkeypatc
     if link.exists():
         pytest.skip("requires a filesystem with distinct case-only siblings")
     link.symlink_to(keeper / "browser", target_is_directory=True)
-    exclude(monkeypatch, "profiles/keeper/Browser")
-    assert fleet_census.resolve_exclusions(fleet) == []
+    make_bank(keeper / "spare" / "spare.db")
+    exclude(monkeypatch, "profiles/keeper/Browser", "profiles/keeper/spare")
+    assert fleet_census.resolve_exclusions(fleet) == ["profiles/keeper/spare"]
     assert "profiles/keeper/browser/unusual-name.db" in found(fleet)
 
 
@@ -209,8 +210,9 @@ def test_alias_of_a_symlink_does_not_exclude_its_target(fleet, monkeypatch):
     link = keeper / "linked"
     link.symlink_to(keeper / "browser", target_is_directory=True)
     alias_directory_stat(monkeypatch, keeper / "Linked", link)
-    exclude(monkeypatch, "profiles/keeper/Linked")
-    assert fleet_census.resolve_exclusions(fleet) == []
+    make_bank(keeper / "spare" / "spare.db")
+    exclude(monkeypatch, "profiles/keeper/Linked", "profiles/keeper/spare")
+    assert fleet_census.resolve_exclusions(fleet) == ["profiles/keeper/spare"]
     assert "profiles/keeper/browser/unusual-name.db" in found(fleet)
 
 

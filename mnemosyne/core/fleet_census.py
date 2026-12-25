@@ -349,7 +349,7 @@ def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> Li
                 lexical = resolved_root / relative
                 if not relative.parts:
                     reason = "not below the fleet root"
-                elif not lexical.is_dir():
+                elif not os.path.isdir(lexical):
                     reason = "not a directory"
                 else:
                     canonical = resolved_root
