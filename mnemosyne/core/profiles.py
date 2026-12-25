@@ -665,11 +665,13 @@ def apply_profile(name: str, config_path=None, dry_run: bool = False) -> Tuple[b
         from mnemosyne.core.config import MnemosyneConfig
         config = MnemosyneConfig(config_path=Path(config_path) if isinstance(config_path, str) else config_path)
 
-    from mnemosyne.core.config import ConfigReadError
+    from mnemosyne.core.config import ConfigLockError, ConfigReadError
     try:
         config.set_many(profile)
     except ConfigReadError as exc:
         return False, [str(exc)]
+    except ConfigLockError as exc:
+        return False, [exc.strerror]
 
     logger.info("Applied profile '%s' (%d settings)", name, len(profile))
     return True, []

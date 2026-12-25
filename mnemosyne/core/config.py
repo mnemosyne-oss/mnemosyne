@@ -525,6 +525,11 @@ def _atomic_config_write(path: Path):
 _CONFIG_LOCK_TIMEOUT_SECONDS = 10.0
 _CONFIG_LOCK_POLL_SECONDS = 0.01
 
+# Entry types of a Linux POSIX ACL.
+_ACL_OWNER, _ACL_USER, _ACL_GROUP, _ACL_NAMED_GROUP = 0x01, 0x02, 0x04, 0x08
+_ACL_MASK, _ACL_OTHERS = 0x10, 0x20
+_ACL_NO_ID = 0xFFFFFFFF
+
 
 class ConfigLockError(OSError):
     """config.yaml was not written because its lock could not be taken."""
@@ -545,18 +550,52 @@ def _share_lock_file(fd: int, folder: Path) -> None:
         # Only root can hand the file to the folder's owner.
         with suppress(OSError):
             os.fchown(fd, uid, gid)
-    # Never grant the folder's group access to some other group.
-    same_group = os.fstat(fd).st_gid == parent.st_gid
+    lock = os.fstat(fd)
     acl = _read_acl(folder)
     if acl is not None:
-        # Same entries as the folder: read and write for those who may write.
-        user_obj, group_obj = 0x01, 0x04
-        shared = acl[:4]
-        for tag, granted, who in struct.iter_unpack("<HHI", acl[4:]):
-            writer = granted & 2 and (tag != group_obj or same_group)
-            shared += struct.pack("<HHI", tag, 6 if writer or tag == user_obj else 0, who)
-        os.setxattr(fd, _ACCESS_ACL, shared)
-        return
+        entries = list(struct.iter_unpack("<HHI", acl[4:]))
+    else:
+        bits = parent.st_mode
+        entries = [
+            (_ACL_OWNER, bits >> 6 & 7, _ACL_NO_ID),
+            (_ACL_GROUP, bits >> 3 & 7, _ACL_NO_ID),
+            (_ACL_OTHERS, bits & 7, _ACL_NO_ID),
+        ]
+    mask = next((granted for tag, granted, _ in entries if tag == _ACL_MASK), 7)
+    writes = {}
+    for tag, granted, who in entries:
+        if tag not in (_ACL_OWNER, _ACL_OTHERS):
+            granted &= mask
+        writes[tag, who] = bool(granted & 2)
+    group = writes[_ACL_GROUP, _ACL_NO_ID]
+    others = writes[_ACL_OTHERS, _ACL_NO_ID]
+    named = {key: may for key, may in writes.items() if key[0] in (_ACL_USER, _ACL_NAMED_GROUP)}
+    # The folder's owner and group keep their access by name when the lock
+    # file could not be handed to them.
+    if lock.st_uid != parent.st_uid:
+        named[_ACL_USER, parent.st_uid] = writes[_ACL_OWNER, _ACL_NO_ID]
+    if lock.st_gid != parent.st_gid:
+        key = (_ACL_NAMED_GROUP, parent.st_gid)
+        named[key] = group or named.get(key, False)
+        group = others  # the lock file's own group is nobody special here
+    if named and hasattr(os, "setxattr"):
+        shared = {
+            (_ACL_OWNER, _ACL_NO_ID): True,
+            **named,
+            (_ACL_GROUP, _ACL_NO_ID): group,
+            (_ACL_MASK, _ACL_NO_ID): True,
+            (_ACL_OTHERS, _ACL_NO_ID): others,
+        }
+        packed = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, 6 if may else 0, who)
+            for (tag, who), may in sorted(shared.items())
+        )
+        try:
+            os.setxattr(fd, _ACCESS_ACL, packed)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
     if hasattr(os, "removexattr"):
         # A default ACL on the folder must not add access of its own.
         try:
@@ -564,12 +603,7 @@ def _share_lock_file(fd: int, folder: Path) -> None:
         except OSError as exc:
             if exc.errno not in (_NO_ATTRIBUTE, errno.ENOTSUP, errno.EOPNOTSUPP):
                 raise
-    mode = 0o600
-    if parent.st_mode & stat.S_IWGRP and same_group:
-        mode |= 0o060
-    if parent.st_mode & stat.S_IWOTH:
-        mode |= 0o006
-    os.fchmod(fd, mode)
+    os.fchmod(fd, 0o600 | (0o060 if group else 0) | (0o006 if others else 0))
 
 
 def _open_lock_file(lock_path: Path) -> int:
@@ -664,7 +698,7 @@ def _acquire_config_lock(target: Path) -> int:
             raise ConfigLockError(
                 errno.ETIMEDOUT,
                 f"Not writing {target}: could not lock {lock_path} within "
-                f"{_CONFIG_LOCK_TIMEOUT_SECONDS:g} seconds, {reason}. Nothing was saved.",
+                f"{_CONFIG_LOCK_TIMEOUT_SECONDS:g} seconds, {reason}. The change was not saved.",
             )
         time.sleep(_CONFIG_LOCK_POLL_SECONDS)
 

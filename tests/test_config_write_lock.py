@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -353,11 +354,36 @@ def test_cli_says_why_nothing_was_saved(tmp_path, monkeypatch, capsys, no_wait, 
 
     output = capsys.readouterr()
     assert stopped.value.code == 1
-    assert output.err.startswith("Error: Not writing")
+    assert "Not writing" in output.err
     assert "another writer is holding it" in output.err
     assert "Traceback" not in output.err
     assert output.out == ""
     assert not (tmp_path / "config.yaml").exists()
+
+
+def test_apply_profile_returns_the_lock_error(config_file, no_wait):
+    from mnemosyne.core.profiles import apply_profile
+
+    with config_module._config_write_lock(config_file):
+        applied, errors = apply_profile("speed", config_path=config_file)
+
+    assert not applied
+    assert len(errors) == 1
+    assert errors[0].startswith("Not writing")
+    assert not config_file.exists()
+
+
+def test_lock_error_after_seeding_does_not_say_that_nothing_was_saved(config_file, no_wait):
+    config = MnemosyneConfig(config_path=config_file)
+    config.ensure_seeded()
+
+    with config_module._config_write_lock(config_file):
+        with pytest.raises(config_module.ConfigLockError) as refused:
+            config.set("a", 1)
+
+    assert config_file.exists()
+    assert "The change was not saved" in str(refused.value)
+    assert "Nothing" not in str(refused.value)
 
 
 def test_lock_is_not_inherited_by_child_programs(config_file, monkeypatch):
@@ -432,6 +458,52 @@ def test_lock_file_follows_the_acl_of_the_folder(config_file):
 
     shared = os.getxattr(folder / "config.yaml.lock", ACCESS)
     assert shared == acl(*((t, p, w) for (t, w), p in zip(who, (6, 6, 0, 0, 6, 0))))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs Linux POSIX ACLs")
+@pytest.mark.parametrize(
+    ("folder", "owner", "group", "others"),
+    [(0o755, 6, 0, 0), (0o775, 6, 6, 0), (0o777, 6, 6, 6), (0o707, 6, 0, 6)],
+    ids=["755", "775", "777", "707"],
+)
+def test_folder_owner_and_group_can_use_a_lock_they_do_not_own(
+    config_file, monkeypatch, folder, owner, group, others
+):
+    real = os.stat(config_file.parent)
+    foreign = SimpleNamespace(
+        st_mode=stat.S_IFDIR | folder, st_uid=real.st_uid + 1, st_gid=real.st_gid + 1
+    )
+
+    class Folder(type(Path())):
+        def stat(self, **kwargs):
+            return foreign
+
+    def refused(*args):
+        raise PermissionError(errno.EPERM, "not the owner")
+
+    monkeypatch.setattr(os, "fchown", refused)
+    lock_path = config_file.with_name("config.yaml.lock")
+    lock_path.touch()
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        config_module._share_lock_file(fd, Folder(config_file.parent))
+    finally:
+        os.close(fd)
+
+    try:
+        acl = os.getxattr(lock_path, ACCESS)
+    except OSError:
+        pytest.skip("filesystem without POSIX ACLs")
+    entries = {(tag, who): perm for tag, perm, who in struct.iter_unpack("<HHI", acl[4:])}
+    none = 0xFFFFFFFF
+    assert entries == {
+        (0x01, none): 6,
+        (0x02, foreign.st_uid): owner,
+        (0x04, none): others,
+        (0x08, foreign.st_gid): group,
+        (0x10, none): 6,
+        (0x20, none): others,
+    }
 
 
 @posix_only
