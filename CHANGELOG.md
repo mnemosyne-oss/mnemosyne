@@ -8,6 +8,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 ## [Unreleased]
 
 ### Fixed
+- **Two processes saving `config.yaml` at the same time no longer drop each other's settings (#1536).** `config set`, `config migrate`, `profile apply` and the first-run seeding now take turns, using a lock file named `config.yaml.lock` next to the real `config.yaml`. Leave that file in place. If the lock cannot be taken within 10 seconds, or the filesystem does not support locking, the command stops with an error and saves nothing. `config migrate` writes all variables in one step.
 - **A config rewrite keeps setuid, setgid and sticky bits when the file has a Linux access ACL.**
 - **A refused config write no longer leaves its draft behind on Windows.** With a read-only `config.yaml` the temporary file was read-only too and could not be deleted.
 - **Upgrade note: check `llm_enabled` in your `config.yaml`.** `llm_enabled: false` now takes effect. Earlier versions could write it without being asked (on first access, `config set` or `config migrate`). If you want LLM consolidation, set it to `true` and restart.

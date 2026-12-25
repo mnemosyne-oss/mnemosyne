@@ -108,6 +108,8 @@ Read precedence is **`config.yaml` > environment variable > built-in default**.
 
 The file is seeded from defaults on first access, preferring any already-set environment variable, and seeding never overwrites an existing file. Writes are a full read-modify-write with sorted keys, so **comments do not survive** a `config set` or `profile apply`.
 
+Writers take turns through a lock file, `config.yaml.lock`, next to the real `config.yaml` (next to the target if yours is a symlink). Leave it in place. A writer that cannot get the lock within 10 seconds stops with an error and saves nothing.
+
 > Two subsystems ignore `config.yaml` entirely. The persona modules and SHMR read `os.environ` directly at import time, so the `persona_*` and `shmr_*` values a profile writes have no runtime effect unless something also exports them as environment variables. See [Persona](persona.md) and [SHMR](shmr.md).
 
 ## See also
