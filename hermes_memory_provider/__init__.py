@@ -2156,7 +2156,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if isinstance(read_only, str):
             read_only = read_only.split(",")
         self._read_only_contexts = {
-            context.strip() for context in read_only
+            context.strip().lower() for context in read_only
             if isinstance(context, str) and context.strip()
         } if isinstance(read_only, (list, tuple, set)) else set()
 
@@ -2279,7 +2279,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         )
 
     def _is_read_only_context(self) -> bool:
-        return getattr(self, "_agent_context", "") in getattr(self, "_read_only_contexts", ())
+        context = str(getattr(self, "_agent_context", "") or "").strip().lower()
+        return context in getattr(self, "_read_only_contexts", ())
 
     def _read_config_key(self, key: str) -> Any:
         """Read a single key, checking Hermes config first, then Mnemosyne config.
@@ -2746,7 +2747,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         ``general`` profile reproduces the prior single-source behavior exactly."""
         if not self._beam or (self._agent_context in self._skip_contexts and not self._is_read_only_context()):
             return ""
-        if self._is_read_only_context() and self._agent_context == "cron":
+        if self._is_read_only_context() and self._agent_context.strip().lower() == "cron":
             from mnemosyne.core.query_sanitize import strip_hermes_cron_envelope
 
             query = strip_hermes_cron_envelope(query)

@@ -2060,7 +2060,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         """
         if any(
             slot.get("beam") is not None
-            or slot.get("agent_context", "primary") in slot.get("read_only_contexts", ())
+            or self._slot_is_read_only(slot)
             for slot in self._bindings.values()
         ):
             return
@@ -2485,7 +2485,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if not isinstance(configured, (list, tuple, set)):
             return frozenset()
         return frozenset(
-            context.strip() for context in configured
+            context.strip().lower() for context in configured
             if isinstance(context, str) and context.strip()
         )
 
@@ -2495,9 +2495,23 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             and self._shared_surface_read
         )
 
+    @staticmethod
+    def _slot_is_read_only(slot: Dict[str, Any], contexts=None) -> bool:
+        if contexts is None:
+            contexts = slot.get("read_only_contexts", ())
+        return str(slot.get("agent_context", "primary") or "").strip().lower() in contexts
+
     def _is_read_only_context(self) -> bool:
-        slot = self._binding_slot()
-        return slot.get("agent_context", "primary") in slot.get("read_only_contexts", ())
+        return self._slot_is_read_only(self._binding_slot())
+
+    def _read_only_recall_kwargs(self) -> Dict[str, bool]:
+        """Keep read-only recall from writing recall credit or query provenance.
+
+        Released Core 4.x still logs an untracked recall, so opt out of both.
+        """
+        if self._is_read_only_context():
+            return {"_track_recall": False, "_skip_provenance": True}
+        return {}
 
     def _read_config_key(self, key: str, *, hermes_home: Optional[str] = None) -> Any:
         """Read a single key, checking Hermes config first, then Mnemosyne config.
@@ -3075,7 +3089,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         slot = self.__dict__.get("_bindings", {}).get(key)
         if slot is not None and (
             slot.get("beam") is not None
-            or slot.get("agent_context", "primary") in slot.get("read_only_contexts", ())
+            or self._slot_is_read_only(slot)
         ):
             # A failed read-only init must not enable an ambient adapter fallback.
             return
@@ -3143,7 +3157,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._agent_context = agent_context
         read_only_contexts = self._resolve_read_only_contexts(kwargs.get("read_only_contexts"))
         self._write_slot()["read_only_contexts"] = read_only_contexts
-        read_only_context = agent_context in read_only_contexts
+        read_only_context = self._is_read_only_context()
 
         # Re-init rebinds the verbatim ledger: entries recorded under a
         # previous session must never leak their exclusion into the new one.
@@ -3402,7 +3416,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if not self._beam or (self._agent_context in self._skip_contexts and not self._is_read_only_context()):
             return ""
         try:
-            if self._is_read_only_context() and self._agent_context == "cron":
+            if self._is_read_only_context() and self._agent_context.strip().lower() == "cron":
                 query = self._CRON_ENVELOPE.sub("", query, count=1)
             query = _sanitize_prefetch_query(query)
             if not query.strip():
@@ -3433,8 +3447,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     _echo_snapshot = self._verbatim_ledger.snapshot_for(_ledger_key)
                     if _echo_snapshot:
                         recall_kwargs["exclude_captures"] = _echo_snapshot
-                if self._is_read_only_context():
-                    recall_kwargs["_track_recall"] = False
+                recall_kwargs.update(self._read_only_recall_kwargs())
                 results = beam.recall(**recall_kwargs)
                 snapshot = recall_kwargs.get("exclude_captures")
                 if snapshot is not None and not snapshot.generation.valid:
@@ -4143,7 +4156,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if contexts is None:
             # Standalone adapters can run before private Beam initialization.
             contexts = self._resolve_read_only_contexts(hermes_home=_p1b_current_key())
-        return slot.get("agent_context", "primary") in contexts
+        return self._slot_is_read_only(slot, contexts)
 
     def _handle_sync_tool(self, tool_name: str, args: Dict[str, Any]) -> str:
         try:
@@ -4445,7 +4458,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if isinstance(value, str) and value.strip():
                 filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
 
-        tracking = {"_track_recall": False} if self._is_read_only_context() else {}
+        tracking = self._read_only_recall_kwargs()
         recall_kwargs.update(tracking)
         recall_payload = self._beam.recall(query, **recall_kwargs, **filter_kwargs)
         explain_payload = None
@@ -4626,7 +4639,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return json.dumps({"error": "query is required"})
         top_k = int(args.get("limit", 5))
         results = []
-        tracking = {"_track_recall": False} if self._is_read_only_context() else {}
+        tracking = self._read_only_recall_kwargs()
         for r in self._surface_beam.recall(query, top_k=top_k, **tracking):
             r = dict(r)
             r["shared_surface"] = True

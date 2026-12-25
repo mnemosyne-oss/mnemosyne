@@ -1,7 +1,7 @@
 ---
 title: "Configuration"
 version: 4.2.5
-config_key_count: 117
+config_key_count: 118
 env_only_count: 53
 generated_at: "auto"
 ---
@@ -23,13 +23,13 @@ and `wm_max_items` are equivalent.
 Keys marked **restart** are read once at startup. Changing them at runtime warns
 and does not take effect until the process restarts.
 
-There are **117 configuration keys**. A further
+There are **118 configuration keys**. A further
 **53 environment variables** are read directly from the
 environment and are **not** settable in `config.yaml`; they are listed separately below.
 
 ---
 
-## Configuration keys (117)
+## Configuration keys (118)
 
 | Config key | Environment variable | Default | Restart | Description |
 |------------|----------------------|---------|---------|-------------|
@@ -100,6 +100,7 @@ environment and are **not** settable in `config.yaml`; they are listed separatel
 | `prefetch_content_chars` | `MNEMOSYNE_PREFETCH_CONTENT_CHARS` | `0` [^prefetch_content_chars] (declared `2000`) | no | Truncate prefetched memory content to this many characters. `0` disables truncation. |
 | `proactive_linking` | `MNEMOSYNE_PROACTIVE_LINKING` | `0` [^proactive_linking] (declared `true`) | no | Create cross-memory graph edges on insertion. |
 | `query_intent` | `MNEMOSYNE_QUERY_INTENT` | `0` [^query_intent] (declared `true`) | no | Classify query intent and adjust scoring weights accordingly. |
+| `read_only_contexts` | `MNEMOSYNE_READ_ONLY_CONTEXTS` | *(unset)* | no | Comma separated host context names where Mnemosyne allows recall and prefetch but blocks writes and consolidation. |
 | `recall_diagnostics` | `MNEMOSYNE_RECALL_DIAGNOSTICS` | `false` | no | Collect per-stage recall diagnostics. See `explain=True`. |
 | `recall_extra_stopwords` | `MNEMOSYNE_RECALL_EXTRA_STOPWORDS` | *(unset)* | no | Extra comma or space separated stopwords for lexical recall. |
 | `recency_halflife` | `MNEMOSYNE_RECENCY_HALFLIFE` | `168` | no | Hours until the recency decay factor halves. |

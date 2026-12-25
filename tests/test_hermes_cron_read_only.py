@@ -414,3 +414,38 @@ def test_read_only_cron_leaves_existing_provenance_unchanged(provider_factory, m
     assert FACT in read(provider, path)
 
     assert sidecar.read_text(encoding="utf-8") == '{"existing": true}\n'
+
+
+@pytest.mark.parametrize("provider_factory", ["mnemosyne_hermes"], indirect=True)
+@pytest.mark.parametrize("path", ["recall", "prefetch"])
+def test_packaged_read_only_recall_opts_out_of_provenance_itself(
+    provider_factory, monkeypatch, path
+):
+    """Released Core 4.x logs untracked recalls unless the caller also opts out."""
+    cron, _ = initialized_cron(provider_factory, read_only=True)
+    real_recall = beam_module.BeamMemory.recall
+    opted_out = []
+
+    def spy(self, *args, **kwargs):
+        opted_out.append(kwargs.get("_skip_provenance", False))
+        return real_recall(self, *args, **kwargs)
+
+    monkeypatch.setattr(beam_module.BeamMemory, "recall", spy)
+    read(cron, path)
+    assert opted_out and all(opted_out)
+
+
+@pytest.mark.parametrize("context, configured", [("Cron", "cron"), ("cron", " CRON ")])
+def test_read_only_context_match_ignores_case(provider_factory, context, configured):
+    provider = provider_factory(agent_context=context, read_only_contexts=configured)
+    result = json.loads(provider.handle_tool_call("mnemosyne_remember", {"content": FACT}))
+    assert "read-only" in result["error"]
+    assert provider._beam is not None
+
+
+def test_core_registers_read_only_contexts_key(monkeypatch):
+    from mnemosyne.core.config import ENV_VAR_MAP, get_config
+
+    assert ENV_VAR_MAP["read_only_contexts"] == "MNEMOSYNE_READ_ONLY_CONTEXTS"
+    monkeypatch.setenv("MNEMOSYNE_READ_ONLY_CONTEXTS", "cron")
+    assert get_config().get("read_only_contexts") == "cron"
