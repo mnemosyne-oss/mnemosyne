@@ -696,6 +696,44 @@ def _config_write_lock(path: Path):
             os.close(fd)
 
 
+class ConfigReadError(OSError):
+    """config.yaml was not written because its current content is unreadable."""
+
+
+def _read_for_update(path: Path) -> Dict[str, Any]:
+    """Return the settings a write has to keep.
+
+    A missing or empty file has none. Anything that cannot be read as a mapping
+    raises: writing over it would drop every setting in it, including
+    ``llm_enabled: false``.
+    """
+    import yaml
+
+    if not path.exists():
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(text)
+        # Empty and comment-only files have no value. A written-out ``null``
+        # or ``~`` is one, and the runtime reader keeps the LLM off for it.
+        node = yaml.compose(text, Loader=yaml.SafeLoader) if data is None else None
+    except Exception as exc:
+        # The parser message quotes the file, which may hold keys. Leave it out.
+        mark = getattr(exc, "problem_mark", None)
+        where = f" (line {mark.line + 1})" if mark is not None else ""
+        raise ConfigReadError(
+            f"Not writing {path}: it cannot be read{where}. Fix the file and try again."
+        ) from exc
+    if data is None and (node is None or node.value == ""):
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigReadError(
+            f"Not writing {path}: it does not hold 'key: value' settings. "
+            "Fix the file and try again."
+        )
+    return data
+
+
 def _default_config_path() -> Path:
     """Resolve the config.yaml path."""
     data_dir = os.environ.get("MNEMOSYNE_DATA_DIR")
@@ -1075,14 +1113,7 @@ class MnemosyneConfig:
         import yaml
 
         with _config_write_lock(self._config_path) as target:
-            existing: Dict[str, Any] = {}
-            if target.exists():
-                try:
-                    with open(target, "r") as f:
-                        existing = yaml.safe_load(f) or {}
-                except Exception:
-                    existing = {}
-
+            existing = _read_for_update(target)
             existing.update(items)
 
             with _atomic_config_write(target) as f:

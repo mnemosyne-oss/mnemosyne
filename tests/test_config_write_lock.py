@@ -251,6 +251,22 @@ def test_failed_write_releases_the_lock(config_file, monkeypatch, no_wait):
     assert _values(config_file) == {"a": 1, "b": 1}
 
 
+def test_unreadable_config_is_refused_and_releases_the_lock(config_file, monkeypatch, no_wait):
+    monkeypatch.setenv("MNEMOSYNE_EP_LIMIT", "7")
+    broken = "llm_enabled: false\nbroken: [unclosed\n"
+    config_file.write_text(broken, encoding="utf-8")
+    config = MnemosyneConfig(config_path=config_file)
+
+    for write in (lambda: config.set("a", 1), config.migrate_from_env):
+        with pytest.raises(config_module.ConfigReadError):
+            write()
+        assert config_file.read_text(encoding="utf-8") == broken
+
+    config_file.write_text("llm_enabled: false\n", encoding="utf-8")
+    config.set("a", 1)
+    assert _values(config_file) == {"llm_enabled": False, "a": 1}
+
+
 def test_killed_writer_releases_the_lock(config_file, monkeypatch):
     config = MnemosyneConfig(config_path=config_file)
     holder = _start(
