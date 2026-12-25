@@ -2234,3 +2234,405 @@ def test_consolidation_workers_abort_if_reinitialized_read_only_before_acquiring
     finally:
         inst.shutdown()
 
+
+@pytest.mark.parametrize(
+    ("home_a_isolated", "home_b_isolated"),
+    [
+        pytest.param(True, False, id="a-isolated-then-b-non-isolated"),
+        pytest.param(False, True, id="a-non-isolated-then-b-isolated"),
+    ],
+)
+def test_mnemosyne_hermes_mixed_home_profile_isolation_preserves_beam_and_read_only_policy(
+    tmp_path, monkeypatch, home_a_isolated, home_b_isolated
+):
+    """Mixed per-home profile_isolation must preserve each home's Beam and read-only policy."""
+    from mnemosyne.core.config import MnemosyneConfig
+    import mnemosyne.hermes_config as hermes_config
+    from mnemosyne_hermes import register_memory_provider
+
+    monkeypatch.delenv("MNEMOSYNE_SKIP_CONTEXTS", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_READ_ONLY_CONTEXTS", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_DATA_DIR", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+    getattr(hermes_config, "_CONFIG_CACHE", {}).clear()
+
+    turn = {"home": None, "profile": "profile_a"}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: turn["home"]
+    consts.hermes_home_key = lambda home=None: str(
+        home if home is not None else turn["home"]
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = lambda: turn["profile"]
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    home_a = tmp_path / "mixed-home-a"
+    home_b = tmp_path / "mixed-home-b"
+
+    # Seed Home A with a real memory while writable so read-only recall can observe it.
+    _write_hermes_config(home_a, {"profile_isolation": home_a_isolated})
+
+    class _Ctx:
+        def register_memory_provider(self, _prov):
+            pass
+
+    seeder = register_memory_provider(_Ctx())
+    try:
+        turn["home"] = str(home_a)
+        turn["profile"] = "profile_a"
+        seeder.initialize(
+            "seed-a",
+            hermes_home=str(home_a),
+            agent_context="primary",
+            agent_identity="profile_a",
+            auto_sleep=False,
+        )
+        stored_a = json.loads(
+            seeder.handle_tool_call(
+                "mnemosyne_remember",
+                {
+                    "content": "Quartz clockwork keeps Home A telescope synchronized.",
+                    "importance": 0.9,
+                    "scope": "global",
+                    "extract": False,
+                    "extract_entities": False,
+                },
+            )
+        )
+        assert stored_a["status"] == "stored"
+        home_a_db = Path(seeder._beam.db_path)
+    finally:
+        seeder.shutdown()
+
+    before_a_snapshots = _table_snapshots(home_a_db)
+
+    # Configure Home A as read-only primary, Home B as writable primary with opposite isolation.
+    _write_hermes_config(
+        home_a,
+        {"profile_isolation": home_a_isolated, "read_only_contexts": ["primary"]},
+    )
+    _write_hermes_config(
+        home_b,
+        {"profile_isolation": home_b_isolated, "read_only_contexts": []},
+    )
+
+    provider = register_memory_provider(_Ctx())
+    try:
+        # Initialize Home A first, then Home B with opposite profile_isolation.
+        turn["home"] = str(home_a)
+        turn["profile"] = "profile_a"
+        provider.initialize(
+            "sess-a",
+            hermes_home=str(home_a),
+            agent_context="primary",
+            agent_identity="profile_a",
+            auto_sleep=False,
+        )
+        beam_a = provider._beam
+        assert beam_a is not None
+        assert provider._is_read_only_context() is True
+        assert provider._profile_isolation_enabled is home_a_isolated
+
+        turn["home"] = str(home_b)
+        turn["profile"] = "profile_b"
+        provider.initialize(
+            "sess-b",
+            hermes_home=str(home_b),
+            agent_context="primary",
+            agent_identity="profile_b",
+            auto_sleep=False,
+        )
+        beam_b = provider._beam
+        assert beam_b is not None
+        assert beam_b is not beam_a
+        assert provider._is_read_only_context() is False
+        assert provider._profile_isolation_enabled is home_b_isolated
+
+        # Return to Home A: both Beam availability AND read-only policy MUST hold!
+        turn["home"] = str(home_a)
+        turn["profile"] = "profile_a"
+        assert provider._beam is beam_a
+        assert provider._profile_isolation_enabled is home_a_isolated
+        assert provider._canonical_owner() == "profile_a"
+        assert provider._is_read_only_context() is True
+
+        recalled_a = json.loads(
+            provider.handle_tool_call("mnemosyne_recall", {"query": "quartz clockwork"})
+        )
+        assert recalled_a.get("status") != "memory_unavailable", recalled_a
+        assert recalled_a["count"] >= 1
+        assert any("Quartz clockwork" in r["content"] for r in recalled_a["results"])
+
+        blocked_a = json.loads(
+            provider.handle_tool_call("mnemosyne_remember", {"content": "must be read-only"})
+        )
+        _assert_read_only_error(blocked_a, "mnemosyne_remember", "primary")
+
+        # Return to Home B: Beam and writable mode MUST still work!
+        turn["home"] = str(home_b)
+        turn["profile"] = "profile_b"
+        assert provider._beam is beam_b
+        assert provider._profile_isolation_enabled is home_b_isolated
+        assert provider._canonical_owner() == "profile_b"
+        assert provider._is_read_only_context() is False
+
+        stored_b = json.loads(
+            provider.handle_tool_call(
+                "mnemosyne_remember",
+                {
+                    "content": "Home B accepts writable memories independently.",
+                    "importance": 0.8,
+                    "scope": "global",
+                    "extract": False,
+                    "extract_entities": False,
+                },
+            )
+        )
+        assert stored_b["status"] == "stored"
+        home_b_db = Path(beam_b.db_path)
+    finally:
+        provider.shutdown()
+
+    # Home A's DB must have ZERO mutations; Home B's DB must have its new row.
+    assert _table_snapshots(home_a_db) == before_a_snapshots
+    assert _table_counts(home_b_db)["working_memory"] >= 1
+
+
+def test_persona_adapter_rebuilds_when_active_beam_changes_across_homes(
+    tmp_path, monkeypatch
+):
+    """Cached PersonaAdapter must rebuild when active Beam changes (provider + legacy + root)."""
+    import mnemosyne_hermes
+    import hermes_memory_provider
+    from mnemosyne.core.config import MnemosyneConfig
+    import mnemosyne.hermes_config as hermes_config
+
+    monkeypatch.delenv("MNEMOSYNE_SKIP_CONTEXTS", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_READ_ONLY_CONTEXTS", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_DATA_DIR", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+    getattr(hermes_config, "_CONFIG_CACHE", {}).clear()
+
+    turn = {"home": None, "profile": "default"}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: turn["home"]
+    consts.hermes_home_key = lambda home=None: str(
+        home if home is not None else turn["home"]
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = lambda: turn["profile"]
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    home_a = tmp_path / "persona-home-a"
+    home_b = tmp_path / "persona-home-b"
+    _write_hermes_config(
+        home_a, {"profile_isolation": False, "read_only_contexts": ["primary"]}
+    )
+    _write_hermes_config(
+        home_b, {"profile_isolation": False, "read_only_contexts": []}
+    )
+
+    def _persona_rows(db_path: Path) -> list[tuple]:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            return conn.execute(
+                "SELECT tier, content, source_memory_id, promotion_reason "
+                "FROM memoria_persona ORDER BY id"
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def _seed_same_id(beam, mem_id: str, content: str) -> None:
+        beam.conn.execute(
+            "INSERT OR REPLACE INTO working_memory (id, content, source, scope) "
+            "VALUES (?, ?, 'user', 'global')",
+            (mem_id, content),
+        )
+        beam.conn.commit()
+
+    # 1. Provider-bound _handle_persona_tool: A (read-only read) -> B (writable promote) -> A read -> B read
+    provider = mnemosyne_hermes.MnemosyneMemoryProvider()
+    try:
+        turn["home"] = str(home_a)
+        provider.initialize(
+            "persona-a",
+            hermes_home=str(home_a),
+            agent_context="primary",
+            agent_identity="agent_a",
+            auto_sleep=False,
+        )
+        beam_a = provider._beam
+        db_a = Path(beam_a.db_path)
+        _seed_same_id(beam_a, "shared-mem-1", "Home A read-only memory")
+
+        turn["home"] = str(home_b)
+        provider.initialize(
+            "persona-b",
+            hermes_home=str(home_b),
+            agent_context="primary",
+            agent_identity="agent_b",
+            auto_sleep=False,
+        )
+        beam_b = provider._beam
+        db_b = Path(beam_b.db_path)
+        _seed_same_id(beam_b, "shared-mem-1", "Home B writable memory")
+        _seed_same_id(beam_b, "shared-mem-2", "Home B legacy writable memory")
+        _seed_same_id(beam_a, "shared-mem-2", "Home A legacy read-only memory")
+
+        # Turn 1: Read-only Home A reads persona_list (populates cached adapter).
+        turn["home"] = str(home_a)
+        list_a_1 = json.loads(
+            provider.handle_tool_call("mnemosyne_persona_list", {})
+        )
+        assert list_a_1["status"] == "ok"
+        assert list_a_1["count"] == 0
+
+        # Turn 2: Writable Home B promotes shared-mem-1 — MUST land in Home B, NOT Home A!
+        turn["home"] = str(home_b)
+        promote_b = json.loads(
+            provider.handle_tool_call(
+                "mnemosyne_persona_promote",
+                {
+                    "memory_id": "shared-mem-1",
+                    "tier": "permanent",
+                    "reason": "home-b-promote",
+                },
+            )
+        )
+        assert promote_b["status"] == "ok", promote_b
+
+        assert _persona_rows(db_a) == [], (
+            f"Read-only Home A's memoria_persona was mutated by Home B: {_persona_rows(db_a)}"
+        )
+        assert _persona_rows(db_b) == [
+            ("permanent", "Home B writable memory", "shared-mem-1", "home-b-promote")
+        ]
+
+        # Turn 3: Home A reads again -> still 0 rows!
+        turn["home"] = str(home_a)
+        list_a_2 = json.loads(
+            provider.handle_tool_call("mnemosyne_persona_list", {})
+        )
+        assert list_a_2["status"] == "ok"
+        assert list_a_2["count"] == 0
+
+        # Turn 4: Home B reads -> sees its promoted row!
+        turn["home"] = str(home_b)
+        list_b_2 = json.loads(
+            provider.handle_tool_call("mnemosyne_persona_list", {})
+        )
+        assert list_b_2["status"] == "ok"
+        assert list_b_2["count"] == 1
+        assert list_b_2["personas"][0]["content"] == "Home B writable memory"
+
+        # 2. Legacy module-level _get_persona_handler closure: A (read) -> B (promote) -> A (read) -> B (read)
+        monkeypatch.setattr(mnemosyne_hermes, "_provider", provider)
+        monkeypatch.setattr(mnemosyne_hermes, "_persona_adapter", None)
+        legacy_list = mnemosyne_hermes._get_persona_handler("mnemosyne_persona_list")
+        legacy_promote = mnemosyne_hermes._get_persona_handler(
+            "mnemosyne_persona_promote"
+        )
+
+        turn["home"] = str(home_a)
+        assert json.loads(legacy_list({}))["count"] == 0
+
+        turn["home"] = str(home_b)
+        legacy_res = json.loads(
+            legacy_promote(
+                {
+                    "memory_id": "shared-mem-2",
+                    "tier": "long_term",
+                    "reason": "legacy-b-promote",
+                }
+            )
+        )
+        assert legacy_res["status"] == "ok", legacy_res
+        assert _persona_rows(db_a) == [], (
+            f"Legacy closure mutated read-only Home A: {_persona_rows(db_a)}"
+        )
+        assert len(_persona_rows(db_b)) == 2
+        assert _persona_rows(db_b)[1] == (
+            "long_term",
+            "Home B legacy writable memory",
+            "shared-mem-2",
+            "legacy-b-promote",
+        )
+
+        turn["home"] = str(home_a)
+        assert json.loads(legacy_list({}))["count"] == 0
+        turn["home"] = str(home_b)
+        assert json.loads(legacy_list({}))["count"] == 2
+    finally:
+        provider.shutdown()
+
+    # 3. Root hermes_memory_provider: re-init across two DBs must also rebuild _persona_adapter.
+    root_dir_1 = tmp_path / "root-db-1"
+    root_dir_2 = tmp_path / "root-db-2"
+    root_provider = hermes_memory_provider.MnemosyneMemoryProvider()
+    try:
+        monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(root_dir_1))
+        MnemosyneConfig.reset_instance()
+        root_provider.initialize(
+            "root-1",
+            hermes_home=str(root_dir_1),
+            profile_isolation=False,
+            agent_context="primary",
+            read_only_contexts=["primary"],
+            auto_sleep=False,
+        )
+        root_db_1 = Path(root_provider._beam.db_path)
+        _seed_same_id(root_provider._beam, "root-shared-1", "Root DB 1 read-only")
+        assert json.loads(
+            root_provider.handle_tool_call("mnemosyne_persona_list", {})
+        )["count"] == 0
+
+        monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(root_dir_2))
+        MnemosyneConfig.reset_instance()
+        root_provider.initialize(
+            "root-2",
+            hermes_home=str(root_dir_2),
+            profile_isolation=False,
+            agent_context="primary",
+            read_only_contexts=[],
+            auto_sleep=False,
+        )
+        root_db_2 = Path(root_provider._beam.db_path)
+        assert root_db_2 != root_db_1
+        _seed_same_id(root_provider._beam, "root-shared-1", "Root DB 2 writable")
+
+        root_promote = json.loads(
+            root_provider.handle_tool_call(
+                "mnemosyne_persona_promote",
+                {
+                    "memory_id": "root-shared-1",
+                    "tier": "working",
+                    "reason": "root-db-2",
+                },
+            )
+        )
+        assert root_promote["status"] == "ok", root_promote
+        assert _persona_rows(root_db_1) == [], (
+            f"Root provider mutated old read-only DB 1: {_persona_rows(root_db_1)}"
+        )
+        assert _persona_rows(root_db_2) == [
+            ("working", "Root DB 2 writable", "root-shared-1", "root-db-2")
+        ]
+    finally:
+        root_provider.shutdown()
+

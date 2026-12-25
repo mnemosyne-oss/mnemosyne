@@ -1882,12 +1882,16 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             "default": {"beam": None, "agent_identity": "", "session_id": "hermes_default"},
         }
         self._ambient_key = "default"
+        # Per-home profile_isolation flags so mixed-isolation homes sharing one
+        # provider compute consistent binding keys across interleaved turns.
+        self._home_profile_isolation: Dict[str, bool] = {}
         # Raw home string of the home currently being initialized, or None.
         # Routes binding writes to the home under construction even when no
         # turn scope exists; cleared in the finally of _initialize_locked so
         # it can never outlive the init that set it.
         self.__dict__["_init_home"]: Optional[str] = None
         self.__dict__["_init_binding_key"]: Optional[str] = None
+        self.__dict__["_init_profile_isolation"]: Optional[bool] = None
         self.__dict__["_initializing_binding"]: bool = False
         # Seed property-backed slots on the ambient binding without resolving
         # turn-scoped HERMES_HOME — __init__ runs before initialize() exists.
@@ -2079,7 +2083,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def _clear_provider_adapters(self) -> None:
         """Drop adapters that retain a Beam being replaced or closed."""
-        global _sync_adapter
+        global _sync_adapter, _persona_adapter
 
         adapters = [
             (attr_name, getattr(self, attr_name, None))
@@ -2089,7 +2093,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._provider_persona_adapter = None
         if globals().get("_provider") is self:
             adapters.append(("_sync_adapter", globals().get("_sync_adapter")))
+            adapters.append(("_persona_adapter", globals().get("_persona_adapter")))
             _sync_adapter = None
+            _persona_adapter = None
 
         seen: Set[int] = set()
         for attr_name, adapter in adapters:
@@ -2974,7 +2980,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 return bank
 
         # Fall back to hermes_home basename
-        hermes_home = getattr(self, "_hermes_home", "") or ""
+        hermes_home = self._active_hermes_home() or ""
         if hermes_home:
             from pathlib import Path
             basename = Path(hermes_home).name
@@ -3026,13 +3032,70 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         Kept in strict parity with hermes_memory_provider.
         """
         return self._resolve_author_identity()
-    def _resolve_profile_isolation(self, kwargs: Dict[str, Any]) -> bool:
-        """Resolve the isolation flag from kwargs, config, or the last value."""
+    def _is_home_profile_isolated(self, home_key: str) -> bool:
+        """Return the recorded profile_isolation setting for *home_key*."""
+        home_map = self.__dict__.get("_home_profile_isolation")
+        if isinstance(home_map, dict) and home_key in home_map:
+            return bool(home_map[home_key])
+        return bool(self.__dict__.get("_profile_isolation_enabled_store", False))
+
+    @property
+    def _profile_isolation_enabled(self) -> bool:
+        init_iso = self.__dict__.get("_init_profile_isolation")
+        if init_iso is not None:
+            return bool(init_iso)
+        slot = self._policy_binding_slot()
+        if slot is _EMPTY_BINDING:
+            home_key = _p1b_current_key()
+            if home_key is not None:
+                return self._is_home_profile_isolated(home_key)
+            return False
+        if slot is not None and "profile_isolation_enabled" in slot:
+            return bool(slot["profile_isolation_enabled"])
+        home_key = _p1b_current_key()
+        if home_key is not None:
+            return self._is_home_profile_isolated(home_key)
+        return bool(self.__dict__.get("_profile_isolation_enabled_store", False))
+
+    @_profile_isolation_enabled.setter
+    def _profile_isolation_enabled(self, value: bool) -> None:
+        flag = bool(value)
+        init_key = self.__dict__.get("_init_binding_key")
+        if init_key is not None or self.__dict__.get("_initializing_binding"):
+            self.__dict__["_init_profile_isolation"] = flag
+            init_home_key = _p1b_home_key(self.__dict__.get("_init_home"))
+            self.__dict__.setdefault("_home_profile_isolation", {})[init_home_key] = flag
+            bindings = self.__dict__.get("_bindings")
+            if isinstance(bindings, dict) and init_key is not None and init_key in bindings:
+                bindings[init_key]["profile_isolation_enabled"] = flag
+            return
+        self.__dict__["_profile_isolation_enabled_store"] = flag
+        slot = self._policy_binding_slot()
+        if slot is not None and slot is not _EMPTY_BINDING:
+            slot["profile_isolation_enabled"] = flag
+        home_key = _p1b_current_key()
+        if home_key is not None:
+            home_map = self.__dict__.get("_home_profile_isolation")
+            if isinstance(home_map, dict) and home_key in home_map:
+                home_map[home_key] = flag
+
+    def _resolve_profile_isolation(
+        self, kwargs: Dict[str, Any], *, home_key: Optional[str] = None
+    ) -> bool:
+        """Resolve the isolation flag from kwargs, config, or the home/default value."""
         value = kwargs.get("profile_isolation")
         if value is None:
             value = self._read_config_key("profile_isolation")
         if value is None:
-            return bool(getattr(self, "_profile_isolation_enabled", False))
+            if home_key is None:
+                active_home = self._active_hermes_home()
+                if active_home:
+                    home_key = _p1b_home_key(active_home)
+                else:
+                    home_key = _p1b_current_key()
+            if home_key is not None:
+                return self._is_home_profile_isolated(home_key)
+            return bool(self.__dict__.get("_profile_isolation_enabled_store", False))
         if isinstance(value, str):
             return value.lower() in ("true", "1", "yes", "on")
         return bool(value)
@@ -3046,7 +3109,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         return _p1b_binding_key(
             home_key,
             _p1b_active_profile(),
-            bool(getattr(self, "_profile_isolation_enabled", False)),
+            self._is_home_profile_isolated(home_key),
         )
 
     def _resolve_read_slot(self) -> Dict[str, Any]:
@@ -3073,33 +3136,38 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def _write_slot(self) -> Dict[str, Any]:
         bindings = self.__dict__.setdefault("_bindings", {})
-        init_home = self.__dict__.get("_init_home")
-        if init_home is not None:
-            # An active initialize() is authoritative for its own home, turn
-            # scope or not; ambient mirroring in _initialize_locked keeps the
-            # paired reads on this same slot (review on #1050, point 2).
-            key = _p1b_binding_key(
-                _p1b_home_key(init_home),
-                self.__dict__.get("_init_profile"),
-                bool(getattr(self, "_profile_isolation_enabled", False)),
-            )
+        init_key = self.__dict__.get("_init_binding_key")
+        if init_key is not None:
+            key = init_key
         else:
-            ambient = self.__dict__.setdefault("_ambient_key", "default")
-            turn_key = self._current_binding_key()
-            if turn_key is None:
-                key = ambient
-            elif turn_key in bindings:
-                key = turn_key
-            else:
-                # Fail closed: a write from an uninitialized in-turn home
-                # must never land in another home's store (#1050 review,
-                # point 1). Raise instead — handle_tool_call converts this
-                # to a loud structured error.
-                raise RuntimeError(
-                    f"Mnemosyne: no binding for the current home {turn_key!r}; "
-                    "refusing to write through another home's binding. This "
-                    "session's provider was never initialized for this home."
+            init_home = self.__dict__.get("_init_home")
+            if init_home is not None:
+                # An active initialize() is authoritative for its own home, turn
+                # scope or not; ambient mirroring in _initialize_locked keeps the
+                # paired reads on this same slot (review on #1050, point 2).
+                home_key = _p1b_home_key(init_home)
+                key = _p1b_binding_key(
+                    home_key,
+                    self.__dict__.get("_init_profile"),
+                    self._is_home_profile_isolated(home_key),
                 )
+            else:
+                ambient = self.__dict__.setdefault("_ambient_key", "default")
+                turn_key = self._current_binding_key()
+                if turn_key is None:
+                    key = ambient
+                elif turn_key in bindings:
+                    key = turn_key
+                else:
+                    # Fail closed: a write from an uninitialized in-turn home
+                    # must never land in another home's store (#1050 review,
+                    # point 1). Raise instead — handle_tool_call converts this
+                    # to a loud structured error.
+                    raise RuntimeError(
+                        f"Mnemosyne: no binding for the current home {turn_key!r}; "
+                        "refusing to write through another home's binding. This "
+                        "session's provider was never initialized for this home."
+                    )
         return bindings.setdefault(key, {"beam": None, "agent_identity": "", "session_id": "hermes_default"})
 
     @property
@@ -3303,6 +3371,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     self.__dict__["_init_home"] = None
                     self.__dict__["_init_profile"] = None
                     self.__dict__["_init_binding_key"] = None
+                    self.__dict__["_init_profile_isolation"] = None
                     self.__dict__["_initializing_binding"] = False
 
     def _restore_ambient_if_dead(self, previous_ambient: str) -> None:
@@ -3354,21 +3423,30 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # Route every binding write below to THIS agent's home slot (kwargs are
         # per-agent correct even when construction runs outside turn scope).
         init_home = kwargs.get("hermes_home") or None
+        init_home_key = _p1b_home_key(init_home)
         self.__dict__["_init_home"] = init_home
         self.__dict__["_initializing_binding"] = True
         self._hermes_home = kwargs.get("hermes_home", "")
         try:
             # Resolve isolation before the first slot write: the active profile is
-            # part of the binding key for same-home multiplexing (#1188).
-            self._profile_isolation_enabled = self._resolve_profile_isolation(kwargs)
+            # part of the binding key for same-home multiplexing (#1188). Record
+            # per-home isolation so another home's init never invalidates this
+            # home's binding key on subsequent turns.
+            init_isolated = self._resolve_profile_isolation(
+                kwargs, home_key=init_home_key
+            )
+            self.__dict__["_init_profile_isolation"] = init_isolated
+            self.__dict__.setdefault("_home_profile_isolation", {})[
+                init_home_key
+            ] = init_isolated
             # Only the host's own profile getter can key both init and call time;
             # an agent_identity hint without that getter would make the keys diverge.
             init_profile = _p1b_active_profile()
             self.__dict__["_init_profile"] = init_profile
             init_key = _p1b_binding_key(
-                _p1b_home_key(init_home),
+                init_home_key,
                 init_profile,
-                self._profile_isolation_enabled,
+                init_isolated,
             )
             # Align reads with these writes from the first line: mirror the home
             # under construction into the ambient key so paired getters resolve to
@@ -3378,7 +3456,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             # handles — no silent reroute either way.
             self.__dict__["_init_binding_key"] = init_key
             self.__dict__["_ambient_key"] = init_key
-            self._write_slot()["hermes_home"] = self._hermes_home
+            slot = self._write_slot()
+            slot["hermes_home"] = self._hermes_home
+            slot["profile_isolation_enabled"] = init_isolated
         finally:
             self.__dict__["_initializing_binding"] = False
         self._beam = None
@@ -4457,10 +4537,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
                 return self._read_only_tool_error(tool_name)
             try:
+                beam = self._beam
                 adapter = getattr(self, "_provider_persona_adapter", None)
-                if adapter is None:
+                if adapter is None or getattr(adapter, "_beam", None) is not beam:
+                    self._provider_persona_adapter = None
                     from mnemosyne_hermes.persona_adapter import PersonaAdapter
-                    adapter = PersonaAdapter(self._beam, {})
+                    adapter = PersonaAdapter(beam, {})
                     self._provider_persona_adapter = adapter
                 return adapter.handle_tool_call(tool_name, args)
             except Exception as exc:
@@ -6662,16 +6744,16 @@ def _get_persona_handler(tool_name: str, provider=None):
                 ro_tools = getattr(provider_ref, "_READ_ONLY_TOOL_NAMES", ())
                 if callable(is_ro) and is_ro() and tool_name not in ro_tools:
                     return provider_ref._read_only_tool_error(tool_name)
-            if _persona_adapter is None:
+            beam = None
+            try:
+                if provider_ref is not None and getattr(provider_ref, "_beam", None) is not None:
+                    beam = provider_ref._beam
+            except Exception:
+                beam = None
+            if _persona_adapter is None or getattr(_persona_adapter, "_beam", None) is not beam:
+                _persona_adapter = None
                 try:
                     from mnemosyne_hermes.persona_adapter import PersonaAdapter as PA
-                    # Try to bind to the active provider's beam instance.
-                    beam = None
-                    try:
-                        if provider_ref is not None and getattr(provider_ref, "_beam", None) is not None:
-                            beam = provider_ref._beam
-                    except Exception:
-                        beam = None
                     _persona_adapter = PA(beam_instance=beam)
                 except Exception as exc:
                     return json.dumps({

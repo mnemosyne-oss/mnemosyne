@@ -1797,6 +1797,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._beam: Optional[Any] = None
         self._surface_beam: Optional[Any] = None
         self._sync_adapter: Optional[Any] = None
+        self._persona_adapter: Optional[Any] = None
         # Coordinates only the shared-surface Beam and adapters that retain it.
         # Adapter construction stays outside this lock; publication validates
         # the generation so provider reinitialization can win without caching a
@@ -2007,6 +2008,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _invalidate_surface_locked(self) -> None:
         """Invalidate adapters and their Beam as one lifecycle transition."""
         self._clear_sync_adapter()
+        persona_adapter = getattr(self, "_persona_adapter", None)
+        self._persona_adapter = None
+        if persona_adapter is not None:
+            shutdown = getattr(persona_adapter, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown()
+                except Exception:
+                    logger.debug("Mnemosyne: could not close persona adapter", exc_info=True)
         self._surface_beam = None
         self._surface_generation = getattr(self, "_surface_generation", 0) + 1
 
@@ -3533,10 +3543,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if self._is_read_only_context() and tool_name not in self._READ_ONLY_TOOL_NAMES:
                 return self._read_only_tool_error(tool_name)
             try:
+                beam = self._beam
                 adapter = getattr(self, "_persona_adapter", None)
-                if adapter is None:
+                if adapter is None or getattr(adapter, "_beam", None) is not beam:
+                    self._persona_adapter = None
                     from hermes_memory_provider.persona_adapter import PersonaAdapter
-                    adapter = PersonaAdapter(self._beam, {})
+                    adapter = PersonaAdapter(beam, {})
                     self._persona_adapter = adapter
                 return adapter.handle_tool_call(tool_name, args)
             except Exception as exc:
