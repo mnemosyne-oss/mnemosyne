@@ -16,6 +16,7 @@
 [![Discord](https://badgen.net/discord/online-members/nousresearch)](https://discord.gg/nousresearch)
 [![ProductHunt](https://img.shields.io/badge/ProductHunt-Launch-orange)](https://www.producthunt.com/products/mnemosyne-2)
 [![MCP](https://img.shields.io/badge/MCP-Ready-6366f1)](https://modelcontextprotocol.io)
+[![Follow @abdiisan](https://img.shields.io/badge/Follow-%40abdiisan-000000?logo=x&logoColor=white)](https://x.com/abdiisan)
 
 </div>
 
@@ -525,6 +526,8 @@ Sponsorship is paid, in cash or in credits, and every placement is disclosed. To
 <div align="center">
 
 **Discord:** [Join the Mnemosyne community](https://discord.gg/nousresearch) . **Issues:** [GitHub Issues](https://github.com/mnemosyne-oss/mnemosyne/issues)
+
+Built by Abdias J. Follow build updates on X: [@abdiisan](https://x.com/abdiisan)
 
 <a href="https://github.com/sponsors/AxDSan"><img src="https://img.shields.io/badge/%F0%9F%92%96_GitHub_Sponsors-30363D?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Sponsors"/></a>
 <a href="https://ko-fi.com/axdsan"><img src="https://img.shields.io/badge/%E2%98%95_Ko-fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Ko-fi"/></a>
