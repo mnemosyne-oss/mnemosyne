@@ -268,6 +268,7 @@ def test_a_persistent_refusal_backs_off_and_recovers(fleet, tmp_path, monkeypatc
     broken.unlink()
     assert drain()
     assert count(consolidator, "conflict_probe_pending") == 0
+    assert count(consolidator, "conflicts") == 1
     assert vc._REFUSALS == {}
 
 
@@ -375,3 +376,22 @@ def test_an_already_recorded_pair_leaves_the_queue(fleet, tmp_path, refusing):
     assert consolidator.retry_pending_conflicts() == 1
     assert count(consolidator, "conflict_probe_pending") == 0
     assert [tuple(r) for r in consolidator.conn.execute("SELECT * FROM conflicts ORDER BY id")] == before
+
+
+@pytest.mark.parametrize("change", ["disabled", "requeued"])
+def test_a_wait_does_not_outlive_its_reason(fleet, tmp_path, monkeypatch, change):
+    consolidator, _ = fleet
+    broken = tmp_path / "broken.db"
+    broken.write_bytes(b"not a database" * 100)
+    queue(consolidator, 0)
+    consolidator.retry_pending_conflicts()
+    consolidator.retry_pending_conflicts()  # second refusal: now waiting
+    assert consolidator.retry_pending_conflicts() == 0
+    if change == "disabled":
+        monkeypatch.setenv("MNEMOSYNE_FEDERATION_HANDSHAKE", "0")
+    else:
+        broken.unlink()
+        consolidator.conn.execute("UPDATE conflict_probe_pending SET created_at = 'later'")
+        consolidator.conn.commit()
+    assert consolidator.retry_pending_conflicts() == 1
+    assert count(consolidator, "conflicts") == 1

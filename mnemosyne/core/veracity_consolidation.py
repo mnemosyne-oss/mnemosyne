@@ -361,6 +361,12 @@ _DRAIN_MAX_RERUNS = 2
 _DRAIN_SCOPE_MAX_AGE_S = 5.0
 
 
+def _refusal_key(bank, item) -> tuple:
+    """Either orientation is one pair; a re-queued row starts afresh."""
+    first, second = sorted((str(item["fact_a_id"]), str(item["fact_b_id"])))
+    return (bank, first, second, item["created_at"])
+
+
 def _reset_drains_after_fork() -> None:
     """A forked child has no thread to finish an inherited drain."""
     global _DRAIN_GUARD
@@ -1172,10 +1178,11 @@ class VeracityConsolidator:
         if bank is None or str(self.db_path) == ":memory:":
             bank = id(self)
         now = time.monotonic()
+        backing_off = self._handshake_on()  # nothing to wait for when off
         queued = [
             item for item in queued
             if tuple(item) not in attempted
-            and now >= _REFUSALS.get((bank, item["fact_a_id"], item["fact_b_id"]), (0, 0.0))[1]
+            and not (backing_off and now < _REFUSALS.get(_refusal_key(bank, item), (0, 0.0))[1])
         ]
         if not queued:
             return settled
@@ -1212,7 +1219,7 @@ class VeracityConsolidator:
                         queued_pair,
                     ).fetchone()
                     if pending is None:
-                        _REFUSALS.pop((bank, fact_a_id, fact_b_id), None)
+                        _REFUSALS.pop(_refusal_key(bank, item), None)
                         continue  # The pair was removed or replaced while probing.
                     endpoints_exist = bool(pending[0])
                     # A row already there (either orientation) settles the
@@ -1247,7 +1254,7 @@ class VeracityConsolidator:
                         if endpoints_exist:
                             settled_pair = cursor.rowcount
                 settled += settled_pair
-                key = (bank, fact_a_id, fact_b_id)
+                key = _refusal_key(bank, item)
                 if self.conn.in_transaction:
                     continue  # The caller may still roll back the audit rows.
                 if endpoints_exist and decision is not None and decision.refused:
