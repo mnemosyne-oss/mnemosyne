@@ -1187,6 +1187,8 @@ class VeracityConsolidator:
                             "VALUES (?, ?, ?)",
                             (fact_a_id, fact_b_id, conflict_type),
                         )
+                        self._stamp_if_already_superseded(
+                            cursor, cursor.lastrowid, fact_a_id, fact_b_id)
                     if not endpoints_exist or decision is None or not decision.refused:
                         cursor.execute(
                             "DELETE FROM conflict_probe_pending "
@@ -1206,6 +1208,25 @@ class VeracityConsolidator:
         return settled
 
     
+    def _stamp_if_already_superseded(self, cursor, conflict_id: int,
+                                     fact_a_id: str, fact_b_id: str) -> None:
+        """Record a resolution that happened while the pair was queued.
+
+        ``resolve_conflict_by_facts`` only stamps rows that exist, so a pair
+        superseded before its row was written would read as open for good.
+        """
+        row = cursor.execute(
+            "SELECT id, superseded_by FROM consolidated_facts "
+            "WHERE (id = ? AND superseded_by = ?) OR (id = ? AND superseded_by = ?)",
+            (fact_a_id, fact_b_id, fact_b_id, fact_a_id),
+        ).fetchone()
+        if row is None:
+            return
+        cursor.execute(
+            "UPDATE conflicts SET resolution = ?, resolved_at = ? WHERE id = ?",
+            (f"superseded_by_{row[1]}", datetime.now().isoformat(), conflict_id),
+        )
+
     def resolve_conflict(self, conflict_id: int, winning_fact_id: str):
         """
         Resolve a conflict by marking the losing fact as superseded.

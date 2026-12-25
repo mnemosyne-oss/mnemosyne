@@ -248,3 +248,14 @@ def test_a_closed_connection_returns_zero(fleet):
     consolidator, _ = fleet
     consolidator.conn.close()
     assert consolidator.retry_pending_conflicts() == 0
+
+
+@pytest.mark.parametrize("winner,loser", [("a0", "b0"), ("b0", "a0")])
+def test_a_pair_resolved_while_queued_is_recorded_as_resolved(fleet, winner, loser):
+    consolidator, _ = fleet
+    queue(consolidator, 0)
+    consolidator.resolve_conflict_by_facts(winner, loser)  # no row to stamp yet
+    assert consolidator.retry_pending_conflicts() == 1
+    assert consolidator.get_conflicts() == []
+    row = consolidator.conn.execute("SELECT resolution, resolved_at FROM conflicts").fetchone()
+    assert row[0] == f"superseded_by_{winner}" and row[1]
