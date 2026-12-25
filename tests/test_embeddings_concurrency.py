@@ -4,8 +4,9 @@ Two production wedges shaped these guards: threads racing the lazy init each
 built a full TextEmbedding() (one ORT pool each), and unsynchronized
 model.embed() calls parked threads inside native ORT/tokenizer frames with an
 RSS ratchet. _MODEL_INIT_LOCK makes the lazy init double-checked; _EMBED_LOCK
-makes embed calls single-flight. Both mechanisms are pinned here with fakes,
-so the suite never downloads a model.
+makes embed calls single-flight. A failed load is shared with queued callers
+for a short cooldown, and recovery after the cooldown clears the record. All
+mechanisms are pinned here with fakes, so the suite never downloads a model.
 """
 
 import threading
@@ -15,6 +16,8 @@ import numpy as np
 import pytest
 
 from mnemosyne.core import embeddings
+
+E_FILE_ = embeddings.__file__
 
 N_THREADS = 8
 
@@ -67,7 +70,7 @@ def _run_threads(fn):
     return results
 
 
-def test_racing_lazy_init_constructs_exactly_one_model(monkeypatch):
+def test_init_races_construct_one_model(monkeypatch):
     constructions = []
 
     class FakeTextEmbedding:
@@ -87,31 +90,63 @@ def test_racing_lazy_init_constructs_exactly_one_model(monkeypatch):
     assert len(constructions) == 1
 
 
-def test_concurrent_embed_calls_are_single_flight(monkeypatch):
-    class TrackedModel:
-        def __init__(self):
-            self._lock = threading.Lock()
-            self.active = 0
-            self.max_active = 0
+class TrackedModel:
+    """embed() returns a lazy generator that tracks activity during iteration.
 
-        def embed(self, texts):
-            with self._lock:
-                self.active += 1
-                self.max_active = max(self.max_active, self.active)
-            # Hold the window open so unsynchronized callers would overlap.
-            time.sleep(0.05)
+    With an eager list the tracking window closes before the caller consumes
+    the result, so moving `list(...)` outside _EMBED_LOCK would go unnoticed.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.active = 0
+        self.max_active = 0
+
+    def embed(self, texts):
+        return self._embed(len(texts))
+
+    def _embed(self, n):
+        with self._lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            for _ in range(n):
+                # Widen the window so unlocked iteration would overlap.
+                time.sleep(0.01)
+                yield np.ones(4, dtype=np.float32)
+        finally:
             with self._lock:
                 self.active -= 1
-            return [np.ones(4, dtype=np.float32) for _ in texts]
 
+
+def test_mixed_query_and_doc_calls_share_the_embed_lock(monkeypatch):
+    """Query and document callers must share one _EMBED_LOCK, and iteration
+    must stay inside it. Mixed workers against one counter catch two locks,
+    and the lazy generator catches iteration moved outside the lock."""
     model = TrackedModel()
     monkeypatch.setattr(embeddings, "_embedding_model", model)
 
-    _run_threads(lambda i: embeddings.embed_query(f"unique probe {i}"))
-    # The document call site carries the same lock: a regression there must
-    # fail this test too, so exercise both embed call sites.
-    _run_threads(lambda i: embeddings.embed([f"unique doc {i}"]))
+    def worker(i):
+        if i % 2 == 0:
+            return embeddings.embed_query(f"unique probe {i}")
+        return embeddings.embed([f"unique doc {i}"])
+
+    _run_threads(worker)
     assert model.max_active == 1
+
+
+class FakeTime:
+    """Controllable clock for the embeddings module: monotonic() reads the
+    state dict, sleep() advances it instead of stalling the test."""
+
+    def __init__(self, state):
+        self._state = state
+
+    def monotonic(self):
+        return self._state["t"]
+
+    def sleep(self, seconds):
+        self._state["t"] += seconds
 
 
 def test_failed_init_is_shared_with_waiters(monkeypatch):
@@ -150,3 +185,66 @@ def test_failed_init_is_shared_with_waiters(monkeypatch):
 
     assert len(constructions) == 1
     assert outcomes == ["shared"] * N_THREADS
+
+
+def test_failed_init_recovers_after_cooldown(monkeypatch):
+    """Across the cooldown boundary the init retries once, clears the failure
+    record, and later callers reuse the successful model."""
+    state = {"t": 0.0}
+    monkeypatch.setattr(embeddings, "time", FakeTime(state))
+    constructions = []
+
+    class FlakyTextEmbedding:
+        def __init__(self, **kwargs):
+            constructions.append(len(constructions) + 1)
+            if len(constructions) == 1:
+                raise RuntimeError("boom (provider unreachable)")
+
+        def embed(self, texts):
+            return [np.full(4, len(constructions), dtype=np.float32) for _ in texts]
+
+    monkeypatch.setattr(embeddings, "TextEmbedding", FlakyTextEmbedding)
+    monkeypatch.setattr(embeddings, "_embedding_model", None)
+
+    # t=0: the first load fails and records the failure.
+    with pytest.raises(RuntimeError, match="boom"):
+        embeddings.embed_query("probe a")
+    assert constructions == [1]
+    assert embeddings._MODEL_INIT_FAILURE is not None
+    import sys as _sys
+    dbg = ["DBG modfile_fork:", "mnpr/fork" in E_FILE_, "constr:", len(constructions),
+           "fail_set:", embeddings._MODEL_INIT_FAILURE is not None,
+           "model_none:", embeddings._embedding_model is None]
+    with open("/tmp/mn_dbg.txt", "a") as f:
+        f.write(" ".join(str(x) for x in dbg) + "\n")
+
+    # t=10, inside the 30 s cooldown: the failure is shared, no new attempt.
+    state["t"] = 10.0
+    with pytest.raises(RuntimeError, match="cooldown"):
+        embeddings.embed_query("probe b")
+    assert constructions == [1]
+    import sys as _sys
+    dbg = ["DBG modfile_fork:", "mnpr/fork" in E_FILE_, "constr:", len(constructions),
+           "fail_set:", embeddings._MODEL_INIT_FAILURE is not None,
+           "model_none:", embeddings._embedding_model is None]
+    with open("/tmp/mn_dbg.txt", "a") as f:
+        f.write(" ".join(str(x) for x in dbg) + "\n")
+
+    # t=31, cooldown expired: the init retries and succeeds.
+    state["t"] = 31.0
+    vec = embeddings.embed_query("probe c")
+    import sys as _sys
+    dbg = ["DBG modfile_fork:", "mnpr/fork" in E_FILE_, "constr:", len(constructions),
+           "fail_set:", embeddings._MODEL_INIT_FAILURE is not None,
+           "model_none:", embeddings._embedding_model is None]
+    with open("/tmp/mn_dbg.txt", "a") as f:
+        f.write(" ".join(str(x) for x in dbg) + "\n")
+
+    assert constructions == [1, 2]
+    assert embeddings._MODEL_INIT_FAILURE is None
+    assert vec is not None and vec.shape == (4,)
+
+    # Later callers reuse the successful model without a new construction.
+    vec2 = embeddings.embed_query("probe d")
+    assert constructions == [1, 2]
+    assert vec2 is not None
