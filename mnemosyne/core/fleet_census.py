@@ -196,6 +196,15 @@ def _anchor(path: Path) -> Path:
     return Path(path.anchor if os.name == "nt" else os.sep)
 
 
+def _plain_target(link: str) -> str:
+    """A link target without Windows' extended-length prefix."""
+    if link.startswith("\\\\?\\UNC\\"):  # a share: keep its leading slashes
+        return "\\\\" + link[8:]
+    if link.startswith("\\\\?\\"):
+        return link[4:]
+    return link
+
+
 def _is_link(path: Path) -> bool:
     """A symlink, or on Windows a junction."""
     if path.is_symlink():
@@ -235,10 +244,7 @@ def _lookup(path: Path) -> List[Path]:
         links += 1
         if links > 40:
             raise OSError(errno.ELOOP, "too many links", str(path))
-        link = os.readlink(step)
-        if link.startswith("\\\\?\\"):  # Windows extended-length spelling
-            link = link[4:]
-        target = Path(link)
+        target = Path(_plain_target(os.readlink(step)))
         if target.is_absolute():
             current, pending = _anchor(target), list(target.parts[1:]) + pending
         else:

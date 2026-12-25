@@ -191,10 +191,11 @@ def test_a_bank_behind_a_linked_folder_and_file_protects_every_folder_on_the_way
     (fleet / "surface-alias").symlink_to(fleet / "surface", target_is_directory=True)
     monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(fleet / "surface-alias" / "mnemosyne.db"))
     for name in folders:
-        exclude(monkeypatch, name)
-        assert fleet_census.resolve_exclusions(fleet) == []
+        exclude(monkeypatch, name, "profiles/keeper/browser")
+        assert fleet_census.resolve_exclusions(fleet) == ["profiles/keeper/browser"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows drops trailing spaces from names")
 def test_whitespace_is_part_of_a_folder_name(fleet, monkeypatch):
     make_bank(fleet / "browser" / "real.db")
     (fleet / "browser ").mkdir()
@@ -224,8 +225,8 @@ def test_every_folder_on_the_way_to_a_bank_is_protected(
         link.parent.mkdir(exist_ok=True)
         link.symlink_to(out if target == "OUT" else target.replace("/ROOT", f"/{fleet}"))
     monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", f"{fleet}/{setting}")
-    exclude(monkeypatch, folder)
-    assert fleet_census.resolve_exclusions(fleet) == []
+    exclude(monkeypatch, folder, "profiles/keeper/browser")
+    assert fleet_census.resolve_exclusions(fleet) == ["profiles/keeper/browser"]
 
 
 def test_a_looping_bank_link_excludes_nothing(fleet, monkeypatch):
@@ -233,3 +234,12 @@ def test_a_looping_bank_link_excludes_nothing(fleet, monkeypatch):
     monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(fleet / "loop.db"))
     exclude(monkeypatch, "profiles/keeper/browser")
     assert fleet_census.resolve_exclusions(fleet) == []
+
+
+@pytest.mark.parametrize("link,plain", [
+    ("\\\\?\\UNC\\server\\share\\bank", "\\\\server\\share\\bank"),
+    ("\\\\?\\C:\\fleet\\bank", "C:\\fleet\\bank"),
+    ("../bank", "../bank"),
+])
+def test_extended_length_link_targets_are_unprefixed(link, plain):
+    assert fleet_census._plain_target(link) == plain
