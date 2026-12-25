@@ -341,15 +341,16 @@ def _attributed_mention_counts(
 #: Banks being drained in this process -> another pass was requested.
 _DRAINS: dict = {}
 _DRAIN_GUARD = threading.Lock()
+_PROBE_FAILED = object()
 
 #: Extra passes one drain makes for callers that arrived while it ran. Rows
 #: past the cap stay queued for the next drain, so one caller's latency is
 #: bounded under a steady stream of writes.
 _DRAIN_MAX_RERUNS = 2
 
-#: A pass re-enumerates once its bank list is older than this, or ten times
-#: the walk that built it if that is longer.
-_DRAIN_SCOPE_MAX_AGE_S = 5.0
+#: Pairs probed between two enumerations. Each batch is settled only after a
+#: second walk, so a bank that appeared while it was probed is not skipped.
+_DRAIN_BATCH = 8
 
 
 def _reset_drains_after_fork() -> None:
@@ -834,8 +835,8 @@ class VeracityConsolidator:
         permanent, and the fleet is re-enumerated at call time so the scope
         cannot drift from the census's enumeration. A queue drain is the one
         caller that passes ``banks``: it enumerates once per pass and shares
-        that list between pairs, refreshing it on a long pass, so a new bank can
-        be missed for the life of one list.
+        that list between pairs, then walks again before settling them and
+        probes any bank that is new.
         """
         enabled = self._federation_probe
         if enabled is not None and not enabled:
@@ -1090,6 +1091,24 @@ class VeracityConsolidator:
                 with _DRAIN_GUARD:
                     _DRAINS.pop(key, None)
 
+    def _probe_queued(self, item, banks: Optional[List[Path]]):
+        """One queued pair's gate decision, or ``_PROBE_FAILED``."""
+        fact_a_id, fact_b_id = item["fact_a_id"], item["fact_b_id"]
+        try:
+            if banks is None:
+                return self._federation_gate(fact_a_id, fact_b_id)
+            return self._federation_gate(fact_a_id, fact_b_id, banks=banks)
+        except Exception:
+            # The handshake contract is to classify, not to raise; anything
+            # escaping it is a defect, and the queue -- not the caller's
+            # write -- is where the pair stays safe.
+            logger.warning(
+                "federation handshake: probe errored unexpectedly for "
+                "pair %s/%s; pair stays queued",
+                fact_a_id, fact_b_id, exc_info=True,
+            )
+            return _PROBE_FAILED
+
     def _drain_pending_conflicts(self, attempted: set) -> int:
         """Probe queued conflict pairs and settle what the fleet allows.
 
@@ -1133,37 +1152,44 @@ class VeracityConsolidator:
         if not queued:
             return settled
         attempted.update(tuple(item) for item in queued)
-        # Pairs share a walk; a long pass refreshes it. Walking per pair costs the tree size
-        # times the queue length, and on a large tree the walk alone spends
-        # each probe's budget, so no pair ever settles.
-        banks, walked_at, walk_s = None, None, 0.0
+        # Pairs share a walk. Walking per pair costs the tree size times the
+        # queue length, and on a large tree the walk alone spends each probe's
+        # budget, so no pair ever settles.
+        banks = self._enumerate_fleet_banks()
+        probed = []
 
-        for item in queued:
-            now = time.monotonic()
-            if walked_at is None or now - walked_at > max(_DRAIN_SCOPE_MAX_AGE_S, 10 * walk_s):
-                banks = self._enumerate_fleet_banks()
-                walked_at = time.monotonic()
-                walk_s = walked_at - now
+        def confirmed():
+            """Yield the probed batch, re-checked against banks new since its walk."""
+            nonlocal banks
+            batch = probed[:]
+            probed.clear()
+            if banks is not None and any(d is not None and d.proceed for _, d in batch):
+                fresh = self._enumerate_fleet_banks()
+                added = None if fresh is None else [b for b in fresh if b not in set(banks)]
+                banks = fresh
+                if added is None or added:
+                    for item, decision in batch:
+                        if decision is not None and decision.proceed:
+                            decision = self._probe_queued(item, added)
+                            if decision is _PROBE_FAILED:
+                                continue
+                        yield item, decision
+                    return
+            yield from batch
+
+        def decisions():
+            for position, item in enumerate(queued, 1):
+                decision = self._probe_queued(item, banks)
+                if decision is not _PROBE_FAILED:
+                    probed.append((item, decision))
+                if position % _DRAIN_BATCH == 0 or position == len(queued):
+                    yield from confirmed()
+
+        for item, decision in decisions():
             fact_a_id = item["fact_a_id"]
             fact_b_id = item["fact_b_id"]
             conflict_type = item["conflict_type"]
             queued_pair = (fact_a_id, fact_b_id, conflict_type, item["created_at"])
-            try:
-                decision = (
-                    self._federation_gate(fact_a_id, fact_b_id)
-                    if banks is None
-                    else self._federation_gate(fact_a_id, fact_b_id, banks=banks)
-                )
-            except Exception:
-                # The handshake contract is to classify, not to raise;
-                # anything escaping it is a defect, and the queue -- not
-                # the caller's write -- is where the pair stays safe.
-                logger.warning(
-                    "federation handshake: probe errored unexpectedly for "
-                    "pair %s/%s; pair stays queued",
-                    fact_a_id, fact_b_id, exc_info=True,
-                )
-                continue
             try:
                 settled_pair = 0
                 with self._serialized_write():

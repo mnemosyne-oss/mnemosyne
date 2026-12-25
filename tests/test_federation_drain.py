@@ -2,7 +2,6 @@
 import os
 import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -58,7 +57,7 @@ def test_one_walk_per_drain(fleet):
     for n in range(5):
         queue(consolidator, n)
     assert consolidator.retry_pending_conflicts() == 5
-    assert len(walks) == 1
+    assert len(walks) == 2  # one to probe the batch, one to confirm it
     assert count(consolidator, "conflicts") == 5
 
 
@@ -204,23 +203,6 @@ def test_forked_child_does_not_inherit_a_drain(fleet, monkeypatch):
     assert os.waitpid(pid, 0)[1] == 0
 
 
-def test_a_long_pass_re_enumerates(fleet, monkeypatch):
-    consolidator, walks = fleet
-    for n in range(3):
-        queue(consolidator, n)
-    now = [0.0]
-    monkeypatch.setattr(vc, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
-    real_probe = federation_handshake.probe_fleet
-
-    def slow_probe(pair, *args, **kwargs):
-        now[0] += 100  # the walk itself takes no time on this clock
-        return real_probe(pair, *args, **kwargs)
-
-    monkeypatch.setattr(federation_handshake, "probe_fleet", slow_probe)
-    assert consolidator.retry_pending_conflicts() == 3
-    assert len(walks) == 3
-
-
 def test_a_caller_arriving_as_the_owner_finishes_is_not_lost(fleet, monkeypatch):
     consolidator, _ = fleet
     real_guard = threading.Lock()
@@ -259,3 +241,56 @@ def test_a_pair_resolved_while_queued_is_recorded_as_resolved(fleet, winner, los
     assert consolidator.get_conflicts() == []
     row = consolidator.conn.execute("SELECT resolution, resolved_at FROM conflicts").fetchone()
     assert row[0] == f"superseded_by_{winner}" and row[1]
+
+
+def test_walks_grow_with_batches_not_pairs(fleet, monkeypatch):
+    consolidator, walks = fleet
+    monkeypatch.setattr(vc, "_DRAIN_BATCH", 2)
+    for n in range(5):
+        queue(consolidator, n)
+    assert consolidator.retry_pending_conflicts() == 5
+    assert len(walks) == 4  # the first walk, then one per batch of 2, 2, 1
+
+
+def peer_holding(tmp_path, n):
+    db = tmp_path / "profiles" / "late" / "mnemosyne" / "data" / "mnemosyne.db"
+    db.parent.mkdir(parents=True)
+    peer = VeracityConsolidator(db_path=db, federation_probe=False)
+    peer.conn.execute(peer._PENDING_PAIR_TABLE_DDL)
+    peer.conn.commit()
+    queue(peer, n)
+    assert peer.retry_pending_conflicts() == 1
+    peer.conn.close()
+
+
+def test_a_bank_created_after_the_probe_is_checked_before_settling(fleet, tmp_path, monkeypatch):
+    consolidator, _ = fleet
+    queue(consolidator, 0)
+    real_probe = federation_handshake.probe_fleet
+
+    def probe_then_create(pair, *args, **kwargs):
+        decision = real_probe(pair, *args, **kwargs)
+        if not (tmp_path / "profiles" / "late").exists():
+            peer_holding(tmp_path, 0)
+        return decision
+
+    monkeypatch.setattr(federation_handshake, "probe_fleet", probe_then_create)
+    assert consolidator.retry_pending_conflicts() == 1
+    assert count(consolidator, "conflicts") == 0  # federated to the late holder
+
+
+def test_a_failed_confirming_walk_probes_again_with_its_own_walk(fleet, monkeypatch):
+    consolidator, _ = fleet
+    queue(consolidator, 0)
+    lists = iter([[], None])
+    monkeypatch.setattr(consolidator, "_enumerate_fleet_banks", lambda: next(lists))
+    scopes = []
+    real_probe = federation_handshake.probe_fleet
+
+    def spy(pair, *args, **kwargs):
+        scopes.append(kwargs.get("banks"))
+        return real_probe(pair, *args, **kwargs)
+
+    monkeypatch.setattr(federation_handshake, "probe_fleet", spy)
+    assert consolidator.retry_pending_conflicts() == 1
+    assert scopes == [[], None]
