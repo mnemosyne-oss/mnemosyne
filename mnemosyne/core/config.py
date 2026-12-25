@@ -405,6 +405,11 @@ def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[byt
             # The ACL sets the permission bits itself. A chmod with the mode
             # read earlier could mix two versions of the permissions.
             os.setxattr(temporary, _ACCESS_ACL, acl)
+            special = mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
+            if special:
+                # Added to the bits the ACL just set, not to those read earlier.
+                current = stat.S_IMODE(os.stat(temporary).st_mode)
+                os.chmod(temporary, current | special)
         else:
             # A default ACL on the folder must not add access the file lacked.
             try:
@@ -500,7 +505,12 @@ def _atomic_config_write(path: Path):
                 time.sleep(0.05)
     finally:
         try:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except PermissionError:
+                # Windows does not delete a read-only file.
+                os.chmod(temporary, stat.S_IREAD | stat.S_IWRITE)
+                temporary.unlink(missing_ok=True)
             if private and staging.is_dir():
                 staging.rmdir()
         except OSError:

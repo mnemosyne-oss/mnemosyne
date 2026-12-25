@@ -332,3 +332,69 @@ def test_permissions_are_checked_again_before_a_retry(config_file, monkeypatch):
     with open(config_file, encoding="utf-8") as handle:
         assert handle.read() == "a: 1\n"
     assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="stands in for Windows")
+def test_read_only_draft_is_still_removed_after_a_refused_swap(config_file, monkeypatch):
+    # Windows will not replace a read-only config, nor delete a read-only draft.
+    os.chmod(config_file, 0o400)
+    unlink = Path.unlink
+
+    def windows_unlink(path, missing_ok=False):
+        if path.exists() and not os.stat(path).st_mode & 0o200:
+            raise PermissionError("read-only file")
+        unlink(path, missing_ok=missing_ok)
+
+    def refused(source, target):
+        raise PermissionError("read-only target")
+
+    monkeypatch.setattr(Path, "unlink", windows_unlink)
+    monkeypatch.setattr(os, "replace", refused)
+    monkeypatch.setattr(config_module.time, "sleep", lambda _: None)
+
+    with pytest.raises(PermissionError, match="read-only target"):
+        _rewrite(config_file)
+
+    assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]
+
+
+@pytest.mark.parametrize("failing", ["chmod", "second_unlink"])
+def test_failed_cleanup_recovery_keeps_the_write_error(config_file, monkeypatch, caplog, failing):
+    attempts = []
+    chmod = os.chmod
+
+    def locked(path, missing_ok=False):
+        attempts.append(path)
+        raise PermissionError("draft is locked")
+
+    def refused_chmod(path, mode):
+        if attempts:
+            raise PermissionError("chmod refused")
+        chmod(path, mode)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    if failing == "chmod":
+        monkeypatch.setattr(os, "chmod", refused_chmod)
+
+    with pytest.raises(RuntimeError, match="write failed"):
+        with _atomic_config_write(Path(config_file)):
+            raise RuntimeError("write failed")
+
+    assert len(attempts) == (1 if failing == "chmod" else 2)
+    assert "Could not remove temporary config file" in caplog.text
+    with open(config_file, encoding="utf-8") as handle:
+        assert handle.read() == "a: 1\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
+def test_special_mode_bits_survive_next_to_an_acl(config_file, monkeypatch):
+    # setxattr carries the permission bits, not setuid, setgid or sticky.
+    xattrs = FakeXattrs(monkeypatch)
+    _record_replaced(monkeypatch, xattrs)
+    xattrs.values[(config_file, ACCESS)] = b"acl"
+    os.chmod(config_file, 0o4640)
+
+    _rewrite(config_file)
+
+    # The fake ACL sets no permission bits, so the draft's own 0o600 remain.
+    assert os.stat(config_file).st_mode & 0o7777 == 0o4600
