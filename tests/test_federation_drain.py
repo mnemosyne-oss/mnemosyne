@@ -503,3 +503,16 @@ def test_a_bank_with_the_unique_index_gets_no_second_one(fleet):
     queue(consolidator, 0)
     assert consolidator.retry_pending_conflicts() == 1
     assert pair_indexes(consolidator) == ["idx_conflicts_pair_norm"]
+
+
+def test_an_uncommitted_delete_on_the_connection_keeps_the_wait(fleet, tmp_path):
+    consolidator, _ = fleet
+    (tmp_path / "broken.db").write_bytes(b"not a database" * 100)
+    queue(consolidator, 0)
+    consolidator.retry_pending_conflicts()
+    waits = dict(vc._REFUSALS)
+    consolidator.conn.execute("DELETE FROM conflict_probe_pending")
+    # A drain that judged the connection idle before another writer began.
+    consolidator._drain_pending_conflicts(set(), False)
+    consolidator.conn.rollback()
+    assert vc._REFUSALS == waits

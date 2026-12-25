@@ -1176,11 +1176,15 @@ class VeracityConsolidator:
         """
         settled = 0
         try:
-            self.conn.execute(self._PENDING_PAIR_TABLE_DDL)
-            queued = self.conn.execute(
-                "SELECT fact_a_id, fact_b_id, conflict_type, created_at "
-                "FROM conflict_probe_pending ORDER BY created_at"
-            ).fetchall()
+            # Under the write lock, so a thread sharing this consolidator
+            # cannot be halfway through removing rows.
+            with self._write_lock:
+                self.conn.execute(self._PENDING_PAIR_TABLE_DDL)
+                queued = self.conn.execute(
+                    "SELECT fact_a_id, fact_b_id, conflict_type, created_at "
+                    "FROM conflict_probe_pending ORDER BY created_at"
+                ).fetchall()
+                uncommitted = self.conn.in_transaction
         except sqlite3.Error:
             logger.warning(
                 "federation handshake: could not read the pending-pair queue",
@@ -1192,8 +1196,8 @@ class VeracityConsolidator:
         if bank is None or str(self.db_path) == ":memory:":
             bank = id(self)
         # A forgotten or re-queued row never comes back under its old key.
-        # Skipped inside a caller's transaction, whose deletes may roll back.
-        if not in_caller_transaction:
+        # Skipped while a transaction is open: its deletes may roll back.
+        if not (in_caller_transaction or uncommitted):
             live = {_refusal_key(bank, item) for item in queued}
             for key in [k for k in list(_REFUSALS) if k[0] == bank and k not in live]:
                 _REFUSALS.pop(key, None)
