@@ -384,3 +384,17 @@ def test_failed_cleanup_recovery_keeps_the_write_error(config_file, monkeypatch,
     assert "Could not remove temporary config file" in caplog.text
     with open(config_file, encoding="utf-8") as handle:
         assert handle.read() == "a: 1\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
+def test_special_mode_bits_survive_next_to_an_acl(config_file, monkeypatch):
+    # setxattr carries the permission bits, not setuid, setgid or sticky.
+    xattrs = FakeXattrs(monkeypatch)
+    _record_replaced(monkeypatch, xattrs)
+    xattrs.values[(config_file, ACCESS)] = b"acl"
+    os.chmod(config_file, 0o4640)
+
+    _rewrite(config_file)
+
+    # The fake ACL sets no permission bits, so the draft's own 0o600 remain.
+    assert os.stat(config_file).st_mode & 0o7777 == 0o4600
