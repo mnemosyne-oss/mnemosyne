@@ -408,6 +408,5 @@ def test_an_empty_fleet_is_walked_once(fleet):
     consolidator.conn.close()
     Path(consolidator.db_path).unlink()
     # Nothing under the root ends in .db, and that is a complete answer.
-    consolidator.db_path = consolidator.db_path
     assert consolidator._enumerate_fleet_banks() == []
     assert len(walks) == 1
