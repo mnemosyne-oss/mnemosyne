@@ -2074,7 +2074,7 @@ def cmd_config(args):
 
     sub = args[0]
     rest = args[1:]
-    from mnemosyne.core.config import get_config
+    from mnemosyne.core.config import ConfigReadError, get_config
 
     if sub == "reload":
         config = get_config()
@@ -2104,7 +2104,10 @@ def cmd_config(args):
         value = rest[1]
         config = get_config()
         config.ensure_seeded()
-        config.set(key, value)
+        try:
+            config.set(key, value)
+        except ConfigReadError as exc:
+            _fail(str(exc), exit_code=1)
         print(f"Set {key} = {value}")
         from mnemosyne.core.config import REQUIRES_RESTART
         if key in REQUIRES_RESTART:
@@ -2113,7 +2116,10 @@ def cmd_config(args):
     elif sub == "migrate":
         config = get_config()
         config.ensure_seeded()
-        migrated = config.migrate_from_env()
+        try:
+            migrated = config.migrate_from_env()
+        except ConfigReadError as exc:
+            _fail(str(exc), exit_code=1)
         print(f"Migrated {len(migrated)} env vars to config.yaml:")
         for key in migrated:
             print(f"  {key}")
