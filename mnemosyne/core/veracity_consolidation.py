@@ -402,6 +402,69 @@ class ConsolidatedFact:
     all_mentions_attributed: bool = False
 
 
+class ConflictRetrySweep:
+    """Queued-probe state for ONE ``sleep_all_sessions`` call on ONE bank.
+
+    The caller creates it, binds it with
+    :meth:`VeracityConsolidator.conflict_retry_scope`, and discards it with
+    the sweep, so only normal refusal backoff survives. Queue entries are keyed
+    by their full identity (pair, type, ``created_at``): an entry replaced
+    mid-sweep is a new entry.
+    """
+
+    def __init__(self):
+        self.stopped = False
+        self.queue_unreadable = False
+        self.settled = 0
+        self.refused = 0
+        self.errors = 0
+        self._attempted = set()
+        self._not_attempted = set()
+
+    def claim(self, identity, *, waiting: bool) -> bool:
+        """True when this sweep should probe the queue entry now."""
+        if identity in self._attempted:
+            return False
+        if self.stopped or waiting:
+            self._not_attempted.add(identity)
+            return False
+        self._not_attempted.discard(identity)
+        self._attempted.add(identity)
+        return True
+
+    @property
+    def deferred(self) -> bool:
+        """True when this sweep left queued work for a later run."""
+        return bool(
+            self.refused or self.errors or self._not_attempted
+            or self.queue_unreadable
+        )
+
+    def counts(self) -> Dict[str, int]:
+        """Aggregate counters only: no pair, bank or path identities."""
+        return {
+            "attempted": len(self._attempted),
+            "settled": self.settled,
+            "refused": self.refused,
+            "errors": self.errors,
+            "not_attempted": len(self._not_attempted),
+        }
+
+
+def _budget_exhausted_before_probing(decision) -> bool:
+    """True for a refusal that spent the whole budget without one probe."""
+    return bool(
+        decision is not None
+        and decision.refused
+        and decision.probes_run == 0
+        and decision.failed
+        and all(
+            failure.get("error_class") == "total_budget_exceeded"
+            for failure in decision.failed
+        )
+    )
+
+
 class VeracityConsolidator:
     """
     Bayesian confidence consolidation with conflict detection.
@@ -471,6 +534,10 @@ class VeracityConsolidator:
         # `run_consolidation_pass` calling `resolve_conflict_by_facts`).
         # /review (Codex structured P2 GATE FAIL) caught the same-conn race.
         self._write_lock = threading.RLock()
+
+        # Active ConflictRetrySweep, if any. Thread-local so a concurrent
+        # writer sharing this instance keeps the standalone queue drain.
+        self._retry_scope = threading.local()
 
         # A caller reading inside a snapshot must not bootstrap schema there.
         if _initialize_schema:
@@ -938,8 +1005,10 @@ class VeracityConsolidator:
         )
     """
 
-    def _record_federation_audit(self, decision) -> None:
+    def _record_federation_audit(self, decision) -> bool:
         """Persist the handshake's audit rows. Best-effort, never raises.
+
+        Returns True only when every audit row was written.
 
         R3 §(f) requires ONE entry per upsert carrying the full chain;
         R3 §(g) requires one ``federation_probe_failed`` row per failed
@@ -979,11 +1048,13 @@ class VeracityConsolidator:
                 )
             if not self.conn.in_transaction:
                 self.conn.commit()
+            return True
         except Exception:
             logger.warning(
                 "federation handshake: audit write failed for pair %s at %s",
                 decision.pair, decision.home_bank, exc_info=True,
             )
+            return False
 
     def _record_conflict(self, fact_a_id: str, fact_b_id: str,
                          conflict_type: str, commit: bool = True):
@@ -1067,6 +1138,16 @@ class VeracityConsolidator:
              fact_b_id, fact_a_id, conflict_type),
         )
 
+    @contextlib.contextmanager
+    def conflict_retry_scope(self, sweep: ConflictRetrySweep):
+        """Share ``sweep`` with every queue drain this thread runs inside."""
+        previous = getattr(self._retry_scope, "sweep", None)
+        self._retry_scope.sweep = sweep
+        try:
+            yield sweep
+        finally:
+            self._retry_scope.sweep = previous
+
     def retry_pending_conflicts(self) -> int:
         """Drain the pending-pair queue, one drain per bank and handshake setting
         in this process.
@@ -1089,6 +1170,9 @@ class VeracityConsolidator:
                 "federation handshake: could not read the pending-pair queue",
                 exc_info=True,
             )
+            sweep = getattr(self._retry_scope, "sweep", None)
+            if sweep is not None:
+                sweep.queue_unreadable = True
             return 0
         if (in_caller_transaction or not self.db_path
                 or str(self.db_path) == ":memory:"):
@@ -1169,8 +1253,15 @@ class VeracityConsolidator:
 
         Never raises: a pair that cannot settle now stays queued. Returns
         the number of pairs settled (removed from the queue).
+
+        Inside :meth:`conflict_retry_scope` each queue entry is probed at
+        most once per sweep, and a durably audited refusal that exhausted the
+        total budget before any probe ran stops the rest of the sweep: the
+        remaining entries would only repeat it. They stay queued, unprobed,
+        for a later run. Normal refusal backoff still applies.
         """
         settled = 0
+        sweep = getattr(self._retry_scope, "sweep", None)
         try:
             self.conn.execute(self._PENDING_PAIR_TABLE_DDL)
             queued = self.conn.execute(
@@ -1182,21 +1273,17 @@ class VeracityConsolidator:
                 "federation handshake: could not read the pending-pair queue",
                 exc_info=True,
             )
+            if sweep is not None:
+                sweep.queue_unreadable = True
             return settled
+        if sweep is not None:
+            sweep.queue_unreadable = False
 
         bank = os.path.realpath(self.db_path) if self.db_path else None
         if bank is None or str(self.db_path) == ":memory:":
             bank = id(self)
         now = time.monotonic()
         backing_off = self._handshake_on()  # nothing to wait for when off
-        queued = [
-            item for item in queued
-            if tuple(item) not in attempted
-            and not (backing_off and now < _REFUSALS.get(_refusal_key(bank, item), (0, 0.0))[1])
-        ]
-        if not queued:
-            return settled
-        attempted.update(tuple(item) for item in queued)
         # Pairs share a walk. Walking per pair costs the tree size times the
         # queue length, and on a large tree the walk alone spends each probe's
         # budget, so no pair ever settles. Each pair is still settled before
@@ -1205,6 +1292,16 @@ class VeracityConsolidator:
         banks, walked_at, walk_s = None, None, 0.0
 
         for item in queued:
+            identity = tuple(item)
+            if identity in attempted:
+                continue
+            waiting = backing_off and now < _REFUSALS.get(_refusal_key(bank, item), (0, 0.0))[1]
+            if sweep is not None:
+                if not sweep.claim(identity, waiting=waiting):
+                    continue
+            elif waiting:
+                continue
+            attempted.add(identity)
             now = time.monotonic()
             if walked_at is None or now - walked_at > max(_DRAIN_SCOPE_MAX_AGE_S, 10 * walk_s):
                 banks = self._enumerate_fleet_banks()
@@ -1212,6 +1309,8 @@ class VeracityConsolidator:
                 walk_s = walked_at - now
             decision = self._probe_queued(item, banks)
             if decision is _PROBE_FAILED:
+                if sweep is not None:
+                    sweep.errors += 1
                 continue
             fact_a_id = item["fact_a_id"]
             fact_b_id = item["fact_b_id"]
@@ -1219,6 +1318,7 @@ class VeracityConsolidator:
             queued_pair = (fact_a_id, fact_b_id, conflict_type, item["created_at"])
             try:
                 settled_pair = 0
+                audited = False
                 with self._serialized_write():
                     cursor = self.conn.cursor()
                     pending = cursor.execute(
@@ -1244,7 +1344,7 @@ class VeracityConsolidator:
                     if recorded:
                         decision = None
                     if endpoints_exist and decision is not None:
-                        self._record_federation_audit(decision)
+                        audited = self._record_federation_audit(decision)
                     if endpoints_exist and not recorded and (decision is None or decision.proceed):
                         cursor.execute(
                             "INSERT INTO conflicts "
@@ -1264,6 +1364,13 @@ class VeracityConsolidator:
                         if endpoints_exist:
                             settled_pair = cursor.rowcount
                 settled += settled_pair
+                if sweep is not None:
+                    sweep.settled += settled_pair
+                    if endpoints_exist and decision is not None and decision.refused:
+                        sweep.refused += 1
+                    if (audited and not in_caller_transaction and not self.conn.in_transaction
+                            and _budget_exhausted_before_probing(decision)):
+                        sweep.stopped = True
                 key = _refusal_key(bank, item)
                 if in_caller_transaction:
                     continue  # The caller may still roll back the audit rows.
@@ -1280,6 +1387,8 @@ class VeracityConsolidator:
                     "%s/%s; pair stays queued",
                     fact_a_id, fact_b_id, exc_info=True,
                 )
+                if sweep is not None:
+                    sweep.errors += 1
         return settled
 
     

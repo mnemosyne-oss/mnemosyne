@@ -405,6 +405,7 @@ def _migrate_cjk_fts(conn: sqlite3.Connection) -> None:
         raise
 try:
     from mnemosyne.core.veracity_consolidation import (
+        ConflictRetrySweep,
         VeracityConsolidator,
         VERACITY_WEIGHTS,
         clamp_veracity,
@@ -414,6 +415,7 @@ try:
     # the canonical VERACITY_WEIGHTS so changes propagate.
     _VW_DEFAULTS = VERACITY_WEIGHTS
 except ImportError:
+    ConflictRetrySweep = None
     VeracityConsolidator = None
     VERACITY_WEIGHTS = {}
     # Hardcoded backstop so degraded-import mode doesn't crash module
@@ -15062,6 +15064,20 @@ class BeamMemory:
             result["fleet_conflict_census"] = {"error": type(exc).__name__}
         return result
 
+    def _conflict_retry_scope(self, sweep):
+        """Bind a sweep's queued-probe state to this beam's consolidator."""
+        if sweep is None or self.veracity_consolidator is None:
+            return contextlib.nullcontext()
+        return self.veracity_consolidator.conflict_retry_scope(sweep)
+
+    @staticmethod
+    def _federation_retry_status(sweep) -> Dict:
+        """Deferred flag and aggregate retry counts for one sweep."""
+        return {
+            "federation_deferred": sweep.deferred if sweep is not None else False,
+            "federation_retry_counts": sweep.counts() if sweep is not None else {},
+        }
+
     def _run_sleep_maintenance(self, dry_run: bool) -> Dict:
         """Retry queued conflicts and degrade episodic rows independently of working rows."""
         veracity_conflict_pass = None
@@ -15777,7 +15793,15 @@ class BeamMemory:
 
         When force=True, skips the age cutoff and consolidates all
         non-consolidated working memories across all sessions immediately.
+
+        Queued conflict probes are shared across the sweep: each queue entry
+        is retried at most once, not once per session. ``federation_deferred``
+        reports whether queued work was left for a later run, and
+        ``federation_retry_counts`` carries aggregate counters. A dry run
+        probes nothing, so it reports False and zeros.
         """
+        # Never carry sweep state into the next run.
+        retry_sweep = ConflictRetrySweep() if ConflictRetrySweep is not None else None
         # Claims a crashed sleep() left behind (consolidated_at set, no summary
         # completing that claim) are recovered inside sleep() itself, per
         # session, by compare-and-swap on the claim they were read with. The
@@ -15806,7 +15830,8 @@ class BeamMemory:
         """, (cutoff, selection_time.isoformat(), _orphan_cutoff()))
         session_rows = cursor.fetchall()
         if not session_rows:
-            maintenance = self._run_sleep_maintenance(dry_run)
+            with self._conflict_retry_scope(retry_sweep):
+                maintenance = self._run_sleep_maintenance(dry_run)
             if not dry_run:
                 self._deduplicate_memoria_cross_session()
             return self._attach_fleet_conflict_census({
@@ -15824,6 +15849,7 @@ class BeamMemory:
                 "model_refresh": {"proposals": 0, "applied": 0},
                 "session_results": [],
                 **maintenance,
+                **self._federation_retry_status(retry_sweep),
             })
 
         session_results = []
@@ -15860,7 +15886,10 @@ class BeamMemory:
                     author_id=self.author_id,
                     author_type=self.author_type,
                 )
-                result = beam.sleep(dry_run=dry_run, force=force, _fleet_census=False)
+                # Covers the whole session sleep, not just its maintenance:
+                # storing a summary can also drain the queue.
+                with beam._conflict_retry_scope(retry_sweep):
+                    result = beam.sleep(dry_run=dry_run, force=force, _fleet_census=False)
                 result = dict(result)
                 result["session_id"] = session_id
                 result["eligible"] = row["eligible"] if hasattr(row, "keys") else row[1]
@@ -15908,7 +15937,8 @@ class BeamMemory:
                 "applied": model_refresh_applied,
             },
             "session_results": session_results,
-            "degradation": degrade_result
+            "degradation": degrade_result,
+            **self._federation_retry_status(retry_sweep),
         }
         # One census for the whole maintenance pass: the per-session
         # beam.sleep() calls above ran with _fleet_census=False.
