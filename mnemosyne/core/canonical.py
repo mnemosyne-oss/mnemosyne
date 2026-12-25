@@ -83,7 +83,7 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import Callable, List, Dict, Optional
 
 
 # Default DB location. Mirrors BeamMemory's default (the main mnemosyne.db) so a
@@ -246,6 +246,9 @@ class CanonicalStore:
         _write_kind: object = "public",
         writer_id: str = "",
         writer_home: str = "",
+        *,
+        _expected_current: Optional[tuple[int, str]] = None,
+        _before_commit: Optional[Callable[[int], None]] = None,
     ) -> Optional[Dict]:
         """Upsert the canonical value for ``(owner_id, category, name)``.
 
@@ -259,6 +262,8 @@ class CanonicalStore:
         ``status`` key: ``"created"``, ``"unchanged"``, or ``"updated"``.
         Returns ``None`` when the current write policy rejects ``body``;
         policy rejection does not modify the canonical slot or its history.
+        If supplied, ``_expected_current`` must match the live (id, body) under
+        the write lock. A stale match returns ``None`` without writing.
 
         Raises ``ValueError`` if owner_id / category / name / body is empty —
         the slot key and value must all be non-blank for the uniqueness
@@ -288,7 +293,16 @@ class CanonicalStore:
                 (owner_id, category, name),
             ).fetchone()
 
+            # A forced import can replace the body while retaining the row ID.
+            if _expected_current is not None and (
+                current is None or (current["id"], current["body"]) != _expected_current
+            ):
+                self.conn.rollback()
+                return None
+
             if current is not None and current["body"] == body:
+                if _before_commit is not None:
+                    _before_commit(current["id"])
                 self.conn.commit()
                 row = dict(current)
                 row["status"] = "unchanged"
@@ -326,6 +340,10 @@ class CanonicalStore:
                  writer_id or "", writer_home or ""),
             )
             new_id = cursor.lastrowid
+            # Finalize a sleep proposal in this same transaction. A failure
+            # must roll back both the new version and any supersession.
+            if _before_commit is not None:
+                _before_commit(new_id)
             self.conn.commit()
         except Exception:
             self.conn.rollback()

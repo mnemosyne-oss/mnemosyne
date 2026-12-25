@@ -10,7 +10,6 @@ relevant.
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -141,6 +140,24 @@ def test_sleep_model_refresh_auto_apply_uses_beam_owner_namespace(tmp_path, monk
     research_style = store.recall("research_profile", "model:workflow", "research_style")
     assert research_style is not None
     assert research_style["body"].startswith("Prefer evidence-first")
+
+
+def test_manual_recovery_keeps_the_sleep_owner(tmp_path, monkeypatch):
+    db_path = tmp_path / "mnemo.db"
+    beam = BeamMemory(session_id="stress", db_path=db_path)
+    beam.canonical_owner_id = "research_profile"
+    _old_rows(db_path, [("wm-a", "I live in Tokyo."), ("wm-b", "I was born in Tokyo.")])
+    store = CanonicalStore(db_path=db_path, conn=beam.conn)
+    store.remember("research_profile", "model:user", "home_city", "Tokyo")
+    monkeypatch.setattr(model_refresh, "infer_model_update_proposals", lambda items: [
+        {"category": "model:user", "name": "birth_city", "body": "Tokyo",
+         "confidence": 0.96, "evidence_ids": ["wm-a", "wm-b"], "action": "update"}
+    ])
+    beam.sleep(dry_run=False)
+    pending, = model_refresh.list_model_refresh_proposals(beam)
+    model_refresh.apply_model_refresh_proposal(beam, pending["id"])
+    assert store.recall("default", "model:user", "birth_city") is None
+    assert store.recall("research_profile", "model:user", "birth_city")["body"] == "Tokyo"
 
 
 def test_sleep_model_refresh_skips_cron_context(tmp_path, monkeypatch):
