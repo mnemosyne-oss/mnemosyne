@@ -268,6 +268,7 @@ def peer_holding(tmp_path, n):
 def test_a_bank_created_after_the_probe_is_checked_before_settling(fleet, tmp_path, monkeypatch):
     consolidator, _ = fleet
     queue(consolidator, 0)
+    queue(consolidator, 1)
     real_probe = federation_handshake.probe_fleet
 
     def probe_then_create(pair, *args, **kwargs):
@@ -277,13 +278,15 @@ def test_a_bank_created_after_the_probe_is_checked_before_settling(fleet, tmp_pa
         return decision
 
     monkeypatch.setattr(federation_handshake, "probe_fleet", probe_then_create)
-    assert consolidator.retry_pending_conflicts() == 1
-    assert count(consolidator, "conflicts") == 0  # federated to the late holder
+    assert consolidator.retry_pending_conflicts() == 2
+    # a0/b0 federates to the late holder; only a1/b1 is recorded here
+    assert count(consolidator, "conflicts") == 1
 
 
 def test_a_failed_confirming_walk_probes_again_with_its_own_walk(fleet, monkeypatch):
     consolidator, _ = fleet
     queue(consolidator, 0)
+    queue(consolidator, 1)
     lists = iter([[], None])
     monkeypatch.setattr(consolidator, "_enumerate_fleet_banks", lambda: next(lists))
     scopes = []
@@ -294,8 +297,8 @@ def test_a_failed_confirming_walk_probes_again_with_its_own_walk(fleet, monkeypa
         return real_probe(pair, *args, **kwargs)
 
     monkeypatch.setattr(federation_handshake, "probe_fleet", spy)
-    assert consolidator.retry_pending_conflicts() == 1
-    assert scopes == [[], None]
+    assert consolidator.retry_pending_conflicts() == 2
+    assert scopes == [[], [], None, None]
 
 
 def test_a_persistent_refusal_backs_off_and_recovers(fleet, tmp_path, monkeypatch):
@@ -321,4 +324,55 @@ def test_a_persistent_refusal_backs_off_and_recovers(fleet, tmp_path, monkeypatc
     broken.unlink()
     assert drain()
     assert count(consolidator, "conflict_probe_pending") == 0
+    assert vc._REFUSALS == {}
+
+
+def test_a_peer_that_writes_during_the_batch_is_seen(fleet, tmp_path, monkeypatch):
+    consolidator, _ = fleet
+    peer_db = tmp_path / "profiles" / "late" / "mnemosyne" / "data" / "mnemosyne.db"
+    peer_db.parent.mkdir(parents=True)
+    peer = VeracityConsolidator(db_path=peer_db, federation_probe=False)
+    peer.conn.execute(peer._PENDING_PAIR_TABLE_DDL)
+    peer.conn.commit()  # the peer exists from the start, without the pair
+    queue(consolidator, 0)
+    queue(consolidator, 1)
+    real_probe = federation_handshake.probe_fleet
+    wrote = []
+
+    def probe(pair, *args, **kwargs):
+        decision = real_probe(pair, *args, **kwargs)
+        if pair == ("a1", "b1") and not wrote:  # after a0/b0 was first probed
+            wrote.append(1)
+            queue(peer, 0)
+            peer.retry_pending_conflicts()
+        return decision
+
+    monkeypatch.setattr(federation_handshake, "probe_fleet", probe)
+    assert consolidator.retry_pending_conflicts() == 2
+    peer.conn.close()
+    rows = consolidator.conn.execute("SELECT fact_a_id FROM conflicts").fetchall()
+    assert [r[0] for r in rows] == ["a1"]
+
+
+def test_one_failed_confirming_walk_keeps_the_shared_list(fleet, monkeypatch):
+    consolidator, _ = fleet
+    monkeypatch.setattr(vc, "_DRAIN_BATCH", 1)
+    for n in range(3):
+        queue(consolidator, n)
+    lists = iter([[], None, [], []])
+    calls = []
+    monkeypatch.setattr(consolidator, "_enumerate_fleet_banks",
+                        lambda: calls.append(1) or next(lists))
+    assert consolidator.retry_pending_conflicts() == 3
+    assert len(calls) == 4  # one up front and one per batch, none per pair
+
+
+def test_a_rolled_back_drain_leaves_no_backoff(fleet, tmp_path):
+    consolidator, _ = fleet
+    (tmp_path / "broken.db").write_bytes(b"not a database" * 100)
+    queue(consolidator, 0)
+    for _ in range(3):
+        consolidator.conn.execute("BEGIN")
+        consolidator.retry_pending_conflicts()
+        consolidator.conn.rollback()
     assert vc._REFUSALS == {}

@@ -356,8 +356,9 @@ _REFUSAL_WAIT_MAX_S = 900.0
 #: bounded under a steady stream of writes.
 _DRAIN_MAX_RERUNS = 2
 
-#: Pairs probed between two enumerations. Each batch is settled only after a
-#: second walk, so a bank that appeared while it was probed is not skipped.
+#: Pairs probed between two enumerations. After the second walk each clean
+#: pair is probed once more, just before it is settled, so neither a bank that
+#: appeared nor a peer that wrote during the batch is skipped.
 _DRAIN_BATCH = 8
 
 
@@ -844,8 +845,8 @@ class VeracityConsolidator:
         permanent, and the fleet is re-enumerated at call time so the scope
         cannot drift from the census's enumeration. A queue drain is the one
         caller that passes ``banks``: it enumerates once per pass and shares
-        that list between pairs, then walks again before settling them and
-        probes any bank that is new.
+        that list between pairs, then walks again and re-probes each clean pair
+        just before settling it.
         """
         enabled = self._federation_probe
         if enabled is not None and not enabled:
@@ -1182,19 +1183,23 @@ class VeracityConsolidator:
             nonlocal banks
             batch = probed[:]
             probed.clear()
-            if banks is not None and any(d is not None and d.proceed for _, d in batch):
-                fresh = self._enumerate_fleet_banks()
-                added = None if fresh is None else [b for b in fresh if b not in set(banks)]
+            # A lone pair was probed straight after the walk: nothing to redo.
+            if (banks is None or len(queued) == 1
+                    or not any(d is not None and d.proceed for _, d in batch)):
+                yield from batch
+                return
+            fresh = self._enumerate_fleet_banks()
+            for item, decision in batch:
+                if decision is not None and decision.proceed:
+                    # Again, against every bank there is now: a peer may have
+                    # recorded the pair since the first probe. A failed walk
+                    # passes None, so this probe walks for itself.
+                    decision = self._probe_queued(item, fresh)
+                    if decision is _PROBE_FAILED:
+                        continue
+                yield item, decision  # settled before the next probe
+            if fresh is not None:
                 banks = fresh
-                if added is None or added:
-                    for item, decision in batch:
-                        if decision is not None and decision.proceed:
-                            decision = self._probe_queued(item, added)
-                            if decision is _PROBE_FAILED:
-                                continue
-                        yield item, decision
-                    return
-            yield from batch
 
         def decisions():
             for position, item in enumerate(queued, 1):
@@ -1221,6 +1226,7 @@ class VeracityConsolidator:
                         queued_pair,
                     ).fetchone()
                     if pending is None:
+                        _REFUSALS.pop((bank, fact_a_id, fact_b_id), None)
                         continue  # The pair was removed or replaced while probing.
                     endpoints_exist = bool(pending[0])
                     if endpoints_exist and decision is not None:
@@ -1245,7 +1251,9 @@ class VeracityConsolidator:
                             settled_pair = cursor.rowcount
                 settled += settled_pair
                 key = (bank, fact_a_id, fact_b_id)
-                if decision is not None and decision.refused:
+                if self.conn.in_transaction:
+                    continue  # The caller may still roll back the audit rows.
+                if endpoints_exist and decision is not None and decision.refused:
                     refusals = _REFUSALS.get(key, (0, 0.0))[0] + 1
                     wait = 0.0 if refusals == 1 else min(
                         _REFUSAL_WAIT_S * 2 ** min(refusals - 2, 8), _REFUSAL_WAIT_MAX_S)
