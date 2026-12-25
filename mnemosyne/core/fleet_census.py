@@ -69,6 +69,7 @@ import errno
 import logging
 import os
 import sqlite3
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -190,6 +191,23 @@ def _below(path: Path, resolved_root: Path) -> Path:
     raise ValueError("not below the fleet root")
 
 
+def _anchor(path: Path) -> Path:
+    """The starting directory of an absolute path. POSIX ``//`` is ``/``."""
+    return Path(path.anchor if os.name == "nt" else os.sep)
+
+
+def _is_link(path: Path) -> bool:
+    """A symlink, or on Windows a junction."""
+    if path.is_symlink():
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        return os.lstat(path).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except FileNotFoundError:
+        return False
+
+
 def _lookup(path: Path) -> List[Path]:
     """Every entry the filesystem passes through to reach ``path``.
 
@@ -198,8 +216,10 @@ def _lookup(path: Path) -> List[Path]:
     it. Raises ``OSError`` on a link loop or an unreadable link.
     """
     if not path.is_absolute():
+        if path.drive:
+            raise OSError(errno.EINVAL, "drive-relative path", str(path))
         path = Path.cwd() / path
-    current, pending = Path(path.anchor), list(path.parts[1:])
+    current, pending = _anchor(path), list(path.parts[1:])
     visited: List[Path] = []
     links = 0
     while pending:
@@ -209,15 +229,18 @@ def _lookup(path: Path) -> List[Path]:
             continue
         step = current / part
         visited.append(step)
-        if not step.is_symlink():
+        if not _is_link(step):
             current = step
             continue
         links += 1
         if links > 40:
             raise OSError(errno.ELOOP, "too many links", str(path))
-        target = Path(os.readlink(step))
+        link = os.readlink(step)
+        if link.startswith("\\\\?\\"):  # Windows extended-length spelling
+            link = link[4:]
+        target = Path(link)
         if target.is_absolute():
-            current, pending = Path(target.anchor), list(target.parts[1:]) + pending
+            current, pending = _anchor(target), list(target.parts[1:]) + pending
         else:
             pending = list(target.parts) + pending
     return visited
@@ -230,7 +253,6 @@ def _spellings(path: Path) -> List[Path]:
         expanded = path.expanduser()
     except RuntimeError:
         return found
-    # resolve() also follows Windows junctions, which are not symlinks.
     return found + _lookup(expanded) + [expanded.resolve()]
 
 
