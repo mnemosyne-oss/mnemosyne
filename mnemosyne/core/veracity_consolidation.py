@@ -1215,9 +1215,20 @@ class VeracityConsolidator:
                         _REFUSALS.pop((bank, fact_a_id, fact_b_id), None)
                         continue  # The pair was removed or replaced while probing.
                     endpoints_exist = bool(pending[0])
+                    # A row already there (either orientation) settles the
+                    # pair. Inserting would hit the unique index and keep it
+                    # queued for good; nothing is written, so nothing stamped.
+                    recorded = cursor.execute(
+                        "SELECT 1 FROM conflicts "
+                        "WHERE min(fact_a_id, fact_b_id) = min(?, ?) "
+                        "AND max(fact_a_id, fact_b_id) = max(?, ?)",
+                        (fact_a_id, fact_b_id, fact_a_id, fact_b_id),
+                    ).fetchone() is not None
+                    if recorded:
+                        decision = None
                     if endpoints_exist and decision is not None:
                         self._record_federation_audit(decision)
-                    if endpoints_exist and (decision is None or decision.proceed):
+                    if endpoints_exist and not recorded and (decision is None or decision.proceed):
                         cursor.execute(
                             "INSERT INTO conflicts "
                             "(fact_a_id, fact_b_id, conflict_type) "

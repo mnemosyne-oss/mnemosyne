@@ -356,3 +356,22 @@ def test_a_drain_with_the_handshake_off_does_not_absorb_an_enabled_caller(fleet,
     queue(consolidator, 0)
     assert consolidator.retry_pending_conflicts() == 1
     assert vc._DRAINS == {(os.path.realpath(consolidator.db_path), False): False}
+
+
+@pytest.mark.parametrize("refusing", [False, True], ids=["clean", "refused"])
+def test_an_already_recorded_pair_leaves_the_queue(fleet, tmp_path, refusing):
+    consolidator, _ = fleet
+    if refusing:
+        (tmp_path / "broken.db").write_bytes(b"not a database" * 100)
+    queue(consolidator, 0)
+    queue(consolidator, 1)
+    consolidator.conn.execute("DELETE FROM conflict_probe_pending WHERE fact_a_id = 'a1'")
+    consolidator.conn.execute(
+        "INSERT INTO conflicts (fact_a_id, fact_b_id, conflict_type) "
+        "VALUES ('b0', 'a0', 'contradiction'), ('a1', 'b1', 'contradiction')")
+    consolidator.conn.commit()
+    consolidator.resolve_conflict_by_facts("a0", "b0")
+    before = [tuple(r) for r in consolidator.conn.execute("SELECT * FROM conflicts ORDER BY id")]
+    assert consolidator.retry_pending_conflicts() == 1
+    assert count(consolidator, "conflict_probe_pending") == 0
+    assert [tuple(r) for r in consolidator.conn.execute("SELECT * FROM conflicts ORDER BY id")] == before
