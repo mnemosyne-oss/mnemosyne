@@ -1,4 +1,5 @@
 """A drain of the pending conflict pairs walks the fleet once, not once per pair."""
+import json
 import os
 import threading
 import time
@@ -14,7 +15,8 @@ from mnemosyne.core.veracity_consolidation import VeracityConsolidator
 
 @pytest.fixture
 def fleet(tmp_path, monkeypatch):
-    for name in ("MNEMOSYNE_FLEET_ROOT", "MNEMOSYNE_HOME", "MNEMOSYNE_SHARED_DB_PATH",
+    for name in ("MNEMOSYNE_FLEET_ROOT", "MNEMOSYNE_FLEET_EXCLUDE",
+                 "MNEMOSYNE_HOME", "MNEMOSYNE_SHARED_DB_PATH",
                  "MNEMOSYNE_FEDERATION_HANDSHAKE", "MNEMOSYNE_FEDERATION_TOTAL_BUDGET_MS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(vc, "_REFUSALS", {})
@@ -24,9 +26,9 @@ def fleet(tmp_path, monkeypatch):
     walks = []
     real = fleet_census.discover_banks
 
-    def counted(root):
+    def counted(root, **kwargs):
         walks.append(root)
-        return real(root)
+        return real(root, **kwargs)
 
     monkeypatch.setattr(fleet_census, "discover_banks", counted)
     consolidator = VeracityConsolidator(db_path=db)
@@ -64,6 +66,28 @@ def test_one_walk_per_drain(fleet):
     assert count(consolidator, "conflicts") == 5
 
 
+def test_drain_audits_applied_exclusions_for_each_pair(fleet, tmp_path, monkeypatch):
+    consolidator, walks = fleet
+    excluded = tmp_path / "profiles" / "browser"
+    excluded.mkdir()
+    (excluded / "broken.db").write_bytes(b"not a database" * 100)
+    relative = excluded.relative_to(tmp_path).as_posix()
+    monkeypatch.setenv("MNEMOSYNE_FLEET_EXCLUDE", os.pathsep.join((relative, "missing")))
+    queue(consolidator, 0)
+    queue(consolidator, 1)
+
+    assert consolidator.retry_pending_conflicts() == 2
+    assert len(walks) == 1
+    assert count(consolidator, "conflicts") == 2
+    rows = consolidator.conn.execute(
+        "SELECT metadata_json FROM memory_audit_events WHERE action = 'federation_probe' "
+        "ORDER BY event_id"
+    )
+    metadata = [json.loads(row[0]) for row in rows]
+    assert [row["pair"] for row in metadata] == [["a0", "b0"], ["a1", "b1"]]
+    assert [row["excluded_dirs"] for row in metadata] == [[relative], [relative]]
+
+
 def test_empty_queue_does_not_walk(fleet):
     consolidator, walks = fleet
     assert consolidator.retry_pending_conflicts() == 0
@@ -82,7 +106,7 @@ def test_a_walk_slower_than_the_budget_still_settles(fleet, monkeypatch):
     consolidator, _ = fleet
     counted = fleet_census.discover_banks
     monkeypatch.setattr(fleet_census, "discover_banks",
-                        lambda root: time.sleep(0.3) or counted(root))
+                        lambda root, **kw: time.sleep(0.3) or counted(root, **kw))
     monkeypatch.setenv("MNEMOSYNE_FEDERATION_TOTAL_BUDGET_MS", "200")
     queue(consolidator, 0)
     assert consolidator.retry_pending_conflicts() == 1
@@ -147,12 +171,12 @@ def test_a_failing_drain_releases_the_bank(fleet, monkeypatch):
     assert vc._DRAINS == {}
 
 
-def _missing_root(root):
+def _missing_root(root, **kwargs):
     root.rename(root.with_name(root.name + "-gone"))
     return []
 
 
-@pytest.mark.parametrize("walk", [_missing_root, lambda root: (_ for _ in ()).throw(ValueError("x"))],
+@pytest.mark.parametrize("walk", [_missing_root, lambda root, **kw: (_ for _ in ()).throw(ValueError("x"))],
                          ids=["root-gone", "raises"])
 def test_unusable_enumeration_yields_no_shared_list(fleet, monkeypatch, walk):
     consolidator, _ = fleet
@@ -345,7 +369,7 @@ def test_list_age_counts_from_the_end_of_the_walk(fleet, monkeypatch, walk_secon
     def walk():
         calls.append(1)
         now[0] += walk_seconds
-        return []
+        return vc._DrainFleetScope([], [])
 
     real_probe = federation_handshake.probe_fleet
 
@@ -412,7 +436,7 @@ def test_an_empty_fleet_is_walked_once(fleet):
     consolidator.conn.close()
     Path(consolidator.db_path).unlink()
     # Nothing under the root ends in .db, and that is a complete answer.
-    assert consolidator._enumerate_fleet_banks() == []
+    assert consolidator._enumerate_fleet_banks() == vc._DrainFleetScope([], [])
     assert len(walks) == 1
 
 

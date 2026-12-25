@@ -402,6 +402,12 @@ class ConsolidatedFact:
     all_mentions_attributed: bool = False
 
 
+@dataclass(frozen=True)
+class _DrainFleetScope:
+    banks: List[Path]
+    excluded_dirs: List[str]
+
+
 class VeracityConsolidator:
     """
     Bayesian confidence consolidation with conflict detection.
@@ -865,8 +871,8 @@ class VeracityConsolidator:
             (fact_a_id, fact_b_id), Path(self.db_path), banks=banks
         )
 
-    def _enumerate_fleet_banks(self) -> Optional[List[Path]]:
-        """The census walk for one drain pass, or ``None`` to let each probe walk.
+    def _enumerate_fleet_banks(self) -> Optional[_DrainFleetScope]:
+        """Candidates and applied exclusions from one walk, or ``None`` to fall back.
 
         ``None`` whenever the gate would not walk anyway (disabled, no fleet),
         and when the walk fails or the root is gone; each probe then resolves
@@ -884,13 +890,16 @@ class VeracityConsolidator:
             if root is None:
                 return None
             root = root.resolve()
-            banks = fleet_census.discover_banks(root)
+            if not root.is_dir():
+                return None
+            excluded_dirs = fleet_census.resolve_exclusions(root)
+            banks = fleet_census.discover_banks(root, exclude=excluded_dirs)
             # Empty is a real answer only while the root is there. The walk
             # also returns [] for a missing root, and banks=[] would then skip
             # profiles that are back by the time of the probe.
             if not banks and not root.is_dir():
                 return None
-            return banks
+            return _DrainFleetScope(banks, excluded_dirs)
         except Exception:
             logger.warning(
                 "federation handshake: fleet enumeration failed", exc_info=True
@@ -1125,13 +1134,16 @@ class VeracityConsolidator:
                 with _DRAIN_GUARD:
                     _DRAINS.pop(key, None)
 
-    def _probe_queued(self, item, banks: Optional[List[Path]]):
+    def _probe_queued(self, item, scope: Optional[_DrainFleetScope]):
         """One queued pair's gate decision, or ``_PROBE_FAILED``."""
         fact_a_id, fact_b_id = item["fact_a_id"], item["fact_b_id"]
         try:
-            if banks is None:
+            if scope is None:
                 return self._federation_gate(fact_a_id, fact_b_id)
-            return self._federation_gate(fact_a_id, fact_b_id, banks=banks)
+            decision = self._federation_gate(fact_a_id, fact_b_id, banks=scope.banks)
+            if decision is not None:
+                decision.excluded_dirs = list(scope.excluded_dirs)
+            return decision
         except Exception:
             # The handshake contract is to classify, not to raise; anything
             # escaping it is a defect, and the queue -- not the caller's
@@ -1220,15 +1232,15 @@ class VeracityConsolidator:
         # budget, so no pair ever settles. Each pair is still settled before
         # the next one is probed. A bank created after the walk is not seen
         # until the list is refreshed; the age counts from the end of the walk.
-        banks, walked_at, walk_s = None, None, 0.0
+        scope, walked_at, walk_s = None, None, 0.0
 
         for item in queued:
             now = time.monotonic()
             if walked_at is None or now - walked_at > max(_DRAIN_SCOPE_MAX_AGE_S, 10 * walk_s):
-                banks = self._enumerate_fleet_banks()
+                scope = self._enumerate_fleet_banks()
                 walked_at = time.monotonic()
                 walk_s = walked_at - now
-            decision = self._probe_queued(item, banks)
+            decision = self._probe_queued(item, scope)
             if decision is _PROBE_FAILED:
                 continue
             fact_a_id = item["fact_a_id"]
