@@ -9686,12 +9686,17 @@ class BeamMemory:
         }
         if "consolidated_facts" not in tables:
             return
-        from mnemosyne.core.veracity_consolidation import _attributed_mention_counts
+        from mnemosyne.core.veracity_consolidation import (
+            _attributed_mention_counts,
+            _plan_refusal_cleanup,
+        )
 
         has_counts = any(
             row[1] == "source_mentions_json" for row in cursor.execute("PRAGMA table_info(consolidated_facts)")
         )
         counts_column = "source_mentions_json" if has_counts else "NULL"
+        deleted_fact_ids = set()
+        deleted_pending_rows = []
         for fact_id, raw_sources, mention_count, stored_counts in cursor.execute(
             f"SELECT id, sources_json, mention_count, {counts_column} "
             "FROM consolidated_facts WHERE sources_json IS NOT NULL"
@@ -9715,13 +9720,44 @@ class BeamMemory:
                     (json.dumps(remaining), removed_mentions, *counts_params, fact_id),
                 )
             else:
-                for table in ("conflicts", "conflict_probe_pending"):
-                    if table in tables:
-                        cursor.execute(
-                            f"DELETE FROM {table} WHERE fact_a_id = ? OR fact_b_id = ?",
+                deleted_fact_ids.add(fact_id)
+                if "conflicts" in tables:
+                    cursor.execute(
+                        "DELETE FROM conflicts WHERE fact_a_id = ? OR fact_b_id = ?",
+                        (fact_id, fact_id),
+                    )
+                if "conflict_probe_pending" in tables:
+                    deleted_pending_rows.extend(
+                        (row[0], row[1], row[2])
+                        for row in cursor.execute(
+                            "SELECT fact_a_id, fact_b_id, created_at "
+                            "FROM conflict_probe_pending "
+                            "WHERE fact_a_id = ? OR fact_b_id = ?",
                             (fact_id, fact_id),
-                        )
+                        ).fetchall()
+                    )
+                    cursor.execute(
+                        "DELETE FROM conflict_probe_pending WHERE fact_a_id = ? OR fact_b_id = ?",
+                        (fact_id, fact_id),
+                    )
                 cursor.execute("DELETE FROM consolidated_facts WHERE id = ?", (fact_id,))
+
+        if deleted_fact_ids or deleted_pending_rows:
+            db_file = None
+            try:
+                for _, db_name, path in cursor.execute("PRAGMA database_list").fetchall():
+                    if db_name == "main" and path:
+                        db_file = path
+                        break
+            except sqlite3.Error:
+                db_file = None
+            cleanup = _plan_refusal_cleanup(db_file, deleted_fact_ids, deleted_pending_rows)
+            if cleanup is not None:
+                conn = getattr(cursor, "connection", None)
+                if isinstance(conn, _BeamConnection) and conn.in_transaction:
+                    conn._after_commit_hooks.append(cleanup)
+                else:
+                    cleanup()
 
     @staticmethod
     def _ensure_secure_delete(conn: sqlite3.Connection) -> None:
