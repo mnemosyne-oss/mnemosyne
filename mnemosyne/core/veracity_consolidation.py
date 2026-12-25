@@ -1096,7 +1096,15 @@ class VeracityConsolidator:
         # A drain with the handshake off must not absorb a caller that has it
         # on: its rerun would write that caller's pair unchecked.
         key = (os.path.realpath(self.db_path), self._handshake_on())
+        # Nor may one that follows the environment absorb a pinned caller:
+        # the variable can be switched off while the drain runs. The reverse
+        # is safe, so a caller with it on joins a drain pinned on.
+        pinned_on = (key[0], True, "pinned")
+        if self._federation_probe is not None:
+            key += ("pinned",)
         with _DRAIN_GUARD:
+            if key[1] and pinned_on in _DRAINS:
+                key = pinned_on
             if key in _DRAINS:
                 _DRAINS[key] = True
                 return 0
@@ -1172,11 +1180,15 @@ class VeracityConsolidator:
         """
         settled = 0
         try:
-            self.conn.execute(self._PENDING_PAIR_TABLE_DDL)
-            queued = self.conn.execute(
-                "SELECT fact_a_id, fact_b_id, conflict_type, created_at "
-                "FROM conflict_probe_pending ORDER BY created_at"
-            ).fetchall()
+            # Under the write lock, so a thread sharing this consolidator
+            # cannot be halfway through removing rows.
+            with self._write_lock:
+                self.conn.execute(self._PENDING_PAIR_TABLE_DDL)
+                queued = self.conn.execute(
+                    "SELECT fact_a_id, fact_b_id, conflict_type, created_at "
+                    "FROM conflict_probe_pending ORDER BY created_at"
+                ).fetchall()
+                uncommitted = self.conn.in_transaction
         except sqlite3.Error:
             logger.warning(
                 "federation handshake: could not read the pending-pair queue",
@@ -1187,6 +1199,12 @@ class VeracityConsolidator:
         bank = os.path.realpath(self.db_path) if self.db_path else None
         if bank is None or str(self.db_path) == ":memory:":
             bank = id(self)
+        # A forgotten or re-queued row never comes back under its old key.
+        # Skipped while a transaction is open: its deletes may roll back.
+        if not (in_caller_transaction or uncommitted):
+            live = {_refusal_key(bank, item) for item in queued}
+            for key in [k for k in list(_REFUSALS) if k[0] == bank and k not in live]:
+                _REFUSALS.pop(key, None)
         now = time.monotonic()
         backing_off = self._handshake_on()  # nothing to wait for when off
         queued = [
@@ -1232,6 +1250,7 @@ class VeracityConsolidator:
                         _REFUSALS.pop(_refusal_key(bank, item), None)
                         continue  # The pair was removed or replaced while probing.
                     endpoints_exist = bool(pending[0])
+                    self._ensure_pair_lookup_index(cursor)
                     # A row already there (either orientation) settles the
                     # pair. Inserting would hit the unique index and keep it
                     # queued for good; nothing is written, so nothing stamped.
@@ -1283,6 +1302,22 @@ class VeracityConsolidator:
         return settled
 
     
+    @staticmethod
+    def _ensure_pair_lookup_index(cursor) -> None:
+        """Keep the recorded-pair lookup off a full scan of ``conflicts``.
+
+        A bank that predates the unique index, or that E8 refused for holding
+        duplicates, has nothing to search. A non-unique index accepts them.
+        """
+        if cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_conflicts_pair_norm'"
+        ).fetchone() is None:
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conflicts_pair_lookup "
+                "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
+            )
+
     def _stamp_if_already_superseded(self, cursor, conflict_id: int,
                                      fact_a_id: str, fact_b_id: str) -> None:
         """Record a resolution that happened while the pair was queued.
