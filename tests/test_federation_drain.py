@@ -2,6 +2,7 @@
 import os
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +16,7 @@ def fleet(tmp_path, monkeypatch):
     for name in ("MNEMOSYNE_FLEET_ROOT", "MNEMOSYNE_HOME", "MNEMOSYNE_SHARED_DB_PATH",
                  "MNEMOSYNE_FEDERATION_HANDSHAKE", "MNEMOSYNE_FEDERATION_TOTAL_BUDGET_MS"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(vc, "_REFUSALS", {})
     (tmp_path / "profiles").mkdir()
     db = tmp_path / "mnemosyne" / "data" / "mnemosyne.db"
     db.parent.mkdir(parents=True)
@@ -294,3 +296,29 @@ def test_a_failed_confirming_walk_probes_again_with_its_own_walk(fleet, monkeypa
     monkeypatch.setattr(federation_handshake, "probe_fleet", spy)
     assert consolidator.retry_pending_conflicts() == 1
     assert scopes == [[], None]
+
+
+def test_a_persistent_refusal_backs_off_and_recovers(fleet, tmp_path, monkeypatch):
+    consolidator, walks = fleet
+    now = [1000.0]
+    monkeypatch.setattr(vc, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+    broken = tmp_path / "broken.db"
+    broken.write_bytes(b"not a database" * 100)
+    queue(consolidator, 0)
+
+    def drain():
+        before = len(walks)
+        consolidator.retry_pending_conflicts()
+        return len(walks) > before
+
+    assert drain() and drain()      # a first refusal is retried at once
+    assert not drain()              # the second one waits
+    now[0] += 61
+    assert drain()
+    now[0] += 61
+    assert not drain()              # and the wait doubles
+    now[0] += 60
+    broken.unlink()
+    assert drain()
+    assert count(consolidator, "conflict_probe_pending") == 0
+    assert vc._REFUSALS == {}

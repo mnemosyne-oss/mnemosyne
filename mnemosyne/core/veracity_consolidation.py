@@ -343,6 +343,14 @@ _DRAINS: dict = {}
 _DRAIN_GUARD = threading.Lock()
 _PROBE_FAILED = object()
 
+#: (bank, fact_a, fact_b) -> (consecutive refusals, monotonic time to retry).
+_REFUSALS: dict = {}
+#: A first refusal is retried by the next drain, so a transient peer error
+#: costs nothing. Later ones double this wait up to the cap, which bounds the
+#: probes and audit rows a persistently refused pair can produce.
+_REFUSAL_WAIT_S = 60.0
+_REFUSAL_WAIT_MAX_S = 900.0
+
 #: Extra passes one drain makes for callers that arrived while it ran. Rows
 #: past the cap stay queued for the next drain, so one caller's latency is
 #: bounded under a steady stream of writes.
@@ -358,6 +366,7 @@ def _reset_drains_after_fork() -> None:
     global _DRAIN_GUARD
     _DRAIN_GUARD = threading.Lock()
     _DRAINS.clear()
+    _REFUSALS.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -1129,7 +1138,9 @@ class VeracityConsolidator:
           pair STAYS QUEUED (R3 §(g) plus PR #1082 review: a transient
           peer error must not silently drop the contradiction) and every
           later drain re-probes it -- including the one at the top of
-          ``run_consolidation_pass``, the sleep path's retry hook.
+          ``run_consolidation_pass``, the sleep path's retry hook. After a
+          second refusal in a row this process waits before probing it again
+          (60 s, doubling to 15 min); the wait is not persisted.
 
         Never raises: a pair that cannot settle now stays queued. Returns
         the number of pairs settled (removed from the queue).
@@ -1148,7 +1159,15 @@ class VeracityConsolidator:
             )
             return settled
 
-        queued = [item for item in queued if tuple(item) not in attempted]
+        bank = os.path.realpath(self.db_path) if self.db_path else None
+        if bank is None or str(self.db_path) == ":memory:":
+            bank = id(self)
+        now = time.monotonic()
+        queued = [
+            item for item in queued
+            if tuple(item) not in attempted
+            and now >= _REFUSALS.get((bank, item["fact_a_id"], item["fact_b_id"]), (0, 0.0))[1]
+        ]
         if not queued:
             return settled
         attempted.update(tuple(item) for item in queued)
@@ -1225,6 +1244,14 @@ class VeracityConsolidator:
                         if endpoints_exist:
                             settled_pair = cursor.rowcount
                 settled += settled_pair
+                key = (bank, fact_a_id, fact_b_id)
+                if decision is not None and decision.refused:
+                    refusals = _REFUSALS.get(key, (0, 0.0))[0] + 1
+                    wait = 0.0 if refusals == 1 else min(
+                        _REFUSAL_WAIT_S * 2 ** min(refusals - 2, 8), _REFUSAL_WAIT_MAX_S)
+                    _REFUSALS[key] = (refusals, time.monotonic() + wait)
+                else:
+                    _REFUSALS.pop(key, None)
             except sqlite3.Error:
                 logger.warning(
                     "federation handshake: could not settle queued pair "
