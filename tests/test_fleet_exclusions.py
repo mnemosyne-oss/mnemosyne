@@ -201,3 +201,33 @@ def test_whitespace_is_part_of_a_folder_name(fleet, monkeypatch):
     exclude(monkeypatch, "browser ", "   ")
     assert fleet_census.resolve_exclusions(fleet) == ["browser "]
     assert "browser/real.db" in found(fleet)
+
+
+@pytest.mark.parametrize("links,setting,folder", [
+    # a chain of linked folders
+    ({"a/link1": "../b/link2", "b/link2": "OUT"}, "a/link1/mnemosyne.db", "b"),
+    # a file link that leads through a linked folder
+    ({"a/mnemosyne.db": "../b/dir/mnemosyne.db", "b/dir": "OUT"}, "a/mnemosyne.db", "b"),
+    # ".." after a linked folder is the target's parent, not the link's
+    ({"a/dir": "../real/sub"}, "a/dir/../mnemosyne.db", "real"),
+])
+def test_every_folder_on_the_way_to_a_bank_is_protected(
+        fleet, tmp_path, monkeypatch, links, setting, folder):
+    out = tmp_path / "out"
+    make_bank(out / "mnemosyne.db")
+    (fleet / "real" / "sub").mkdir(parents=True)
+    make_bank(fleet / "real" / "mnemosyne.db")
+    for name, target in links.items():
+        link = fleet / name
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to(out if target == "OUT" else target)
+    monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", f"{fleet}/{setting}")
+    exclude(monkeypatch, folder)
+    assert fleet_census.resolve_exclusions(fleet) == []
+
+
+def test_a_looping_bank_link_excludes_nothing(fleet, monkeypatch):
+    (fleet / "loop.db").symlink_to(fleet / "loop.db")
+    monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(fleet / "loop.db"))
+    exclude(monkeypatch, "profiles/keeper/browser")
+    assert fleet_census.resolve_exclusions(fleet) == []

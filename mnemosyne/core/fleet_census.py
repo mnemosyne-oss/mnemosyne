@@ -65,6 +65,7 @@ which clock they hold, and the two are never mixed.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import sqlite3
@@ -189,29 +190,48 @@ def _below(path: Path, resolved_root: Path) -> Path:
     raise ValueError("not below the fleet root")
 
 
-def _spellings(path: Path, resolved_root: Path) -> List[Path]:
-    """``path`` as written, with ``~`` expanded, resolved, and under the root."""
-    found = [Path(os.path.abspath(path))]
+def _lookup(path: Path) -> List[Path]:
+    """Every entry the filesystem passes through to reach ``path``.
+
+    Links are followed one at a time, so each result has a link-free parent:
+    a directory is on the way to ``path`` exactly when one of them is inside
+    it. Raises ``OSError`` on a link loop or an unreadable link.
+    """
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    current, pending = Path(path.anchor), list(path.parts[1:])
+    visited: List[Path] = []
+    links = 0
+    while pending:
+        part = pending.pop(0)
+        if part == "..":  # after any link before it, as the kernel does
+            current = current.parent
+            continue
+        step = current / part
+        visited.append(step)
+        if not step.is_symlink():
+            current = step
+            continue
+        links += 1
+        if links > 40:
+            raise OSError(errno.ELOOP, "too many links", str(path))
+        target = Path(os.readlink(step))
+        if target.is_absolute():
+            current, pending = Path(target.anchor), list(target.parts[1:]) + pending
+        else:
+            pending = list(target.parts) + pending
+    return visited
+
+
+def _spellings(path: Path) -> List[Path]:
+    """:func:`_lookup` for ``path`` as written and with ``~`` expanded."""
+    found = _lookup(path)
     try:
-        expanded = Path(os.path.abspath(path.expanduser()))
-        found.append(expanded)
-        # Re-rooted before resolving: a symlinked bank still marks its directory.
-        found.append(resolved_root / _below(expanded, resolved_root))
-    except (OSError, RuntimeError, ValueError):
-        pass
-    # Follow the file's own links one at a time: each folder they pass through,
-    # however it was spelled, is part of the way to the bank.
-    step = found[-1]
-    for _ in range(40):  # the usual kernel limit; also ends a link loop
-        try:
-            step = step.parent.resolve() / step.name
-            found.append(step)
-            if not step.is_symlink():
-                break
-            step = Path(os.path.abspath(step.parent / os.readlink(step)))
-        except (OSError, RuntimeError):
-            break
-    return found
+        expanded = path.expanduser()
+    except RuntimeError:
+        return found
+    # resolve() also follows Windows junctions, which are not symlinks.
+    return found + _lookup(expanded) + [expanded.resolve()]
 
 
 def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> List[str]:
@@ -224,7 +244,7 @@ def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> Li
     a directory holding the root bank, the shared bank or a path in ``keep``.
     """
     # Not stripped: "browser " and "browser" can be two different folders.
-    entries = [e for e in os.environ.get(FLEET_EXCLUDE_ENV, "").split(os.pathsep) if e.strip()]
+    entries = [e for e in os.environ.get(FLEET_EXCLUDE_ENV, "").split(os.pathsep) if e]
     if not entries:
         return []
     try:
@@ -233,16 +253,16 @@ def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> Li
         return []
     try:
         banks = (root_db_path(resolved_root), shared_db_path(resolved_root), *keep)
+        protected = [
+            spelling
+            for bank in banks
+            if bank is not None
+            for spelling in _spellings(Path(bank))
+        ]
     except (OSError, RuntimeError) as exc:
         # Without knowing what must stay searched, exclude nothing.
         logger.warning("fleet discovery: ignoring %s (%s)", FLEET_EXCLUDE_ENV, type(exc).__name__)
         return []
-    protected = [
-        spelling
-        for bank in banks
-        if bank is not None
-        for spelling in _spellings(Path(bank), resolved_root)
-    ]
     kept = set()
     for entry in entries:
         try:
