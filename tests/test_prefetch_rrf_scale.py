@@ -169,6 +169,30 @@ def test_bank_source_is_not_starved_by_rrf_scale():
     assert "Paris is the capital of France" in _render([_rrf_row()])
 
 
+def test_provider_path_not_starved_by_rrf_scale():
+    """The legacy hermes_memory_provider inherits this fix: _prefetch_bank
+    delegates to the shared render_bank_source, so its prefetch block returns
+    4.0.0 polyphonic rows instead of starving empty (the #700 class of bug;
+    #701 only fixed the packaged provider). Pins the provider->core delegation
+    with an RRF-shaped stub row; a live MNEMOSYNE_POLYPHONIC_RECALL=1 store
+    exercise is out of scope for this file."""
+    from hermes_memory_provider import MnemosyneMemoryProvider, PrefetchProfile
+
+    beam = _StubBeam([_rrf_row()])
+    provider = object.__new__(MnemosyneMemoryProvider)
+    provider._beam = beam
+    provider._verbatim_ledger = None  # render_bank_source guards ledger None
+    provider._active_session_id = "s1"
+    profile = PrefetchProfile(name="test")
+
+    delegated = provider._prefetch_bank("capital of France", "s1", profile)
+    # Content assertion first: without it delegated == direct would pass
+    # vacuously on unfixed main, where both return "".
+    assert "Paris is the capital of France" in delegated
+    direct = render_bank_source(beam, "capital of France", "s1", profile)
+    assert delegated == direct
+
+
 def test_bank_source_admits_rrf_graph_and_traversal_voices():
     row = _rrf_row(
         content="The graph linked the D91SE to the DAC noise floor",
