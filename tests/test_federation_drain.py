@@ -181,10 +181,10 @@ def test_caller_in_a_transaction_drains_inline(fleet, monkeypatch):
     monkeypatch.setitem(vc._DRAINS, (os.path.realpath(consolidator.db_path), True), False)
     consolidator.conn.execute("BEGIN")
     seen = []
-    monkeypatch.setattr(consolidator, "_drain_pending_conflicts", lambda attempted: seen.append(1) or 0)
+    monkeypatch.setattr(consolidator, "_drain_pending_conflicts", lambda attempted, in_tx: seen.append(in_tx) or 0)
     consolidator.retry_pending_conflicts()
     consolidator.conn.rollback()
-    assert seen == [1]
+    assert seen == [True]
 
 
 def test_reruns_are_capped(fleet, monkeypatch):
@@ -332,8 +332,10 @@ def test_a_pair_is_settled_before_the_next_is_probed(fleet, monkeypatch):
     assert queued_at_probe == [2, 1]
 
 
-@pytest.mark.parametrize("walk_seconds,walks_expected", [(0, 3), (30, 1)])
-def test_list_age_counts_from_the_end_of_the_walk(fleet, monkeypatch, walk_seconds, walks_expected):
+@pytest.mark.parametrize("walk_seconds,probe_seconds,walks_expected",
+                         [(0, 6, 3), (30, 280, 2)])
+def test_list_age_counts_from_the_end_of_the_walk(fleet, monkeypatch, walk_seconds,
+                                                  probe_seconds, walks_expected):
     consolidator, _ = fleet
     for n in range(3):
         queue(consolidator, n)
@@ -348,7 +350,7 @@ def test_list_age_counts_from_the_end_of_the_walk(fleet, monkeypatch, walk_secon
     real_probe = federation_handshake.probe_fleet
 
     def probe(pair, *args, **kwargs):
-        now[0] += 6  # older than the minimum age, younger than ten slow walks
+        now[0] += probe_seconds
         return real_probe(pair, *args, **kwargs)
 
     monkeypatch.setattr(consolidator, "_enumerate_fleet_banks", walk)
@@ -392,7 +394,9 @@ def test_a_wait_does_not_outlive_its_reason(fleet, tmp_path, monkeypatch, change
     queue(consolidator, 0)
     consolidator.retry_pending_conflicts()
     consolidator.retry_pending_conflicts()  # second refusal: now waiting
+    walked = len(fleet[1])
     assert consolidator.retry_pending_conflicts() == 0
+    assert len(fleet[1]) == walked  # skipped, not probed and refused again
     if change == "disabled":
         monkeypatch.setenv("MNEMOSYNE_FEDERATION_HANDSHAKE", "0")
     else:
@@ -410,3 +414,24 @@ def test_an_empty_fleet_is_walked_once(fleet):
     # Nothing under the root ends in .db, and that is a complete answer.
     assert consolidator._enumerate_fleet_banks() == []
     assert len(walks) == 1
+
+
+def test_another_threads_transaction_is_not_the_callers(fleet, monkeypatch):
+    consolidator, _ = fleet
+    seen = []
+    monkeypatch.setattr(consolidator, "_drain_pending_conflicts",
+                        lambda attempted, in_tx=False: seen.append(in_tx) or 0)
+    holding, release = threading.Event(), threading.Event()
+
+    def writer():
+        with consolidator._serialized_write():
+            holding.set()
+            release.wait(0.5)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert holding.wait(5)
+    consolidator.retry_pending_conflicts()
+    release.set()
+    thread.join(5)
+    assert seen == [False]

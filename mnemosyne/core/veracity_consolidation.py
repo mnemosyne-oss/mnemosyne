@@ -343,7 +343,7 @@ _DRAINS: dict = {}
 _DRAIN_GUARD = threading.Lock()
 _PROBE_FAILED = object()
 
-#: (bank, fact_a, fact_b) -> (consecutive refusals, monotonic time to retry).
+#: _refusal_key() -> (consecutive refusals, monotonic time to retry).
 _REFUSALS: dict = {}
 #: A first refusal is retried by the next drain, so a transient peer error
 #: costs nothing. Later ones double this wait up to the cap, which bounds the
@@ -868,9 +868,9 @@ class VeracityConsolidator:
     def _enumerate_fleet_banks(self) -> Optional[List[Path]]:
         """The census walk for one drain pass, or ``None`` to let each probe walk.
 
-        ``None`` whenever the gate would not walk anyway (disabled, no fleet)
-        and when the walk itself fails, so the per-probe path classifies the
-        error and stays fail-closed.
+        ``None`` whenever the gate would not walk anyway (disabled, no fleet),
+        and when the walk fails or the root is gone; each probe then resolves
+        its own scope exactly as it did before drains shared a list.
         """
         if self._federation_probe is not None and not self._federation_probe:
             return None
@@ -1068,7 +1068,8 @@ class VeracityConsolidator:
         )
 
     def retry_pending_conflicts(self) -> int:
-        """Drain the pending-pair queue, one drain per bank in this process.
+        """Drain the pending-pair queue, one drain per bank and handshake setting
+        in this process.
 
         A caller that arrives while another thread is draining the same bank
         does not probe the same pairs again: it asks that drain for one more
@@ -1079,16 +1080,19 @@ class VeracityConsolidator:
         its uncommitted rows. Separate processes are not coordinated.
         """
         try:
-            inline = (not self.db_path or str(self.db_path) == ":memory:"
-                      or self.conn.in_transaction)
+            # Under the write lock, so another thread's transaction on a
+            # shared consolidator is not mistaken for this caller's own.
+            with self._write_lock:
+                in_caller_transaction = self.conn.in_transaction
         except sqlite3.Error:
             logger.warning(
                 "federation handshake: could not read the pending-pair queue",
                 exc_info=True,
             )
             return 0
-        if inline:
-            return self._drain_pending_conflicts(set())
+        if (in_caller_transaction or not self.db_path
+                or str(self.db_path) == ":memory:"):
+            return self._drain_pending_conflicts(set(), in_caller_transaction)
         # A drain with the handshake off must not absorb a caller that has it
         # on: its rerun would write that caller's pair unchecked.
         key = (os.path.realpath(self.db_path), self._handshake_on())
@@ -1138,7 +1142,8 @@ class VeracityConsolidator:
         from mnemosyne.core import federation_handshake
         return federation_handshake.probe_enabled()
 
-    def _drain_pending_conflicts(self, attempted: set) -> int:
+    def _drain_pending_conflicts(self, attempted: set,
+                                 in_caller_transaction: bool = False) -> int:
         """Probe queued conflict pairs and settle what the fleet allows.
 
         ``attempted`` holds the pairs already tried by this drain; they are
@@ -1260,7 +1265,7 @@ class VeracityConsolidator:
                             settled_pair = cursor.rowcount
                 settled += settled_pair
                 key = _refusal_key(bank, item)
-                if self.conn.in_transaction:
+                if in_caller_transaction:
                     continue  # The caller may still roll back the audit rows.
                 if endpoints_exist and decision is not None and decision.refused:
                     refusals = _REFUSALS.get(key, (0, 0.0))[0] + 1
