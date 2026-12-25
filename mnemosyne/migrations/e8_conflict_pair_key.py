@@ -67,6 +67,7 @@ from typing import List, Literal, Tuple, TypedDict, Union, overload
 # ``CREATE TABLE IF NOT EXISTS conflicts`` in
 # ``mnemosyne/core/veracity_consolidation.py``.
 _INDEX_NAME = "idx_conflicts_pair_norm"
+_LOOKUP_INDEX_NAME = "idx_conflicts_pair_lookup"
 _INDEX_DDL = (
     f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} "
     "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
@@ -313,6 +314,7 @@ def migrate_conflict_pair_key(
             return report  # type: ignore[return-value]
 
         conn.execute(_INDEX_DDL)
+        conn.execute(f"DROP INDEX IF EXISTS {_LOOKUP_INDEX_NAME}")
         conn.commit()
         report["index_added"] = True
         report["applied"] = True

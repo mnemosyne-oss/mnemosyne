@@ -517,6 +517,33 @@ def _budget_failure(path: Optional[Path], budget_s: Optional[float]) -> Dict[str
     }
 
 
+def _budget_exceeded_decision(
+    pair: Tuple[str, str],
+    home_bank: Path,
+    *,
+    budget_s: Optional[float],
+    elapsed_ms: float,
+    probe_target: Optional[Path] = None,
+) -> HandshakeDecision:
+    """Build a fail-closed refusal decision when the total budget ran out."""
+    normalized = fleet_census._norm_pair(str(pair[0]), str(pair[1]))
+    home = _resolve(Path(home_bank))
+    _utc_now = datetime.now(timezone.utc)
+    _local_now = _utc_now.astimezone()
+    offset = _local_now.utcoffset()
+    return HandshakeDecision(
+        pair=normalized,
+        home_bank=str(home),
+        failed=[_budget_failure(probe_target, budget_s)],
+        refused=True,
+        elapsed_ms=elapsed_ms,
+        read_at_utc=_utc_now.replace(tzinfo=None).isoformat(),
+        read_at_local=_local_now.replace(tzinfo=None).isoformat(),
+        local_zone=_local_now.tzname() or "local",
+        utc_offset_seconds=int(offset.total_seconds()) if offset else 0,
+    )
+
+
 def _connect_timeout_seconds(limit_s: Optional[float]) -> float:
     """SQLite busy-wait bound for one probe connection, in seconds.
 
