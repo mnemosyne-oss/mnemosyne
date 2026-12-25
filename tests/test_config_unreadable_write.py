@@ -16,6 +16,8 @@ UNUSABLE = {
     "syntax error": BROKEN,
     "a list": b"- llm_enabled: false\n",
     "a bare value": b"false\n",
+    "explicit null": b"null\n",
+    "explicit tilde": b"~\n",
     "not utf-8": b"llm_enabled: false\nnote: \xff\xfe\x81\n",
 }
 
@@ -57,13 +59,33 @@ def test_migrate_is_refused_and_file_kept(config_path, monkeypatch):
     assert config_path.read_bytes() == BROKEN
 
 
-@pytest.mark.parametrize("content", [b"", b"# only a comment\n"], ids=["empty", "comment"])
+@pytest.mark.parametrize(
+    "content", [b"", b"# only a comment\n", b"---\n"], ids=["empty", "comment", "marker"]
+)
 def test_empty_file_can_still_be_written(config_path, content):
     config_path.write_bytes(content)
 
     MnemosyneConfig(config_path=config_path).set("wm_max_items", 5)
 
     assert "wm_max_items: 5" in config_path.read_text()
+
+
+def test_other_settings_survive_a_save(config_path):
+    config_path.write_bytes(b"llm_enabled: false\n")
+
+    MnemosyneConfig(config_path=config_path).set("wm_max_items", 5)
+
+    assert "llm_enabled: false" in config_path.read_text()
+
+
+def test_message_names_the_line_without_quoting_the_file(config_path):
+    config_path.write_bytes(b"llm_api_key: sentinel-secret\nbroken: [unclosed\n")
+
+    with pytest.raises(ConfigReadError) as excinfo:
+        MnemosyneConfig(config_path=config_path).set("wm_max_items", 5)
+
+    assert "(line 3)" in str(excinfo.value)
+    assert "sentinel-secret" not in str(excinfo.value)
 
 
 @pytest.mark.parametrize(

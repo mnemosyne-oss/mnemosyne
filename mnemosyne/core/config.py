@@ -534,8 +534,11 @@ def _read_for_update(path: Path) -> Dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        with open(path, "r") as f:
-            data = yaml.safe_load(f)
+        text = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(text)
+        # Empty and comment-only files have no value. A written-out ``null``
+        # or ``~`` is one, and the runtime reader keeps the LLM off for it.
+        node = yaml.compose(text, Loader=yaml.SafeLoader) if data is None else None
     except Exception as exc:
         # The parser message quotes the file, which may hold keys. Leave it out.
         mark = getattr(exc, "problem_mark", None)
@@ -543,7 +546,7 @@ def _read_for_update(path: Path) -> Dict[str, Any]:
         raise ConfigReadError(
             f"Not writing {path}: it cannot be read{where}. Fix the file and try again."
         ) from exc
-    if data is None:
+    if data is None and (node is None or node.value == ""):
         return {}
     if not isinstance(data, dict):
         raise ConfigReadError(
