@@ -518,6 +518,41 @@ def _atomic_config_write(path: Path):
             logger.warning("Could not remove temporary config file %s", staging, exc_info=True)
 
 
+class ConfigReadError(OSError):
+    """config.yaml was not written because its current content is unreadable."""
+
+
+def _read_for_update(path: Path) -> Dict[str, Any]:
+    """Return the settings a write has to keep.
+
+    A missing or empty file has none. Anything that cannot be read as a mapping
+    raises: writing over it would drop every setting in it, including
+    ``llm_enabled: false``.
+    """
+    import yaml
+
+    if not path.exists():
+        return {}
+    try:
+        with open(path, "r") as f:
+            data = yaml.safe_load(f)
+    except Exception as exc:
+        # The parser message quotes the file, which may hold keys. Leave it out.
+        mark = getattr(exc, "problem_mark", None)
+        where = f" (line {mark.line + 1})" if mark is not None else ""
+        raise ConfigReadError(
+            f"Not writing {path}: it cannot be read{where}. Fix the file and try again."
+        ) from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigReadError(
+            f"Not writing {path}: it does not hold 'key: value' settings. "
+            "Fix the file and try again."
+        )
+    return data
+
+
 def _default_config_path() -> Path:
     """Resolve the config.yaml path."""
     data_dir = os.environ.get("MNEMOSYNE_DATA_DIR")
@@ -882,15 +917,8 @@ class MnemosyneConfig:
         """
         self._load_yaml()
 
-        # Read existing YAML
         import yaml
-        existing: Dict[str, Any] = {}
-        if self._config_path.exists():
-            try:
-                with open(self._config_path, "r") as f:
-                    existing = yaml.safe_load(f) or {}
-            except Exception:
-                existing = {}
+        existing = _read_for_update(self._config_path)
 
         # Set the key (flat structure for now)
         existing[key] = value
@@ -920,14 +948,7 @@ class MnemosyneConfig:
         self._load_yaml()
 
         import yaml
-        existing: Dict[str, Any] = {}
-        if self._config_path.exists():
-            try:
-                with open(self._config_path, "r") as f:
-                    existing = yaml.safe_load(f) or {}
-            except Exception:
-                existing = {}
-
+        existing = _read_for_update(self._config_path)
         existing.update(items)
 
         self._config_path.parent.mkdir(parents=True, exist_ok=True)

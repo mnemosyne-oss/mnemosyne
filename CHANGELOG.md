@@ -8,6 +8,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 ## [Unreleased]
 
 ### Fixed
+- **Saving a setting no longer wipes a `config.yaml` that cannot be read (#1157).** `config set`, `config migrate` and `profile apply` used to treat such a file as empty and replace it with only the new values, which removed `llm_enabled: false` and switched the LLM back on. They now leave the file unchanged and say which file to fix. A file that holds something other than `key: value` settings is refused the same way.
 - **A config rewrite keeps setuid, setgid and sticky bits when the file has a Linux access ACL.**
 - **A refused config write no longer leaves its draft behind on Windows.** With a read-only `config.yaml` the temporary file was read-only too and could not be deleted.
 - **Upgrade note: check `llm_enabled` in your `config.yaml`.** `llm_enabled: false` now takes effect. Earlier versions could write it without being asked (on first access, `config set` or `config migrate`). If you want LLM consolidation, set it to `true` and restart.
