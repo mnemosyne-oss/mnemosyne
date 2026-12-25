@@ -242,3 +242,9 @@ def test_a_caller_arriving_as_the_owner_finishes_is_not_lost(fleet, monkeypatch)
     consolidator.retry_pending_conflicts()
     assert len(passes) == 2
     assert vc._DRAINS == {}
+
+
+def test_a_closed_connection_returns_zero(fleet):
+    consolidator, _ = fleet
+    consolidator.conn.close()
+    assert consolidator.retry_pending_conflicts() == 0

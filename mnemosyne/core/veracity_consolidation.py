@@ -1057,8 +1057,16 @@ class VeracityConsolidator:
         its own transaction drains inline, because no other connection can see
         its uncommitted rows. Separate processes are not coordinated.
         """
-        if (not self.db_path or str(self.db_path) == ":memory:"
-                or self.conn.in_transaction):
+        try:
+            inline = (not self.db_path or str(self.db_path) == ":memory:"
+                      or self.conn.in_transaction)
+        except sqlite3.Error:
+            logger.warning(
+                "federation handshake: could not read the pending-pair queue",
+                exc_info=True,
+            )
+            return 0
+        if inline:
             return self._drain_pending_conflicts(set())
         key = (os.path.realpath(self.db_path), self._federation_probe)
         with _DRAIN_GUARD:
