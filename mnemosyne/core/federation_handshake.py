@@ -798,7 +798,15 @@ def _probe_scope(
     if banks is not None:
         raw_candidates = [_resolve(Path(b)) for b in banks]
     elif fleet_root is not None:
-        raw_candidates = sorted({_resolve(Path(b)) for b in fleet_census.discover_banks(_resolve(fleet_root))})
+        try:
+            candidates = fleet_census.discover_banks(_resolve(fleet_root), strict=True)
+            raw_candidates = sorted({_resolve(Path(b)) for b in candidates})
+        except (OSError, RuntimeError) as exc:
+            # Partial coverage cannot authorize a conflict write.
+            failure = _failure(fleet_root, exc)
+            failure["error_class"] = "scope_error"
+            failure["error_message"] = "incomplete fleet discovery: " + type(exc).__name__
+            return [], [failure]
     else:
         raw_candidates = []
 

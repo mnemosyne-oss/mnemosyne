@@ -67,7 +67,10 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import sqlite3
+import stat
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -163,58 +166,255 @@ def shared_db_path(root: Path) -> Path:
     return Path(mnemosyne_home) / "data" / "shared" / "mnemosyne.db"
 
 
-def discover_banks(root: Path) -> List[Path]:
+#: Threads per discovery walk, the calling thread included. Directory opens and
+#: stats dominate on Windows and release the GIL; elsewhere they are too cheap
+#: for threads to pay off.
+_DISCOVERY_THREADS = 6 if os.name == "nt" else 1
+
+
+class _Directory:
+    """One directory of a walk, with the layout facts its parent established."""
+
+    __slots__ = (
+        "path", "name", "depth", "has_profile_parent", "in_snapshot_tree",
+        "parent", "below_junction", "identity", "banks", "children",
+    )
+
+    def __init__(self, path: str, name: str, has_profile_parent: bool,
+                 in_snapshot_tree: bool, parent: Optional["_Directory"] = None,
+                 below_junction: bool = False) -> None:
+        self.path = path
+        self.name = name
+        self.depth: int = parent.depth + 1 if parent is not None else 0
+        self.has_profile_parent = has_profile_parent
+        self.in_snapshot_tree = in_snapshot_tree
+        self.parent = parent
+        self.below_junction = below_junction
+        self.identity: Any = None
+        self.banks: List[Path] = []
+        self.children: List["_Directory"] = []
+
+
+def _is_dir(path: Path, strict: bool) -> bool:
+    """``Path.is_dir``; with ``strict``, only true absence reads as False."""
+    if not strict:
+        return path.is_dir()
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _is_reparse_dir(entry: os.DirEntry) -> bool:
+    """Whether a directory entry may lead elsewhere (a Windows junction)."""
+    if os.name != "nt":
+        return False
+    try:
+        # Served from the listing itself; no extra system call.
+        attributes = entry.stat(follow_symlinks=False).st_file_attributes
+    except OSError:
+        return True
+    return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _identity(directory: _Directory) -> Any:
+    """Return the identity of the directory a path leads to, once per walk."""
+    if directory.identity is None:
+        info = os.stat(directory.path)
+        directory.identity = (
+            (info.st_dev, info.st_ino) if info.st_ino
+            else os.path.normcase(os.path.realpath(directory.path))
+        )
+    return directory.identity
+
+
+def _closes_cycle(directory: _Directory) -> bool:
+    """Whether a directory is one of its own ancestors on the walked path."""
+    identity = _identity(directory)
+    ancestor = directory.parent
+    while ancestor is not None:
+        if _identity(ancestor) == identity:
+            return True
+        ancestor = ancestor.parent
+    return False
+
+
+def _scan_directory(directory: _Directory, resolved_root: Path, strict: bool) -> None:
+    """Fill in one directory's banks and children, both sorted by name."""
+    name = directory.name
+    has_profile_parent = directory.has_profile_parent
+    in_snapshot_tree = directory.in_snapshot_tree
+    subdirs: List[tuple] = []
+    files: List[tuple] = []
+    try:
+        # Only a junction can lead back up, so other paths skip the check. The
+        # ancestor is already being walked: cutting here is not an error.
+        if directory.below_junction and _closes_cycle(directory):
+            return
+        with os.scandir(directory.path) as entries:
+            for entry in entries:
+                child = entry.name
+                # Pruned names never end in ".db", so no file is lost here.
+                if child in _SKIP_DIR_NAMES or (
+                    in_snapshot_tree and child.endswith(".partial")
+                ):
+                    continue
+                try:
+                    # Directory symlinks are not followed; junctions are.
+                    is_real_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    if strict:
+                        raise
+                    is_real_dir = False
+                if is_real_dir:
+                    subdirs.append((child, entry.path, _is_reparse_dir(entry)))
+                elif child.endswith(".db"):
+                    files.append((child, entry.path))
+    except OSError:
+        if strict:
+            raise
+        # An unlistable or partly listed directory is dropped whole.
+        return
+
+    # A child named "profiles" can itself be a collection. A profile
+    # home with that name has its own Mnemosyne data directory.
+    is_profile_collection = (
+        name == "profiles"
+        and (directory.depth <= 1 or has_profile_parent)
+        and (
+            not has_profile_parent
+            or not _is_dir(
+                (Path(directory.path) if directory.depth else resolved_root)
+                / "mnemosyne" / "data",
+                strict,
+            )
+        )
+    )
+    is_backup_parent = not is_profile_collection and (
+        has_profile_parent or (directory.depth == 0 and name != "banks")
+    )
+
+    files.sort()
+    for _, path in files:
+        try:
+            # Not DirEntry.stat(): on Windows its size can be stale for a
+            # bank that is open for writing.
+            info = os.stat(path)
+        except OSError:
+            if strict:
+                raise
+            continue
+        # A ".db" symlink can still point at a directory.
+        if info.st_size and not stat.S_ISDIR(info.st_mode):
+            directory.banks.append(Path(path))
+
+    subdirs.sort()
+    for child, path, is_reparse in subdirs:
+        if child == "backup" and is_backup_parent:
+            continue
+        directory.children.append(_Directory(
+            path,
+            child,
+            is_profile_collection,
+            in_snapshot_tree or child == "state-snapshots",
+            parent=directory,
+            below_junction=directory.below_junction or is_reparse,
+        ))
+
+
+def _scan_tree(top: _Directory, resolved_root: Path, strict: bool) -> None:
+    """Scan ``top`` and everything below it on at most the configured threads.
+
+    The first error stops further scanning and is re-raised here. Every helper
+    thread has exited by the time this returns or raises.
+    """
+    threads = _DISCOVERY_THREADS
+    pending: "queue.SimpleQueue[Optional[_Directory]]" = queue.SimpleQueue()
+    pending.put(top)
+    lock = threading.Lock()
+    outstanding = 1
+    errors: List[BaseException] = []
+
+    def _release_workers() -> None:
+        for _ in range(threads):
+            pending.put(None)
+
+    def _work() -> None:
+        nonlocal outstanding
+        while True:
+            directory = pending.get()
+            if directory is None:
+                return
+            children: List[_Directory] = []
+            if not errors:
+                try:
+                    _scan_directory(directory, resolved_root, strict)
+                    children = directory.children
+                except BaseException as exc:  # re-raised by the calling thread
+                    errors.append(exc)
+            with lock:
+                outstanding += len(children) - 1
+                finished = outstanding == 0
+            for child in children:
+                pending.put(child)
+            if finished:
+                _release_workers()
+
+    helpers: List[threading.Thread] = []
+    try:
+        for _ in range(threads - 1):
+            helper = threading.Thread(target=_work, name="fleet-discovery", daemon=True)
+            try:
+                helper.start()
+            except RuntimeError:
+                # Out of threads: the ones already running finish the walk.
+                break
+            helpers.append(helper)
+        _work()
+    except BaseException as exc:
+        errors.append(exc)
+        raise
+    finally:
+        _release_workers()
+        for helper in helpers:
+            helper.join()
+    if errors:
+        raise errors[0]
+
+
+def discover_banks(root: Path, *, strict: bool = False) -> List[Path]:
     """Return candidate bank files under ``root`` (non-empty ``*.db``).
 
     Candidates still have to prove they hold a ``conflicts`` table when
     read; this only spares the reader a connect on obviously-empty files.
     Snapshot and backup pruning use the resolved root, while returned paths
-    preserve the caller's root spelling.
+    preserve the caller's root spelling. The order is pre-order and sorted by
+    name, however the scan was scheduled.
+
+    By default, directories that cannot be listed and files that cannot be
+    read for metadata are left out. With ``strict=True`` any such gap raises
+    ``OSError`` instead, including a dangling ``*.db`` symlink or an entry
+    that vanishes mid-walk. A missing root is an empty fleet in both modes.
+    A junction leading back to one of its own ancestors is not re-entered.
     """
     root = Path(root)
-    candidates: List[Path] = []
-    if not root.is_dir():
-        return candidates
+    if not _is_dir(root, strict):
+        return []
     resolved_root = root.resolve()
-    root_is_snapshot_tree = resolved_root.name == "state-snapshots"
-    profile_collections: set[Path] = set()
-    for dirpath, dirnames, filenames in os.walk(root):
-        directory = Path(dirpath)
-        relative_parts = directory.relative_to(root).parts
-        at_root = not relative_parts
-        layout_path = resolved_root if at_root else directory
-        in_snapshot_tree = root_is_snapshot_tree or "state-snapshots" in relative_parts
-        has_profile_parent = directory.parent in profile_collections or (
-            at_root and resolved_root.parent.name == "profiles"
-        )
-        # A child named "profiles" can itself be a collection. A profile
-        # home with that name has its own Mnemosyne data directory.
-        is_profile_collection = (
-            layout_path.name == "profiles"
-            and (len(relative_parts) <= 1 or has_profile_parent)
-            and (not has_profile_parent or not (layout_path / "mnemosyne" / "data").is_dir())
-        )
-        if is_profile_collection:
-            profile_collections.add(directory)
-        is_backup_parent = not is_profile_collection and (
-            has_profile_parent or (at_root and layout_path.name != "banks")
-        )
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if d not in _SKIP_DIR_NAMES
-            and (d != "backup" or not is_backup_parent)
-            and (not in_snapshot_tree or not d.endswith(".partial"))
-        )
-        for filename in sorted(filenames):
-            if not filename.endswith(".db"):
-                continue
-            path = directory / filename
-            try:
-                if path.stat().st_size == 0:
-                    continue
-            except OSError:
-                continue
-            candidates.append(path)
+    top = _Directory(
+        str(root),
+        resolved_root.name,
+        resolved_root.parent.name == "profiles",
+        resolved_root.name == "state-snapshots",
+    )
+    _scan_tree(top, resolved_root, strict)
+
+    candidates: List[Path] = []
+    stack = [top]
+    while stack:
+        directory = stack.pop()
+        candidates.extend(directory.banks)
+        stack.extend(reversed(directory.children))
     return candidates
 
 
