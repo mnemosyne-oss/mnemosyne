@@ -24,7 +24,8 @@ def make_bank(path, rows=()):
 @pytest.fixture
 def fleet(tmp_path, monkeypatch):
     for name in ("MNEMOSYNE_FLEET_EXCLUDE", "MNEMOSYNE_FLEET_ROOT", "MNEMOSYNE_HOME",
-                 "MNEMOSYNE_SHARED_DB_PATH"):
+                 "MNEMOSYNE_SHARED_DB_PATH", "MNEMOSYNE_FEDERATION_PROBE_TIMEOUT_MS",
+                 "MNEMOSYNE_FEDERATION_TOTAL_BUDGET_MS"):
         monkeypatch.delenv(name, raising=False)
     root = tmp_path / "fleet"
     make_bank(root / "mnemosyne" / "data" / "mnemosyne.db")
@@ -85,22 +86,53 @@ def test_accepted_spellings(fleet, tmp_path, monkeypatch, spelling):
     exclude(monkeypatch, "", entry, "")
     root = alias if spelling == "alias-absolute" else fleet
     assert fleet_census.resolve_exclusions(root) == [relative]
-    assert not any("browser" in str(p) for p in fleet_census.discover_banks(root))
+    assert len(fleet_census.discover_banks(root)) == 2
+    assert fleet_census.census(root)["excluded"] == [relative]
+    monkeypatch.setenv("MNEMOSYNE_FLEET_ROOT", str(root))
+    home = fleet / "profiles" / "keeper" / "mnemosyne" / "data" / "mnemosyne.db"
+    decision = federation_handshake.probe_fleet(("a", "b"), home)
+    assert decision.excluded_dirs == [relative] and decision.proceed
 
 
-@pytest.mark.parametrize("entry", [
-    ".", "..", "/", "profiles/keeper/brow*", "profiles/nope", "profiles/keeper/browser/unusual-name.db",
-    "mnemosyne", "mnemosyne/data", "link", "loop",
+@pytest.mark.parametrize("entry,reason", [
+    (".", "not below the fleet root"), ("..", "'..' is not supported"),
+    ("/", "not below the fleet root"), ("profiles/keeper/brow*", "globs"), ("odd[1]", "globs"),
+    ("profiles/nope", "not a directory"), ("profiles/keeper/browser/unusual-name.db", "not a directory"),
+    ("missing/../profiles/keeper", "'..' is not supported"), ("link/../profiles", "'..' is not supported"),
+    ("mnemosyne", "holds the root or shared bank"), ("mnemosyne/data", "holds the root or shared bank"),
+    ("link", "reached through a symlink"), ("loop", "not a directory"),
 ])
-def test_an_unusable_entry_widens_the_search(fleet, monkeypatch, caplog, entry):
+def test_an_unusable_entry_widens_the_search(fleet, monkeypatch, caplog, entry, reason):
     (fleet / "link").symlink_to(fleet / "profiles", target_is_directory=True)
     (fleet / "loop").symlink_to(fleet / "loop")
+    make_bank(fleet / "odd[1]" / "mnemosyne.db")
     everything = found(fleet)
     exclude(monkeypatch, entry)
     with caplog.at_level(logging.WARNING):
         assert fleet_census.resolve_exclusions(fleet) == []
         assert found(fleet) == everything
-    assert "ignoring MNEMOSYNE_FLEET_EXCLUDE" in caplog.text
+    assert reason in caplog.text
+
+
+@pytest.mark.parametrize("how", ["symlinked-out", "tilde-home"])
+def test_the_root_bank_stays_protected(fleet, tmp_path, monkeypatch, how):
+    bank = fleet / "mnemosyne" / "data" / "mnemosyne.db"
+    if how == "symlinked-out":
+        bank.rename(tmp_path / "moved.db")
+        bank.symlink_to(tmp_path / "moved.db")
+    else:
+        monkeypatch.setenv("HOME", str(fleet))
+        monkeypatch.setenv("MNEMOSYNE_HOME", "~/mnemosyne")
+    exclude(monkeypatch, "mnemosyne")
+    assert fleet_census.resolve_exclusions(fleet) == []
+
+
+def test_an_explicit_shared_bank_protects_its_directory(fleet, monkeypatch):
+    shared = make_bank(fleet / "surface" / "mnemosyne.db")
+    exclude(monkeypatch, "surface")
+    home = fleet / "profiles" / "keeper" / "mnemosyne" / "data" / "mnemosyne.db"
+    decision = federation_handshake.probe_fleet(("a", "b"), home, fleet_root=fleet, shared_db=shared)
+    assert decision.excluded_dirs == []
 
 
 def test_shared_bank_directory_cannot_be_excluded(fleet, monkeypatch):

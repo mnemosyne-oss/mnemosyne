@@ -790,7 +790,7 @@ def _probe_scope(
         raw_candidates = [_resolve(Path(b)) for b in banks]
     elif fleet_root is not None:
         walk_root = _resolve(fleet_root)
-        applied = fleet_census.resolve_exclusions(walk_root)
+        applied = fleet_census.resolve_exclusions(walk_root, keep=(surface, root_bank))
         if excluded is not None:
             excluded.extend(applied)
         raw_candidates = sorted({_resolve(Path(b)) for b in fleet_census.discover_banks(walk_root, exclude=applied)})

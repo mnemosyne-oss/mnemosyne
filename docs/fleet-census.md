@@ -53,6 +53,12 @@ report covers less than the deployment. `MNEMOSYNE_FLEET_CENSUS=0` disables the
 sleep-time census and therefore also disables that measurement. Neither
 setting repairs delayed consolidation work or proves a fleet-wide bound.
 
+These are source guarantees. Existing installed releases must contain the
+short-timeout correction to provide them. The regression suite
+`tests/test_fleet_conflict_census.py` exercises real foreign and real-bank
+locks, recovery after unlocking, read-only access and retained discovery of
+unusually located banks.
+
 ### Excluding directories
 
 `MNEMOSYNE_FLEET_EXCLUDE` leaves chosen directories out of discovery, for both
@@ -69,13 +75,9 @@ MNEMOSYNE_FLEET_EXCLUDE="profiles/work/browser-profile:downloads"
 Nothing under an excluded directory is inspected. A real bank there is not
 probed, so a duplicate conflict pair can be written, and the census cannot
 count it. A file symlink elsewhere that points into the directory is still
-followed. An entry is ignored with a warning if it is a glob, is not a
+followed. An entry is ignored with a warning if it is a glob, contains
+`..`, is not a
 directory below the root, passes through a symlink, or holds the root or
 shared bank. The census lists applied entries under `excluded`, and
-`federation_probe` audit rows carry `excluded_dirs`.
-
-These are source guarantees. Existing installed releases must contain the
-short-timeout correction to provide them. The regression suite
-`tests/test_fleet_conflict_census.py` exercises real foreign and real-bank
-locks, recovery after unlocking, read-only access and retained discovery of
-unusually located banks.
+`federation_probe` audit rows carry `excluded_dirs`, a key that is left out
+when nothing was excluded. `tests/test_fleet_exclusions.py` covers this behaviour.

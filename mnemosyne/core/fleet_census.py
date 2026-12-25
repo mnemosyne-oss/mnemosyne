@@ -181,45 +181,74 @@ def root_db_path(fleet_root: Path) -> Path:
     return Path(mnemosyne_home) / "data" / "mnemosyne.db"
 
 
-def resolve_exclusions(root: Path) -> List[str]:
+def _spellings(path: Path) -> List[Path]:
+    """``path`` as written, with ``~`` expanded, and as resolved."""
+    found = [path]
+    for variant in (path.expanduser, path.resolve, path.expanduser().resolve):
+        try:
+            found.append(variant())
+        except (OSError, RuntimeError):
+            pass
+    return [Path(os.path.abspath(p)) for p in found]
+
+
+def _below(path: Path, resolved_root: Path) -> Path:
+    """Return ``path`` relative to the root, under any spelling of the root."""
+    for ancestor in reversed(path.parents):
+        if ancestor.exists() and os.path.samefile(ancestor, resolved_root):
+            return path.relative_to(ancestor)
+    raise ValueError("not below the fleet root")
+
+
+def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> List[str]:
     """Return the usable ``MNEMOSYNE_FLEET_EXCLUDE`` entries for ``root``.
 
     Sorted POSIX paths relative to the resolved root. An entry that cannot be
     honoured exactly is dropped with a warning, so a mistake widens the search
-    rather than narrowing it: a glob, anything that is not an existing
+    rather than narrowing it: a glob, ``..``, anything that is not an existing
     directory strictly below the root, a path through a directory symlink, or
-    a directory holding the root or shared bank.
+    a directory holding the root bank, the shared bank or a path in ``keep``.
     """
     entries = [e.strip() for e in os.environ.get(FLEET_EXCLUDE_ENV, "").split(os.pathsep)]
     if not any(entries):
         return []
-    root = Path(os.path.abspath(Path(root)))
-    resolved_root = root.resolve()
-    protected = [p.resolve() for p in (root_db_path(resolved_root), shared_db_path(resolved_root))]
+    try:
+        resolved_root = Path(root).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return []
+    protected = [
+        spelling
+        for bank in (root_db_path(resolved_root), shared_db_path(resolved_root), *keep)
+        if bank is not None
+        for spelling in _spellings(Path(bank))
+    ]
     kept = set()
     for entry in filter(None, entries):
         try:
             path = Path(entry).expanduser()
-            if path.is_absolute():
-                # Accept the root under the caller's spelling or its real one.
-                base = root if path.is_relative_to(root) else resolved_root
-                path = path.relative_to(base)
-            lexical = Path(os.path.normpath(resolved_root / path))
             if any(c in entry for c in "*?["):
                 reason = "globs are not supported"
-            elif lexical == resolved_root or not lexical.is_relative_to(resolved_root):
-                reason = "not below the fleet root"
-            elif not lexical.is_dir():
-                reason = "not a directory"
-            elif lexical.resolve() != lexical:
-                reason = "reached through a symlink"
-            elif any(p.is_relative_to(lexical) for p in protected):
-                reason = "holds the root or shared bank"
+            elif ".." in path.parts:
+                reason = "'..' is not supported"
+            elif path.anchor and not path.is_absolute():
+                reason = "drive-relative paths are not supported"
             else:
-                kept.add(lexical.relative_to(resolved_root).as_posix())
-                continue
+                relative = _below(path, resolved_root) if path.is_absolute() else path
+                lexical = resolved_root / relative
+                if lexical == resolved_root:
+                    reason = "not below the fleet root"
+                elif not lexical.is_dir():
+                    reason = "not a directory"
+                elif lexical.resolve() != lexical:
+                    reason = "reached through a symlink"
+                elif any(p.is_relative_to(lexical) for p in protected):
+                    reason = "holds the root or shared bank"
+                else:
+                    # resolve() reports the on-disk case on Windows.
+                    kept.add(lexical.resolve().relative_to(resolved_root).as_posix())
+                    continue
         except (OSError, RuntimeError, ValueError) as exc:
-            reason = type(exc).__name__
+            reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         logger.warning("fleet discovery: ignoring %s entry %r (%s)", FLEET_EXCLUDE_ENV, entry, reason)
     return sorted(kept)
 
@@ -240,7 +269,7 @@ def discover_banks(root: Path, *, exclude: Optional[Sequence[str]] = None) -> Li
     if not root.is_dir():
         return candidates
     resolved_root = root.resolve()
-    excluded = set(resolve_exclusions(root) if exclude is None else exclude)
+    excluded = {os.path.normcase(e) for e in (resolve_exclusions(root) if exclude is None else exclude)}
     root_is_snapshot_tree = resolved_root.name == "state-snapshots"
     profile_collections: set[Path] = set()
     for dirpath, dirnames, filenames in os.walk(root):
@@ -269,7 +298,7 @@ def discover_banks(root: Path, *, exclude: Optional[Sequence[str]] = None) -> Li
             if d not in _SKIP_DIR_NAMES
             and (d != "backup" or not is_backup_parent)
             and (not in_snapshot_tree or not d.endswith(".partial"))
-            and "/".join((*relative_parts, d)) not in excluded
+            and os.path.normcase("/".join((*relative_parts, d))) not in excluded
         )
         for filename in sorted(filenames):
             if not filename.endswith(".db"):
