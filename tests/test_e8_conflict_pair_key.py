@@ -810,3 +810,182 @@ def test_real_run_refuses_canonical_index_on_nullable_table(tmp_path, column):
     # not the schema object it never owned.
     assert _index_present(bank) is True
     assert _row_count(bank) == 1
+
+
+# ---------------------------------------------------------------------------
+# Round 6: validated lookup-index retirement, transaction atomicity, and
+# idempotent rerun cleanup.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("setup_sql", "expected_tbl"),
+    [
+        (
+            "CREATE INDEX idx_conflicts_pair_lookup ON conflicts (conflict_type)",
+            "conflicts",
+        ),
+        (
+            "CREATE INDEX idx_conflicts_pair_lookup ON conflicts (fact_a_id, fact_b_id)",
+            "conflicts",
+        ),
+        (
+            "CREATE INDEX idx_conflicts_pair_lookup ON conflicts "
+            "(min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id)) "
+            "WHERE resolution IS NULL",
+            "conflicts",
+        ),
+        (
+            "CREATE UNIQUE INDEX idx_conflicts_pair_lookup ON conflicts "
+            "(min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))",
+            "conflicts",
+        ),
+        (
+            "CREATE TABLE other_table (note TEXT); "
+            "CREATE INDEX idx_conflicts_pair_lookup ON other_table (note)",
+            "other_table",
+        ),
+    ],
+)
+def test_migration_preserves_unrelated_custom_index_named_lookup(
+    tmp_path, setup_sql, expected_tbl
+):
+    bank = _legacy_bank(tmp_path / "custom_lookup.db", [("cf_a", "cf_b", "contradiction")])
+    con = sqlite3.connect(str(bank))
+    try:
+        con.executescript(setup_sql)
+        before = con.execute(
+            "SELECT tbl_name, sql FROM sqlite_master "
+            "WHERE type='index' AND name='idx_conflicts_pair_lookup'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert before is not None and before[0] == expected_tbl
+
+    first = migrate_conflict_pair_key(bank)
+    assert first["applied"] is True
+    assert first["index_added"] is True
+
+    # Rerun (idempotent already-present path) must also leave the custom index untouched.
+    second = migrate_conflict_pair_key(bank)
+    assert second["applied"] is True
+    assert second["index_already_present"] is True
+
+    con = sqlite3.connect(str(bank))
+    try:
+        after = con.execute(
+            "SELECT tbl_name, sql FROM sqlite_master "
+            "WHERE type='index' AND name='idx_conflicts_pair_lookup'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert after == before
+    assert _index_present(bank) is True
+
+
+@pytest.mark.parametrize(
+    "lookup_name",
+    ["idx_conflicts_pair_lookup", "idx_conflicts_pair_lookup_mnemosyne"],
+)
+def test_migration_rerun_retires_validated_lookup_index_unless_dry_run(
+    tmp_path, lookup_name
+):
+    bank = _legacy_bank(tmp_path / "rerun_cleanup.db", [("cf_a", "cf_b", "contradiction")])
+    con = sqlite3.connect(str(bank))
+    try:
+        con.execute(
+            f"CREATE UNIQUE INDEX {INDEX_NAME} "
+            "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
+        )
+        con.execute(
+            f"CREATE INDEX {lookup_name} "
+            "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    # Dry run must leave the fallback lookup index intact.
+    dry = migrate_conflict_pair_key(bank, dry_run=True)
+    assert dry["applied"] is True
+    assert dry["index_already_present"] is True
+    assert dry["dry_run"] is True
+
+    con = sqlite3.connect(str(bank))
+    try:
+        still_there = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+            (lookup_name,),
+        ).fetchone()
+    finally:
+        con.close()
+    assert still_there is not None
+
+    # Real rerun retires the validated fallback index cleanly while keeping the unique index.
+    real = migrate_conflict_pair_key(bank)
+    assert real["applied"] is True
+    assert real["index_already_present"] is True
+    assert real["index_added"] is False
+
+    con = sqlite3.connect(str(bank))
+    try:
+        indexes = {
+            r[0]
+            for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='conflicts'"
+            ).fetchall()
+        }
+    finally:
+        con.close()
+    assert INDEX_NAME in indexes
+    assert lookup_name not in indexes
+
+
+def test_migration_index_upgrade_and_lookup_drop_are_atomic(tmp_path, monkeypatch):
+    """If dropping the validated lookup index fails after creating the unique index,
+    the transaction rolls back so no partial DDL state is committed."""
+    bank = _legacy_bank(tmp_path / "atomic.db", [("cf_a", "cf_b", "contradiction")])
+    con = sqlite3.connect(str(bank))
+    try:
+        con.execute(
+            "CREATE INDEX idx_conflicts_pair_lookup "
+            "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    import mnemosyne.migrations.e8_conflict_pair_key as e8_mod
+
+    real_connect = e8_mod.sqlite3.connect
+
+    def connect_blocking_drop(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+
+        def authorizer(action, arg1, arg2, dbname, source):
+            if action == sqlite3.SQLITE_DROP_INDEX and arg1 == "idx_conflicts_pair_lookup":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(authorizer)
+        return conn
+
+    monkeypatch.setattr(e8_mod.sqlite3, "connect", connect_blocking_drop)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        migrate_conflict_pair_key(bank)
+
+    # Because CREATE UNIQUE INDEX + DROP INDEX ran in one transaction,
+    # neither index change committed.
+    con = real_connect(str(bank))
+    try:
+        indexes = {
+            r[0]
+            for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='conflicts'"
+            ).fetchall()
+        }
+    finally:
+        con.close()
+    assert INDEX_NAME not in indexes
+    assert "idx_conflicts_pair_lookup" in indexes

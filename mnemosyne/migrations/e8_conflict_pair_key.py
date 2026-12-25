@@ -58,6 +58,7 @@ would be false), not silently treated as an already-done no-op.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
 from typing import List, Literal, Tuple, TypedDict, Union, overload
@@ -68,6 +69,10 @@ from typing import List, Literal, Tuple, TypedDict, Union, overload
 # ``mnemosyne/core/veracity_consolidation.py``.
 _INDEX_NAME = "idx_conflicts_pair_norm"
 _LOOKUP_INDEX_NAME = "idx_conflicts_pair_lookup"
+_LOOKUP_INDEX_NAME_RE = re.compile(
+    r"^idx_conflicts_pair_lookup(?:_mnemosyne(?:_[1-9][0-9]*)?)?$",
+    re.IGNORECASE,
+)
 _INDEX_DDL = (
     f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDEX_NAME} "
     "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
@@ -185,12 +190,38 @@ def _ddl_tokens(sql: str) -> str:
     # free, meaning is not. Quoted/bracketed identifiers are NOT unquoted
     # here; a name-shaped-but-different spelling is treated as a mismatch
     # and fails loudly, which is the conservative direction.
-    spaced = sql.replace("(", " ( ").replace(")", " ) ").replace(",", " , ")
+    spaced = sql.rstrip("; \t\r\n").replace("(", " ( ").replace(")", " ) ").replace(",", " , ")
     return " ".join(spaced.split()).casefold()
 
 
 def _ddl_equivalent(stored: str, canonical: str) -> bool:
     return _ddl_tokens(stored) == _ddl_tokens(canonical)
+
+
+def _owned_lookup_indexes(conn: sqlite3.Connection) -> List[str]:
+    """Return validated Mnemosyne non-unique pair-lookup indexes on ``conflicts``.
+
+    Matches only indexes on ``conflicts`` whose name is ``_LOOKUP_INDEX_NAME``
+    (or a Mnemosyne fallback name) AND whose stored DDL is token-equivalent to
+    our non-unique normalized pair expression index. Unrelated custom indexes
+    sharing the name (different columns/expression, UNIQUE, partial, or on
+    another table) are never returned and therefore never dropped.
+    """
+    rows = conn.execute(
+        "SELECT name, sql FROM sqlite_master "
+        "WHERE type='index' AND tbl_name='conflicts' AND sql IS NOT NULL"
+    ).fetchall()
+    owned: List[str] = []
+    for name, sql in rows:
+        if not _LOOKUP_INDEX_NAME_RE.fullmatch(name):
+            continue
+        expected_ddl = (
+            f"CREATE INDEX {name} "
+            "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
+        )
+        if _ddl_equivalent(sql, expected_ddl):
+            owned.append(name)
+    return owned
 
 
 def _duplicate_pairs(conn: sqlite3.Connection) -> List[str]:
@@ -249,7 +280,7 @@ def migrate_conflict_pair_key(
         report["conflicts_table_missing"] = True
         return report
 
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), isolation_level=None)
     try:
         if not _has_table(conn, "conflicts"):
             report["conflicts_table_missing"] = True
@@ -296,6 +327,16 @@ def migrate_conflict_pair_key(
                     f"as applied. stored: {stored_ddl.strip()!r}; "
                     f"expected: {_STORED_INDEX_DDL!r}"
                 )
+            if not dry_run and _owned_lookup_indexes(conn):
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for lookup_name in _owned_lookup_indexes(conn):
+                        conn.execute(f'DROP INDEX IF EXISTS "{lookup_name}"')
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
             report["index_already_present"] = True
             report["applied"] = True
             return report  # type: ignore[return-value]
@@ -313,9 +354,17 @@ def migrate_conflict_pair_key(
             report["applied"] = True
             return report  # type: ignore[return-value]
 
-        conn.execute(_INDEX_DDL)
-        conn.execute(f"DROP INDEX IF EXISTS {_LOOKUP_INDEX_NAME}")
-        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            lookup_indexes = _owned_lookup_indexes(conn)
+            conn.execute(_INDEX_DDL)
+            for lookup_name in lookup_indexes:
+                conn.execute(f'DROP INDEX IF EXISTS "{lookup_name}"')
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
         report["index_added"] = True
         report["applied"] = True
     finally:

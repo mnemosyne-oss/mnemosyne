@@ -372,6 +372,7 @@ _DRAIN_SCOPE_MAX_AGE_S = 5.0
 #: Non-unique expression index mirroring idx_conflicts_pair_norm on existing
 #: banks where the unique index cannot yet be applied (pre-E8 or duplicate rows).
 _CONFLICTS_LOOKUP_INDEX_NAME = "idx_conflicts_pair_lookup"
+_CONFLICTS_LOOKUP_INDEX_FALLBACK_PREFIX = "idx_conflicts_pair_lookup_mnemosyne"
 _CONFLICTS_PAIR_EXPR_TOKENS = (
     "on conflicts ( min ( fact_a_id , fact_b_id ) , max ( fact_a_id , fact_b_id ) )"
 )
@@ -380,6 +381,18 @@ _CONFLICTS_PAIR_EXPR_TOKENS = (
 def _sql_tokens(sql: str) -> str:
     spaced = sql.rstrip("; \t\r\n").replace("(", " ( ").replace(")", " ) ").replace(",", " , ")
     return " ".join(spaced.split()).casefold()
+
+
+def _pick_conflicts_lookup_index_name(existing_names: set[str]) -> str:
+    """Return an unused index name for the normalized pair lookup index."""
+    if _CONFLICTS_LOOKUP_INDEX_NAME.casefold() not in existing_names:
+        return _CONFLICTS_LOOKUP_INDEX_NAME
+    if _CONFLICTS_LOOKUP_INDEX_FALLBACK_PREFIX.casefold() not in existing_names:
+        return _CONFLICTS_LOOKUP_INDEX_FALLBACK_PREFIX
+    suffix = 2
+    while f"{_CONFLICTS_LOOKUP_INDEX_FALLBACK_PREFIX}_{suffix}".casefold() in existing_names:
+        suffix += 1
+    return f"{_CONFLICTS_LOOKUP_INDEX_FALLBACK_PREFIX}_{suffix}"
 
 
 def _refusal_key_parts(bank, fact_a_id, fact_b_id, created_at) -> tuple:
@@ -621,23 +634,44 @@ class VeracityConsolidator:
 
     @staticmethod
     def _ensure_conflicts_lookup_index(cursor) -> None:
-        """Ensure an expression index covers normalized pair lookups on ``conflicts``."""
-        cols = {
-            row[1].casefold()
-            for row in cursor.execute("PRAGMA table_info(conflicts)").fetchall()
-        }
-        if not ({"fact_a_id", "fact_b_id"} <= cols):
-            return
-        for (sql,) in cursor.execute(
-            "SELECT sql FROM sqlite_master "
-            "WHERE type='index' AND tbl_name='conflicts' AND sql IS NOT NULL"
-        ).fetchall():
-            if _sql_tokens(sql).endswith(_CONFLICTS_PAIR_EXPR_TOKENS):
+        """Ensure an expression index covers normalized pair lookups on ``conflicts``.
+
+        Preserves any unrelated user index occupying ``_CONFLICTS_LOOKUP_INDEX_NAME``
+        by selecting an available fallback name, and degrades gracefully on
+        transient SQLite errors so consolidator initialization still succeeds.
+        """
+        index_name = _CONFLICTS_LOOKUP_INDEX_NAME
+        try:
+            cols = {
+                row[1].casefold()
+                for row in cursor.execute("PRAGMA table_info(conflicts)").fetchall()
+            }
+            if not ({"fact_a_id", "fact_b_id"} <= cols):
                 return
-        cursor.execute(
-            f"CREATE INDEX IF NOT EXISTS {_CONFLICTS_LOOKUP_INDEX_NAME} "
-            "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
-        )
+            for (sql,) in cursor.execute(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type='index' AND tbl_name='conflicts' AND sql IS NOT NULL"
+            ).fetchall():
+                if _sql_tokens(sql).endswith(" " + _CONFLICTS_PAIR_EXPR_TOKENS):
+                    return
+            existing_names = {
+                row[0].casefold()
+                for row in cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type IN ('index', 'table', 'view')"
+                ).fetchall()
+            }
+            index_name = _pick_conflicts_lookup_index_name(existing_names)
+            cursor.execute(
+                f"CREATE INDEX IF NOT EXISTS {index_name} "
+                "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
+            )
+        except sqlite3.Error as exc:
+            logger.warning(
+                "VeracityConsolidator: could not ensure lookup index %s on "
+                "conflicts (continuing without lookup index): %s",
+                index_name,
+                exc,
+            )
     
     @contextlib.contextmanager
     def _serialized_write(self):

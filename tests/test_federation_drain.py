@@ -1,5 +1,6 @@
 """A drain of the pending conflict pairs walks the fleet once, not once per pair."""
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -973,3 +974,166 @@ def test_inline_drain_within_budget_or_unbounded_or_disabled_settles(fleet, monk
         assert count(consolidator, "conflict_probe_pending") == 1
     finally:
         consolidator.conn.rollback()
+
+
+@pytest.mark.parametrize(
+    ("setup_sql", "expected_custom_names"),
+    [
+        (
+            "CREATE INDEX idx_conflicts_pair_lookup ON conflicts (conflict_type)",
+            {"idx_conflicts_pair_lookup"},
+        ),
+        (
+            "CREATE TABLE other_table (note TEXT); "
+            "CREATE INDEX idx_conflicts_pair_lookup ON other_table (note)",
+            {"idx_conflicts_pair_lookup"},
+        ),
+        (
+            "CREATE INDEX idx_conflicts_pair_lookup ON conflicts (conflict_type); "
+            "CREATE INDEX idx_conflicts_pair_lookup_mnemosyne ON conflicts (resolution)",
+            {"idx_conflicts_pair_lookup", "idx_conflicts_pair_lookup_mnemosyne"},
+        ),
+    ],
+)
+def test_incompatible_lookup_index_name_is_preserved_and_fallback_name_used(
+    tmp_path, setup_sql, expected_custom_names
+):
+    db_path = tmp_path / "occupied_lookup.db"
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "CREATE TABLE conflicts ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "fact_a_id TEXT NOT NULL, fact_b_id TEXT NOT NULL, "
+            "conflict_type TEXT, resolution TEXT, resolved_at TEXT, "
+            "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+        )
+        con.execute(
+            "INSERT INTO conflicts (fact_a_id, fact_b_id, conflict_type) "
+            "VALUES ('cf_a', 'cf_b', 'contradiction')"
+        )
+        con.executescript(setup_sql)
+        before_custom = {
+            name: (tbl, sql)
+            for name, tbl, sql in con.execute(
+                "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+            if name in expected_custom_names
+        }
+    finally:
+        con.close()
+
+    cons = VeracityConsolidator(db_path=db_path, federation_probe=False)
+    try:
+        # Idempotent on repeated _init_tables calls.
+        cons._init_tables()
+        after_custom = {
+            name: (tbl, sql)
+            for name, tbl, sql in cons.conn.execute(
+                "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+            if name in expected_custom_names
+        }
+        assert after_custom == before_custom
+
+        # Pair lookups must use an expression index SEARCH, not SCAN conflicts.
+        plan_text = " ".join(
+            str(r[-1])
+            for r in cons.conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT 1 FROM conflicts "
+                "WHERE min(fact_a_id, fact_b_id) = min(?, ?) "
+                "AND max(fact_a_id, fact_b_id) = max(?, ?) LIMIT 1",
+                ("cf_a", "cf_b", "cf_a", "cf_b"),
+            ).fetchall()
+        )
+        assert "SEARCH conflicts USING" in plan_text, plan_text
+        assert "SCAN conflicts" not in plan_text, plan_text
+
+        all_fallback_indexes = [
+            name
+            for (name,) in cons.conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='index' AND tbl_name='conflicts' "
+                "AND name NOT IN ('idx_conflicts_pair_norm')"
+            ).fetchall()
+            if name not in expected_custom_names
+        ]
+        assert len(all_fallback_indexes) == 1
+        fallback_name = all_fallback_indexes[0]
+    finally:
+        cons.conn.close()
+
+    # Upgrading with E8 creates idx_conflicts_pair_norm, retires our fallback
+    # lookup index, and preserves every incompatible custom user index.
+    report = migrate_conflict_pair_key(db_path)
+    assert report["applied"] is True
+    assert report["index_added"] is True
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        remaining = {
+            name: (tbl, sql)
+            for name, tbl, sql in con.execute(
+                "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+    finally:
+        con.close()
+    assert "idx_conflicts_pair_norm" in remaining
+    assert fallback_name not in remaining
+    for name, expected in before_custom.items():
+        assert remaining[name] == expected
+
+
+def test_lookup_index_operational_error_warns_and_keeps_beam_consolidator_draining(
+    tmp_path, monkeypatch, caplog
+):
+    """A transient sqlite3.OperationalError during lookup-index creation logs a
+    warning without aborting BeamMemory's consolidator initialization or
+    preventing pending conflict drains."""
+    monkeypatch.setenv("MNEMOSYNE_FEDERATION_HANDSHAKE", "0")
+    db_path = tmp_path / "legacy_beam.db"
+
+    # Seed a legacy bank with a pre-existing conflicts table (no unique index)
+    # and a queued pending conflict pair ready to drain.
+    seed = VeracityConsolidator(db_path=db_path, federation_probe=False)
+    try:
+        seed.conn.execute("DROP INDEX IF EXISTS idx_conflicts_pair_norm")
+        seed.conn.execute(seed._PENDING_PAIR_TABLE_DDL)
+        seed.conn.commit()
+        queue(seed, 0)
+    finally:
+        seed.conn.close()
+
+    real_ensure = VeracityConsolidator._ensure_conflicts_lookup_index
+
+    class _DiskFullIndexCursor:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args, **kwargs):
+            if sql.lstrip().upper().startswith("CREATE INDEX"):
+                raise sqlite3.OperationalError("database or disk is full")
+            return self._inner.execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(
+        VeracityConsolidator,
+        "_ensure_conflicts_lookup_index",
+        staticmethod(lambda cursor: real_ensure(_DiskFullIndexCursor(cursor))),
+    )
+
+    caplog.set_level(logging.WARNING, logger="mnemosyne.core.veracity_consolidation")
+    beam = BeamMemory(session_id="test", db_path=db_path)
+    try:
+        assert beam.veracity_consolidator is not None
+        assert any(
+            rec.levelno == logging.WARNING and "database or disk is full" in rec.getMessage()
+            for rec in caplog.records
+        ), [rec.getMessage() for rec in caplog.records]
+
+        assert beam.veracity_consolidator.retry_pending_conflicts() == 1
+        assert count(beam.veracity_consolidator, "conflicts") == 1
+        assert count(beam.veracity_consolidator, "conflict_probe_pending") == 0
+    finally:
+        close_thread_connection(db_path)
