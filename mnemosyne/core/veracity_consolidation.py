@@ -1097,10 +1097,14 @@ class VeracityConsolidator:
         # on: its rerun would write that caller's pair unchecked.
         key = (os.path.realpath(self.db_path), self._handshake_on())
         # Nor may one that follows the environment absorb a pinned caller:
-        # the variable can be switched off while the drain runs.
+        # the variable can be switched off while the drain runs. The reverse
+        # is safe, so a caller with it on joins a drain pinned on.
+        pinned_on = (key[0], True, "pinned")
         if self._federation_probe is not None:
             key += ("pinned",)
         with _DRAIN_GUARD:
+            if key[1] and pinned_on in _DRAINS:
+                key = pinned_on
             if key in _DRAINS:
                 _DRAINS[key] = True
                 return 0

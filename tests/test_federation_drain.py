@@ -475,6 +475,15 @@ def test_a_pinned_caller_does_not_join_an_env_configured_drain(fleet, monkeypatc
     assert vc._DRAINS == {env_key: False}
 
 
+def test_an_env_configured_caller_joins_a_pinned_on_drain(fleet, monkeypatch):
+    consolidator, _ = fleet
+    pinned_key = (os.path.realpath(consolidator.db_path), True, "pinned")
+    monkeypatch.setitem(vc._DRAINS, pinned_key, False)
+    queue(consolidator, 0)
+    assert consolidator.retry_pending_conflicts() == 0
+    assert vc._DRAINS == {pinned_key: True}  # one more pass, by the pinned owner
+
+
 def pair_lookup_plan(consolidator):
     return " ".join(r[3] for r in consolidator.conn.execute(
         "EXPLAIN QUERY PLAN SELECT 1 FROM conflicts "
@@ -493,7 +502,11 @@ def test_a_bank_without_the_unique_index_gets_a_lookup_index(fleet):
         "INSERT INTO conflicts (fact_a_id, fact_b_id) VALUES ('x', 'y'), ('y', 'x')")
     consolidator.conn.commit()
     queue(consolidator, 0)
+    rows = "SELECT fact_a_id, fact_b_id FROM conflicts ORDER BY id"
+    before = [tuple(r) for r in consolidator.conn.execute(rows)]
     assert consolidator.retry_pending_conflicts() == 1
+    assert [tuple(r) for r in consolidator.conn.execute(rows)] == before + [("a0", "b0")]
+    assert count(consolidator, "conflict_probe_pending") == 0
     assert pair_indexes(consolidator) == ["idx_conflicts_pair_lookup"]
     assert "idx_conflicts_pair_lookup" in pair_lookup_plan(consolidator)
 
