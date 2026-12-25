@@ -17,7 +17,6 @@ import pytest
 
 from mnemosyne.core import embeddings
 
-E_FILE_ = embeddings.__file__
 
 N_THREADS = 8
 
@@ -211,34 +210,16 @@ def test_failed_init_recovers_after_cooldown(monkeypatch):
         embeddings.embed_query("probe a")
     assert constructions == [1]
     assert embeddings._MODEL_INIT_FAILURE is not None
-    import sys as _sys
-    dbg = ["DBG modfile_fork:", "mnpr/fork" in E_FILE_, "constr:", len(constructions),
-           "fail_set:", embeddings._MODEL_INIT_FAILURE is not None,
-           "model_none:", embeddings._embedding_model is None]
-    with open("/tmp/mn_dbg.txt", "a") as f:
-        f.write(" ".join(str(x) for x in dbg) + "\n")
 
     # t=10, inside the 30 s cooldown: the failure is shared, no new attempt.
     state["t"] = 10.0
     with pytest.raises(RuntimeError, match="cooldown"):
         embeddings.embed_query("probe b")
     assert constructions == [1]
-    import sys as _sys
-    dbg = ["DBG modfile_fork:", "mnpr/fork" in E_FILE_, "constr:", len(constructions),
-           "fail_set:", embeddings._MODEL_INIT_FAILURE is not None,
-           "model_none:", embeddings._embedding_model is None]
-    with open("/tmp/mn_dbg.txt", "a") as f:
-        f.write(" ".join(str(x) for x in dbg) + "\n")
 
     # t=31, cooldown expired: the init retries and succeeds.
     state["t"] = 31.0
     vec = embeddings.embed_query("probe c")
-    import sys as _sys
-    dbg = ["DBG modfile_fork:", "mnpr/fork" in E_FILE_, "constr:", len(constructions),
-           "fail_set:", embeddings._MODEL_INIT_FAILURE is not None,
-           "model_none:", embeddings._embedding_model is None]
-    with open("/tmp/mn_dbg.txt", "a") as f:
-        f.write(" ".join(str(x) for x in dbg) + "\n")
 
     assert constructions == [1, 2]
     assert embeddings._MODEL_INIT_FAILURE is None
