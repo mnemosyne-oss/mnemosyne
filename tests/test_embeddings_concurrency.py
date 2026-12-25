@@ -34,13 +34,18 @@ def _pin_local_backend(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(embeddings, "_OPENAI_API_KEY", "")
+    monkeypatch.setattr(embeddings, "_MODEL_INIT_FAILURE", None)
     embeddings._embed_query_cached.cache_clear()
     yield
     embeddings._embed_query_cached.cache_clear()
 
 
 def _run_threads(fn):
-    """Run fn(i) on N threads released by one barrier; fail on any error."""
+    """Run fn(i) on N daemon threads released by one barrier; fail on any error.
+
+    Daemon threads keep a lock regression (a worker parked forever) from
+    blocking interpreter exit — the assertion failure surfaces and pytest ends.
+    """
     barrier = threading.Barrier(N_THREADS)
     results = [None] * N_THREADS
     errors = []
@@ -52,7 +57,7 @@ def _run_threads(fn):
         except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(N_THREADS)]
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(N_THREADS)]
     for t in threads:
         t.start()
     for t in threads:
@@ -103,4 +108,45 @@ def test_concurrent_embed_calls_are_single_flight(monkeypatch):
     monkeypatch.setattr(embeddings, "_embedding_model", model)
 
     _run_threads(lambda i: embeddings.embed_query(f"unique probe {i}"))
+    # The document call site carries the same lock: a regression there must
+    # fail this test too, so exercise both embed call sites.
+    _run_threads(lambda i: embeddings.embed([f"unique doc {i}"]))
     assert model.max_active == 1
+
+
+def test_failed_init_is_shared_with_waiters(monkeypatch):
+    """A failed load raises once for every queued caller, not once per caller.
+
+    The first caller runs the attempt loop and records the failure; callers
+    queued on the lock raise from that record while the cooldown is fresh.
+    """
+    constructions = []
+
+    class FailingTextEmbedding:
+        def __init__(self, **kwargs):
+            constructions.append(1)
+            time.sleep(0.1)
+            raise RuntimeError("boom (provider unreachable)")
+
+    monkeypatch.setattr(embeddings, "TextEmbedding", FailingTextEmbedding)
+    monkeypatch.setattr(embeddings, "_embedding_model", None)
+
+    outcomes = []
+    barrier = threading.Barrier(N_THREADS)
+
+    def worker(i):
+        barrier.wait(timeout=10)
+        try:
+            embeddings.embed_query(f"unique probe {i}")
+            outcomes.append("ok")
+        except RuntimeError as exc:
+            outcomes.append("shared" if "boom (provider unreachable)" in str(exc) else "other")
+
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(N_THREADS)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+
+    assert len(constructions) == 1
+    assert outcomes == ["shared"] * N_THREADS

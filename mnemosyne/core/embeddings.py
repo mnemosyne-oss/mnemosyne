@@ -265,6 +265,10 @@ _embedding_model = None
 # native ORT/tokenizer frames and RSS ratchets. Serialized per process.
 _MODEL_INIT_LOCK = threading.Lock()
 _EMBED_LOCK = threading.Lock()
+# A failed model load is recorded here so every queued caller shares the
+# failure for a short cooldown instead of re-running the attempt loop.
+_MODEL_INIT_FAILURE = None
+_MODEL_INIT_FAILURE_COOLDOWN = 30.0
 _API_CALL_COUNT = 0
 
 # (1) Prefix support — read at call time so env changes and test fixtures take effect
@@ -492,7 +496,7 @@ def _get_model():
     Hugging Face with exponential backoff so a single rate-limit hiccup
     does not cascade into test failures.
     """
-    global _embedding_model
+    global _embedding_model, _MODEL_INIT_FAILURE
     if _is_disabled():
         return None
     if _is_api_model(_DEFAULT_MODEL):
@@ -500,10 +504,21 @@ def _get_model():
     if not _is_fastembed_available():
         return None
     if _embedding_model is None:
-        # Anti-cancer guard: double-checked lazy init, one model instance.
+        # Double-checked lazy init: one model instance. A failed load is
+        # recorded so every queued caller shares the failure for a short
+        # cooldown instead of re-running the attempt loop one by one.
         with _MODEL_INIT_LOCK:
             if _embedding_model is not None:
                 return _embedding_model
+            if _MODEL_INIT_FAILURE is not None:
+                failed_at, failure = _MODEL_INIT_FAILURE
+                if time.monotonic() - failed_at < _MODEL_INIT_FAILURE_COOLDOWN:
+                    raise RuntimeError(
+                        f"Embedding model {_DEFAULT_MODEL} failed to load "
+                        f"{time.monotonic() - failed_at:.1f}s ago "
+                        f"(cooldown active): {failure}"
+                    ) from failure
+                _MODEL_INIT_FAILURE = None
             os.makedirs(_FASTEMBED_CACHE_DIR, exist_ok=True)
             last_err: Optional[Exception] = None
             for attempt in range(3):
@@ -513,16 +528,15 @@ def _get_model():
                         cache_dir=_FASTEMBED_CACHE_DIR,
                         threads=_embedding_threads(),
                     )
+                    _MODEL_INIT_FAILURE = None
                     return _embedding_model
                 except Exception as exc:  # noqa: BLE001
                     last_err = exc
                     if _is_rate_limit_error(exc):
-                        import time
                         time.sleep(min(2 ** attempt, 8))
                         continue
                     break
-            # Re-raise the final error so the caller sees a clear failure
-            # instead of a generic None that masks the underlying cause.
+            _MODEL_INIT_FAILURE = (time.monotonic(), last_err)
             raise RuntimeError(
                 f"Failed to load embedding model {_DEFAULT_MODEL}: {last_err}"
             )
