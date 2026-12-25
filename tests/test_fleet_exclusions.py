@@ -2,6 +2,7 @@
 
 import json
 import logging
+import ntpath
 import os
 import sqlite3
 
@@ -140,6 +141,107 @@ def test_shared_bank_directory_cannot_be_excluded(fleet, monkeypatch):
     monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(fleet / "surface" / "data" / "shared" / "mnemosyne.db"))
     exclude(monkeypatch, "surface")
     assert fleet_census.resolve_exclusions(fleet) == []
+
+
+def test_excluding_a_directory_keeps_a_distinct_case_only_peer(fleet, monkeypatch):
+    peer = fleet / "profiles" / "keeper" / "Browser"
+    if peer.exists():
+        pytest.skip("requires a filesystem with distinct case-only siblings")
+    make_bank(peer / "peer.db", [("a", "b")])
+    # Reproduce Windows normcase on a host that permits case-only siblings.
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+    exclude(monkeypatch, "profiles/keeper/browser")
+    assert fleet_census.resolve_exclusions(fleet) == ["profiles/keeper/browser"]
+    assert "profiles/keeper/Browser/peer.db" in found(fleet)
+    assert "profiles/keeper/browser/unusual-name.db" not in found(fleet)
+
+
+def alias_directory_stat(monkeypatch, alias, actual, *, descendants=True):
+    """Simulate POSIX case-insensitive lookup without changing path spelling."""
+    def with_alias(operation):
+        def stat_with_alias(path, *args, **kwargs):
+            if not isinstance(path, int):
+                raw = os.fsdecode(path)
+                if raw == str(alias) or (descendants and raw.startswith(str(alias) + os.sep)):
+                    path = str(actual) + raw[len(str(alias)):]
+            return operation(path, *args, **kwargs)
+
+        return stat_with_alias
+
+    monkeypatch.setattr(os, "stat", with_alias(os.stat))
+    monkeypatch.setattr(os, "lstat", with_alias(os.lstat))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="models POSIX spelling-preserving resolution")
+def test_protected_bank_directory_cannot_be_excluded_through_an_alias(fleet, monkeypatch):
+    shared = make_bank(fleet / "surface" / "nested" / "bank.db")
+    alias_directory_stat(monkeypatch, fleet / "Surface", shared.parent.parent)
+    monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(fleet / "Surface" / "nested" / "bank.db"))
+    exclude(monkeypatch, "surface")
+    report = fleet_census.census(fleet)
+    assert report["excluded"] == []
+    assert str(shared) in {bank["path"] for bank in report["banks"]}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="models POSIX spelling-preserving resolution")
+def test_unprotected_directory_alias_uses_the_walk_spelling(fleet, monkeypatch):
+    keeper = fleet / "profiles" / "keeper"
+    alias_directory_stat(monkeypatch, keeper / "Browser", keeper / "browser")
+    exclude(monkeypatch, "profiles/keeper/Browser")
+    assert fleet_census.resolve_exclusions(fleet) == ["profiles/keeper/browser"]
+    assert "profiles/keeper/browser/unusual-name.db" not in found(fleet)
+
+
+def test_excluding_a_case_only_link_leaves_its_target_in_scope(fleet, monkeypatch):
+    keeper = fleet / "profiles" / "keeper"
+    link = keeper / "Browser"
+    if link.exists():
+        pytest.skip("requires a filesystem with distinct case-only siblings")
+    link.symlink_to(keeper / "browser", target_is_directory=True)
+    exclude(monkeypatch, "profiles/keeper/Browser")
+    assert fleet_census.resolve_exclusions(fleet) == []
+    assert "profiles/keeper/browser/unusual-name.db" in found(fleet)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="models POSIX spelling-preserving resolution")
+def test_alias_of_a_symlink_does_not_exclude_its_target(fleet, monkeypatch):
+    keeper = fleet / "profiles" / "keeper"
+    link = keeper / "linked"
+    link.symlink_to(keeper / "browser", target_is_directory=True)
+    alias_directory_stat(monkeypatch, keeper / "Linked", link)
+    exclude(monkeypatch, "profiles/keeper/Linked")
+    assert fleet_census.resolve_exclusions(fleet) == []
+    assert "profiles/keeper/browser/unusual-name.db" in found(fleet)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="models POSIX spelling-preserving resolution")
+def test_ambiguous_directory_alias_does_not_narrow_the_search(fleet, monkeypatch):
+    keeper = fleet / "profiles" / "keeper"
+    peer = keeper / "peer"
+    make_bank(peer / "peer.db")
+    alias_directory_stat(monkeypatch, peer, keeper / "browser", descendants=False)
+    alias_directory_stat(monkeypatch, keeper / "Browser", keeper / "browser")
+    exclude(monkeypatch, "profiles/keeper/Browser")
+    # The two entries report the same identity; no unique name can be picked.
+    assert fleet_census.resolve_exclusions(fleet) == []
+    assert {"profiles/keeper/peer/peer.db", "profiles/keeper/browser/unusual-name.db"} <= found(fleet)
+
+
+def test_protected_metadata_error_does_not_narrow_the_search(fleet, monkeypatch, caplog):
+    surface = fleet / "surface"
+    shared = make_bank(surface / "bank.db")
+    monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(shared))
+    original_stat = os.stat
+
+    def guarded_stat(path, *args, **kwargs):
+        if path == str(surface):
+            raise PermissionError("cannot stat protected directory")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", guarded_stat)
+    exclude(monkeypatch, "profiles/keeper/browser")
+    assert fleet_census.resolve_exclusions(fleet) == []
+    assert "PermissionError" in caplog.text
 
 
 def test_explicit_banks_are_neither_filtered_nor_reported(fleet, monkeypatch):

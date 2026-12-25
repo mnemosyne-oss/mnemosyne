@@ -262,6 +262,41 @@ def _spellings(path: Path) -> List[Path]:
     return found + _lookup(expanded) + [expanded.resolve()]
 
 
+def _directory_entry(parent: Path, part: str) -> str:
+    """Return the spelling that scandir (and therefore the walk) will see."""
+    def checked_dir(info: os.stat_result) -> bool:
+        return stat.S_ISDIR(info.st_mode) and not (
+            os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        )
+
+    requested = os.lstat(parent / part)
+    if not checked_dir(requested):
+        raise ValueError("reached through a symlink")
+    with os.scandir(parent) as entries:
+        if any(entry.name == part for entry in entries):
+            return part
+
+    # An alternate spelling can name the same entry on a case-insensitive
+    # filesystem. Never follow links or substitute a different case-only peer.
+    match = None
+    if requested.st_ino:
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    info = os.lstat(entry.path)
+                except FileNotFoundError:
+                    continue
+                if checked_dir(info) and os.path.samestat(info, requested):
+                    if match is not None:
+                        raise ValueError("ambiguous directory spelling")
+                    match = entry.name
+    if match is None:
+        raise ValueError("no matching directory entry")
+    return match
+
+
 def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> List[str]:
     """Return the usable ``MNEMOSYNE_FLEET_EXCLUDE`` entries for ``root``.
 
@@ -287,6 +322,14 @@ def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> Li
             if bank is not None
             for spelling in _spellings(Path(bank))
         ]
+        protected_ids = set()
+        for spelling in {str(path) for path in protected}:
+            try:
+                info = os.stat(spelling)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                protected_ids.add((info.st_dev, info.st_ino))
     except (OSError, RuntimeError) as exc:
         # Without knowing what must stay searched, exclude nothing.
         logger.warning("fleet discovery: ignoring %s (%s)", FLEET_EXCLUDE_ENV, type(exc).__name__)
@@ -304,18 +347,24 @@ def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> Li
             else:
                 relative = _below(path, resolved_root) if path.is_absolute() else path
                 lexical = resolved_root / relative
-                if lexical == resolved_root:
+                if not relative.parts:
                     reason = "not below the fleet root"
                 elif not lexical.is_dir():
                     reason = "not a directory"
-                elif lexical.resolve() != lexical:
-                    reason = "reached through a symlink"
-                elif any(p.is_relative_to(lexical) for p in protected):
-                    reason = "holds the root or shared bank"
                 else:
-                    # resolve() reports the on-disk case on Windows.
-                    kept.add(lexical.resolve().relative_to(resolved_root).as_posix())
-                    continue
+                    canonical = resolved_root
+                    pieces = []
+                    for part in relative.parts:
+                        pieces.append(_directory_entry(canonical, part))
+                        canonical /= pieces[-1]
+                    info = canonical.stat()
+                    if (info.st_dev, info.st_ino) in protected_ids or any(
+                        p.parts[:len(canonical.parts)] == canonical.parts for p in protected
+                    ):
+                        reason = "holds the root or shared bank"
+                    else:
+                        kept.add("/".join(pieces))
+                        continue
         except (OSError, RuntimeError, ValueError) as exc:
             reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         logger.warning("fleet discovery: ignoring %s entry %r (%s)", FLEET_EXCLUDE_ENV, entry, reason)
@@ -338,7 +387,7 @@ def discover_banks(root: Path, *, exclude: Optional[Sequence[str]] = None) -> Li
     if not root.is_dir():
         return candidates
     resolved_root = root.resolve()
-    excluded = {os.path.normcase(e) for e in (resolve_exclusions(root) if exclude is None else exclude)}
+    excluded = set(resolve_exclusions(root) if exclude is None else exclude)
     root_is_snapshot_tree = resolved_root.name == "state-snapshots"
     profile_collections: set[Path] = set()
     for dirpath, dirnames, filenames in os.walk(root):
@@ -367,7 +416,7 @@ def discover_banks(root: Path, *, exclude: Optional[Sequence[str]] = None) -> Li
             if d not in _SKIP_DIR_NAMES
             and (d != "backup" or not is_backup_parent)
             and (not in_snapshot_tree or not d.endswith(".partial"))
-            and os.path.normcase("/".join((*relative_parts, d))) not in excluded
+            and (not excluded or "/".join((*relative_parts, d)) not in excluded)
         )
         for filename in sorted(filenames):
             if not filename.endswith(".db"):
