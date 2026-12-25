@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import time
@@ -331,6 +332,44 @@ class TestProbeScope:
         assert decision.failed == []
         assert decision.probed_banks == []
         assert not missing.exists()
+
+    @pytest.mark.parametrize("kind", ["missing", "file", "unreadable"])
+    def test_configured_fleet_root_that_cannot_be_listed_refuses(
+            self, tmp_path, monkeypatch, request, kind):
+        """A mistyped or unmounted MNEMOSYNE_FLEET_ROOT must fail closed."""
+        home = _make_bank(tmp_path / "home" / "mnemosyne.db", [])
+        fleet_root = tmp_path / "fleet"
+        if kind == "file":
+            fleet_root.write_text("not a directory")
+        elif kind == "unreadable":
+            if not hasattr(os, "geteuid") or os.geteuid() == 0:
+                pytest.skip("directory permissions are not enforced here")
+            fleet_root.mkdir()
+            fleet_root.chmod(0)
+            request.addfinalizer(lambda: fleet_root.chmod(0o700))
+        monkeypatch.setenv(fleet_census.FLEET_ROOT_ENV, str(fleet_root))
+        before = _fingerprint(home)
+
+        decision = fh.probe_fleet(PAIR, home, sleep=_noop_sleep)
+
+        assert decision.refused is True
+        assert decision.proceed is False
+        assert decision.probes_run == 0
+        assert len(decision.failed) == 1
+        assert decision.failed[0]["probe_target"] == str(fleet_root)
+        assert decision.failed[0]["error_class"] == "scope_error"
+        assert fleet_census.FLEET_ROOT_ENV in decision.failed[0]["error_message"]
+        assert _fingerprint(home) == before
+
+    def test_configured_fleet_root_that_exists_still_proceeds(self, tmp_path, monkeypatch):
+        """The configured-root check does not refuse a readable, twin-free fleet."""
+        fleet = _build_fleet(tmp_path / "fleet", profiles=[("alpha", ()), ("beta", ())])
+        monkeypatch.setenv(fleet_census.FLEET_ROOT_ENV, str(fleet))
+
+        decision = fh.probe_fleet(PAIR, _profile(fleet, "alpha"), sleep=_noop_sleep)
+
+        assert decision.failed == []
+        assert decision.proceed is True
 
     def test_self_referential_fleet_root_default_paths_refuses_without_writes(self, tmp_path):
         """A loop in the default scope must refuse, never escape as an exception.
