@@ -356,3 +356,31 @@ def test_read_only_draft_is_still_removed_after_a_refused_swap(config_file, monk
         _rewrite(config_file)
 
     assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]
+
+
+@pytest.mark.parametrize("failing", ["chmod", "second_unlink"])
+def test_failed_cleanup_recovery_keeps_the_write_error(config_file, monkeypatch, caplog, failing):
+    attempts = []
+    chmod = os.chmod
+
+    def locked(path, missing_ok=False):
+        attempts.append(path)
+        raise PermissionError("draft is locked")
+
+    def refused_chmod(path, mode):
+        if attempts:
+            raise PermissionError("chmod refused")
+        chmod(path, mode)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    if failing == "chmod":
+        monkeypatch.setattr(os, "chmod", refused_chmod)
+
+    with pytest.raises(RuntimeError, match="write failed"):
+        with _atomic_config_write(Path(config_file)):
+            raise RuntimeError("write failed")
+
+    assert len(attempts) == (1 if failing == "chmod" else 2)
+    assert "Could not remove temporary config file" in caplog.text
+    with open(config_file, encoding="utf-8") as handle:
+        assert handle.read() == "a: 1\n"
