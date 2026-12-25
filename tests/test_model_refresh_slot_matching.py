@@ -193,15 +193,15 @@ def test_renamed_duplicate_records_the_matched_slot(card, original, name, body):
 
 
 @pytest.mark.parametrize(
-    "name, value, body",
+    "original, name, value, body",
     [
-        ("code_editor", "Python", "Uses Python extensions in VS Code."),
-        ("lang", "Prefers Rust.", "  prefers   RUST.  "),
+        ("username", "identity", "necopinus", "User handle/name: necopinus."),
+        ("programming_language", "lang", "Prefers Rust.", "  prefers   RUST.  "),
     ],
 )
-def test_body_similarity_alone_cannot_retarget_a_write(card, name, value, body):
+def test_body_similarity_alone_cannot_retarget_a_write(card, original, name, value, body):
     store, propose = card
-    assert propose("programming_language", value)
+    assert propose(original, value)
     before = store.export_all()
     assert not propose(name, body, status="pending", **STRONG)
     assert store.export_all() == before
@@ -239,3 +239,61 @@ def test_concurrent_change_to_matched_slot_leaves_proposal_pending(card, monkeyp
     else:
         assert current["body"] == "Kyoto"
     assert store.recall("default", "model:user", "Home City") is None
+
+
+@pytest.mark.parametrize(
+    "original, value, name, body",
+    [
+        ("home_city", "Berlin", "employer", "Works at a startup in Berlin"),
+        ("editor", "Prefers Neovim", "terminal_setup", "Runs Neovim inside tmux on a remote server"),
+        ("favourite_colour", "green", "diet", "Eats green salads daily"),
+        ("programming_language", "Python", "code_editor", "Uses Python extensions in VS Code."),
+    ],
+)
+def test_incidental_overlap_creates_an_independent_fact(card, original, value, name, body):
+    store, propose = card
+    assert propose(original, value)
+    assert propose(name, body, status="applied")
+    assert {r["name"]: r["body"] for r in store.list("default", "model:user")} == {
+        original: value,
+        name: body,
+    }
+
+
+def test_disabling_fuzzy_gate_keeps_exact_conflict_check(card, monkeypatch):
+    store, propose = card
+    monkeypatch.setenv("MNEMOSYNE_SLEEP_MODEL_REFRESH_FUZZY_GATE", "false")
+    assert propose("home_city", "Tokyo")
+    assert not propose("home_city", "Berlin", status="rejected")
+    assert propose("Home City", "Berlin", status="applied")
+    assert len(store.list("default", "model:user")) == 2
+
+
+def test_retirement_before_duplicate_rejection_leaves_proposal_pending(card, monkeypatch):
+    store, propose = card
+    assert propose("username", "necopinus")
+    match = model_refresh._renamed_slots
+
+    def retire_after_lookup(*args):
+        rows = match(*args)
+        assert store.forget("default", "model:user", "username")
+        return rows
+
+    monkeypatch.setattr(model_refresh, "_renamed_slots", retire_after_lookup)
+    assert not propose("handle", "necopinus", status="pending")
+    assert store.list("default", "model:user") == []
+
+
+def test_interrupted_metadata_save_rolls_back_renamed_write(card, monkeypatch):
+    store, propose = card
+    assert propose("home_city", "Tokyo")
+    before = store.export_all()
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(model_refresh, "_save_metadata", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        propose("Home City", "Berlin", **STRONG)
+    assert not store.conn.in_transaction
+    assert store.export_all() == before

@@ -177,7 +177,9 @@ mnemosyne sync --db-path /path/to/mnemosyne.db --remote https://my-vps:8765
 
 During sleep, automatic model refresh checks renamed facts against the same
 owner's current slots in that category. Generic answers such as `off` can
-belong to independent settings. A normalized name match or a known user
+belong to independent settings. Mentioning a city in a new employer fact
+does not block that fact. Set `MNEMOSYNE_SLEEP_MODEL_REFRESH_FUZZY_GATE=false`
+to check exact names only. A normalized name match or a known user
 alias with matching content identifies a renamed slot. For that slot, an
 identical value is rejected with the existing name recorded, and a changed
 value requires supersession evidence. A shared value alone (for example,
@@ -187,7 +189,9 @@ list pending proposals but cannot resolve them. Sleep does not automatically
 retry them.
 An operator can inspect them with `list_model_refresh_proposals` in
 `mnemosyne.core.model_refresh` and use `reject_model_refresh_proposal`
-to close an unwanted proposal. Applying one manually uses its proposed name.
+to close an unwanted proposal. Manual application uses the
+proposed name and the owner recorded by sleep. For older proposals without
+a recorded owner, pass the original `owner_id` explicitly.
 
 `mnemosyne diagnose` reports working-memory rows without a stored compatibility
 embedding separately from `vec_working` index coverage. `--repair-vec-working`

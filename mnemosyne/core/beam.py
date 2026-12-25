@@ -15665,6 +15665,8 @@ class BeamMemory:
                     proposal_ts = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
                     for proposal in proposals:
                         metadata = model_refresh.prepare_proposal_metadata(proposal, source_wm_ids=ids)
+                        # Manual recovery may run outside the original profile.
+                        metadata["canonical_owner_id"] = model_refresh_owner_id
                         proposal_id = self.remember(
                             model_refresh.proposal_to_memory_content(proposal),
                             source="sleep_model_refresh_proposal",
