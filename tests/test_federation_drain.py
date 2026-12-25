@@ -435,3 +435,71 @@ def test_another_threads_transaction_is_not_the_callers(fleet, monkeypatch):
     release.set()
     thread.join(5)
     assert seen == [True]  # took the single-drain path, not the inline one
+
+
+@pytest.mark.parametrize("gone", ["deleted", "replaced"])
+def test_a_wait_is_forgotten_with_its_queue_row(fleet, tmp_path, gone):
+    consolidator, _ = fleet
+    (tmp_path / "broken.db").write_bytes(b"not a database" * 100)
+    queue(consolidator, 0)
+    consolidator.retry_pending_conflicts()
+    old = set(vc._REFUSALS)
+    assert len(old) == 1
+    if gone == "deleted":
+        consolidator.conn.execute("DELETE FROM conflict_probe_pending")
+    else:
+        consolidator.conn.execute("UPDATE conflict_probe_pending SET created_at = 7")
+    consolidator.conn.commit()
+    consolidator.retry_pending_conflicts()
+    assert not old & set(vc._REFUSALS)
+
+
+def test_a_drain_keeps_the_waits_of_other_banks(fleet):
+    consolidator, _ = fleet
+    other = ("/elsewhere.db", "a", "b", 1.0)
+    vc._REFUSALS[other] = (2, time.monotonic() + 60)
+    consolidator.retry_pending_conflicts()
+    assert other in vc._REFUSALS
+
+
+def test_a_pinned_caller_does_not_join_an_env_configured_drain(fleet, monkeypatch):
+    consolidator, _ = fleet
+    env_key = (os.path.realpath(consolidator.db_path), True)
+    monkeypatch.setitem(vc._DRAINS, env_key, False)
+    queue(consolidator, 0)
+    pinned = VeracityConsolidator(db_path=consolidator.db_path, federation_probe=True)
+    try:
+        assert pinned.retry_pending_conflicts() == 1
+    finally:
+        pinned.conn.close()
+    assert vc._DRAINS == {env_key: False}
+
+
+def pair_lookup_plan(consolidator):
+    return " ".join(r[3] for r in consolidator.conn.execute(
+        "EXPLAIN QUERY PLAN SELECT 1 FROM conflicts "
+        "WHERE min(fact_a_id, fact_b_id) = min(?, ?) "
+        "AND max(fact_a_id, fact_b_id) = max(?, ?)", ("a", "b", "a", "b")))
+
+
+def pair_indexes(consolidator):
+    return sorted(r[1] for r in consolidator.conn.execute("PRAGMA index_list(conflicts)"))
+
+
+def test_a_bank_without_the_unique_index_gets_a_lookup_index(fleet):
+    consolidator, _ = fleet
+    consolidator.conn.execute("DROP INDEX idx_conflicts_pair_norm")
+    consolidator.conn.execute(
+        "INSERT INTO conflicts (fact_a_id, fact_b_id) VALUES ('x', 'y'), ('y', 'x')")
+    consolidator.conn.commit()
+    queue(consolidator, 0)
+    assert consolidator.retry_pending_conflicts() == 1
+    assert pair_indexes(consolidator) == ["idx_conflicts_pair_lookup"]
+    assert "idx_conflicts_pair_lookup" in pair_lookup_plan(consolidator)
+
+
+def test_a_bank_with_the_unique_index_gets_no_second_one(fleet):
+    consolidator, _ = fleet
+    queue(consolidator, 0)
+    assert consolidator.retry_pending_conflicts() == 1
+    assert pair_indexes(consolidator) == ["idx_conflicts_pair_norm"]

@@ -1096,6 +1096,10 @@ class VeracityConsolidator:
         # A drain with the handshake off must not absorb a caller that has it
         # on: its rerun would write that caller's pair unchecked.
         key = (os.path.realpath(self.db_path), self._handshake_on())
+        # Nor may one that follows the environment absorb a pinned caller:
+        # the variable can be switched off while the drain runs.
+        if self._federation_probe is not None:
+            key += ("pinned",)
         with _DRAIN_GUARD:
             if key in _DRAINS:
                 _DRAINS[key] = True
@@ -1187,6 +1191,12 @@ class VeracityConsolidator:
         bank = os.path.realpath(self.db_path) if self.db_path else None
         if bank is None or str(self.db_path) == ":memory:":
             bank = id(self)
+        # A forgotten or re-queued row never comes back under its old key.
+        # Skipped inside a caller's transaction, whose deletes may roll back.
+        if not in_caller_transaction:
+            live = {_refusal_key(bank, item) for item in queued}
+            for key in [k for k in list(_REFUSALS) if k[0] == bank and k not in live]:
+                _REFUSALS.pop(key, None)
         now = time.monotonic()
         backing_off = self._handshake_on()  # nothing to wait for when off
         queued = [
@@ -1232,6 +1242,7 @@ class VeracityConsolidator:
                         _REFUSALS.pop(_refusal_key(bank, item), None)
                         continue  # The pair was removed or replaced while probing.
                     endpoints_exist = bool(pending[0])
+                    self._ensure_pair_lookup_index(cursor)
                     # A row already there (either orientation) settles the
                     # pair. Inserting would hit the unique index and keep it
                     # queued for good; nothing is written, so nothing stamped.
@@ -1283,6 +1294,22 @@ class VeracityConsolidator:
         return settled
 
     
+    @staticmethod
+    def _ensure_pair_lookup_index(cursor) -> None:
+        """Keep the recorded-pair lookup off a full scan of ``conflicts``.
+
+        A bank that predates the unique index, or that E8 refused for holding
+        duplicates, has nothing to search. A non-unique index accepts them.
+        """
+        if cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_conflicts_pair_norm'"
+        ).fetchone() is None:
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conflicts_pair_lookup "
+                "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
+            )
+
     def _stamp_if_already_superseded(self, cursor, conflict_id: int,
                                      fact_a_id: str, fact_b_id: str) -> None:
         """Record a resolution that happened while the pair was queued.
