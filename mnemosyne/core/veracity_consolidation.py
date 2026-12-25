@@ -1078,7 +1078,9 @@ class VeracityConsolidator:
             return 0
         if inline:
             return self._drain_pending_conflicts(set())
-        key = (os.path.realpath(self.db_path), self._federation_probe)
+        # A drain with the handshake off must not absorb a caller that has it
+        # on: its rerun would write that caller's pair unchecked.
+        key = (os.path.realpath(self.db_path), self._handshake_on())
         with _DRAIN_GUARD:
             if key in _DRAINS:
                 _DRAINS[key] = True
@@ -1117,6 +1119,13 @@ class VeracityConsolidator:
                 fact_a_id, fact_b_id, exc_info=True,
             )
             return _PROBE_FAILED
+
+    def _handshake_on(self) -> bool:
+        """Whether this consolidator probes peers before writing a row."""
+        if self._federation_probe is not None:
+            return bool(self._federation_probe)
+        from mnemosyne.core import federation_handshake
+        return federation_handshake.probe_enabled()
 
     def _drain_pending_conflicts(self, attempted: set) -> int:
         """Probe queued conflict pairs and settle what the fleet allows.

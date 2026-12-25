@@ -172,7 +172,7 @@ def test_a_peer_that_holds_the_pair_still_federates(fleet, tmp_path):
 
 def test_caller_in_a_transaction_drains_inline(fleet, monkeypatch):
     consolidator, _ = fleet
-    monkeypatch.setitem(vc._DRAINS, (os.path.realpath(consolidator.db_path), None), False)
+    monkeypatch.setitem(vc._DRAINS, (os.path.realpath(consolidator.db_path), True), False)
     consolidator.conn.execute("BEGIN")
     seen = []
     monkeypatch.setattr(consolidator, "_drain_pending_conflicts", lambda attempted: seen.append(1) or 0)
@@ -348,3 +348,11 @@ def test_list_age_counts_from_the_end_of_the_walk(fleet, monkeypatch, walk_secon
     monkeypatch.setattr(federation_handshake, "probe_fleet", probe)
     assert consolidator.retry_pending_conflicts() == 3
     assert len(calls) == walks_expected
+
+
+def test_a_drain_with_the_handshake_off_does_not_absorb_an_enabled_caller(fleet, monkeypatch):
+    consolidator, _ = fleet
+    monkeypatch.setitem(vc._DRAINS, (os.path.realpath(consolidator.db_path), False), False)
+    queue(consolidator, 0)
+    assert consolidator.retry_pending_conflicts() == 1
+    assert vc._DRAINS == {(os.path.realpath(consolidator.db_path), False): False}
