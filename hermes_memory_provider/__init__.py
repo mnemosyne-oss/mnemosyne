@@ -277,6 +277,80 @@ from mnemosyne.core.prefetch import (  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
+_LABEL_RECALL_FILTERS: tuple[str, ...] = ("veracity", "memory_type")
+
+
+def _callable_accepts_keyword_params(fn: Any, required_params: tuple[str, ...]) -> bool:
+    """Return True if *fn* accepts every named keyword parameter (or **kwargs)."""
+    if not callable(fn):
+        return False
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    accepted = {
+        name
+        for name, p in params.items()
+        if p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    return all(name in accepted for name in required_params)
+
+
+def _beam_supports_label_recall_filters(beam: Any, label_filters: Any) -> bool:
+    """Return True when *beam* enforces veracity/memory_type across all recall paths.
+
+    Core 4.0.0..4.2.5 accepted ``veracity`` and ``memory_type`` on ``recall()``
+    but bypassed them on episodic fact-annotation matches, linear FTS pre-limit
+    pools, and opt-in ``fact_recall()``. Those Core fixes shipped alongside
+    ``BeamMemory.fact_recall(..., veracity=..., memory_type=...)``, so checking
+    both ``recall`` and ``fact_recall`` signatures lets the provider fail closed
+    against older Core releases while keeping the ``>=4.0.0`` floor.
+    """
+    required = tuple(label_filters)
+    if not required:
+        return True
+    if beam is None or isinstance(beam, type):
+        return False
+    try:
+        recall_fn = getattr(beam, "recall", None)
+    except Exception:
+        return False
+    if not _callable_accepts_keyword_params(recall_fn, required):
+        return False
+    try:
+        fact_recall = getattr(beam, "fact_recall", None)
+    except Exception:
+        return False
+    if fact_recall is not None:
+        return _callable_accepts_keyword_params(fact_recall, required)
+    beam_module = getattr(type(beam), "__module__", "")
+    if isinstance(beam_module, str) and (
+        beam_module == "mnemosyne" or beam_module.startswith("mnemosyne.")
+    ):
+        return False
+    return True
+
+
+def _label_recall_filter_upgrade_error(label_filters: tuple[str, ...]) -> str:
+    if len(label_filters) == 1:
+        subject = f"filter '{label_filters[0]}' requires"
+        pronoun = "it"
+    else:
+        names = ", ".join(f"'{name}'" for name in label_filters)
+        subject = f"filters {names} require"
+        pronoun = "them"
+    return (
+        f"mnemosyne_recall {subject} a newer mnemosyne-memory Core release "
+        f"that enforces {pronoun} across episodic fact matches; upgrade mnemosyne-memory."
+    )
+
 
 def _log_sleep_outcome(
     hook: str, started: float, result: Any = None, *, error: Optional[Exception] = None
@@ -839,7 +913,9 @@ RECALL_SCHEMA = {
         "50% vector similarity + 30% FTS5 text rank + 20% importance + optional "
         "temporal boost. Tune the per-query weights via vec_weight, fts_weight, "
         "importance_weight (omit or pass null to resolve config.yaml, then environment variables, "
-        "then built-in defaults). Returns ranked results."
+        "then built-in defaults). Optional write-date, source, veracity, and memory_type filters "
+        "narrow ordinary memories; structured MEMORIA supplements remain eligible alongside "
+        "filtered rows. Returns ranked results."
     ),
     "parameters": {
         "type": "object",
@@ -889,6 +965,14 @@ RECALL_SCHEMA = {
             "source": {
                 "type": "string",
                 "description": "Optional exact match on the source tag given at write time, i.e. WHY it was stored (e.g. decision, preference, insight, fact, task). Not the content type.",
+            },
+            "veracity": {
+                "type": "string",
+                "description": "Optional exact match on the confidence label recorded at write time: 'stated' | 'inferred' | 'tool' | 'imported' | 'unknown'. Applies to ordinary memories; structured MEMORIA supplements remain eligible.",
+            },
+            "memory_type": {
+                "type": "string",
+                "description": "Optional exact match on WHAT the content is classified as (e.g. fact, preference, decision, commitment, goal, event, instruction, relationship, context, learning, observation, error, artifact, unknown). Distinct from source (why it was stored). Applies to ordinary memories; structured MEMORIA supplements remain eligible.",
             },
         },
         "required": ["query"],
@@ -3589,10 +3673,29 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 recall_kwargs[weight_key] = args[weight_key]
         # Apply the same non-blank filters to both banks before ranking.
         filter_kwargs = {}
-        for filter_key in ("from_date", "to_date", "source"):
+        for filter_key in ("from_date", "to_date", "source", "veracity", "memory_type"):
             value = args.get(filter_key)
             if isinstance(value, str) and value.strip():
                 filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
+
+        label_filters = tuple(
+            key for key in _LABEL_RECALL_FILTERS if key in filter_kwargs
+        )
+        if label_filters:
+            if not _beam_supports_label_recall_filters(self._beam, label_filters):
+                return json.dumps({
+                    "error": _label_recall_filter_upgrade_error(label_filters),
+                })
+            if (
+                self._shared_surface_read
+                and self._surface_beam is not None
+                and not _beam_supports_label_recall_filters(
+                    self._surface_beam, label_filters
+                )
+            ):
+                return json.dumps({
+                    "error": _label_recall_filter_upgrade_error(label_filters),
+                })
 
         recall_payload = self._beam.recall(query, **recall_kwargs, **filter_kwargs)
         explain_payload = None
@@ -3617,6 +3720,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             except Exception as exc:
                 logger.warning("Mnemosyne shared surface read failed: %s", exc)
             if self._surface_beam is not None:
+                if label_filters and not _beam_supports_label_recall_filters(
+                    self._surface_beam, label_filters
+                ):
+                    return json.dumps({
+                        "error": _label_recall_filter_upgrade_error(label_filters),
+                    })
                 try:
                     surface_results = self._surface_beam.recall(
                         query, top_k=top_k, **filter_kwargs
