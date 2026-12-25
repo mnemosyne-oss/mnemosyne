@@ -669,5 +669,7 @@ def test_config_cleanup_failure_does_not_hide_the_write_error(tmp_path, monkeypa
             raise RuntimeError("write failed")
 
     # Removed once, then once more with the read-only bit cleared.
-    assert [attempt.parent.suffix for attempt in attempts] == [".tmp", ".tmp"]
+    # Windows has no staging folder: the draft itself carries the suffix there.
+    drafts = attempts if os.name == "nt" else [attempt.parent for attempt in attempts]
+    assert [draft.suffix for draft in drafts] == [".tmp", ".tmp"]
     assert path.read_text(encoding="utf-8") == "host_llm_enabled: false\n"

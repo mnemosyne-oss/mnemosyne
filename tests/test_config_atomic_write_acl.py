@@ -356,3 +356,17 @@ def test_read_only_draft_is_still_removed_after_a_refused_swap(config_file, monk
         _rewrite(config_file)
 
     assert os.listdir(os.path.dirname(config_file)) == ["config.yaml"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes")
+def test_special_mode_bits_survive_next_to_an_acl(config_file, monkeypatch):
+    # setxattr carries the permission bits, not setuid, setgid or sticky.
+    xattrs = FakeXattrs(monkeypatch)
+    _record_replaced(monkeypatch, xattrs)
+    xattrs.values[(config_file, ACCESS)] = b"acl"
+    os.chmod(config_file, 0o4640)
+
+    _rewrite(config_file)
+
+    # The fake ACL sets no permission bits, so the draft's own 0o600 remain.
+    assert os.stat(config_file).st_mode & 0o7777 == 0o4600
