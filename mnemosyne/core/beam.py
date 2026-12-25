@@ -20,6 +20,7 @@ import itertools
 import logging
 import sqlite3
 import sys
+import bisect
 import json
 import hashlib
 import threading
@@ -578,6 +579,181 @@ import re
 _VERSION_STRING_RE = re.compile(
     r'([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)\s+v?(\d+\.\d+(?:\.\d+)?)'
 )
+
+# A question states no instruction and no preference (#1527). English and
+# German only: the openers are an inverted verb or a question word.
+# A line that goes on in lower case is a wrapped sentence, not a new one. The
+# lookbehind keeps a long run of punctuation from being rescanned at each mark.
+# The period of these does not end a sentence.
+_ABBREVIATIONS = ("Dr", "Mr", "Mrs", "Ms", "Prof", "vs", "e\\.g", "i\\.e", "z\\.B", "bzw")
+_NOT_ABBREVIATION = (
+    "(?!" + "|".join(rf"(?<=\b{word})\.[^\S\n]" for word in _ABBREVIATIONS) + ")"
+)
+# A lowercase line goes on with the one before, unless it starts a question.
+_NEW_LINE_END = (
+    r"\n(?:(?![^\S\n]*[a-zäöüß])"
+    r"|(?=[^\S\n]*(?:(?:do|does|did|can|could|should|would|will|am|is|are)"
+    r"\s+(?:[iI]|you|we|they|he|she|it)|(?:muss|soll|kann|darf)\s+(?:ich|man|wir))\b))"
+)
+_SENTENCE_END_RE = re.compile(
+    rf"(?<![.!?]){_NOT_ABBREVIATION}"
+    r"""[.!?]+(?=["'”’“»)\]]*(?:\s|$))|"""
+    + _NEW_LINE_END
+)
+# A line that stops on one of these words goes on, unless a new item follows.
+_NEW_ITEM_RE = re.compile(r"[^\S\n]*(?:\n|[-*•]\s|\d+[.)]\s)")
+_DANGLING_WORD_RE = re.compile(
+    r"\b(?:the|a|an|to|of|and|or|my|our|your|their|his|its|for|with"
+    r"|der|die|den|dem|ein|eine|einen|einem|mein|meine|und|oder|zu|mit|für|von)"
+    r"[^\S\n]*\Z",
+    re.IGNORECASE,
+)
+_OPENER_PREFIX = (
+    r"\W*(?:\d+\)\s+)?(?:(?:and|but|so|or|also|hey|ok|okay|und|aber|oder)\b\W+)*"
+)
+_EN_AUXILIARY = (
+    r"(?:do|does|did|should|would|could|can|must|might|will|may|shall"
+    r"|am|is|are|have|has)"
+)
+_EN_NEGATED = (
+    r"(?:(?:do|does|did|should|would|could|must|is|are|was|were|have|has)n['’]t"
+    r"|can['’]t|won['’]t)"
+)
+# An auxiliary only counts when it cannot open a command or a statement:
+# "Don't forget", "Have fun" and "Will said" are no questions without a subject.
+# A capitalized word counts as a name.
+_EN_SUBJECT = (
+    r"(?:i|you|we|they|he|she|it|the|a|an|this|that|these|those|my|our|your"
+    r"|his|her|their|there|any\w+|some\w+|every\w+|(?-i:[A-Z]\w*))"
+)
+# "Do remember ..." and "Do not ..." are commands, not "Do people ...?". A verb
+# that can also be a noun only commands when an object follows it, so that
+# "Do test results ..." stays a question.
+_EN_DO_COMMAND = (
+    r"(?:(?:not|remember|forget|let|be|please|always|never)\b"
+    r"|(?:make|note|keep|check|tell|take|remind|use|avoid|ensure|verify|run|test"
+    r"|add|send|read|write|update|confirm|mention|explain|include|review)\s+(?:that|the|a|an|this|these|those|it|them"
+    r"|me|us|my|our|your|to|in|sure|not"
+    r"|i|you|we|they|he|she|if|whether|how|what|when|why|where)\b)"
+)
+# "Must" heads bare directives ("Must archive ..."), so it needs a subject too,
+# and so do "was" and "were" ("Were told ..." is a statement).
+_EN_OPENER = (
+    rf"(?:(?:was|were|will|may|have|must|{_EN_NEGATED})\s+{_EN_SUBJECT}"
+    rf"|do\s+(?!{_EN_DO_COMMAND})\w+"
+    rf"|(?!(?:will|may|have|must|do)\b){_EN_AUXILIARY}\s+(?!not\b)\w+)"
+)
+_DE_VERB = (
+    r"(?:muss|musst|müssen|soll|sollst|sollen|sollte|sollten|darf|darfst|dürfen"
+    r"|kann|kannst|können|brauchen|möchte|möchten|würde|würden"
+    r"|haben|wollen|bin|ist|sind)"
+)
+_DE_PRONOUN = r"(?:ich|du|er|sie|es|wir|ihr|man)"
+# These also open an imperative ("Habe immer ... dabei") or a statement without
+# its subject ("War immer der Meinung ..."), so they need one.
+_DE_SUBJECT_FORM = r"(?:habe|brauche|war|warst|waren|wart)"
+# An auxiliary before an English pronoun is English whatever was detected.
+_EN_PRONOUN_QUESTION = (
+    rf"(?:{_EN_AUXILIARY}|{_EN_NEGATED}|was|were)\s+(?:i|you|we|they|he|she|it)"
+)
+_EN_QUESTION_WORD = r"(?:why|when|how|what|where|which|who)"
+_DE_QUESTION_WORD = r"(?:warum|wieso|weshalb|wann|wie|was|wo|wer|welche[rsnm]?)"
+# Openers are chosen by the language whose patterns extract: the English
+# statement "was told ..." must not count as the German "was ...?".
+_QUESTION_OPENER_RES = {
+    lang: re.compile(rf"{_OPENER_PREFIX}(?:{openers})\b", re.IGNORECASE)
+    for lang, openers in (
+        ("en", rf"{_EN_QUESTION_WORD}|{_EN_OPENER}"),
+        (
+            "de",
+            rf"{_DE_QUESTION_WORD}|{_DE_VERB}|{_DE_SUBJECT_FORM}"
+            rf"(?:\s+(?:auch|denn|nicht|eigentlich|jetzt))*\s+{_DE_PRONOUN}"
+            # Language detection reads "will" and "die" as German.
+            rf"|{_EN_QUESTION_WORD}|{_EN_PRONOUN_QUESTION}",
+        ),
+    )
+}
+# An opener with nothing but its subject, as in "Should I, after lunch, ...".
+# It still governs the clause after the parenthesis.
+_BARE_QUESTION_HEAD_RES = {
+    lang: re.compile(rf"{_OPENER_PREFIX}(?:{word}\s+)?(?:{head})\s*", re.IGNORECASE)
+    for lang, word, head in (
+        (
+            "en",
+            _EN_QUESTION_WORD,
+            _EN_PRONOUN_QUESTION,
+        ),
+        (
+            "de",
+            rf"(?:{_DE_QUESTION_WORD}|{_EN_QUESTION_WORD})",
+            rf"(?:{_DE_VERB}|{_DE_SUBJECT_FORM})\s+{_DE_PRONOUN}"
+            rf"|{_EN_PRONOUN_QUESTION}",
+        ),
+    )
+}
+
+
+def _sentence_ends(
+    content: str,
+) -> Tuple[List[int], List[Tuple[int, bool]], List[int], List[int], Dict]:
+    """Sentence starts, (end, is question) pairs, separators, hard breaks and
+    a cache of the heads already classified."""
+    starts, ends = [], []
+    for match in _SENTENCE_END_RE.finditer(content):
+        at = match.start()
+        if (
+            match.group() == "\n"
+            and _DANGLING_WORD_RE.search(content, max(0, at - 16), at)
+            and not _NEW_ITEM_RE.match(content, at + 1)
+        ):
+            continue
+        starts.append(at)
+        ends.append((match.end(), "?" in match.group()))
+    separators = [m.start() for m in re.finditer(r"[,;:]", content)]
+    hard = [at for at in separators if content[at] != ","]
+    return starts, ends, separators, hard, {}
+
+
+def _is_in_question(
+    content: str,
+    start: int,
+    sentences: Tuple[List[int], List[Tuple[int, bool]], List[int], List[int], Dict],
+    lang: str = "en",
+) -> bool:
+    """Whether the match at ``start`` belongs to a question.
+
+    The sentence has to end with a question mark, and the clause the match is
+    in has to open like a question. "I need to file this, can you help?" keeps
+    its statement. Looked up by position: this runs once per match.
+    """
+    starts, ends, separators, breaks, heads = sentences
+    index = bisect.bisect_left(starts, start)
+    if index == len(ends) or not ends[index][1]:
+        return False
+    begin = ends[index - 1][0] if index else 0
+    first = bisect.bisect_left(separators, begin)
+    before = bisect.bisect_left(separators, start)
+    clause = begin
+    if before > first:
+        clause = separators[before - 1] + 1
+        hard = bisect.bisect_left(breaks, separators[first])
+        if hard == len(breaks) or breaks[hard] >= start:
+            key = ("bare", begin)
+            if key not in heads:
+                heads[key] = bool(
+                    _BARE_QUESTION_HEAD_RES[lang].fullmatch(content, begin, separators[first])
+                )
+            if heads[key]:
+                return True
+    key = ("opener", clause)
+    if key not in heads:
+        # A match can open the clause itself, as in "Muss ich ...?". The opener
+        # never reaches past the next separator.
+        after = bisect.bisect_left(separators, clause)
+        limit = separators[after] if after < len(separators) else ends[index][0]
+        heads[key] = bool(_QUESTION_OPENER_RES[lang].match(content, clause, limit))
+    return heads[key]
+
 
 # On Fly.io and other ephemeral VMs, only ~/.hermes is persisted.
 # Default to the legacy Hermes path so memories survive restarts.
@@ -4373,6 +4549,7 @@ def _fact_match_tokens(text: str) -> Set[str]:
 
 
 _HAN_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
+_KATAKANA_TERM_RE = re.compile(r"[ァ-ヺー]{2,}")
 
 
 def _is_han_char(ch: str) -> bool:
@@ -4418,14 +4595,23 @@ def _wm_sem_gate() -> float:
 
 
 def _wm_cjk_bigram_enabled() -> bool:
-    """Whether CJK lexical fallback uses character-bigram Jaccard (``MNEMOSYNE_WM_CJK_BIGRAM``)."""
+    """Whether the working-memory lexical fallback uses CJK bigrams."""
     return _env_truthy("MNEMOSYNE_WM_CJK_BIGRAM")
 
 
+def _cjk_lexical_terms(text: str) -> set[str]:
+    """Extract adjacent Han bigrams and complete Katakana terms."""
+    han_bigrams = {a + b for run in _HAN_RUN_RE.findall(text) for a, b in zip(run, run[1:])}
+    return han_bigrams.union(_KATAKANA_TERM_RE.findall(text))
+
+
 def _cjk_bigram_score(
-    q_chars: FrozenSet[str], q_bigrams: FrozenSet[str], content_lower: str
+    q_chars: FrozenSet[str],
+    q_bigrams: FrozenSet[str],
+    content_lower: str,
+    q_lexical_terms: FrozenSet[str],
 ) -> float:
-    """Score ``content_lower`` against precomputed query CJK character and bigram sets."""
+    """Score CJK overlap with a query coverage floor for corroborated lexical matches."""
     if not q_chars:
         return 0.0
     c_chars = [ch for ch in content_lower if _is_cjk_char(ch)]
@@ -4435,11 +4621,17 @@ def _cjk_bigram_score(
         c_set = set(c_chars)
         return len(q_chars & c_set) / len(q_chars | c_set)
     c_bg = {c_chars[i] + c_chars[i + 1] for i in range(len(c_chars) - 1)}
-    return len(q_bigrams & c_bg) / len(q_bigrams | c_bg)
+    jaccard = len(q_bigrams & c_bg) / len(q_bigrams | c_bg)
+    if len(c_bg) <= len(q_bigrams) or len(q_lexical_terms) < 2:
+        return jaccard
+    matches = len(q_lexical_terms & _cjk_lexical_terms(content_lower))
+    # A note with more distinct bigrams than the query can dilute a relevant
+    # passage. Require two complete lexical matches before crediting query coverage.
+    return max(jaccard, matches / len(q_lexical_terms)) if matches >= 2 else jaccard
 
 
 def _cjk_bigram_relevance(query_lower: str, content_lower: str) -> float:
-    """Character-bigram Jaccard similarity over CJK characters in [0.0, 1.0].
+    """Character-bigram similarity over CJK characters in [0.0, 1.0].
 
     Replaces the unigram character-set overlap fallback when
     ``MNEMOSYNE_WM_CJK_BIGRAM`` is enabled, preventing common kana/particles
@@ -4453,7 +4645,9 @@ def _cjk_bigram_relevance(query_lower: str, content_lower: str) -> float:
         if len(q_chars) >= 2
         else frozenset()
     )
-    return _cjk_bigram_score(frozenset(q_chars), q_bg, content_lower)
+    return _cjk_bigram_score(
+        frozenset(q_chars), q_bg, content_lower, frozenset(_cjk_lexical_terms(query_lower)),
+    )
 
 
 def _cjk_fts_terms(text: str) -> List[str]:
@@ -4499,6 +4693,7 @@ class _LexicalQuery:
     query_cjk: FrozenSet[str]
     cjk_bigram_chars: Optional[FrozenSet[str]]
     cjk_bigrams: FrozenSet[str]
+    cjk_lexical_terms: FrozenSet[str]
     short_han_terms: FrozenSet[str]
     short_stems: FrozenSet[str]
     has_hangul: bool
@@ -4618,6 +4813,7 @@ def _prepare_lexical_query(
     has_hangul = _has_hangul(query_lower)
     cjk_bigram_chars: Optional[FrozenSet[str]] = None
     cjk_bigrams: FrozenSet[str] = frozenset()
+    cjk_lexical_terms: FrozenSet[str] = frozenset()
     if query_cjk and cjk_bigram:
         cjk_bigram_query = query_lower
         if has_hangul:
@@ -4633,6 +4829,7 @@ def _prepare_lexical_query(
             cjk_bigrams = frozenset(
                 q_chars[i] + q_chars[i + 1] for i in range(len(q_chars) - 1)
             )
+            cjk_lexical_terms = frozenset(_cjk_lexical_terms(cjk_bigram_query))
     return _LexicalQuery(
         query_lower=query_lower,
         tokens=tuple(query_tokens),
@@ -4643,6 +4840,7 @@ def _prepare_lexical_query(
         query_cjk=frozenset(query_cjk),
         cjk_bigram_chars=cjk_bigram_chars,
         cjk_bigrams=cjk_bigrams,
+        cjk_lexical_terms=cjk_lexical_terms,
         short_han_terms=short_han_terms,
         short_stems=short_stems,
         has_hangul=has_hangul,
@@ -4835,7 +5033,7 @@ def _prepared_lexical_relevance(query: _LexicalQuery, content: _LexicalContent) 
         if query_cjk:
             if query.cjk_bigram_chars is not None:
                 score = _cjk_bigram_score(
-                    query.cjk_bigram_chars, query.cjk_bigrams, content_lower
+                    query.cjk_bigram_chars, query.cjk_bigrams, content_lower, query.cjk_lexical_terms,
                 )
             else:
                 content_cjk = {ch for ch in content_lower if _is_cjk_char(ch)}
@@ -6647,8 +6845,11 @@ def _fts_staged_rows(
         return []
 
     match = " OR ".join(expansion_terms)
-    first_batch = next(_recall_id_batches(conn, ordered_ids, reserved=1))
-    if len(first_batch) == len(ordered_ids):
+    # FTS5 takes a rowid constraint into the virtual table and repeats the whole
+    # MATCH once per id (#1518), so rowid pools are always streamed.
+    if id_col != "rowid" and len(
+        next(_recall_id_batches(conn, ordered_ids, reserved=1))
+    ) == len(ordered_ids):
         # Small pools keep the filtered, single-statement lookup.
         rank_rows = _select_recall_rows_by_ids(
             conn,
@@ -6657,8 +6858,8 @@ def _fts_staged_rows(
             ordered_ids, (match,), key=id_col,
         )
     else:
-        # FTS working IDs are UNINDEXED: batching repeats the whole MATCH
-        # scan. Stream it once, retaining at most the selected pool in ranks.
+        # Stream the scan once, retaining at most the selected pool in ranks.
+        # FTS working IDs are UNINDEXED, so batching them would repeat it.
         rank_rows = (
             r for r in conn.execute(
                 f"SELECT {id_col}, rank FROM {table} WHERE {table} MATCH ?", (match,)
@@ -10560,6 +10761,8 @@ class BeamMemory:
             counts["sequence"] += 1
 
         if not _env_truthy("MNEMOSYNE_DISABLE_REGEX_EXTRACTION"):
+            sentences = _sentence_ends(content) if lang in ("en", "de") else None
+
             # Instructions (IF support): language-aware
             _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
             _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
@@ -10567,6 +10770,8 @@ class BeamMemory:
             for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
                 instr = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
+                if sentences and _is_in_question(content, m.start(), sentences, lang):
+                    continue
                 # Skip known false positives
                 _instr_lower = instr.lower()
                 if any(fp in _instr_lower for fp in _INSTRUCTION_FALSE_POSITIVES):
@@ -10582,6 +10787,8 @@ class BeamMemory:
 
             # Preferences (PF support): evolving user tastes — language-aware
             for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
+                if sentences and _is_in_question(content, m.start(), sentences, lang):
+                    continue
                 pref = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
                 # Extract a clean topic key from the preference for dedup
@@ -12831,8 +13038,9 @@ class BeamMemory:
     # 30: Apply write-date and source filters to the opt-in fact merge.
     # 31: Filter linear FTS candidates by eligibility before the pool limit.
     # 32: Preserve FTS fallback routing when every ranked match is excluded.
+    # 33: Preserve relevant long notes when opt-in CJK bigram scoring is enabled.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 32
+    _ENHANCED_RECALL_CACHE_VERSION = 33
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.

@@ -25,6 +25,7 @@ Conflict resolution:
 import contextlib
 import hashlib
 import logging
+import os
 import sqlite3
 import json
 import threading
@@ -336,6 +337,46 @@ def _attributed_mention_counts(
         return counts
     return None
 
+
+#: Banks being drained in this process -> another pass was requested.
+_DRAINS: dict = {}
+_DRAIN_GUARD = threading.Lock()
+_PROBE_FAILED = object()
+
+#: _refusal_key() -> (consecutive refusals, monotonic time to retry).
+_REFUSALS: dict = {}
+#: A first refusal is retried by the next drain, so a transient peer error
+#: costs nothing. Later ones double this wait up to the cap, which bounds the
+#: probes and audit rows a persistently refused pair can produce.
+_REFUSAL_WAIT_S = 60.0
+_REFUSAL_WAIT_MAX_S = 900.0
+
+#: Extra passes one drain makes for callers that arrived while it ran. Rows
+#: past the cap stay queued for the next drain, so one caller's latency is
+#: bounded under a steady stream of writes.
+_DRAIN_MAX_RERUNS = 2
+
+#: A drain re-enumerates once its bank list is older than this, or ten times
+#: the walk that built it if that is longer.
+_DRAIN_SCOPE_MAX_AGE_S = 5.0
+
+
+def _refusal_key(bank, item) -> tuple:
+    """Either orientation is one pair; a re-queued row starts afresh."""
+    first, second = sorted((str(item["fact_a_id"]), str(item["fact_b_id"])))
+    return (bank, first, second, item["created_at"])
+
+
+def _reset_drains_after_fork() -> None:
+    """A forked child has no thread to finish an inherited drain."""
+    global _DRAIN_GUARD
+    _DRAIN_GUARD = threading.Lock()
+    _DRAINS.clear()
+    _REFUSALS.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_drains_after_fork)
 
 @dataclass
 class ConsolidatedFact:
@@ -793,7 +834,8 @@ class VeracityConsolidator:
 
         return result
 
-    def _federation_gate(self, fact_a_id: str, fact_b_id: str):
+    def _federation_gate(self, fact_a_id: str, fact_b_id: str,
+                         banks: Optional[List[Path]] = None):
         """Probe the fleet for this conflict pair before it is persisted.
 
         Policy v3 R3 §(e)–(i), R7, R8 — the engineering handoff whose module
@@ -804,9 +846,12 @@ class VeracityConsolidator:
 
         Enabled unless ``MNEMOSYNE_FEDERATION_HANDSHAKE`` is falsy or this
         instance was built with ``federation_probe=False``. Nothing about the
-        probe scope is cached: R3 §(e) makes the expanded probe permanent, and
-        the fleet is re-enumerated at call time so the scope cannot drift from
-        the census's enumeration.
+        probe scope is cached across calls: R3 §(e) makes the expanded probe
+        permanent, and the fleet is re-enumerated at call time so the scope
+        cannot drift from the census's enumeration. A queue drain is the one
+        caller that passes ``banks``: it enumerates once per pass and shares
+        that list between pairs, refreshing it on a long drain, so a bank created
+        mid-drain can be missed for the life of one list.
         """
         enabled = self._federation_probe
         if enabled is not None and not enabled:
@@ -817,8 +862,40 @@ class VeracityConsolidator:
         if enabled is None and not federation_handshake.probe_enabled():
             return None
         return federation_handshake.probe_fleet(
-            (fact_a_id, fact_b_id), Path(self.db_path)
+            (fact_a_id, fact_b_id), Path(self.db_path), banks=banks
         )
+
+    def _enumerate_fleet_banks(self) -> Optional[List[Path]]:
+        """The census walk for one drain pass, or ``None`` to let each probe walk.
+
+        ``None`` whenever the gate would not walk anyway (disabled, no fleet),
+        and when the walk fails or the root is gone; each probe then resolves
+        its own scope exactly as it did before drains shared a list.
+        """
+        if self._federation_probe is not None and not self._federation_probe:
+            return None
+        if not self.db_path or str(self.db_path) == ":memory:":
+            return None
+        from mnemosyne.core import federation_handshake, fleet_census
+        if self._federation_probe is None and not federation_handshake.probe_enabled():
+            return None
+        try:
+            root = federation_handshake.resolve_fleet_root(Path(self.db_path).resolve())
+            if root is None:
+                return None
+            root = root.resolve()
+            banks = fleet_census.discover_banks(root)
+            # Empty is a real answer only while the root is there. The walk
+            # also returns [] for a missing root, and banks=[] would then skip
+            # profiles that are back by the time of the probe.
+            if not banks and not root.is_dir():
+                return None
+            return banks
+        except Exception:
+            logger.warning(
+                "federation handshake: fleet enumeration failed", exc_info=True
+            )
+            return None
 
     #: Same DDL the Hermes provider's audit log uses
     #: (integrations/hermes/src/mnemosyne_hermes/audit.py) — the table is
@@ -991,7 +1068,86 @@ class VeracityConsolidator:
         )
 
     def retry_pending_conflicts(self) -> int:
-        """Probe every queued conflict pair and settle what the fleet allows.
+        """Drain the pending-pair queue, one drain per bank and handshake setting
+        in this process.
+
+        A caller that arrives while another thread is draining the same bank
+        does not probe the same pairs again: it asks that drain for one more
+        pass over whatever it has not attempted yet, and returns 0. Its pair
+        is therefore settled after this call returns, not before; it waits for
+        a later drain if the running one has used its reruns. A caller inside
+        its own transaction drains inline, because no other connection can see
+        its uncommitted rows. Separate processes are not coordinated.
+        """
+        try:
+            # Under the write lock, so another thread's transaction on a
+            # shared consolidator is not mistaken for this caller's own.
+            with self._write_lock:
+                in_caller_transaction = self.conn.in_transaction
+        except sqlite3.Error:
+            logger.warning(
+                "federation handshake: could not read the pending-pair queue",
+                exc_info=True,
+            )
+            return 0
+        if (in_caller_transaction or not self.db_path
+                or str(self.db_path) == ":memory:"):
+            return self._drain_pending_conflicts(set(), in_caller_transaction)
+        # A drain with the handshake off must not absorb a caller that has it
+        # on: its rerun would write that caller's pair unchecked.
+        key = (os.path.realpath(self.db_path), self._handshake_on())
+        with _DRAIN_GUARD:
+            if key in _DRAINS:
+                _DRAINS[key] = True
+                return 0
+            _DRAINS[key] = False
+        settled, attempted, passes, owner = 0, set(), 0, True
+        try:
+            while True:
+                settled += self._drain_pending_conflicts(attempted)
+                passes += 1
+                with _DRAIN_GUARD:
+                    if passes > _DRAIN_MAX_RERUNS or not _DRAINS.get(key):
+                        _DRAINS.pop(key, None)
+                        owner = False
+                        return settled
+                    _DRAINS[key] = False
+        finally:
+            if owner:  # only when a pass raised
+                with _DRAIN_GUARD:
+                    _DRAINS.pop(key, None)
+
+    def _probe_queued(self, item, banks: Optional[List[Path]]):
+        """One queued pair's gate decision, or ``_PROBE_FAILED``."""
+        fact_a_id, fact_b_id = item["fact_a_id"], item["fact_b_id"]
+        try:
+            if banks is None:
+                return self._federation_gate(fact_a_id, fact_b_id)
+            return self._federation_gate(fact_a_id, fact_b_id, banks=banks)
+        except Exception:
+            # The handshake contract is to classify, not to raise; anything
+            # escaping it is a defect, and the queue -- not the caller's
+            # write -- is where the pair stays safe.
+            logger.warning(
+                "federation handshake: probe errored unexpectedly for "
+                "pair %s/%s; pair stays queued",
+                fact_a_id, fact_b_id, exc_info=True,
+            )
+            return _PROBE_FAILED
+
+    def _handshake_on(self) -> bool:
+        """Whether this consolidator probes peers before writing a row."""
+        if self._federation_probe is not None:
+            return bool(self._federation_probe)
+        from mnemosyne.core import federation_handshake
+        return federation_handshake.probe_enabled()
+
+    def _drain_pending_conflicts(self, attempted: set,
+                                 in_caller_transaction: bool = False) -> int:
+        """Probe queued conflict pairs and settle what the fleet allows.
+
+        ``attempted`` holds the pairs already tried by this drain; they are
+        skipped, and newly tried pairs are added.
 
         The handshake runs OUTSIDE the home bank's write transaction; only
         the short settling write (audit rows + conflict row when the
@@ -1007,7 +1163,9 @@ class VeracityConsolidator:
           pair STAYS QUEUED (R3 §(g) plus PR #1082 review: a transient
           peer error must not silently drop the contradiction) and every
           later drain re-probes it -- including the one at the top of
-          ``run_consolidation_pass``, the sleep path's retry hook.
+          ``run_consolidation_pass``, the sleep path's retry hook. After a
+          second refusal in a row this process waits before probing it again
+          (60 s, doubling to 15 min); the wait is not persisted.
 
         Never raises: a pair that cannot settle now stays queued. Returns
         the number of pairs settled (removed from the queue).
@@ -1026,23 +1184,39 @@ class VeracityConsolidator:
             )
             return settled
 
+        bank = os.path.realpath(self.db_path) if self.db_path else None
+        if bank is None or str(self.db_path) == ":memory:":
+            bank = id(self)
+        now = time.monotonic()
+        backing_off = self._handshake_on()  # nothing to wait for when off
+        queued = [
+            item for item in queued
+            if tuple(item) not in attempted
+            and not (backing_off and now < _REFUSALS.get(_refusal_key(bank, item), (0, 0.0))[1])
+        ]
+        if not queued:
+            return settled
+        attempted.update(tuple(item) for item in queued)
+        # Pairs share a walk. Walking per pair costs the tree size times the
+        # queue length, and on a large tree the walk alone spends each probe's
+        # budget, so no pair ever settles. Each pair is still settled before
+        # the next one is probed. A bank created after the walk is not seen
+        # until the list is refreshed; the age counts from the end of the walk.
+        banks, walked_at, walk_s = None, None, 0.0
+
         for item in queued:
+            now = time.monotonic()
+            if walked_at is None or now - walked_at > max(_DRAIN_SCOPE_MAX_AGE_S, 10 * walk_s):
+                banks = self._enumerate_fleet_banks()
+                walked_at = time.monotonic()
+                walk_s = walked_at - now
+            decision = self._probe_queued(item, banks)
+            if decision is _PROBE_FAILED:
+                continue
             fact_a_id = item["fact_a_id"]
             fact_b_id = item["fact_b_id"]
             conflict_type = item["conflict_type"]
             queued_pair = (fact_a_id, fact_b_id, conflict_type, item["created_at"])
-            try:
-                decision = self._federation_gate(fact_a_id, fact_b_id)
-            except Exception:
-                # The handshake contract is to classify, not to raise;
-                # anything escaping it is a defect, and the queue -- not
-                # the caller's write -- is where the pair stays safe.
-                logger.warning(
-                    "federation handshake: probe errored unexpectedly for "
-                    "pair %s/%s; pair stays queued",
-                    fact_a_id, fact_b_id, exc_info=True,
-                )
-                continue
             try:
                 settled_pair = 0
                 with self._serialized_write():
@@ -1055,17 +1229,31 @@ class VeracityConsolidator:
                         queued_pair,
                     ).fetchone()
                     if pending is None:
+                        _REFUSALS.pop(_refusal_key(bank, item), None)
                         continue  # The pair was removed or replaced while probing.
                     endpoints_exist = bool(pending[0])
+                    # A row already there (either orientation) settles the
+                    # pair. Inserting would hit the unique index and keep it
+                    # queued for good; nothing is written, so nothing stamped.
+                    recorded = cursor.execute(
+                        "SELECT 1 FROM conflicts "
+                        "WHERE min(fact_a_id, fact_b_id) = min(?, ?) "
+                        "AND max(fact_a_id, fact_b_id) = max(?, ?)",
+                        (fact_a_id, fact_b_id, fact_a_id, fact_b_id),
+                    ).fetchone() is not None
+                    if recorded:
+                        decision = None
                     if endpoints_exist and decision is not None:
                         self._record_federation_audit(decision)
-                    if endpoints_exist and (decision is None or decision.proceed):
+                    if endpoints_exist and not recorded and (decision is None or decision.proceed):
                         cursor.execute(
                             "INSERT INTO conflicts "
                             "(fact_a_id, fact_b_id, conflict_type) "
                             "VALUES (?, ?, ?)",
                             (fact_a_id, fact_b_id, conflict_type),
                         )
+                        self._stamp_if_already_superseded(
+                            cursor, cursor.lastrowid, fact_a_id, fact_b_id)
                     if not endpoints_exist or decision is None or not decision.refused:
                         cursor.execute(
                             "DELETE FROM conflict_probe_pending "
@@ -1076,6 +1264,16 @@ class VeracityConsolidator:
                         if endpoints_exist:
                             settled_pair = cursor.rowcount
                 settled += settled_pair
+                key = _refusal_key(bank, item)
+                if in_caller_transaction:
+                    continue  # The caller may still roll back the audit rows.
+                if endpoints_exist and decision is not None and decision.refused:
+                    refusals = _REFUSALS.get(key, (0, 0.0))[0] + 1
+                    wait = 0.0 if refusals == 1 else min(
+                        _REFUSAL_WAIT_S * 2 ** min(refusals - 2, 8), _REFUSAL_WAIT_MAX_S)
+                    _REFUSALS[key] = (refusals, time.monotonic() + wait)
+                else:
+                    _REFUSALS.pop(key, None)
             except sqlite3.Error:
                 logger.warning(
                     "federation handshake: could not settle queued pair "
@@ -1085,6 +1283,25 @@ class VeracityConsolidator:
         return settled
 
     
+    def _stamp_if_already_superseded(self, cursor, conflict_id: int,
+                                     fact_a_id: str, fact_b_id: str) -> None:
+        """Record a resolution that happened while the pair was queued.
+
+        ``resolve_conflict_by_facts`` only stamps rows that exist, so a pair
+        superseded before its row was written would read as open for good.
+        """
+        row = cursor.execute(
+            "SELECT id, superseded_by FROM consolidated_facts "
+            "WHERE (id = ? AND superseded_by = ?) OR (id = ? AND superseded_by = ?)",
+            (fact_a_id, fact_b_id, fact_b_id, fact_a_id),
+        ).fetchone()
+        if row is None:
+            return
+        cursor.execute(
+            "UPDATE conflicts SET resolution = ?, resolved_at = ? WHERE id = ?",
+            (f"superseded_by_{row[1]}", datetime.now().isoformat(), conflict_id),
+        )
+
     def resolve_conflict(self, conflict_id: int, winning_fact_id: str):
         """
         Resolve a conflict by marking the losing fact as superseded.
