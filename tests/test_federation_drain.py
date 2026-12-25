@@ -2,6 +2,7 @@
 import os
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -146,8 +147,13 @@ def test_a_failing_drain_releases_the_bank(fleet, monkeypatch):
     assert vc._DRAINS == {}
 
 
-@pytest.mark.parametrize("walk", [lambda root: [], lambda root: (_ for _ in ()).throw(ValueError("x"))],
-                         ids=["empty", "raises"])
+def _missing_root(root):
+    root.rename(root.with_name(root.name + "-gone"))
+    return []
+
+
+@pytest.mark.parametrize("walk", [_missing_root, lambda root: (_ for _ in ()).throw(ValueError("x"))],
+                         ids=["root-gone", "raises"])
 def test_unusable_enumeration_yields_no_shared_list(fleet, monkeypatch, walk):
     consolidator, _ = fleet
     queue(consolidator, 0)
@@ -395,3 +401,13 @@ def test_a_wait_does_not_outlive_its_reason(fleet, tmp_path, monkeypatch, change
         consolidator.conn.commit()
     assert consolidator.retry_pending_conflicts() == 1
     assert count(consolidator, "conflicts") == 1
+
+
+def test_an_empty_fleet_is_walked_once(fleet):
+    consolidator, walks = fleet
+    consolidator.conn.close()
+    Path(consolidator.db_path).unlink()
+    # Nothing under the root ends in .db, and that is a complete answer.
+    consolidator.db_path = consolidator.db_path
+    assert consolidator._enumerate_fleet_banks() == []
+    assert len(walks) == 1

@@ -883,9 +883,14 @@ class VeracityConsolidator:
             root = federation_handshake.resolve_fleet_root(Path(self.db_path).resolve())
             if root is None:
                 return None
-            # An empty list is a root that vanished mid-walk, not a fleet with
-            # no peers; passed on as banks=[] it would skip every profile.
-            return fleet_census.discover_banks(root.resolve()) or None
+            root = root.resolve()
+            banks = fleet_census.discover_banks(root)
+            # Empty is a real answer only while the root is there. The walk
+            # also returns [] for a missing root, and banks=[] would then skip
+            # profiles that are back by the time of the probe.
+            if not banks and not root.is_dir():
+                return None
+            return banks
         except Exception:
             logger.warning(
                 "federation handshake: fleet enumeration failed", exc_info=True
