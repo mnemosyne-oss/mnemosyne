@@ -1,0 +1,120 @@
+"""MNEMOSYNE_FLEET_EXCLUDE: opt-in pruning of bank discovery (#1393)."""
+
+import json
+import logging
+import os
+import sqlite3
+
+import pytest
+
+from mnemosyne.core import federation_handshake, fleet_census
+
+
+def make_bank(path, rows=()):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE conflicts (id INTEGER PRIMARY KEY, fact_a_id TEXT, fact_b_id TEXT, "
+                 "conflict_type TEXT, resolution TEXT, created_at TEXT)")
+    conn.executemany("INSERT INTO conflicts (fact_a_id, fact_b_id) VALUES (?, ?)", rows)
+    conn.commit()
+    conn.close()
+    return path
+
+
+@pytest.fixture
+def fleet(tmp_path, monkeypatch):
+    for name in ("MNEMOSYNE_FLEET_EXCLUDE", "MNEMOSYNE_FLEET_ROOT", "MNEMOSYNE_HOME",
+                 "MNEMOSYNE_SHARED_DB_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    root = tmp_path / "fleet"
+    make_bank(root / "mnemosyne" / "data" / "mnemosyne.db")
+    make_bank(root / "profiles" / "keeper" / "mnemosyne" / "data" / "mnemosyne.db")
+    make_bank(root / "profiles" / "keeper" / "browser" / "unusual-name.db", [("a", "b")])
+    return root
+
+
+@pytest.fixture
+def locked(fleet):
+    path = fleet / "profiles" / "keeper" / "browser" / "cache.db"
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute("CREATE TABLE t (x)")
+    conn.execute("BEGIN EXCLUSIVE")
+    yield path
+    conn.close()
+
+
+def exclude(monkeypatch, *entries):
+    monkeypatch.setenv("MNEMOSYNE_FLEET_EXCLUDE", os.pathsep.join(str(e) for e in entries))
+
+
+def probe(fleet):
+    home = fleet / "profiles" / "keeper" / "mnemosyne" / "data" / "mnemosyne.db"
+    return federation_handshake.probe_fleet(("a", "b"), home, fleet_root=fleet, retries=0)
+
+
+def found(fleet):
+    return {p.relative_to(fleet).as_posix() for p in fleet_census.discover_banks(fleet)}
+
+
+def test_default_searches_everything_and_reports_nothing(fleet, locked):
+    report = fleet_census.census(fleet)
+    assert report["excluded"] == [] and report["unreadable"] and not report["bound_holds"]
+    decision = probe(fleet)
+    assert decision.refused
+    assert "excluded_dirs" not in decision.audit_events()[-1]["metadata"]
+
+
+def test_excluding_a_locked_subtree_clears_census_and_probe(fleet, locked, monkeypatch):
+    exclude(monkeypatch, "profiles/keeper/browser")
+    report = fleet_census.census(fleet)
+    assert report["bound_holds"] and report["excluded"] == ["profiles/keeper/browser"]
+    decision = probe(fleet)
+    assert decision.proceed and not decision.failed
+    metadata = decision.audit_events()[-1]["metadata"]
+    assert metadata["excluded_dirs"] == ["profiles/keeper/browser"]
+    json.dumps(metadata)
+
+
+@pytest.mark.parametrize("spelling", ["relative", "absolute", "alias-absolute"])
+def test_accepted_spellings(fleet, tmp_path, monkeypatch, spelling):
+    alias = tmp_path / "alias"
+    alias.symlink_to(fleet, target_is_directory=True)
+    relative = "profiles/keeper/browser"
+    entry = {"relative": relative + "/", "absolute": fleet / relative,
+             "alias-absolute": alias / relative}[spelling]
+    exclude(monkeypatch, "", entry, "")
+    root = alias if spelling == "alias-absolute" else fleet
+    assert fleet_census.resolve_exclusions(root) == [relative]
+    assert not any("browser" in str(p) for p in fleet_census.discover_banks(root))
+
+
+@pytest.mark.parametrize("entry", [
+    ".", "..", "/", "profiles/keeper/brow*", "profiles/nope", "profiles/keeper/browser/unusual-name.db",
+    "mnemosyne", "mnemosyne/data", "link", "loop",
+])
+def test_an_unusable_entry_widens_the_search(fleet, monkeypatch, caplog, entry):
+    (fleet / "link").symlink_to(fleet / "profiles", target_is_directory=True)
+    (fleet / "loop").symlink_to(fleet / "loop")
+    everything = found(fleet)
+    exclude(monkeypatch, entry)
+    with caplog.at_level(logging.WARNING):
+        assert fleet_census.resolve_exclusions(fleet) == []
+        assert found(fleet) == everything
+    assert "ignoring MNEMOSYNE_FLEET_EXCLUDE" in caplog.text
+
+
+def test_shared_bank_directory_cannot_be_excluded(fleet, monkeypatch):
+    make_bank(fleet / "surface" / "data" / "shared" / "mnemosyne.db")
+    monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(fleet / "surface" / "data" / "shared" / "mnemosyne.db"))
+    exclude(monkeypatch, "surface")
+    assert fleet_census.resolve_exclusions(fleet) == []
+
+
+def test_explicit_banks_are_neither_filtered_nor_reported(fleet, monkeypatch):
+    bank = fleet / "profiles" / "keeper" / "browser" / "unusual-name.db"
+    exclude(monkeypatch, "profiles/keeper/browser")
+    report = fleet_census.census(fleet, banks=[bank])
+    assert report["banks_scanned"] == 1 and report["excluded"] == []
+    home = fleet / "profiles" / "keeper" / "mnemosyne" / "data" / "mnemosyne.db"
+    decision = federation_handshake.probe_fleet(("a", "b"), home, fleet_root=fleet, banks=[bank])
+    assert decision.federated and decision.excluded_dirs == []

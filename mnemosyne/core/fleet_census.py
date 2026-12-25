@@ -70,7 +70,7 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,11 @@ logger = logging.getLogger(__name__)
 #: captured at import time, so a test (or a narrowed maintenance run) can
 #: point the census at a fixture.
 FLEET_ROOT_ENV = "MNEMOSYNE_FLEET_ROOT"
+
+#: Directories the operator leaves out of bank discovery, ``os.pathsep``
+#: separated, relative to the fleet root or absolute under it. Empty by
+#: default, and read on every call like the root.
+FLEET_EXCLUDE_ENV = "MNEMOSYNE_FLEET_EXCLUDE"
 
 #: Opt-out for the every-sleep census walk: ``MNEMOSYNE_FLEET_CENSUS=0``
 #: (or any value in :data:`_FALSY`). Checked at CALL time, never cached — a
@@ -163,19 +168,79 @@ def shared_db_path(root: Path) -> Path:
     return Path(mnemosyne_home) / "data" / "shared" / "mnemosyne.db"
 
 
-def discover_banks(root: Path) -> List[Path]:
+def root_db_path(fleet_root: Path) -> Path:
+    """Return the ROOT bank path for a fleet root.
+
+    Mirrors :func:`fleet_census.shared_db_path` precedence so the root is
+    resolved the same way the census resolves the surface:
+    ``MNEMOSYNE_HOME`` wins, else ``<fleet_root>/mnemosyne``; then
+    ``data/mnemosyne.db``. R7 §(b) names this bank the second-ranked
+    canonical holder.
+    """
+    mnemosyne_home = os.environ.get("MNEMOSYNE_HOME") or str(Path(fleet_root) / "mnemosyne")
+    return Path(mnemosyne_home) / "data" / "mnemosyne.db"
+
+
+def resolve_exclusions(root: Path) -> List[str]:
+    """Return the usable ``MNEMOSYNE_FLEET_EXCLUDE`` entries for ``root``.
+
+    Sorted POSIX paths relative to the resolved root. An entry that cannot be
+    honoured exactly is dropped with a warning, so a mistake widens the search
+    rather than narrowing it: a glob, anything that is not an existing
+    directory strictly below the root, a path through a directory symlink, or
+    a directory holding the root or shared bank.
+    """
+    entries = [e.strip() for e in os.environ.get(FLEET_EXCLUDE_ENV, "").split(os.pathsep)]
+    if not any(entries):
+        return []
+    root = Path(os.path.abspath(Path(root)))
+    resolved_root = root.resolve()
+    protected = [p.resolve() for p in (root_db_path(resolved_root), shared_db_path(resolved_root))]
+    kept = set()
+    for entry in filter(None, entries):
+        try:
+            path = Path(entry).expanduser()
+            if path.is_absolute():
+                # Accept the root under the caller's spelling or its real one.
+                base = root if path.is_relative_to(root) else resolved_root
+                path = path.relative_to(base)
+            lexical = Path(os.path.normpath(resolved_root / path))
+            if any(c in entry for c in "*?["):
+                reason = "globs are not supported"
+            elif lexical == resolved_root or not lexical.is_relative_to(resolved_root):
+                reason = "not below the fleet root"
+            elif not lexical.is_dir():
+                reason = "not a directory"
+            elif lexical.resolve() != lexical:
+                reason = "reached through a symlink"
+            elif any(p.is_relative_to(lexical) for p in protected):
+                reason = "holds the root or shared bank"
+            else:
+                kept.add(lexical.relative_to(resolved_root).as_posix())
+                continue
+        except (OSError, RuntimeError, ValueError) as exc:
+            reason = type(exc).__name__
+        logger.warning("fleet discovery: ignoring %s entry %r (%s)", FLEET_EXCLUDE_ENV, entry, reason)
+    return sorted(kept)
+
+
+def discover_banks(root: Path, *, exclude: Optional[Sequence[str]] = None) -> List[Path]:
     """Return candidate bank files under ``root`` (non-empty ``*.db``).
 
     Candidates still have to prove they hold a ``conflicts`` table when
     read; this only spares the reader a connect on obviously-empty files.
     Snapshot and backup pruning use the resolved root, while returned paths
     preserve the caller's root spelling.
+
+    ``exclude`` is the result of :func:`resolve_exclusions`; ``None`` resolves
+    it here. Pass it when the same list is also reported.
     """
     root = Path(root)
     candidates: List[Path] = []
     if not root.is_dir():
         return candidates
     resolved_root = root.resolve()
+    excluded = set(resolve_exclusions(root) if exclude is None else exclude)
     root_is_snapshot_tree = resolved_root.name == "state-snapshots"
     profile_collections: set[Path] = set()
     for dirpath, dirnames, filenames in os.walk(root):
@@ -204,6 +269,7 @@ def discover_banks(root: Path) -> List[Path]:
             if d not in _SKIP_DIR_NAMES
             and (d != "backup" or not is_backup_parent)
             and (not in_snapshot_tree or not d.endswith(".partial"))
+            and "/".join((*relative_parts, d)) not in excluded
         )
         for filename in sorted(filenames):
             if not filename.endswith(".db"):
@@ -302,7 +368,8 @@ def census(root: Optional[Path] = None, banks: Optional[List[Path]] = None) -> D
         never excuses two home banks holding the same pair).
     """
     root_path = (Path(root).expanduser() if root is not None else default_fleet_root()).resolve()
-    raw_banks = list(banks) if banks is not None else discover_banks(root_path)
+    excluded = resolve_exclusions(root_path) if banks is None else []
+    raw_banks = list(banks) if banks is not None else discover_banks(root_path, exclude=excluded)
     # Paths are the identity twins are keyed on, so normalize before
     # reading: resolve() makes a relative root or caller-supplied relative
     # banks absolute (``Path.as_uri()`` raises ValueError on relative
@@ -335,6 +402,9 @@ def census(root: Optional[Path] = None, banks: Optional[List[Path]] = None) -> D
         "utc_offset_seconds": int(offset.total_seconds()) if offset else 0,
         "banks": [],
         "unreadable": [],
+        # What discovery was told to skip. ``bound_holds`` says nothing about
+        # banks under these directories.
+        "excluded": excluded,
     }
 
     labels: List[str] = []
