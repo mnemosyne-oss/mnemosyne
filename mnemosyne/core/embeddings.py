@@ -259,6 +259,12 @@ _DEFAULT_MODEL = (
     else (_env_model or _DEFAULT_MODEL_NAME)
 )
 _embedding_model = None
+# Concurrency guards: without _MODEL_INIT_LOCK, N threads hitting the lazy
+# init together each build a full TextEmbedding() with its own ORT pool;
+# without _EMBED_LOCK, concurrent model.embed() calls park threads inside
+# native ORT/tokenizer frames and RSS ratchets. Serialized per process.
+_MODEL_INIT_LOCK = threading.Lock()
+_EMBED_LOCK = threading.Lock()
 _API_CALL_COUNT = 0
 
 # (1) Prefix support — read at call time so env changes and test fixtures take effect
@@ -494,28 +500,32 @@ def _get_model():
     if not _is_fastembed_available():
         return None
     if _embedding_model is None:
-        os.makedirs(_FASTEMBED_CACHE_DIR, exist_ok=True)
-        last_err: Optional[Exception] = None
-        for attempt in range(3):
-            try:
-                _embedding_model = TextEmbedding(
-                    model_name=_DEFAULT_MODEL,
-                    cache_dir=_FASTEMBED_CACHE_DIR,
-                    threads=_embedding_threads(),
-                )
+        # Anti-cancer guard: double-checked lazy init, one model instance.
+        with _MODEL_INIT_LOCK:
+            if _embedding_model is not None:
                 return _embedding_model
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
-                if _is_rate_limit_error(exc):
-                    import time
-                    time.sleep(min(2 ** attempt, 8))
-                    continue
-                break
-        # Re-raise the final error so the caller sees a clear failure
-        # instead of a generic None that masks the underlying cause.
-        raise RuntimeError(
-            f"Failed to load embedding model {_DEFAULT_MODEL}: {last_err}"
-        )
+            os.makedirs(_FASTEMBED_CACHE_DIR, exist_ok=True)
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    _embedding_model = TextEmbedding(
+                        model_name=_DEFAULT_MODEL,
+                        cache_dir=_FASTEMBED_CACHE_DIR,
+                        threads=_embedding_threads(),
+                    )
+                    return _embedding_model
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    if _is_rate_limit_error(exc):
+                        import time
+                        time.sleep(min(2 ** attempt, 8))
+                        continue
+                    break
+            # Re-raise the final error so the caller sees a clear failure
+            # instead of a generic None that masks the underlying cause.
+            raise RuntimeError(
+                f"Failed to load embedding model {_DEFAULT_MODEL}: {last_err}"
+            )
     return _embedding_model
 
 
@@ -1088,7 +1098,8 @@ def _embed_query_cached(
         raise _ConfigChangedDuringQuery
     if model is None:
         return None
-    vectors = list(model.embed(_cap_for_api([prefixed], _caps)))
+    with _EMBED_LOCK:
+        vectors = list(model.embed(_cap_for_api([prefixed], _caps)))
     if not vectors:
         return None
     return vectors[0].astype(np.float32)
@@ -1112,7 +1123,8 @@ def embed(texts: List[str]) -> Optional[np.ndarray]:
     model = _get_model()
     if model is None or model == "api":
         return None
-    vectors = list(model.embed(_cap_for_api(prefixed)))
+    with _EMBED_LOCK:
+        vectors = list(model.embed(_cap_for_api(prefixed)))
     return np.stack(vectors).astype(np.float32)
 
 
