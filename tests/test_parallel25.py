@@ -144,6 +144,24 @@ def test_strict_raises_on_an_incomplete_listing(fleet, monkeypatch, mode):
     assert not [t for t in threading.enumerate() if t.name == "fleet-discovery"]
 
 
+def test_strict_keeps_known_files_and_links_on_the_fast_path(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    regular = Mock(spec=os.DirEntry)
+    regular.name = "notes.txt"
+    regular.is_dir.return_value = False
+    regular.is_file.return_value = True
+    link = Mock(spec=os.DirEntry)
+    link.name = "alias"
+    link.is_dir.return_value = link.is_file.return_value = False
+    link.is_symlink.return_value = True
+    monkeypatch.setattr(os, "scandir", lambda path: nullcontext([regular, link]))
+    assert discover_banks(tmp_path, strict=True) == []
+    regular.stat.assert_not_called()
+    link.stat.assert_not_called()
+
+
 def test_strict_raises_on_a_failed_stat(fleet, monkeypatch):
     blocked = fleet / "d2" / "z.db"
     real_stat = os.stat

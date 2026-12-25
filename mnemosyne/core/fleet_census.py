@@ -266,6 +266,14 @@ def _scan_directory(directory: _Directory, resolved_root: Path, strict: bool) ->
                     if strict:
                         raise
                     is_real_dir = False
+                # DT_UNKNOWN predicates suppress FileNotFoundError. Check
+                # ambiguous entries without statting every ordinary file.
+                if (
+                    strict and not is_real_dir
+                    and not entry.is_file(follow_symlinks=False)
+                    and not entry.is_symlink()
+                ):
+                    is_real_dir = stat.S_ISDIR(entry.stat(follow_symlinks=False).st_mode)
                 if is_real_dir:
                     subdirs.append((child, entry.path, _is_reparse_dir(entry)))
                 elif child.endswith(".db"):

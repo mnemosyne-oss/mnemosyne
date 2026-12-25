@@ -83,6 +83,40 @@ def test_incomplete_scan_never_authorizes_write(tmp_path, monkeypatch):
     assert [f["error_class"] for f in decision.failed] == ["scope_error"]
 
 
+def test_vanished_unknown_entry_refuses_before_probing(tmp_path, monkeypatch):
+    """DT_UNKNOWN predicates hide ENOENT, but a no-follow stat reports it."""
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    home = _make_bank(tmp_path / "home.db")
+    stale = tmp_path / "peer"
+    _make_bank(stale / "holder.db", [PAIR])
+    with os.scandir(tmp_path) as entries:
+        listed = [entry for entry in entries if entry.name == home.name]
+    stale.rename(tmp_path / "renamed")
+    vanished = Mock(spec=os.DirEntry)
+    vanished.name, vanished.path = stale.name, str(stale)
+    vanished.is_dir.return_value = vanished.is_file.return_value = False
+    vanished.is_symlink.return_value = False
+    vanished.stat.side_effect = lambda **kwargs: os.stat(stale, **kwargs)
+
+    real_scandir = os.scandir
+
+    def scandir(path="."):
+        if not isinstance(path, int) and Path(path) == tmp_path:
+            return nullcontext([*listed, vanished])
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert fleet_census.discover_banks(tmp_path) == [home]
+    with pytest.raises(FileNotFoundError):
+        fleet_census.discover_banks(tmp_path, strict=True)
+    vanished.stat.assert_called_once_with(follow_symlinks=False)
+    decision = _probe(tmp_path, home)
+    assert decision.refused and not decision.probes_run
+    assert [f["error_class"] for f in decision.failed] == ["scope_error"]
+
+
 def _paths(*banks: Path) -> list:
     return sorted(str(bank.resolve()) for bank in banks)
 
