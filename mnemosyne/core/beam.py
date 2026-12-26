@@ -9665,11 +9665,39 @@ class BeamMemory:
                     f"DELETE FROM {table} WHERE source_memory_id = ?", (memory_id,)
                 )
         if "facts" in existing:
-            facts_cursor = cursor.execute(
+            facts_deleted = cursor.execute(
                 "DELETE FROM facts WHERE source_msg_id = ?", (memory_id,)
-            )
-            return facts_cursor.rowcount > 0
-        return False
+            ).rowcount > 0
+        else:
+            facts_deleted = False
+        if "memory_validations" in existing:
+            BeamMemory._delete_memory_validation_history(cursor, memory_id)
+        return facts_deleted
+
+    @staticmethod
+    def _delete_memory_validation_history(cursor, memory_id: str) -> None:
+        """Drop validation rows for a forgotten id and redact cross-memory quotes.
+
+        A sleep conflict row is keyed by the superseded memory id but its
+        ``new_content`` can quote the replacement, so clearing rows that name
+        the forgotten memory as ``replacement_id`` keeps that text out too.
+        """
+        cursor.execute("DELETE FROM memory_validations WHERE memory_id = ?", (memory_id,))
+        for validation_id, raw_note in cursor.execute(
+            "SELECT validation_id, note FROM memory_validations "
+            "WHERE new_content IS NOT NULL AND new_content <> '' "
+            "AND note IS NOT NULL"
+        ).fetchall():
+            try:
+                note = json.loads(raw_note)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if isinstance(note, dict) and note.get("replacement_id") == memory_id:
+                cursor.execute(
+                    "UPDATE memory_validations SET new_content = NULL "
+                    "WHERE validation_id = ?",
+                    (validation_id,),
+                )
 
     @staticmethod
     def _forget_consolidated_fact_source(cursor, memory_id: str) -> None:

@@ -1,0 +1,83 @@
+"""Regression tests for issue #1556: forget must not leave memory text in memory_validations."""
+
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pytest
+
+from mnemosyne.core import llm_conflict_detector as lcd
+from mnemosyne.core.beam import BeamMemory
+
+
+OLDER_TEXT = "Orion launch window opens on Thursday at dawn. The SAPPHIRE rehearsal follows breakfast."
+NEWER_TEXT = "Friday evening is the revised window for the Orion launch. Rehearsal is cancelled."
+
+
+@pytest.fixture
+def conflict_beam(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    beam = BeamMemory(session_id="owner", db_path=tmp_path / "conflict.db")
+    older_time = datetime.now(timezone.utc) - timedelta(days=4)
+    beam.conn.executemany(
+        "INSERT INTO working_memory "
+        "(id, content, source, timestamp, session_id, scope, importance) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("older", OLDER_TEXT, "conversation", older_time.isoformat(),
+             beam.session_id, "global", 0.8),
+            ("newer", NEWER_TEXT, "conversation",
+             (older_time + timedelta(hours=5)).isoformat(),
+             beam.session_id, "global", 0.8),
+        ],
+    )
+    beam.conn.commit()
+    monkeypatch.setattr(
+        beam, "_embedding_map",
+        lambda ids: {row_id: np.array([1.0, 0.0]) for row_id in ids},
+    )
+    monkeypatch.setattr(
+        BeamMemory, "_detect_conflicts", lambda self, rows: [("older", "newer")]
+    )
+    monkeypatch.setattr(lcd, "LLM_CONFLICT_DETECTION_ENABLED", True)
+    monkeypatch.setattr(lcd, "conflict_endpoint_is_safe", lambda: True)
+    correct_fact = f"Corrected fact: {OLDER_TEXT} / {NEWER_TEXT}"
+    monkeypatch.setattr(
+        lcd, "validate_conflict_pair",
+        lambda older, newer, **kwargs: (True, 0.98, correct_fact, "valid"),
+    )
+    yield beam
+    beam.conn.close()
+
+
+@pytest.mark.parametrize("forgotten_id", ["older", "newer"])
+def test_forget_removes_sleep_conflict_text_from_memory_validations(
+    conflict_beam, forgotten_id,
+):
+    beam = conflict_beam
+    result = beam.sleep(force=True)
+    assert result["conflicts_resolved"] == 1
+    before = beam.conn.execute(
+        "SELECT memory_id, new_content FROM memory_validations"
+    ).fetchall()
+    assert len(before) == 1
+    assert before[0]["new_content"] == (
+        f"Corrected fact: {OLDER_TEXT} / {NEWER_TEXT}"
+    )
+
+    assert beam.forget_working(forgotten_id) is True
+
+    forgotten_text = OLDER_TEXT if forgotten_id == "older" else NEWER_TEXT
+    rows = beam.conn.execute(
+        "SELECT memory_id, new_content, note FROM memory_validations"
+    ).fetchall()
+    assert all(
+        forgotten_text not in (row["new_content"] or "")
+        for row in rows
+    )
+    if forgotten_id == "older":
+        assert rows == []
+    else:
+        assert len(rows) == 1
+        assert rows[0]["memory_id"] == "older"
+        assert rows[0]["new_content"] is None
