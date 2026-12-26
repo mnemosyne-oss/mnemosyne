@@ -38,11 +38,7 @@ MODALITIES: FrozenSet[str] = frozenset({"image", "video", "audio", "document"})
 def modality_enabled() -> bool:
     """Whether the operator has opted in to outbound modality calls.
 
-    **Read at call time, never cached in a module constant.** ``local_llm.py:54``
-    reads ``MNEMOSYNE_HOST_LLM_ENABLED`` at import, which makes it impossible to
-    monkeypatch and therefore impossible to test honestly. Repeating that here
-    would fail in the worst direction: the privacy test passes (the flag was
-    unset at import) while production dials out (the operator set it later).
+    Read at call time so the operator's current opt-in governs outbound calls.
 
     Defaults to **false**. A missing or unreadable config is a "no".
     """

@@ -2670,6 +2670,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             # contexts can suppress model-refresh mutation.
             self._beam.canonical_owner_id = self._canonical_owner()
             self._beam.agent_context = self._agent_context
+            self._beam._host_llm_hermes_home = self._hermes_home
             self._activate_in_module()
             if not read_only_context:
                 self._acquire_host_llm_backend_ownership()
@@ -3194,6 +3195,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         try:
             with self._ensure_beam_access_lock():
                 snapshot = self._auto_sleep_snapshot_locked()
+                hermes_home = getattr(self._beam, "_host_llm_hermes_home", None)
             if snapshot is not None:
                 working, eligible, sleep_args = snapshot
                 logger.info("Mnemosyne auto-sleep: working=%d, eligible=%d > threshold=%d", working, eligible, self._auto_sleep_threshold)
@@ -3212,6 +3214,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                                 return
                             BeamClass = _get_beam_class()
                             sleep_beam = BeamClass(**sleep_args)
+                            sleep_beam._host_llm_hermes_home = hermes_home
                             result = sleep_beam.sleep()
                     except Exception as inner:
                         _log_sleep_outcome("auto-sleep", started, error=inner)
@@ -5112,6 +5115,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     "author_type": beam.author_type,
                     "channel_id": beam.channel_id,
                 }
+                hermes_home = getattr(beam, "_host_llm_hermes_home", None)
                 beam_lock = self._ensure_beam_access_lock()
 
             def _sleep_with_logging():
@@ -5125,6 +5129,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                             return
                         BeamClass = _get_beam_class()
                         sleep_beam = BeamClass(**sleep_args)
+                        sleep_beam._host_llm_hermes_home = hermes_home
                         result = sleep_beam.sleep()
                 except Exception as inner:
                     _log_sleep_outcome("session-end", started, error=inner)

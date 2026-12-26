@@ -18,9 +18,14 @@ Usage:
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
+import stat
 import threading
+import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -47,7 +52,6 @@ REQUIRES_RESTART: Set[str] = {
     "vec_type",
     "llm_repo",
     "llm_file",
-    "host_llm_enabled",
     "author_id",
     "author_type",
     "channel_id",
@@ -357,12 +361,165 @@ DEFAULTS: Dict[str, Any] = {
 }
 
 
-def _default_config_path() -> Path:
+_ACCESS_ACL = "system.posix_acl_access"
+_NO_ATTRIBUTE = getattr(errno, "ENODATA", None)
+
+
+def _read_acl(target: Path) -> Optional[bytes]:
+    """The Linux access ACL of ``target``, or None where there is none."""
+    if not hasattr(os, "getxattr"):
+        return None
+    try:
+        return os.getxattr(target, _ACCESS_ACL)
+    except OSError as exc:
+        if exc.errno not in (_NO_ATTRIBUTE, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        return None
+
+
+def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[bytes]:
+    """Give ``temporary`` the permissions of ``target``, ACL included (Linux).
+    Returns the ACL that was copied.
+
+    With an ACL, the group bits of the mode are its mask, so a mode copied
+    without it could grant the owning group access it did not have.
+    """
+    unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP)
+    cannot_keep = f"Not writing {target}: the replacement cannot keep its access ACL."
+    try:
+        acl = _read_acl(target)
+    except OSError as exc:
+        raise OSError(exc.errno, cannot_keep) from exc
+    # The mode and the ACL have to belong together before either is applied.
+    if target.stat().st_mode != mode:
+        raise OSError(f"Not writing {target}: its permissions changed while writing.")
+    if not hasattr(os, "getxattr"):
+        os.chmod(temporary, stat.S_IMODE(mode))
+        return None
+    try:
+        if acl is not None:
+            # The ACL sets the permission bits itself. A chmod with the mode
+            # read earlier could mix two versions of the permissions.
+            os.setxattr(temporary, _ACCESS_ACL, acl)
+            special = mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
+            if special:
+                # Added to the bits the ACL just set, not to those read earlier.
+                current = stat.S_IMODE(os.stat(temporary).st_mode)
+                os.chmod(temporary, current | special)
+        else:
+            # A default ACL on the folder must not add access the file lacked.
+            try:
+                os.removexattr(temporary, _ACCESS_ACL)
+            except OSError as remove_exc:
+                if remove_exc.errno not in (_NO_ATTRIBUTE, *unsupported):
+                    raise
+            os.chmod(temporary, stat.S_IMODE(mode))
+    except OSError as exc:
+        raise OSError(exc.errno, cannot_keep) from exc
+    return acl
+
+
+def _check_unchanged(target: Path, previous: os.stat_result, acl: Optional[bytes]) -> None:
+    """Refuse to publish permissions that ``target`` no longer has."""
+    current = target.stat()
+    if (current.st_mode, current.st_uid, current.st_gid, _read_acl(target)) != (
+        previous.st_mode,
+        previous.st_uid,
+        previous.st_gid,
+        acl,
+    ):
+        raise OSError(f"Not writing {target}: its permissions changed while writing.")
+
+
+@contextmanager
+def _atomic_config_write(path: Path):
+    """Replace config.yaml in one step so readers never see a partial file.
+
+    Keeps the mode, owner, group and Linux POSIX access ACL, and refuses to
+    write when it cannot keep them or when the file has other hard links. macOS
+    and Windows ACL entries are not carried over. A permission change made in
+    the instant between the last check and the swap goes unnoticed: no call
+    compares and replaces in one step.
+    """
+    target = Path(os.path.realpath(path))  # keep a symlinked config a symlink
+    staging = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        previous = target.stat()
+    except FileNotFoundError:
+        previous = None
+    if previous is not None and previous.st_nlink > 1:
+        raise OSError(
+            f"Not writing {target}: it has another hard link, which would keep "
+            "the old settings. Use a symlink to share one config."
+        )
+    # A replacement starts closed to everyone else: a reader that opened it
+    # before the permissions were copied would keep its handle.
+    create_mode = 0o666 if previous is None else 0o600
+    # An existing config is rewritten inside a folder only the owner can enter,
+    # so a grant on the draft, even a just revoked one, cannot be used before
+    # the file is published. Windows would keep the folder's ACL on the file.
+    private = previous is not None and os.name != "nt"
+    temporary = staging / target.name if private else staging
+    try:
+        if private:
+            os.mkdir(staging, 0o700)
+        with open(
+            temporary,
+            "x",
+            encoding="utf-8",
+            opener=lambda name, flags: os.open(name, flags, create_mode),
+        ) as handle:
+            if previous is not None:
+                if hasattr(os, "chown"):
+                    for what, uid, gid in (
+                        ("group", -1, previous.st_gid),
+                        ("owner", previous.st_uid, -1),
+                    ):
+                        try:
+                            os.chown(temporary, uid, gid)
+                        except PermissionError as exc:
+                            raise PermissionError(
+                                f"Not writing {target}: the replacement cannot keep its {what}. "
+                                "Run as the file's owner."
+                            ) from exc
+            yield handle
+        # Permissions come last: the file stays private while it is written.
+        if previous is not None:
+            acl = _copy_mode_and_acl(target, temporary, previous.st_mode)
+        for attempt in range(5):
+            # Checked right before the swap. No call compares and replaces in
+            # one step, so a change in that instant still goes unnoticed.
+            if previous is not None:
+                _check_unchanged(target, previous, acl)
+            try:
+                os.replace(temporary, target)
+                break
+            except PermissionError:
+                # Windows refuses the swap while a reader holds the file open.
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+    finally:
+        try:
+            try:
+                temporary.unlink(missing_ok=True)
+            except PermissionError:
+                # Windows does not delete a read-only file.
+                os.chmod(temporary, stat.S_IREAD | stat.S_IWRITE)
+                temporary.unlink(missing_ok=True)
+            if private and staging.is_dir():
+                staging.rmdir()
+        except OSError:
+            # Never replace the write error with a cleanup error.
+            logger.warning("Could not remove temporary config file %s", staging, exc_info=True)
+
+
+def _default_config_path(hermes_home: Optional[str] = None) -> Path:
     """Resolve the config.yaml path."""
     data_dir = os.environ.get("MNEMOSYNE_DATA_DIR")
     if data_dir:
         return Path(data_dir) / "config.yaml"
-    hermes_home = os.environ.get("HERMES_HOME")
+    hermes_home = hermes_home or os.environ.get("HERMES_HOME")
     if hermes_home:
         return Path(hermes_home) / "mnemosyne" / "config.yaml"
     return Path.home() / ".hermes" / "mnemosyne" / "config.yaml"
@@ -485,7 +642,7 @@ class MnemosyneConfig:
                     seed_data[key] = default_val
 
             self._config_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._config_path, "w") as f:
+            with _atomic_config_write(self._config_path) as f:
                 f.write("# Mnemosyne config — edit freely, hot-reload with `mnemosyne config reload`\n")
                 f.write("# Precedence: config.yaml > env vars > hardcoded defaults\n")
                 f.write("# Values below reflect your current env vars where set, otherwise defaults.\n")
@@ -738,7 +895,7 @@ class MnemosyneConfig:
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Write back
-        with open(self._config_path, "w") as f:
+        with _atomic_config_write(self._config_path) as f:
             yaml.dump(existing, f, default_flow_style=False, sort_keys=True)
 
         # Refresh cache
@@ -770,7 +927,7 @@ class MnemosyneConfig:
         existing.update(items)
 
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._config_path, "w") as f:
+        with _atomic_config_write(self._config_path) as f:
             yaml.dump(existing, f, default_flow_style=False, sort_keys=True)
 
         self._yaml_mtime = 0.0
@@ -838,14 +995,14 @@ def get(key: str, default: Any = None) -> Any:
     return get_config().get(key, default)
 
 
-def peek(key: str, default: Any = None) -> Any:
+def peek(key: str, default: Any = None, *, config_path: Optional[Path] = None) -> Any:
     """Read one config value without creating or seeding config.yaml.
 
     Uses the same YAML key resolution and ``config.yaml > env > default``
     precedence as :func:`get`. Suitable for import-time lookups because it
     reads the file directly without initializing the shared config instance.
     """
-    path = _default_config_path()
+    path = config_path or _default_config_path()
     try:
         # Path.exists() still propagates EACCES for an unreadable parent;
         # read-only callers must not fail on a config they cannot reach.
@@ -870,9 +1027,9 @@ def peek(key: str, default: Any = None) -> Any:
     return default
 
 
-def peek_bool(key: str, default: bool = False) -> bool:
+def peek_bool(key: str, default: bool = False, *, config_path: Optional[Path] = None) -> bool:
     """Boolean variant of :func:`peek`; never seeds config.yaml."""
-    val = peek(key)
+    val = peek(key, config_path=config_path)
     if val is None:
         return default
     if isinstance(val, bool):
