@@ -9678,7 +9678,10 @@ class BeamMemory:
             ).rowcount > 0
         else:
             facts_deleted = False
-        if include_validations:
+        if (
+            include_validations
+            and not BeamMemory._memory_has_surviving_parent(cursor, memory_id)
+        ):
             BeamMemory._delete_memory_validation_history(cursor, memory_id)
         return facts_deleted
 

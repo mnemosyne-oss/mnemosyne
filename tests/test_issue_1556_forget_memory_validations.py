@@ -115,6 +115,85 @@ def test_forget_ignores_non_string_replacement_id_in_validation_note(conflict_be
     assert row["new_content"] == "unrelated text"
 
 
+def test_derived_cleanup_keeps_validation_history_when_tier_survives(tmp_path):
+    beam = BeamMemory(session_id="owner", db_path=tmp_path / "shared.db")
+    try:
+        beam.conn.execute(
+            "INSERT INTO episodic_memory (id, content, session_id, scope) "
+            "VALUES ('shared', 'summary', 'owner', 'session')"
+        )
+        beam.conn.execute(
+            "INSERT INTO memory_validations "
+            "(memory_id, validator, action, new_content) "
+            "VALUES ('shared', 'llm_conflict', 'invalidated', 'shared text')"
+        )
+        beam.conn.execute(
+            "INSERT INTO memory_validations "
+            "(memory_id, validator, action, new_content, note) "
+            "VALUES ('other', 'llm_conflict', 'invalidated', 'shared text', ?)",
+            (json.dumps({"replacement_id": "shared"}),),
+        )
+        beam.conn.commit()
+
+        assert BeamMemory._delete_derived_memory_rows(beam.conn, "shared") is False
+
+        rows = {
+            row["memory_id"]: row["new_content"]
+            for row in beam.conn.execute(
+                "SELECT memory_id, new_content FROM memory_validations"
+            )
+        }
+        assert rows == {"shared": "shared text", "other": "shared text"}
+    finally:
+        beam.conn.close()
+
+
+def test_trim_removes_sleep_conflict_text_from_memory_validations(tmp_path, monkeypatch):
+    import mnemosyne.core.beam as beam_module
+
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setattr(beam_module, "WORKING_MEMORY_MAX_ITEMS", 1)
+    beam = BeamMemory(session_id="owner", db_path=tmp_path / "trim.db")
+    try:
+        trimmed_id = beam.remember(
+            "old memory text for trim", source="conversation", scope="global"
+        )
+        beam.conn.execute(
+            "INSERT INTO memory_validations "
+            "(memory_id, validator, action, new_content) "
+            "VALUES (?, 'llm_conflict', 'invalidated', ?)",
+            (trimmed_id, "old memory text for trim"),
+        )
+        beam.conn.execute(
+            "INSERT INTO memory_validations "
+            "(memory_id, validator, action, new_content, note) "
+            "VALUES ('replacement', 'llm_conflict', 'invalidated', ?, ?)",
+            ("old memory text for trim",
+             json.dumps({"replacement_id": trimmed_id})),
+        )
+        beam.conn.execute(
+            "UPDATE working_memory SET timestamp = ? WHERE id = ?",
+            ("2020-01-01T00:00:00+00:00", trimmed_id),
+        )
+        beam.conn.commit()
+
+        beam.remember("new memory text stays", source="conversation", scope="global")
+
+        assert beam.conn.execute(
+            "SELECT COUNT(*) FROM working_memory WHERE id = ?", (trimmed_id,)
+        ).fetchone()[0] == 0
+        assert beam.conn.execute(
+            "SELECT COUNT(*) FROM memory_validations WHERE memory_id = ?",
+            (trimmed_id,),
+        ).fetchone()[0] == 0
+        row = beam.conn.execute(
+            "SELECT new_content FROM memory_validations WHERE memory_id = 'replacement'"
+        ).fetchone()
+        assert row["new_content"] is None
+    finally:
+        beam.conn.close()
+
+
 def test_legacy_only_forget_clears_validation_history(tmp_path):
     memory = Mnemosyne(session_id="owner", db_path=tmp_path / "legacy.db")
     try:
