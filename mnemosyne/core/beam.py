@@ -15915,6 +15915,52 @@ class BeamMemory:
         # beam.sleep() calls above ran with _fleet_census=False.
         return self._attach_fleet_conflict_census(result)
 
+    def _supersede_with_provenance(
+        self, older_id: str, newer_id: str, note: Dict, *, bank: str,
+    ) -> bool:
+        """Supersede `older_id` and record why, as one unit.
+
+        Returns False, leaving the row untouched, when the row cannot be
+        superseded or its `memory_validations` record cannot be written.
+        The record holds no memory text: forgetting a memory does not remove it.
+        """
+        owns_transaction = not self.conn.in_transaction
+        try:
+            with _guarded_transaction(self.conn):
+                # Begin before invalidate() so it joins this transaction
+                # instead of committing an unlogged supersession itself.
+                if owns_transaction:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                if not self.invalidate(
+                    older_id, replacement_id=newer_id, bank=bank,
+                    defer_cache_invalidation=True,
+                ):
+                    return False
+                cursor = self.conn.execute(
+                    "INSERT INTO memory_validations"
+                    " (memory_id, validator, action, new_content, note)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (older_id, "llm_conflict", "invalidated", "", json.dumps(note)),
+                )
+                if cursor.rowcount != 1:
+                    raise sqlite3.IntegrityError("Conflict provenance was not inserted")
+        except Exception as exc:
+            # Exception messages may contain memory content.
+            logger.warning(
+                "Cross-session conflict persistence failed (%s); pair left unresolved",
+                type(exc).__name__,
+            )
+            return False
+        if owns_transaction:
+            self._invalidate_query_cache_after_commit("resolve.conflict")
+        else:
+            self._invalidate_query_cache()
+            # A reader can refill the cache before the outer commit.
+            self.conn._after_commit_hooks.append(
+                lambda: self._invalidate_query_cache_after_commit("resolve.conflict")
+            )
+        return True
+
     def resolve_cross_session_conflicts(
         self,
         dry_run: bool = False,
@@ -15934,9 +15980,15 @@ class BeamMemory:
         (recall already filters `superseded_by IS NULL`, so the loser vanishes
         from every surface while its history is preserved).
 
+        An apply writes one `memory_validations` row (`validator='llm_conflict'`,
+        the replacement id, confidence and model in `note`) in the same
+        transaction as each supersession. If that row cannot be written, the
+        supersession is rolled back and the pair stays unresolved.
+
         Confirmation is LLM-backed via `validate_conflict_pair` only when
         `MNEMOSYNE_LLM_CONFLICT_DETECTION` is on *and* this is an explicit apply
-        (`dry_run=False`). A dry run is deterministic by default (no LLM calls,
+        (`dry_run=False`). With the flag off, detector pairs are reported in
+        `pairs_flagged` only: heuristics alone never supersede a row. A dry run is deterministic by default (no LLM calls,
         no memory supersession). Passing `llm_eval=True` invokes LLM vetting
         and can write cost records, but still never supersedes memories. Both
         modes return aggregate counters, not pair identities, similarity scores
@@ -16084,6 +16136,7 @@ class BeamMemory:
             grouped[key].sort(key=lambda x: (x.get("timestamp") or ""))
 
         from mnemosyne.core.llm_conflict_detector import (
+            CONFLICT_LLM_MODEL,
             LLM_CONFLICT_DETECTION_ENABLED,
             validate_conflict_pair,
         )
@@ -16143,7 +16196,11 @@ class BeamMemory:
                     continue
                 if older.get("superseded_by") or newer.get("superseded_by"):
                     continue
-                confirmed = True
+                # Heuristics alone never retire a row. Cosine similarity cannot
+                # tell a contradiction from a restatement, so without the flag
+                # (and without an llm_eval preview) the pair stays unresolved.
+                confirmed = LLM_CONFLICT_DETECTION_ENABLED
+                confidence = None
                 # LLM confirmation runs on an explicit apply when the env flag
                 # is on; a dry run is deterministic by default but can opt into
                 # LLM vetting via llm_eval=True. The preview reports aggregate
@@ -16206,7 +16263,13 @@ class BeamMemory:
                 # rules. A preview never calls invalidate(); a later apply may
                 # observe different state or validation responses.
                 mutated = dry_run
-                if not dry_run and self.invalidate(older_id, replacement_id=newer_id):
+                if not dry_run and self._supersede_with_provenance(
+                    older_id, newer_id,
+                    {"confidence": confidence, "replacement_id": newer_id,
+                     "model": CONFLICT_LLM_MODEL, "resolver": "cross_session",
+                     "bank": older["_table"]},
+                    bank=older["_table"],
+                ):
                     invalidated += 1
                     mutated = True
                 if mutated:
@@ -16240,6 +16303,13 @@ class BeamMemory:
                 except Exception:
                     logger.debug(
                         "cross-session verdict cache flush skipped", exc_info=True)
+
+        if pairs_flagged and not LLM_CONFLICT_DETECTION_ENABLED and not llm_eval:
+            logger.info(
+                "cross-session conflicts: %d pair(s) flagged, not superseding "
+                "(enable MNEMOSYNE_LLM_CONFLICT_DETECTION to resolve them)",
+                pairs_flagged,
+            )
 
         if dry_run:
             status = "dry_run"
