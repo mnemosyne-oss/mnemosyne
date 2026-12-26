@@ -581,6 +581,8 @@ def _format_prefetch_content(content: str, limit: int) -> str:
 # Minimum spacing between lazy re-attempts of a transiently-failed init
 # (see _maybe_retry_init). One minute keeps retry cost negligible while
 # recovering within a turn or two of a lock storm passing.
+from . import failure_assist as _failure_notes  # noqa: E402
+
 _INIT_RETRY_INTERVAL_S = 60.0
 
 _PREFETCH_TOP_K = 5
@@ -2253,6 +2255,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             hermes_home=self._hermes_home or os.environ.get("HERMES_HOME", ""),
             agent_identity=getattr(self, "_agent_identity", "") or "",
         )
+        _failure_notes.attach(self).disarm()
 
     @property
     def name(self) -> str:
@@ -3039,6 +3042,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def initialize(self, session_id: str, **kwargs) -> None:
         """Initialize Mnemosyne beam for this session."""
         _announce_embedding_engine_unavailable()
+        _failure_notes.attach(self).disarm()
         with self._ensure_beam_access_lock():
             with self._ensure_surface_adapter_lock():
                 previous_ambient = self.__dict__.get("_ambient_key", "default")
@@ -3069,6 +3073,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     # (#1050 review point 2, `_init_key` residue probe).
                     self.__dict__["_init_home"] = None
                     self.__dict__["_init_profile"] = None
+
+        _failure_notes.attach(self).arm(kwargs)
 
     def _restore_ambient_if_dead(self, previous_ambient: str) -> None:
         """Give the out-of-turn reads back to the previous ambient home.
@@ -3514,7 +3520,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 return ""
             lines = ["## Mnemosyne Context"]
             content_limit = _prefetch_content_char_limit()
+            # Scheduled runs keep the ordinary prefetch output even when opted in.
+            batch = (
+                _failure_notes.Recent()
+                if _failure_notes.enabled() and not _failure_notes.scheduled(self, session_id)
+                else None
+            )
             for r in filtered:
+                if batch is not None and batch.repeated(r):
+                    continue
                 content = _format_prefetch_content(
                     r.get("content", ""),
                     content_limit,
@@ -3533,6 +3547,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     # from — contamination is otherwise undetectable by the victim.
                     _home = str(getattr(self._beam, "db_path", "") or "?")
                     prov = f" [owner={r.get('canonical_owner') or '?'} home={_home}]"
+                if batch is not None:
+                    batch.remember(r)
+                    label = _failure_notes.attribution(r)
+                    if label:
+                        source_tag = ""
+                        prov += " " + label
                 lines.append(f"  [{ts}] (importance {imp:.2f}{source_tag}){trust_tag}{prov} {content}")
             return "\n".join(lines)
         except Exception as e:
@@ -5956,6 +5976,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
         with self._ensure_beam_access_lock():
             self._turn_count = turn_number
+        _failure_notes.attach(self).start(message)
 
     def on_pre_compress(self, messages, **kwargs):
         """Release all exclusions before ANY compression attempt.
@@ -5979,6 +6000,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         **kwargs: Any,
     ) -> None:
         """Rebind session-scoped state after Hermes rotates the active session."""
+        _failure_notes.attach(self).rotate()
         # Capture before deleting: the verbatim-ledger reset below consults
         # both rotation flags.
         ledger_clear = reset or rewound
@@ -6031,6 +6053,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # the daemon-thread pattern already used by _maybe_auto_sleep above:
         # the thread keeps running in the background if it overruns, but the
         # main shutdown path is freed after the join timeout.
+        _failure_notes.attach(self).stop()
         if not self._beam:
             return
         try:
@@ -6129,6 +6152,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     SHUTDOWN_DRAIN_TIMEOUT_SECONDS = _parse_env_float("MNEMOSYNE_SHUTDOWN_DRAIN_TIMEOUT", 2)
 
     def shutdown(self) -> None:
+        _failure_notes.attach(self).disarm()
         # If session_end's daemon thread is still consolidating when shutdown
         # arrives, briefly wait for it. Otherwise clearing the host backend
         # next would race with the in-flight summarize/extract call and a
@@ -6242,6 +6266,7 @@ def register_memory_provider(ctx):
             pass
         raise
     ctx.register_memory_provider(provider)
+    _failure_notes.register_hook(ctx, provider)
     # Keep the first module-level provider stable for callers of the legacy
     # handler helpers, but never reuse it for a new Hermes registration. Each
     # agent build owns its provider identity and Beam lifecycle independently.
