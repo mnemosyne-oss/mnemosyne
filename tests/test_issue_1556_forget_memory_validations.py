@@ -1,5 +1,6 @@
 """Regression tests for issue #1556: forget must not leave memory text in memory_validations."""
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -81,3 +82,21 @@ def test_forget_removes_sleep_conflict_text_from_memory_validations(
         assert len(rows) == 1
         assert rows[0]["memory_id"] == "older"
         assert rows[0]["new_content"] is None
+
+
+def test_forget_ignores_non_string_replacement_id_in_validation_note(conflict_beam):
+    beam = conflict_beam
+    beam.conn.execute(
+        "INSERT INTO memory_validations "
+        "(memory_id, validator, action, new_content, note) "
+        "VALUES (?, ?, ?, ?, ?)",
+        ("other", "llm_conflict", "invalidated", "unrelated text",
+         json.dumps({"replacement_id": ["older"]})),
+    )
+    beam.conn.commit()
+
+    assert beam.forget_working("older") is True
+    row = beam.conn.execute(
+        "SELECT new_content FROM memory_validations WHERE memory_id = 'other'"
+    ).fetchone()
+    assert row["new_content"] == "unrelated text"

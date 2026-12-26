@@ -9706,21 +9706,29 @@ class BeamMemory:
                 f"DELETE FROM memory_validations WHERE memory_id IN ({placeholders})",
                 chunk,
             )
+        redact_ids = []
         for validation_id, raw_note in cursor.execute(
             "SELECT validation_id, note FROM memory_validations "
-            "WHERE new_content IS NOT NULL AND new_content <> '' "
+            "WHERE validator = 'llm_conflict' "
+            "AND new_content IS NOT NULL AND new_content <> '' "
             "AND note IS NOT NULL AND note LIKE '%\"replacement_id\"%'"
         ).fetchall():
             try:
                 note = json.loads(raw_note)
             except (TypeError, ValueError, RecursionError):
                 continue
-            if isinstance(note, dict) and note.get("replacement_id") in ids:
-                cursor.execute(
-                    "UPDATE memory_validations SET new_content = NULL "
-                    "WHERE validation_id = ?",
-                    (validation_id,),
-                )
+            if not isinstance(note, dict):
+                continue
+            replacement_id = note.get("replacement_id")
+            if isinstance(replacement_id, str) and replacement_id in ids:
+                redact_ids.append(validation_id)
+        for chunk in _recall_id_batches(conn, redact_ids):
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                "UPDATE memory_validations SET new_content = NULL "
+                f"WHERE validation_id IN ({placeholders})",
+                chunk,
+            )
 
     @staticmethod
     def _forget_consolidated_fact_source(cursor, memory_id: str) -> None:
