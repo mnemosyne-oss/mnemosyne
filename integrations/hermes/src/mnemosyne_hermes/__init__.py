@@ -4961,7 +4961,16 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         conn.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
                     conn.execute("DELETE FROM working_memory WHERE id = ?", (memory_id,))
                     if not target_beam._memory_has_surviving_parent(conn, memory_id):
-                        target_beam._delete_memory_validation_history(conn, memory_id)
+                        # The plugin releases on its own, and Core before #1556
+                        # has no purge helper: drop this memory's rows directly.
+                        purge = getattr(target_beam, "_delete_memory_validation_history", None)
+                        if purge is not None:
+                            purge(conn, memory_id)
+                        else:
+                            conn.execute(
+                                "DELETE FROM memory_validations WHERE memory_id = ?",
+                                (memory_id,),
+                            )
                 elif action == "update":
                     conn.execute(
                         "UPDATE working_memory SET content = ?, validator = ?, "
