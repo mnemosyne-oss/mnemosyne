@@ -4960,6 +4960,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     if gists_table is not None:
                         conn.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
                     conn.execute("DELETE FROM working_memory WHERE id = ?", (memory_id,))
+                    if not target_beam._memory_has_surviving_parent(conn, memory_id):
+                        target_beam._delete_memory_validation_history(conn, memory_id)
                 elif action == "update":
                     conn.execute(
                         "UPDATE working_memory SET content = ?, validator = ?, "

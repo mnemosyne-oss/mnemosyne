@@ -735,6 +735,8 @@ def _handle_validate(arguments: Dict[str, Any]) -> Dict[str, Any]:
                 conn.execute("DELETE FROM working_memory WHERE id = ?", (memory_id,))
                 target_beam._delete_derived_memory_rows(conn, memory_id)
                 target_beam._delete_orphaned_legacy_mirror(conn, memory_id)
+                if not target_beam._memory_has_surviving_parent(conn, memory_id):
+                    target_beam._delete_memory_validation_history(conn, memory_id)
             elif action == "update":
                 conn.execute(
                     "UPDATE working_memory SET content = ?, validator = ?, "
