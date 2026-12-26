@@ -84,6 +84,23 @@ def test_sleep_leaves_a_pair_edited_during_validation(beam, monkeypatch, edited)
     assert _live(beam, "working_memory", "row-0")
     assert _audit_count(beam) == 0
 
+    # Neither row is finished: nothing was summarised from the text read before
+    # the edit, and the next pass validates the pair as it reads now.
+    assert result["consolidated_ids"] == []
+    assert [tuple(row) for row in beam.conn.execute(
+        "SELECT consolidated_at, consolidation_claimed_at FROM working_memory ORDER BY id"
+    )] == [(None, None), (None, None)]
+    seen = []
+
+    def validate(older, newer, **kwargs):
+        seen.append((older, newer))
+        return True, 0.9, "x", "valid"
+
+    monkeypatch.setattr(lcd, "validate_conflict_pair", validate)
+    again = beam.sleep(force=True)
+    assert again["conflicts_resolved"] == 1
+    assert "lunch is at noon" in seen[0]
+
 
 def _private_row(memory, memory_id):
     memory.conn.execute(

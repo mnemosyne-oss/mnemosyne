@@ -15328,6 +15328,8 @@ class BeamMemory:
         pairs_skipped_budget = 0
         superseded_older_ids = set()
         cross_scope_retired_ids = set()
+        # Rows edited while their pair was being validated.
+        changed_ids = set()
         # Validate same-source conflicts before building scope-specific summaries.
         for items in by_source.values():
             # --- Phase 1: heuristic conflict detection (no LLM) ---
@@ -15373,11 +15375,16 @@ class BeamMemory:
                             with _guarded_transaction(self.conn):
                                 if not self.conn.in_transaction:
                                     self.conn.execute("BEGIN IMMEDIATE")
-                                invalidated = self._reviewed_text_unchanged(tuple(
+                                unchanged = self._reviewed_text_unchanged(tuple(
                                     ("working_memory", mid, content_map[mid])
                                     for mid in (older_id, newer_id)
-                                )) and self.invalidate(
-                                    older_id, replacement_id=newer_id, defer_cache_invalidation=True,
+                                ))
+                                if not unchanged:
+                                    changed_ids.update((older_id, newer_id))
+                                invalidated = unchanged and self.invalidate(
+                                    older_id, replacement_id=newer_id,
+                                    bank="working_memory", replacement_bank="working_memory",
+                                    defer_cache_invalidation=True,
                                 )
                                 if invalidated:
                                     validation_cursor = self.conn.execute(
@@ -15446,8 +15453,25 @@ class BeamMemory:
                             "MNEMOSYNE_LLM_CONFLICT_DETECTION",
                         )
 
+        # A changed row is neither summarised from the text read earlier nor
+        # marked done: release our claim so a later pass validates it again.
+        changed_ids -= superseded_older_ids
+        if changed_ids:
+            for _chunk in _recall_id_batches(self.conn, list(changed_ids), 1):
+                placeholders = ",".join("?" * len(_chunk))
+                cursor.execute(
+                    "UPDATE working_memory SET consolidated_at = NULL, consolidation_claimed_at = NULL "
+                    f"WHERE id IN ({placeholders}) AND consolidation_claimed_at = ?",
+                    (*_chunk, claim_stamp),
+                )
+            self.conn.commit()
+            self._invalidate_query_cache_after_commit("sleep.release")
+
         for (source, aggregated_scope), items in grouped.items():
-            items = [item for item in items if item["id"] not in cross_scope_retired_ids]
+            items = [
+                item for item in items
+                if item["id"] not in cross_scope_retired_ids and item["id"] not in changed_ids
+            ]
             if not items:
                 continue
             lines = [item["content"] for item in items]
