@@ -9012,6 +9012,7 @@ class BeamMemory:
     def invalidate(
         self, memory_id: str, replacement_id: str = None, *,
         bank: Optional[str] = None,
+        replacement_bank: Optional[str] = None,
         defer_cache_invalidation: bool = False,
     ) -> bool:
         """
@@ -9025,12 +9026,14 @@ class BeamMemory:
         `episodic_memory`) when id values are shared across banks: without it,
         the target is resolved working-first, which can supersede the wrong
         bank's row when a duplicate id exists in both. `None` preserves the
-        existing working-first behavior.
+        existing working-first behavior. `replacement_bank` binds the replacement
+        lookup the same way.
         With defer_cache_invalidation=True, the caller must invalidate the
         query cache after committing its complete logical operation.
         """
-        if bank is not None and bank not in ("working_memory", "episodic_memory"):
-            raise ValueError(f"invalid bank: {bank!r}")
+        for name in (bank, replacement_bank):
+            if name is not None and name not in ("working_memory", "episodic_memory"):
+                raise ValueError(f"invalid bank: {name!r}")
         if replacement_id and replacement_id == memory_id:
             return False
 
@@ -9069,7 +9072,11 @@ class BeamMemory:
             target_where = "id = ? AND (session_id = ? OR scope = 'global')"
             target_params = (now, replacement_id, memory_id, self.session_id)
             if replacement_id:
-                for table in ("working_memory", "episodic_memory"):
+                replacement_banks = (
+                    (replacement_bank,) if replacement_bank is not None
+                    else ("working_memory", "episodic_memory")
+                )
+                for table in replacement_banks:
                     cursor.execute(
                         f"""SELECT 1 FROM {table}
                             WHERE id = ? AND (session_id = ? OR scope = 'global') {active}
@@ -9119,6 +9126,19 @@ class BeamMemory:
                 self.conn._after_commit_hooks.append(
                     lambda: self._invalidate_query_cache_after_commit("invalidate")
                 )
+        return True
+
+    def _reviewed_text_unchanged(self, reviewed: Tuple[Tuple[str, str, str], ...]) -> bool:
+        """True if every (table, id, content) still holds the text a verdict was
+        given for. Call inside the write transaction that acts on the verdict.
+        """
+        for table, memory_id, content in reviewed:
+            row = self.conn.execute(
+                f"SELECT content FROM {table} WHERE id = ?", (memory_id,)
+            ).fetchone()
+            if row is None or row[0] != content:
+                logger.info("Conflict pair changed during validation; left unresolved")
+                return False
         return True
 
     def _embedding_map(self, memory_ids: List[str]) -> Dict[str, np.ndarray]:
@@ -15353,7 +15373,10 @@ class BeamMemory:
                             with _guarded_transaction(self.conn):
                                 if not self.conn.in_transaction:
                                     self.conn.execute("BEGIN IMMEDIATE")
-                                invalidated = self.invalidate(
+                                invalidated = self._reviewed_text_unchanged(tuple(
+                                    ("working_memory", mid, content_map[mid])
+                                    for mid in (older_id, newer_id)
+                                )) and self.invalidate(
                                     older_id, replacement_id=newer_id, defer_cache_invalidation=True,
                                 )
                                 if invalidated:
@@ -15915,15 +15938,18 @@ class BeamMemory:
         # beam.sleep() calls above ran with _fleet_census=False.
         return self._attach_fleet_conflict_census(result)
 
-    def _supersede_with_provenance(
-        self, older_id: str, newer_id: str, note: Dict, *, bank: str,
-    ) -> bool:
-        """Supersede `older_id` and record why, as one unit.
+    def _supersede_with_provenance(self, older: Dict, newer: Dict, note: Dict) -> bool:
+        """Supersede `older` with `newer` and record why, as one unit.
 
-        Returns False, leaving the row untouched, when the row cannot be
-        superseded or its `memory_validations` record cannot be written.
+        Both are scanned rows: `_table` names the bank and `content` is the text
+        the verdict was given for.
+
+        Returns False, leaving the row untouched, when either text changed since
+        the scan, the row cannot be superseded or its `memory_validations` record
+        cannot be written.
         The record holds no memory text: forgetting a memory does not remove it.
         """
+        older_id, newer_id = older["id"], newer["id"]
         owns_transaction = not self.conn.in_transaction
         try:
             with _guarded_transaction(self.conn):
@@ -15931,9 +15957,13 @@ class BeamMemory:
                 # instead of committing an unlogged supersession itself.
                 if owns_transaction:
                     self.conn.execute("BEGIN IMMEDIATE")
+                if not self._reviewed_text_unchanged(tuple(
+                    (row["_table"], row["id"], row["content"]) for row in (older, newer)
+                )):
+                    return False
                 if not self.invalidate(
-                    older_id, replacement_id=newer_id, bank=bank,
-                    defer_cache_invalidation=True,
+                    older_id, replacement_id=newer_id, bank=older["_table"],
+                    replacement_bank=newer["_table"], defer_cache_invalidation=True,
                 ):
                     return False
                 cursor = self.conn.execute(
@@ -16264,11 +16294,10 @@ class BeamMemory:
                 # observe different state or validation responses.
                 mutated = dry_run
                 if not dry_run and self._supersede_with_provenance(
-                    older_id, newer_id,
+                    older, newer,
                     {"confidence": confidence, "replacement_id": newer_id,
                      "model": CONFLICT_LLM_MODEL, "resolver": "cross_session",
-                     "bank": older["_table"]},
-                    bank=older["_table"],
+                     "bank": older["_table"], "replacement_bank": newer["_table"]},
                 ):
                     invalidated += 1
                     mutated = True
