@@ -4590,8 +4590,14 @@ def _wm_vec_weight() -> float:
 
 
 def _wm_sem_gate() -> float:
-    """Working-memory semantic gate threshold (``MNEMOSYNE_WM_SEM_GATE``, default 0.0 = off)."""
-    return _env_bounded_float("MNEMOSYNE_WM_SEM_GATE", 0.0)
+    """Working-memory semantic admission threshold (``MNEMOSYNE_WM_SEM_GATE``).
+
+    Defaults to ``EM_VEC_ADMIT`` (0.62 unless ``MNEMOSYNE_EM_VEC_ADMIT`` is set)
+    so strong semantic paraphrases in working memory qualify on the same
+    calibrated cosine floor as episodic memory. Set ``MNEMOSYNE_WM_SEM_GATE=0``
+    to disable working-memory semantic admission and require lexical overlap.
+    """
+    return _env_bounded_float("MNEMOSYNE_WM_SEM_GATE", EM_VEC_ADMIT)
 
 
 def _wm_cjk_bigram_enabled() -> bool:
@@ -6215,9 +6221,13 @@ def _vec_search_with_blobs(
     """
     vec_type = _vec_table_type_strict(conn)  # may raise; caller handles
     import numpy as _np
-    emb_arr = _np.array(embedding, dtype=_np.float32)
-    norm = _np.linalg.norm(emb_arr)
-    if norm > 0:
+    emb_arr = _np.asarray(embedding, dtype=_np.float32)
+    if emb_arr.ndim != 1 or emb_arr.size == 0:
+        return [], None
+    norm = float(_np.linalg.norm(emb_arr))
+    if not math.isfinite(norm):
+        return [], None
+    if norm > 0.0:
         emb_arr = emb_arr / norm
     emb_json = json.dumps(emb_arr.tolist())
     k = int(k)
@@ -7229,13 +7239,14 @@ def _wm_vec_search_sqlite(conn: sqlite3.Connection, query_embedding, k: int = 20
     """Search working-memory vectors via the dedicated sqlite-vec table."""
     if not _wm_vec_available(conn):
         return []
-    query_norm = np.linalg.norm(query_embedding)
-    if query_norm == 0:
+    emb_arr = np.asarray(query_embedding, dtype=np.float32)
+    if emb_arr.ndim != 1 or emb_arr.size == 0:
+        return []
+    query_norm = float(np.linalg.norm(emb_arr))
+    if not math.isfinite(query_norm) or query_norm == 0.0:
         return []
     vec_type = _effective_vec_type(conn, "vec_working")
-    emb_arr = np.array(query_embedding, dtype=np.float32)
-    if query_norm > 0:
-        emb_arr = emb_arr / query_norm
+    emb_arr = emb_arr / query_norm
     emb_json = json.dumps(emb_arr.tolist())
     k = int(k)
     # sqlite-vec applies its KNN `k` limit before the relational working-memory
@@ -7353,9 +7364,9 @@ def _wm_vec_search_sqlite(conn: sqlite3.Connection, query_embedding, k: int = 20
     # rows), and the compatibility scan truncates by cosine too.
     results.sort(key=lambda item: item["sim"], reverse=True)
     results = results[:k]
-    if vec_type in ("bit", "int8") and verify_gate_cosine and results:
-        # Bit distances and the saturated int8 sign-based boost are ranking
-        # signals. Use full vectors to enforce the cosine threshold.
+    if vec_type != "float32" and verify_gate_cosine and results:
+        # Bit distances, saturated int8 sign-based boosts, and distance-mapped
+        # arms are ranking signals. Use full vectors to enforce the cosine threshold.
         try:
             full_rows = _select_recall_rows_by_ids(
                 conn,
@@ -7410,22 +7421,20 @@ def _wm_vec_search_fallback(conn: sqlite3.Connection, query_embedding, k: int = 
     if not rows:
         return []
 
-    query_norm = np.linalg.norm(query_embedding)
-    if query_norm == 0:
+    query_arr = np.asarray(query_embedding, dtype=np.float32)
+    if query_arr.ndim != 1 or query_arr.size == 0:
         return []
-    query_unit = query_embedding / query_norm
+    query_norm = float(np.linalg.norm(query_arr))
+    if not math.isfinite(query_norm) or query_norm == 0.0:
+        return []
+    query_unit = query_arr / query_norm
 
     results = []
     for row in rows:
-        try:
-            vec = np.array(json.loads(row["embedding_json"]), dtype=np.float32)
-            vec_norm = np.linalg.norm(vec)
-            if vec_norm == 0:
-                continue
-            sim = float(np.dot(query_unit, vec / vec_norm))
-            results.append({"id": row["id"], "sim": sim})
-        except Exception:
+        sim = _wm_full_embedding_cosine(row["embedding_json"], query_unit)
+        if sim is None:
             continue
+        results.append({"id": row["id"], "sim": sim})
 
     results.sort(key=lambda x: x["sim"], reverse=True)
     return results[:k]
@@ -11731,7 +11740,7 @@ class BeamMemory:
 
         def _get_query_embedding():
             nonlocal query_embedding, query_embedding_computed
-            if not embeddings_available:
+            if not embeddings_available or not query or not query.strip():
                 return None
             if not query_embedding_computed:
                 query_embedding_computed = True
@@ -11969,6 +11978,18 @@ class BeamMemory:
                 )
         broad_multi_hit_query = len(query_words) >= 4 and len(matched_query_tokens) >= 2
         for row, row_lexical in zip(rows, wm_lexical, strict=True):
+            row_min_relevance = single_token_relevance if broad_multi_hit_query else min_relevance
+            vec_sim = wm_vec_sims.get(row["id"], 0.0)
+            safe_vec_sim = (
+                vec_sim if (vec_sim is not None and math.isfinite(vec_sim)) else 0.0
+            )
+            gate_sim = wm_gate_sims.get(row["id"])
+            sem_pass = (
+                sem_gate > 0.0
+                and gate_sim is not None
+                and math.isfinite(gate_sim)
+                and gate_sim >= sem_gate
+            )
             if wm_ranks and row["id"] in wm_ranks:
                 normalized = 1.0 - ((wm_ranks[row["id"]] - min_rank) / rng)
                 lexical = row_lexical
@@ -11978,14 +11999,17 @@ class BeamMemory:
                 # the candidate set, admit one-token-per-row hits so prefetch
                 # and multi-aspect recall can assemble the full answer without
                 # letting single-token nonsense queries leak through.
-                row_min_relevance = single_token_relevance if broad_multi_hit_query else min_relevance
-                relevance = max(lexical, (0.75 * lexical + 0.25 * normalized)) if lexical >= row_min_relevance else 0.0
+                if lexical >= row_min_relevance:
+                    relevance = max(lexical, (0.75 * lexical + 0.25 * normalized))
+                elif sem_pass:
+                    # Keep partial lexical signal when semantic admission qualifies
+                    # the row so an FTS hit is not scored below a non-FTS candidate
+                    # with the same lexical overlap.
+                    relevance = lexical
+                else:
+                    relevance = 0.0
             else:
                 relevance = row_lexical
-                row_min_relevance = single_token_relevance if broad_multi_hit_query else min_relevance
-            vec_sim = wm_vec_sims.get(row["id"], 0.0)
-            gate_sim = wm_gate_sims.get(row["id"])
-            sem_pass = gate_sim is not None and gate_sim >= sem_gate
             if (
                 relevance >= row_min_relevance
                 or sem_pass
@@ -11998,8 +12022,8 @@ class BeamMemory:
                 rc_share = (1.0 - iw) * 0.4
                 base_score = relevance * kw_share + row["importance"] * iw + (relevance ** 2) * 0.08
                 # Blend vector similarity into working memory score (weighted toward keyword precision)
-                if vec_sim > 0 and wm_vec_weight > 0.0:
-                    base_score = base_score * (1.0 - wm_vec_weight) + vec_sim * wm_vec_weight
+                if safe_vec_sim > 0 and wm_vec_weight > 0.0:
+                    base_score = base_score * (1.0 - wm_vec_weight) + safe_vec_sim * wm_vec_weight
                 score = base_score * (rc_share + (1.0 - rc_share) * decay)
                 score += _current_state_recency_bonus(query_words, row["content"])
                 # A literal leading-hyphen flag match ("--force") must not be
@@ -12030,7 +12054,7 @@ class BeamMemory:
                     "tier": "working",
                     "score": round(score, 4),
                     "keyword_score": round(relevance, 4),
-                    "dense_score": round(vec_sim, 4),
+                    "dense_score": round(safe_vec_sim, 4),
                     "fts_score": round(relevance, 4) if wm_ranks else 0.0,
                     "importance": row["importance"],
                     "recall_count": row["recall_count"] or 0,
@@ -13040,8 +13064,9 @@ class BeamMemory:
     # 31: Filter linear FTS candidates by eligibility before the pool limit.
     # 32: Preserve FTS fallback routing when every ranked match is excluded.
     # 33: Preserve relevant long notes when opt-in CJK bigram scoring is enabled.
+    # 34: Default working-memory semantic admission gate (EM_VEC_ADMIT) and vector edge guards.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 33
+    _ENHANCED_RECALL_CACHE_VERSION = 34
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.

@@ -41,7 +41,7 @@ def test_env_knobs_defaults_and_bounds(monkeypatch):
     monkeypatch.delenv("MNEMOSYNE_WM_CJK_BIGRAM", raising=False)
 
     assert _wm_vec_weight() == 0.20
-    assert _wm_sem_gate() == 0.0
+    assert _wm_sem_gate() == pytest.approx(beam_module.EM_VEC_ADMIT)
     assert _wm_cjk_bigram_enabled() is False
 
     monkeypatch.setenv("MNEMOSYNE_WM_VEC_WEIGHT", "0.55")
@@ -56,11 +56,14 @@ def test_env_knobs_defaults_and_bounds(monkeypatch):
     assert _wm_vec_weight() == 1.0
     assert _wm_sem_gate() == 0.0
 
+    monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0")
+    assert _wm_sem_gate() == 0.0
+
     for bad in ("not-a-number", "nan", "inf", "-inf"):
         monkeypatch.setenv("MNEMOSYNE_WM_VEC_WEIGHT", bad)
         monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", bad)
         assert _wm_vec_weight() == 0.20
-        assert _wm_sem_gate() == 0.0
+        assert _wm_sem_gate() == pytest.approx(beam_module.EM_VEC_ADMIT)
 
 
 def test_cjk_bigram_relevance_suppresses_kana_saturation(monkeypatch):
@@ -237,9 +240,14 @@ def test_wm_recall_sem_gate_admits_zero_lexical_paraphrase(tmp_path, monkeypatch
             lambda _conn, _emb, **_kw: [{"id": "paraphrase-target", "sim": 0.96}],
         )
 
-        # Without semantic gate, zero-lexical paraphrase is dropped
-        monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
+        # With semantic gate explicitly disabled, zero-lexical paraphrase is dropped
+        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0")
         assert memory.recall("完全に別の言い回し", top_k=5) == []
+
+        # Default semantic gate (EM_VEC_ADMIT) admits strong zero-lexical paraphrase (#1500)
+        monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
+        default_hits = memory.recall("完全に別の言い回し", top_k=5)
+        assert [h["id"] for h in default_hits] == ["paraphrase-target"]
 
         # Equality is inclusive, but a score just below the gate is rejected.
         monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.9601")
@@ -355,7 +363,12 @@ def test_bit_semantic_gate_verifies_bounded_candidates_with_full_embeddings(tmp_
         monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
         monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _query: query_vector)
         query = "東北沿岸地図を保管"
+        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0")
         assert memory.recall(query, _track_recall=False) == []
+
+        monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
+        default_hits = memory.recall(query, _track_recall=False)
+        assert [hit["id"] for hit in default_hits] == ["target"]
 
         monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.95")
         hits = memory.recall(query, _track_recall=False)
@@ -409,7 +422,11 @@ def test_sqlite_vec_semantic_gate_admission_by_backend(tmp_path, monkeypatch, ve
         monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
         monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _query: query_vector)
         query = "東北沿岸地図を保管"
+        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0")
         assert memory.recall(query, _track_recall=False) == []
+
+        monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
+        assert [hit["id"] for hit in memory.recall(query, _track_recall=False)] == ["target"]
 
         monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.95")
         hits = memory.recall(query, _track_recall=False)
@@ -480,7 +497,11 @@ def test_json_fallback_semantic_gate_admission(tmp_path, monkeypatch):
         monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
         monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda _query: query_vector)
         query = "東北沿岸地図を保管"
+        monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0")
         assert memory.recall(query, _track_recall=False) == []
+
+        monkeypatch.delenv("MNEMOSYNE_WM_SEM_GATE", raising=False)
+        assert [hit["id"] for hit in memory.recall(query, _track_recall=False)] == ["target"]
 
         monkeypatch.setenv("MNEMOSYNE_WM_SEM_GATE", "0.95")
         hits = memory.recall(query, _track_recall=False)
