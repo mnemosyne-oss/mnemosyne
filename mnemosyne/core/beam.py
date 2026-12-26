@@ -15453,19 +15453,10 @@ class BeamMemory:
                             "MNEMOSYNE_LLM_CONFLICT_DETECTION",
                         )
 
-        # A changed row is neither summarised from the text read earlier nor
-        # marked done: release our claim so a later pass validates it again.
+        # A changed row is not summarised from the text read earlier. It keeps
+        # this pass's claim, which holds it exempt from trim, and orphan
+        # recovery hands it to a later pass once the claim is stale.
         changed_ids -= superseded_older_ids
-        if changed_ids:
-            for _chunk in _recall_id_batches(self.conn, list(changed_ids), 1):
-                placeholders = ",".join("?" * len(_chunk))
-                cursor.execute(
-                    "UPDATE working_memory SET consolidated_at = NULL, consolidation_claimed_at = NULL "
-                    f"WHERE id IN ({placeholders}) AND consolidation_claimed_at = ?",
-                    (*_chunk, claim_stamp),
-                )
-            self.conn.commit()
-            self._invalidate_query_cache_after_commit("sleep.release")
 
         for (source, aggregated_scope), items in grouped.items():
             items = [
