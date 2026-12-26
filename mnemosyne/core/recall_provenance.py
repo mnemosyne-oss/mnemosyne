@@ -35,7 +35,8 @@ passthrough into `recall()` WITHOUT _skip_provenance, and those calls
 ARE logged. Calls with `explain=True` are ALSO not logged, and that is
 intentional: an explain call returns its own trace object, which is the
 audit surface for that call, so a provenance line would duplicate
-semantics rather than add them.
+semantics rather than add them. Untracked calls (`_track_recall=False`,
+used by read-only contexts) are not logged either.
 
 Lifecycle: the audit file can outlive its database. Call
 `cleanup_orphaned_provenance()` at BeamMemory init/upgrade time to

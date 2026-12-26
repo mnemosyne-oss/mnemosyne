@@ -1,0 +1,451 @@
+"""Acceptance cases for read-only cron on both Hermes providers (issue #1508)."""
+
+import importlib
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+from mnemosyne.core import beam as beam_module
+
+QUERY = "violet otter observatory"
+FACT = "The violet otter observatory opens on Thursday."
+
+
+@pytest.fixture(params=["hermes_memory_provider", "mnemosyne_hermes"])
+def provider_factory(request, tmp_path, monkeypatch):
+    from mnemosyne.core.config import MnemosyneConfig
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+    cls = importlib.import_module(request.param).MnemosyneMemoryProvider
+    providers = []
+
+    def make(**kwargs):
+        provider = cls()
+        providers.append(provider)
+        provider.initialize(session_id="test-cron", hermes_home=str(home), **kwargs)
+        return provider
+
+    yield make
+    for provider in reversed(providers):
+        provider.shutdown()
+    MnemosyneConfig.reset_instance()
+
+
+def initialized_cron(make, read_only):
+    seed = make(agent_context="primary")
+    row_id = seed._beam.remember(FACT, importance=0.95, scope="global", source="decision")
+    assert row_id
+    before = records(seed._beam.conn)
+    options = {"read_only_contexts": ["cron"]} if read_only else {"skip_contexts": []}
+    cron = make(agent_context="cron", **options)
+    assert cron._beam is not None
+    assert Path(cron._beam.db_path) == Path(seed._beam.db_path)
+    return cron, before
+
+
+def records(connection):
+    columns = "id, content, recall_count, last_recalled"
+    return {
+        tier: tuple(map(tuple, connection.execute(f"SELECT {columns} FROM {tier} ORDER BY id")))
+        for tier in ("working_memory", "episodic_memory")
+    }
+
+
+def read(provider, path):
+    if path == "recall":
+        return provider.handle_tool_call("mnemosyne_recall", {"query": QUERY})
+    return provider.prefetch(QUERY, session_id="test-cron")
+
+
+def select_strategy(monkeypatch, provider, strategy):
+    """Each recall strategy has its own guard for recall credit."""
+    if strategy == "linear":
+        monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+        return
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1")
+    # The polyphonic voices need a vector to find the seeded fact.
+    vector = np.zeros(beam_module.EMBEDDING_DIM, dtype=np.float32)
+    vector[0] = 1.0
+    conn = provider._beam.conn
+    conn.execute(
+        "INSERT OR REPLACE INTO memory_embeddings (memory_id, embedding_json, model) "
+        "SELECT id, ?, 'test-model' FROM working_memory WHERE content = ?",
+        (json.dumps(vector.tolist()), FACT),
+    )
+    conn.commit()
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam_module._embeddings, "embed_query", lambda query: vector)
+
+
+def assert_read(monkeypatch, provider, path, strategy):
+    real_recall = provider._beam.recall
+    found = []
+
+    def recall(*args, **kwargs):
+        rows = real_recall(*args, **kwargs)
+        found.extend(row.get("content") for row in rows)
+        return rows
+
+    monkeypatch.setattr(provider._beam, "recall", recall)
+    answer = read(provider, path)
+    # Recall must run and find the fact, or unchanged records prove nothing.
+    assert FACT in found
+    # The legacy provider's prefetch filters on linear-recall signals, which
+    # polyphonic rows lack, so the fact does not reach the answer there.
+    legacy = type(provider).__module__ == "hermes_memory_provider"
+    if not (legacy and path == "prefetch" and strategy == "polyphonic"):
+        assert FACT in answer
+
+
+@pytest.mark.parametrize("strategy", ["linear", "polyphonic"])
+@pytest.mark.parametrize("path", ["recall", "prefetch"])
+def test_writable_cron_read_control(provider_factory, monkeypatch, strategy, path):
+    provider, before = initialized_cron(provider_factory, read_only=False)
+    select_strategy(monkeypatch, provider, strategy)
+    assert_read(monkeypatch, provider, path, strategy)
+    assert records(provider._beam.conn) != before
+
+
+@pytest.mark.parametrize("strategy", ["linear", "polyphonic"])
+@pytest.mark.parametrize("path", ["recall", "prefetch"])
+def test_read_only_cron_reads_without_credit(provider_factory, monkeypatch, strategy, path):
+    provider, before = initialized_cron(provider_factory, read_only=True)
+    select_strategy(monkeypatch, provider, strategy)
+    assert records(provider._beam.conn) == before
+    assert_read(monkeypatch, provider, path, strategy)
+    assert records(provider._beam.conn) == before
+
+
+def test_read_only_cron_rejects_remember(provider_factory):
+    provider, before = initialized_cron(provider_factory, read_only=True)
+    answer = provider.handle_tool_call("mnemosyne_remember", {"content": "Synthetic tool write."})
+    assert records(provider._beam.conn) == before
+    assert "read-only" in answer.lower()
+    names = {schema["name"] for schema in provider.get_tool_schemas()}
+    assert "mnemosyne_recall" in names
+    assert "mnemosyne_remember" not in names
+    assert provider.has_tool("mnemosyne_recall")
+    assert not provider.has_tool("mnemosyne_remember")
+
+
+@pytest.mark.parametrize("hook", ["sync_turn", "on_memory_write"])
+def test_read_only_cron_skips_write_hooks(provider_factory, hook):
+    provider, before = initialized_cron(provider_factory, read_only=True)
+    if hook == "sync_turn":
+        provider.sync_turn("Synthetic scheduled turn.", "Synthetic response.", session_id="test-cron")
+    else:
+        provider.on_memory_write("add", "user", "Synthetic mirrored write.")
+    assert records(provider._beam.conn) == before
+
+
+def test_cron_is_skipped_by_default(provider_factory):
+    assert provider_factory(agent_context="cron")._beam is None
+
+
+def test_writable_cron_write_control(provider_factory):
+    provider, before = initialized_cron(provider_factory, read_only=False)
+    assert provider.has_tool("mnemosyne_remember")
+    reply = json.loads(provider.handle_tool_call("mnemosyne_remember", {"content": "Synthetic tool write."}))
+    assert not reply.get("error"), reply
+    assert records(provider._beam.conn) != before
+
+
+@pytest.mark.parametrize("source", ["env", "hermes-config"])
+def test_cron_read_only_configuration(provider_factory, monkeypatch, tmp_path, source):
+    if source == "env":
+        monkeypatch.setenv("MNEMOSYNE_READ_ONLY_CONTEXTS", "cron")
+    else:
+        (tmp_path / "hermes" / "config.yaml").write_text(
+            "memory:\n  mnemosyne:\n    read_only_contexts: [cron]\n", encoding="utf-8"
+        )
+    cron = provider_factory(agent_context="cron")
+    assert cron._beam is not None
+    assert "read-only" in cron.handle_tool_call("mnemosyne_forget", {}).lower()
+    assert "read-only" in cron.handle_tool_call("mnemosyne_sleep", {}).lower()
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_cron_session_end_respects_read_only(provider_factory, monkeypatch, read_only):
+    provider, before = initialized_cron(provider_factory, read_only)
+    reserve_reflection = Mock(return_value={"status": "skipped"})
+    hook = (
+        "_reserve_reflection_budget_locked"
+        if provider.__class__.__module__ == "mnemosyne_hermes"
+        else "_reserve_reflection_budget"
+    )
+    monkeypatch.setattr(provider, "_reflect_disabled_for_cron", False)
+    monkeypatch.setattr(provider, hook, reserve_reflection)
+    provider.on_session_end([{"role": "user", "content": "Synthetic scheduled turn."}])
+    if read_only:
+        reserve_reflection.assert_not_called()
+    else:
+        reserve_reflection.assert_called_once_with("session_end")
+    assert records(provider._beam.conn) == before
+
+
+@pytest.mark.parametrize("provider_factory", ["mnemosyne_hermes"], indirect=True)
+def test_packaged_prompt_uses_policy_from_retry(provider_factory, monkeypatch):
+    provider, _ = initialized_cron(provider_factory, read_only=True)
+    beam = provider._beam
+    provider._beam = None
+
+    def recover():
+        provider._beam = beam
+
+    monkeypatch.setattr(provider, "_maybe_retry_init", recover)
+    prompt = provider.system_prompt_block()
+    assert "Read-only" in prompt
+    assert "mnemosyne_remember" not in prompt
+
+
+def test_read_only_cron_prefetch_ignores_scheduler_envelope(provider_factory):
+    provider, before = initialized_cron(provider_factory, read_only=True)
+    envelope = (
+        "[IMPORTANT: You are running as a scheduled cron job. "
+        + "Dispatch instructions about a completely unrelated task, schedule and delivery. " * 3
+        + "Use [SILENT] to suppress delivery.]\n\n"
+        + "[CURRENT RUN TIME: Monday, 2026-12-21 07:47 UTC (UTC+00:00)]\n\n"
+    )
+    assert FACT in provider.prefetch(envelope + QUERY, session_id="test-cron")
+    assert records(provider._beam.conn) == before
+
+
+@pytest.mark.parametrize("hook", ["sync_turn", "on_session_end", "on_memory_write"])
+def test_writable_hook_rechecks_policy_after_reinit(provider_factory, monkeypatch, tmp_path, hook):
+    provider = provider_factory(agent_context="primary")
+    # Simulate initialization winning the race immediately before the hook
+    # acquires the lock. The new context has a real Beam in a different store.
+    ensure_lock = provider._ensure_beam_access_lock
+    successor = tmp_path / "successor"
+    successor.mkdir()
+    original_beam = provider._beam
+    if hook == "on_session_end":
+        reserve = Mock(return_value={"status": "skipped"})
+        reserve_name = (
+            "_reserve_reflection_budget_locked"
+            if provider.__class__.__module__ == "mnemosyne_hermes"
+            else "_reserve_reflection_budget"
+        )
+        monkeypatch.setattr(provider, reserve_name, reserve)
+
+    def reinitialize_then_lock():
+        monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+        provider.initialize(
+            "successor", agent_context="cron", hermes_home=str(successor),
+            read_only_contexts=["cron"], reflect_disabled_for_cron=False,
+        )
+        monkeypatch.setattr(provider, "_reflect_disabled_for_cron", False)
+        assert provider._beam is not None and provider._beam is not original_beam
+        return ensure_lock()
+
+    if hook == "sync_turn" and hasattr(provider, "_maybe_retry_init"):
+        # The writable Beam is already initialized. Inject the switch at
+        # capture, after the entry point’s separate initialization check.
+        monkeypatch.setattr(provider, "_maybe_retry_init", lambda: None)
+    monkeypatch.setattr(provider, "_ensure_beam_access_lock", reinitialize_then_lock)
+    if hook == "sync_turn":
+        provider.sync_turn("Synthetic old turn transcript.", "", session_id="old")
+    elif hook == "on_memory_write":
+        provider.on_memory_write("add", "user", "Synthetic old mirror.")
+    else:
+        provider.on_session_end([])
+        reserve.assert_not_called()
+    assert provider._beam is not original_beam
+    assert records(provider._beam.conn) == {"working_memory": (), "episodic_memory": ()}
+
+
+def test_read_only_cron_shared_bank_requires_opt_in(provider_factory, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    legacy = importlib.import_module("hermes_memory_provider")
+    monkeypatch.setattr(legacy, "_mnemosyne_root", tmp_path)
+    old_path = tmp_path / "custom.db"
+    provider = provider_factory(
+        agent_context="primary", shared_surface_path=str(old_path), shared_surface_read=True
+    )
+
+    def call(tool, **args):
+        return json.loads(provider.handle_tool_call(tool, args))
+
+    def shared_records():
+        with closing(sqlite3.connect(old_path)) as connection:
+            return records(connection)
+
+    assert call("mnemosyne_shared_remember", content=FACT)["status"] == "stored_shared"
+    for tool in ("mnemosyne_shared_recall", "mnemosyne_recall"):
+        before = shared_records()
+        result = call(tool, query=QUERY)
+        assert any(FACT in row["content"] for row in result["results"])
+        assert shared_records() != before
+
+    provider.initialize(
+        "cron", hermes_home=str(tmp_path / "hermes"),
+        agent_context="cron", read_only_contexts=["cron"],
+    )
+    for name in ("mnemosyne_shared_recall", "mnemosyne_shared_stats"):
+        assert not provider.has_tool(name)
+        assert "read-only" in call(name, query=QUERY)["error"]
+    assert provider._surface_beam is None
+    assert provider._shared_surface_path is None
+    merged = call("mnemosyne_recall", query=QUERY)
+    assert merged["shared_surface_read"] is False
+    assert merged["results"] == []
+
+    provider.initialize(
+        "cron", hermes_home=str(tmp_path / "hermes"), agent_context="cron",
+        read_only_contexts=["cron"], shared_surface_read=True,
+        shared_surface_path=str(old_path),
+    )
+    before = shared_records()
+    for name in ("mnemosyne_shared_recall", "mnemosyne_shared_stats"):
+        assert provider.has_tool(name)
+        result = call(name, query=QUERY)
+        assert result["shared_db"] == str(old_path)
+        if name == "mnemosyne_shared_recall":
+            assert any(FACT in row["content"] for row in result["results"])
+        assert shared_records() == before
+    merged = call("mnemosyne_recall", query=QUERY)
+    assert any(FACT in row["content"] for row in merged["results"])
+    assert shared_records() == before
+
+
+
+@pytest.mark.parametrize("trigger", ["auto_sleep", "session_end"])
+@pytest.mark.parametrize("switch_to_read_only", [True, False])
+def test_sleep_worker_rechecks_policy_after_snapshot(
+    provider_factory, monkeypatch, tmp_path, switch_to_read_only, trigger
+):
+    provider = provider_factory(agent_context="primary")
+    module = importlib.import_module(provider.__class__.__module__)
+    ensure_lock = provider._ensure_beam_access_lock
+    sleep_args = {"db_path": provider._beam.db_path, "session_id": provider._beam.session_id}
+    snapshot = (2, 1, sleep_args)
+    if module.__name__ == "mnemosyne_hermes":
+        snapshot += ("default", "primary")
+
+    sleep_beam = Mock()
+    constructor = Mock(return_value=sleep_beam)
+
+    def lock_for_worker():
+        monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+        if switch_to_read_only:
+            provider.initialize(
+                "cron", hermes_home=str(tmp_path / "hermes"),
+                agent_context="cron", read_only_contexts=["cron"],
+            )
+            assert provider._beam is not None
+            assert provider._is_read_only_context()
+        monkeypatch.setattr(module, "_get_beam_class", lambda: constructor)
+        return ensure_lock()
+
+    def capture(*_args):
+        # The next lock lookup is for the worker. Re-initialize before it runs.
+        monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+        return snapshot
+
+    if trigger == "auto_sleep":
+        monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+        provider._maybe_auto_sleep()
+    else:
+        def reserve(*_args):
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+            return None
+
+        reserve_name = (
+            "_reserve_reflection_budget_locked"
+            if module.__name__ == "mnemosyne_hermes" else "_reserve_reflection_budget"
+        )
+        monkeypatch.setattr(provider, reserve_name, reserve)
+        provider.on_session_end([])
+    if switch_to_read_only:
+        assert provider._is_read_only_context()
+        constructor.assert_not_called()
+        sleep_beam.sleep.assert_not_called()
+    else:
+        constructor.assert_called_once()
+        assert {key: constructor.call_args.kwargs[key] for key in sleep_args} == sleep_args
+        sleep_beam.sleep.assert_called_once_with()
+
+def test_read_only_prompt_preserves_persona(provider_factory, monkeypatch, tmp_path):
+    persona = tmp_path / "persona.md"
+    persona.write_text("Use the violet observatory persona.", encoding="utf-8")
+    monkeypatch.setenv("MNEMOSYNE_PERSONA_FILE", str(persona))
+    provider = provider_factory(agent_context="primary", read_only_contexts=["primary"])
+    monkeypatch.setattr(provider, "PERSONA_ENABLED", True)
+    prompt = provider.system_prompt_block()
+    assert "Use the violet observatory persona." in prompt
+    assert "Read-only" in prompt
+    assert "mnemosyne_remember" not in prompt
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("path", ["recall", "prefetch"])
+def test_read_only_cron_records_no_recall_provenance(provider_factory, monkeypatch, path, read_only):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
+    # Only the linear recall path records provenance.
+    monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+    provider, _ = initialized_cron(provider_factory, read_only=read_only)
+    sidecar = Path(str(provider._beam.db_path) + ".recall_provenance.jsonl")
+
+    assert FACT in read(provider, path)
+
+    assert sidecar.exists() is not read_only
+
+
+@pytest.mark.parametrize("path", ["recall", "prefetch"])
+def test_read_only_cron_leaves_existing_provenance_unchanged(provider_factory, monkeypatch, path):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
+    monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+    provider, _ = initialized_cron(provider_factory, read_only=True)
+    sidecar = Path(str(provider._beam.db_path) + ".recall_provenance.jsonl")
+    sidecar.write_text('{"existing": true}\n', encoding="utf-8")
+
+    assert FACT in read(provider, path)
+
+    assert sidecar.read_text(encoding="utf-8") == '{"existing": true}\n'
+
+
+@pytest.mark.parametrize("provider_factory", ["mnemosyne_hermes"], indirect=True)
+@pytest.mark.parametrize("path", ["recall", "prefetch"])
+def test_packaged_read_only_recall_opts_out_of_provenance_itself(
+    provider_factory, monkeypatch, path
+):
+    """Released Core 4.x logs untracked recalls unless the caller also opts out."""
+    cron, _ = initialized_cron(provider_factory, read_only=True)
+    real_recall = beam_module.BeamMemory.recall
+    opted_out = []
+
+    def spy(self, *args, **kwargs):
+        opted_out.append(kwargs.get("_skip_provenance", False))
+        return real_recall(self, *args, **kwargs)
+
+    monkeypatch.setattr(beam_module.BeamMemory, "recall", spy)
+    read(cron, path)
+    assert opted_out and all(opted_out)
+
+
+@pytest.mark.parametrize("context, configured", [("Cron", "cron"), ("cron", " CRON ")])
+def test_read_only_context_match_ignores_case(provider_factory, context, configured):
+    provider = provider_factory(agent_context=context, read_only_contexts=configured)
+    result = json.loads(provider.handle_tool_call("mnemosyne_remember", {"content": FACT}))
+    assert "read-only" in result["error"]
+    assert provider._beam is not None
+
+
+def test_core_registers_read_only_contexts_key(monkeypatch):
+    from mnemosyne.core.config import ENV_VAR_MAP, get_config
+
+    assert ENV_VAR_MAP["read_only_contexts"] == "MNEMOSYNE_READ_ONLY_CONTEXTS"
+    monkeypatch.setenv("MNEMOSYNE_READ_ONLY_CONTEXTS", "cron")
+    assert get_config().get("read_only_contexts") == "cron"

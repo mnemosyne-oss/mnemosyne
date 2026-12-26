@@ -109,6 +109,17 @@ def _is_name_stamp(inner: str) -> bool:
     return True
 
 
+_CRON_ENVELOPE = re.compile(
+    r"\A\[IMPORTANT: You are running as a scheduled cron job\.[^\r\n]*\]\r?\n\r?\n"
+    r"(?:\[CURRENT RUN TIME:[^\r\n]*\]\r?\n\r?\n)?"
+)
+
+
+def strip_hermes_cron_envelope(query: str) -> str:
+    """Remove scheduler metadata before ranking a read-only cron prefetch."""
+    return _CRON_ENVELOPE.sub("", query, count=1)
+
+
 def sanitize_prefetch_query(query: str) -> str:
     """Remove channel backfill and leading speaker stamps without rewriting
     any retained query text.
