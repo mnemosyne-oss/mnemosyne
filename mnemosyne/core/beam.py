@@ -8762,9 +8762,7 @@ class BeamMemory:
                     if self.conn.execute(
                         "SELECT 1 FROM episodic_memory WHERE id = ? LIMIT 1", (mid,)
                     ).fetchone() is None:
-                        if BeamMemory._delete_derived_memory_rows(
-                            self.conn, mid, include_validations=False
-                        ):
+                        if BeamMemory._delete_derived_memory_rows(self.conn, mid):
                             facts_deleted = True
                         BeamMemory._delete_orphaned_legacy_mirror(self.conn, mid)
                         forgotten_ids.append(mid)
@@ -9643,9 +9641,7 @@ class BeamMemory:
             cursor.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
 
     @staticmethod
-    def _delete_derived_memory_rows(
-        cursor, memory_id: str, *, include_validations: bool = True
-    ) -> bool:
+    def _delete_derived_memory_rows(cursor, memory_id: str) -> bool:
         """Delete rows derived from a memory id that has no surviving parent.
 
         ``memoria_*`` rows carry ``source_memory_id`` and ``facts`` carries
@@ -9673,17 +9669,11 @@ class BeamMemory:
                     f"DELETE FROM {table} WHERE source_memory_id = ?", (memory_id,)
                 )
         if "facts" in existing:
-            facts_deleted = cursor.execute(
+            facts_cursor = cursor.execute(
                 "DELETE FROM facts WHERE source_msg_id = ?", (memory_id,)
-            ).rowcount > 0
-        else:
-            facts_deleted = False
-        if (
-            include_validations
-            and not BeamMemory._memory_has_surviving_parent(cursor, memory_id)
-        ):
-            BeamMemory._delete_memory_validation_history(cursor, memory_id)
-        return facts_deleted
+            )
+            return facts_cursor.rowcount > 0
+        return False
 
     @staticmethod
     def _delete_memory_validation_history(cursor, memory_ids) -> None:
@@ -9838,6 +9828,7 @@ class BeamMemory:
             cursor.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
         if BeamMemory._delete_derived_memory_rows(cursor, memory_id):
             BeamMemory._optimize_fts_table(cursor, "fts_facts")
+        BeamMemory._delete_memory_validation_history(cursor, memory_id)
         BeamMemory._forget_consolidated_fact_source(cursor, memory_id)
 
     def forget_working(self, memory_id: str) -> bool:

@@ -99,25 +99,38 @@ def test_forget_removes_sleep_conflict_text_from_memory_validations(
 
 def test_forget_ignores_non_string_replacement_id_in_validation_note(conflict_beam):
     beam = conflict_beam
-    beam.conn.execute(
+    beam.conn.executemany(
         "INSERT INTO memory_validations "
         "(memory_id, validator, action, new_content, note) "
         "VALUES (?, ?, ?, ?, ?)",
-        ("other", "llm_conflict", "invalidated", "unrelated text",
-         json.dumps({"replacement_id": ["older"]})),
+        [
+            ("other", "llm_conflict", "invalidated", "unrelated text",
+             json.dumps({"replacement_id": ["older"]})),
+            ("matching", "llm_conflict", "invalidated", "also unrelated",
+             json.dumps({"replacement_id": "untouched"})),
+        ],
     )
     beam.conn.commit()
 
     assert beam.forget_working("older") is True
-    row = beam.conn.execute(
-        "SELECT new_content FROM memory_validations WHERE memory_id = 'other'"
-    ).fetchone()
-    assert row["new_content"] == "unrelated text"
+    rows = {
+        row["memory_id"]: row["new_content"]
+        for row in beam.conn.execute(
+            "SELECT memory_id, new_content FROM memory_validations "
+            "WHERE validator = 'llm_conflict'"
+        )
+    }
+    assert rows["other"] == "unrelated text"
+    assert rows["matching"] == "also unrelated"
 
 
-def test_derived_cleanup_keeps_validation_history_when_tier_survives(tmp_path):
+def test_forget_keeps_validation_history_when_tier_survives(tmp_path):
     beam = BeamMemory(session_id="owner", db_path=tmp_path / "shared.db")
     try:
+        beam.conn.execute(
+            "INSERT INTO working_memory (id, content, session_id, scope) "
+            "VALUES ('shared', 'working copy', 'owner', 'session')"
+        )
         beam.conn.execute(
             "INSERT INTO episodic_memory (id, content, session_id, scope) "
             "VALUES ('shared', 'summary', 'owner', 'session')"
@@ -135,7 +148,7 @@ def test_derived_cleanup_keeps_validation_history_when_tier_survives(tmp_path):
         )
         beam.conn.commit()
 
-        assert BeamMemory._delete_derived_memory_rows(beam.conn, "shared") is False
+        assert beam.forget_working("shared") is True
 
         rows = {
             row["memory_id"]: row["new_content"]
