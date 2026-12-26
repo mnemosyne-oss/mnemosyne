@@ -11,7 +11,9 @@ import pytest
 from mnemosyne import mcp_tools
 from mnemosyne.core import llm_conflict_detector as lcd
 from mnemosyne.core.beam import BeamMemory
+from mnemosyne.core.hygiene import NoiseCandidate, clean_noise
 from mnemosyne.core.memory import Mnemosyne
+from mnemosyne.core.sync import SyncEngine, SyncEvent
 
 
 OLDER_TEXT = "Orion launch window opens on Thursday at dawn. The SAPPHIRE rehearsal follows breakfast."
@@ -322,3 +324,86 @@ def test_legacy_only_forget_clears_validation_history(tmp_path):
         assert row["new_content"] is None
     finally:
         memory.conn.close()
+
+
+def _seed_history(beam, mid, text):
+    """History keyed by ``mid`` plus a conflict row elsewhere that quotes it."""
+    beam.conn.execute(
+        "INSERT INTO memory_validations (memory_id, validator, action, new_content) "
+        "VALUES (?, 'validator', 'update', ?)",
+        (mid, text),
+    )
+    beam.conn.execute(
+        "INSERT INTO memory_validations "
+        "(memory_id, validator, action, new_content, note) "
+        "VALUES ('other', 'llm_conflict', 'invalidated', ?, ?)",
+        (text, json.dumps({"replacement_id": mid})),
+    )
+    beam.conn.commit()
+
+
+def _history(beam):
+    return [tuple(row) for row in beam.conn.execute(
+        "SELECT memory_id, new_content FROM memory_validations ORDER BY validation_id"
+    )]
+
+
+def _add_episodic_twin(beam, mid):
+    beam.conn.execute(
+        "INSERT INTO episodic_memory (id, content, session_id, scope) "
+        "VALUES (?, 'summary', ?, 'session')",
+        (mid, beam.session_id),
+    )
+    beam.conn.commit()
+
+
+@pytest.mark.parametrize("survivor", [False, True])
+def test_sync_delete_clears_validation_history(tmp_path, monkeypatch, survivor):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    beam = BeamMemory(session_id="owner", db_path=tmp_path / "sync.db")
+    try:
+        mid = beam.remember("synced secret text", source="conversation")
+        if survivor:
+            _add_episodic_twin(beam, mid)
+        _seed_history(beam, mid, "synced secret text")
+        event = SyncEvent(
+            event_id="delete-1", memory_id=mid, operation="DELETE",
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            device_id="other-device", payload="{}",
+        )
+
+        result = SyncEngine(beam).push_changes([event.to_dict()])
+
+        assert result["accepted"] == 1, result
+        kept = "synced secret text"
+        assert _history(beam) == (
+            [(mid, kept), ("other", kept)] if survivor else [("other", None)]
+        )
+    finally:
+        beam.conn.close()
+
+
+@pytest.mark.parametrize("survivor", [False, True])
+def test_hygiene_delete_clears_validation_history(tmp_path, monkeypatch, survivor):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    db_path = tmp_path / "hygiene.db"
+    beam = BeamMemory(session_id="owner", db_path=db_path)
+    try:
+        mid = beam.remember("noisy secret text", source="conversation")
+        if survivor:
+            _add_episodic_twin(beam, mid)
+        _seed_history(beam, mid, "noisy secret text")
+        candidate = NoiseCandidate(
+            memory_id=mid, table_name="working_memory",
+            content_preview="noisy", noise_score=0.9, suggested_action="delete",
+        )
+
+        result = clean_noise(db_path, [candidate], action="delete", confirm=True, dry_run=False, force=True)
+
+        assert result.deleted == 1, result.errors
+        kept = "noisy secret text"
+        assert _history(beam) == (
+            [(mid, kept), ("other", kept)] if survivor else [("other", None)]
+        )
+    finally:
+        beam.conn.close()
