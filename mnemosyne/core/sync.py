@@ -1629,6 +1629,8 @@ class SyncEngine:
 
                 BeamMemory._delete_derived_memory_rows(self.conn, event.memory_id)
                 BeamMemory._delete_orphaned_legacy_mirror(self.conn, event.memory_id)
+                if not BeamMemory._memory_has_surviving_parent(self.conn, event.memory_id):
+                    BeamMemory._delete_memory_validation_history(self.conn, event.memory_id)
             self._state_set(event.memory_id, "", "DELETE", event.event_id, event.timestamp)
             return
 
