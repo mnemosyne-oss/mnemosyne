@@ -49,6 +49,7 @@ def test_apply_records_provenance(resolver):
     assert json.loads(note) == {
         "confidence": 0.9, "replacement_id": new,
         "model": "test-model", "resolver": "cross_session", "bank": "working_memory",
+        "replacement_bank": "working_memory",
     }
 
 
