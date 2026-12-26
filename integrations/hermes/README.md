@@ -174,14 +174,38 @@ individual operation; empty values preserve the active session. A configured
 session changes, so a branch or compression switch does not adopt the child
 session ID.
 
-A configured skip context (`subagent`, `cron`, `flush`, `background`, or
-`skill_loop` by default) intentionally receives no private Beam. If an existing
+Unless explicitly enabled as read-only, a configured skip context (`subagent`,
+`cron`, `flush`, `background`, or `skill_loop` by default) receives no private Beam.
+If an existing
 primary provider instance is re-initialized under one of those contexts, it must
 clear the live Beam to prevent writes into the wrong session. That transition
 emits a warning, returns `reason_code="reset_by_reinit"` from memory tools, and
 shows an `UNAVAILABLE` prompt notice. Re-initialize the provider in a primary
 context to recover. A provider that starts directly in a skip context remains
 silent and returns `reason_code="skipped_context"`.
+
+### Read-only contexts
+
+Enable memory recall and prefetch for scheduled runs in Hermes `config.yaml`.
+
+```yaml
+memory:
+  mnemosyne:
+    read_only_contexts: cron
+```
+
+The scalar `cron` works with or without PyYAML. For an environment-based
+configuration, set `MNEMOSYNE_READ_ONLY_CONTEXTS=cron`.
+
+An explicitly read-only context takes precedence over `skip_contexts` and
+opens a private Beam. Recall does not update recall counters. The provider
+blocks write tools (including sync and persona changes), automatic turn
+capture, mirrored writes, and session-end consolidation in that context.
+Opening the database can still create or migrate its schema.
+
+Shared-bank reads in read-only contexts require `shared_surface_read: true`
+under `memory.mnemosyne`. This setting enables shared-result merging and
+makes the shared recall and stats tools eligible for the configured tool list.
 
 ### Machine notice filtering
 

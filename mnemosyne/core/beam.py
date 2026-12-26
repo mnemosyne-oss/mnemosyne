@@ -13011,7 +13011,8 @@ class BeamMemory:
         # enhanced/polyphonic return before this point.
         # Internal delegation (recall_enhanced) passes _skip_provenance=True
         # so its expanded query + doubled top_k are not mislogged.
-        if (not _skip_provenance
+        # An untracked recall is read-only and must not record the query.
+        if (_track_recall and not _skip_provenance
                 and os.environ.get("MNEMOSYNE_RECALL_PROVENANCE", "0") == "1"):
             append_recall_provenance(str(self.db_path), query, final_results, top_k)
 

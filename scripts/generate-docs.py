@@ -338,6 +338,7 @@ CONFIG_DESCRIPTIONS = {
     "reflect_disabled_for_cron": "Skip reflection when running in a cron context.",
     "reflect_max_calls_per_session": "Maximum reflection passes per session.",
     "skip_contexts": "Comma separated host context names that should not write memories.",
+    "read_only_contexts": "Comma separated host context names where Mnemosyne allows recall and prefetch but blocks writes and consolidation.",
 
     # Prefetch and turn limits
     "prefetch_content_chars": "Truncate prefetched memory content to this many characters. `0` disables truncation.",
