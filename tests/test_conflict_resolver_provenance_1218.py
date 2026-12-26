@@ -48,7 +48,7 @@ def test_apply_records_provenance(resolver):
         old, "llm_conflict", "invalidated", "")
     assert json.loads(note) == {
         "confidence": 0.9, "replacement_id": new,
-        "model": "test-model", "resolver": "cross_session",
+        "model": "test-model", "resolver": "cross_session", "bank": "working_memory",
     }
 
 
@@ -102,3 +102,24 @@ def test_heuristics_alone_never_resolve(resolver, monkeypatch, dry_run):
     assert result["llm_validations"] == 0
     assert _retirement(beam, old) == before
     assert _audit(beam) == []
+
+
+def test_apply_retires_the_bank_the_validator_reviewed(resolver):
+    """A private working row can share the id of a global episodic candidate.
+    The scan never sees it, so the supersession must not resolve to it."""
+    beam, _, new = resolver
+    old = beam.consolidate_to_episodic(
+        "The server port is 7070", source_wm_ids=[], source="fact", scope="global")
+    beam.conn.execute(
+        "INSERT INTO working_memory (id, content, source, timestamp, session_id, scope)"
+        " VALUES (?, 'private note', 'fact', '2026-01-01T00:00:00', ?, 'session')",
+        (old, beam.session_id))
+    beam.conn.commit()
+    beam._detect_conflicts = lambda *args, **kwargs: [(old, new)]
+
+    assert beam.resolve_cross_session_conflicts()["invalidated"] == 1
+
+    assert _retirement(beam, old) == (None, None)
+    assert beam.conn.execute(
+        "SELECT superseded_by FROM episodic_memory WHERE id = ?", (old,)
+    ).fetchone()[0] == new

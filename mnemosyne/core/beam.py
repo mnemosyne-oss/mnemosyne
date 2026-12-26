@@ -15915,7 +15915,9 @@ class BeamMemory:
         # beam.sleep() calls above ran with _fleet_census=False.
         return self._attach_fleet_conflict_census(result)
 
-    def _supersede_with_provenance(self, older_id: str, newer_id: str, note: Dict) -> bool:
+    def _supersede_with_provenance(
+        self, older_id: str, newer_id: str, note: Dict, *, bank: str,
+    ) -> bool:
         """Supersede `older_id` and record why, as one unit.
 
         Returns False, leaving the row untouched, when the row cannot be
@@ -15930,7 +15932,8 @@ class BeamMemory:
                 if owns_transaction:
                     self.conn.execute("BEGIN IMMEDIATE")
                 if not self.invalidate(
-                    older_id, replacement_id=newer_id, defer_cache_invalidation=True,
+                    older_id, replacement_id=newer_id, bank=bank,
+                    defer_cache_invalidation=True,
                 ):
                     return False
                 cursor = self.conn.execute(
@@ -16263,7 +16266,9 @@ class BeamMemory:
                 if not dry_run and self._supersede_with_provenance(
                     older_id, newer_id,
                     {"confidence": confidence, "replacement_id": newer_id,
-                     "model": CONFLICT_LLM_MODEL, "resolver": "cross_session"},
+                     "model": CONFLICT_LLM_MODEL, "resolver": "cross_session",
+                     "bank": older["_table"]},
+                    bank=older["_table"],
                 ):
                     invalidated += 1
                     mutated = True
