@@ -2,10 +2,13 @@
 
 import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
+from mnemosyne import mcp_tools
 from mnemosyne.core import llm_conflict_detector as lcd
 from mnemosyne.core.beam import BeamMemory
 from mnemosyne.core.memory import Mnemosyne
@@ -203,6 +206,83 @@ def test_trim_removes_sleep_conflict_text_from_memory_validations(tmp_path, monk
             "SELECT new_content FROM memory_validations WHERE memory_id = 'replacement'"
         ).fetchone()
         assert row["new_content"] is None
+    finally:
+        beam.conn.close()
+
+
+def test_mcp_validate_delete_clears_old_validation_text(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    beam = BeamMemory(session_id="owner", db_path=tmp_path / "validate_delete.db")
+    try:
+        mid = beam.remember("stale fact to delete", source="conversation")
+        beam.conn.execute(
+            "INSERT INTO memory_validations "
+            "(memory_id, validator, action, new_content) "
+            "VALUES (?, 'validator', 'update', 'old validation text')",
+            (mid,),
+        )
+        beam.conn.execute(
+            "INSERT INTO memory_validations "
+            "(memory_id, validator, action, new_content, note) "
+            "VALUES ('other', 'llm_conflict', 'invalidated', 'old validation text', ?)",
+            (json.dumps({"replacement_id": mid}),),
+        )
+        beam.conn.commit()
+        memory = SimpleNamespace(beam=beam)
+        with patch("mnemosyne.mcp_tools._create_instance", return_value=memory):
+            result = mcp_tools.handle_tool_call(
+                "mnemosyne_validate",
+                {"memory_id": mid, "action": "delete", "validator": "validator"},
+            )
+
+        assert result["status"] == "validation_delete"
+        assert [tuple(row) for row in beam.conn.execute(
+            "SELECT action, new_content FROM memory_validations WHERE memory_id = ?",
+            (mid,),
+        )] == [("delete", None)]
+        row = beam.conn.execute(
+            "SELECT new_content FROM memory_validations WHERE memory_id = 'other'"
+        ).fetchone()
+        assert row["new_content"] is None
+    finally:
+        beam.conn.close()
+
+
+def test_mcp_validate_delete_keeps_history_for_surviving_episodic_parent(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    beam = BeamMemory(session_id="owner", db_path=tmp_path / "validate_shared.db")
+    try:
+        mid = beam.remember("shared working copy", source="conversation")
+        beam.conn.execute(
+            "INSERT INTO episodic_memory (id, content, session_id, scope) "
+            "VALUES (?, 'summary', ?, 'session')",
+            (mid, beam.session_id),
+        )
+        beam.conn.execute(
+            "INSERT INTO memory_validations "
+            "(memory_id, validator, action, new_content) "
+            "VALUES (?, 'validator', 'update', 'shared validation text')",
+            (mid,),
+        )
+        beam.conn.commit()
+        memory = SimpleNamespace(beam=beam)
+        with patch("mnemosyne.mcp_tools._create_instance", return_value=memory):
+            result = mcp_tools.handle_tool_call(
+                "mnemosyne_validate",
+                {"memory_id": mid, "action": "delete", "validator": "validator"},
+            )
+
+        assert result["status"] == "validation_delete"
+        rows = [tuple(row) for row in beam.conn.execute(
+            "SELECT action, new_content FROM memory_validations WHERE memory_id = ?",
+            (mid,),
+        )]
+        assert ("update", "shared validation text") in rows
+        assert beam.conn.execute(
+            "SELECT COUNT(*) FROM episodic_memory WHERE id = ?", (mid,)
+        ).fetchone()[0] == 1
     finally:
         beam.conn.close()
 
