@@ -586,7 +586,9 @@ and provider 0.7.7; no fallback retry against an incompatible core signature is 
 
 An explicit LLM preview overrides `MNEMOSYNE_LLM_CONFLICT_DETECTION` for that
 preview only, never the default-off cross-session gate. Apply still honors the
-LLM detection flag and retains the existing heuristic behavior when it is off.
+LLM detection flag: when it is off, candidate pairs are only counted and no
+memory is superseded. Every supersession is recorded in `memory_validations` in
+the same transaction.
 Apply and evaluated preview reserve **one reflection invocation**, not one slot
 per pair or a dollar budget. Exhausted quota or a cron-disabled reflection
 context returns `skipped` before core execution. This corrects the standalone

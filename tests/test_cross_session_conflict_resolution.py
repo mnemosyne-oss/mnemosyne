@@ -37,13 +37,26 @@ def disable_llm(monkeypatch):
     monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
 
 
+@pytest.fixture
+def confirm_llm(monkeypatch):
+    """Enable LLM adjudication with a validator that confirms every pair."""
+    import mnemosyne.core.llm_conflict_detector as lcd
+    monkeypatch.setattr(lcd, "LLM_CONFLICT_DETECTION_ENABLED", True)
+    monkeypatch.setattr(
+        lcd, "validate_conflict_pair",
+        lambda older, newer, session_id=None, db_path=None: (True, 0.9, "new", "valid"),
+    )
+
+
 def _stub_detect_pair(*ids):
     return lambda items, similarity_threshold=0.88, min_gap_hours=1.0: [
         (ids[i], ids[i + 1]) for i in range(len(ids) - 1)
     ]
 
 
-def test_global_contradiction_resolved_across_sessions(temp_db, monkeypatch, disable_llm):
+def test_global_contradiction_resolved_across_sessions(
+    temp_db, monkeypatch, disable_llm, confirm_llm,
+):
     """Two contrary `global` facts in different sessions both surface from a
     third session; after resolution the older is superseded and recall returns
     only the newer."""
@@ -308,7 +321,9 @@ def test_detect_conflicts_min_gap_threshold(temp_db, disable_llm):
     assert len(conflicts) == 1 and conflicts[0] == ("older", "newer")
 
 
-def test_dry_run_and_apply_chained_counts_match(temp_db, monkeypatch, disable_llm):
+def test_dry_run_and_apply_chained_counts_match(
+    temp_db, monkeypatch, disable_llm, confirm_llm,
+):
     """A dry run and an explicit apply report identical conflict counts for
     chained candidate pairs ((A,B),(B,C)) — the chain guard must apply in both
     modes, so a dry run truly reports what an apply will do."""
