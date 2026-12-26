@@ -15915,13 +15915,12 @@ class BeamMemory:
         # beam.sleep() calls above ran with _fleet_census=False.
         return self._attach_fleet_conflict_census(result)
 
-    def _supersede_with_provenance(
-        self, older_id: str, newer_id: str, correct_fact: Optional[str], note: Dict,
-    ) -> bool:
+    def _supersede_with_provenance(self, older_id: str, newer_id: str, note: Dict) -> bool:
         """Supersede `older_id` and record why, as one unit.
 
         Returns False, leaving the row untouched, when the row cannot be
         superseded or its `memory_validations` record cannot be written.
+        The record holds no memory text: forgetting a memory does not remove it.
         """
         owns_transaction = not self.conn.in_transaction
         try:
@@ -15938,8 +15937,7 @@ class BeamMemory:
                     "INSERT INTO memory_validations"
                     " (memory_id, validator, action, new_content, note)"
                     " VALUES (?, ?, ?, ?, ?)",
-                    (older_id, "llm_conflict", "invalidated",
-                     correct_fact or "", json.dumps(note)),
+                    (older_id, "llm_conflict", "invalidated", "", json.dumps(note)),
                 )
                 if cursor.rowcount != 1:
                     raise sqlite3.IntegrityError("Conflict provenance was not inserted")
@@ -16199,7 +16197,7 @@ class BeamMemory:
                 # tell a contradiction from a restatement, so without the flag
                 # (and without an llm_eval preview) the pair stays unresolved.
                 confirmed = LLM_CONFLICT_DETECTION_ENABLED
-                confidence, correct_fact = None, None
+                confidence = None
                 # LLM confirmation runs on an explicit apply when the env flag
                 # is on; a dry run is deterministic by default but can opt into
                 # LLM vetting via llm_eval=True. The preview reports aggregate
@@ -16236,7 +16234,7 @@ class BeamMemory:
                     if llm_validations >= max_llm_validations:
                         llm_cap_reached = True
                         break
-                    is_conflict, confidence, correct_fact, verdict_status = validate_conflict_pair(
+                    is_conflict, confidence, _, verdict_status = validate_conflict_pair(
                         content_map.get(older_id, ""),
                         content_map.get(newer_id, ""),
                         session_id=self.session_id,
@@ -16263,7 +16261,7 @@ class BeamMemory:
                 # observe different state or validation responses.
                 mutated = dry_run
                 if not dry_run and self._supersede_with_provenance(
-                    older_id, newer_id, correct_fact,
+                    older_id, newer_id,
                     {"confidence": confidence, "replacement_id": newer_id,
                      "model": CONFLICT_LLM_MODEL, "resolver": "cross_session"},
                 ):

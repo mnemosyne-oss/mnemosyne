@@ -45,11 +45,20 @@ def test_apply_records_provenance(resolver):
     assert beam.resolve_cross_session_conflicts()["invalidated"] == 1
     [(memory_id, validator, action, new_content, note)] = _audit(beam)
     assert (memory_id, validator, action, new_content) == (
-        old, "llm_conflict", "invalidated", "port is 9090")
+        old, "llm_conflict", "invalidated", "")
     assert json.loads(note) == {
         "confidence": 0.9, "replacement_id": new,
         "model": "test-model", "resolver": "cross_session",
     }
+
+
+def test_provenance_keeps_no_memory_text(resolver):
+    """Forgetting a memory does not reach this table, so no text may land in it."""
+    beam, old, new = resolver
+    beam.resolve_cross_session_conflicts()
+    beam.forget_working(old)
+    beam.forget_working(new)
+    assert "9090" not in json.dumps(_audit(beam))
 
 
 @pytest.mark.parametrize("action", ["ABORT, 'rejected'", "IGNORE"])

@@ -491,7 +491,9 @@ def test_invalidate_respects_bank(temp_db, disable_llm):
     assert e[0] == repl, "the episodic copy must be superseded"
 
 
-def test_duplicate_id_across_banks_not_cross_resolved(temp_db, monkeypatch, disable_llm):
+def test_duplicate_id_across_banks_not_cross_resolved(
+    temp_db, monkeypatch, disable_llm, confirm_llm,
+):
     """A duplicate id across banks makes the detector's pair ambiguous: the
     resolver must not cross-supersede the other bank's row."""
     monkeypatch.setenv("MNEMOSYNE_CROSS_SESSION_CONFLICT_RESOLUTION", "1")
@@ -515,7 +517,9 @@ def test_duplicate_id_across_banks_not_cross_resolved(temp_db, monkeypatch, disa
     assert w[0] is None and e[0] is None, "ambiguous duplicate id must not cross-supersede"
 
 
-def test_duplicate_id_across_sources_skipped(temp_db, monkeypatch, disable_llm):
+def test_duplicate_id_across_sources_skipped(
+    temp_db, monkeypatch, disable_llm, confirm_llm,
+):
     """Ambiguity is computed across ALL scanned rows (before grouping): a
     duplicate id in another bank with a *different* source still makes every
     pair touching that id unactionable."""
