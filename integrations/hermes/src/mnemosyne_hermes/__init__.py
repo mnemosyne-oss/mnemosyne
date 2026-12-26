@@ -1812,6 +1812,31 @@ class ToolConfigValidationError(ValueError):
     """
 
 
+def _redact_replacement_quotes(conn, memory_id: str) -> None:
+    """Clear conflict rows under other memories that quote ``memory_id``.
+
+    Mirrors Core's cleanup for a Core that lacks it. Notes are parsed here
+    because one malformed note would make SQL ``json_extract`` abort the delete.
+    """
+    rows = conn.execute(
+        "SELECT validation_id, note FROM memory_validations "
+        "WHERE validator = 'llm_conflict' "
+        "AND new_content IS NOT NULL AND new_content <> '' "
+        "AND note LIKE '%\"replacement_id\"%'"
+    ).fetchall()
+    for validation_id, raw_note in rows:
+        try:
+            note = json.loads(raw_note)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if isinstance(note, dict) and note.get("replacement_id") == memory_id:
+            conn.execute(
+                "UPDATE memory_validations SET new_content = NULL "
+                "WHERE validation_id = ?",
+                (validation_id,),
+            )
+
+
 class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     """Mnemosyne native memory — local SQLite with vector + FTS5 hybrid search."""
 
@@ -4962,7 +4987,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     conn.execute("DELETE FROM working_memory WHERE id = ?", (memory_id,))
                     if not target_beam._memory_has_surviving_parent(conn, memory_id):
                         # The plugin releases on its own, and Core before #1556
-                        # has no purge helper: drop this memory's rows directly.
+                        # has no purge helper: do the same cleanup here.
                         purge = getattr(target_beam, "_delete_memory_validation_history", None)
                         if purge is not None:
                             purge(conn, memory_id)
@@ -4971,6 +4996,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                                 "DELETE FROM memory_validations WHERE memory_id = ?",
                                 (memory_id,),
                             )
+                            _redact_replacement_quotes(conn, memory_id)
                 elif action == "update":
                     conn.execute(
                         "UPDATE working_memory SET content = ?, validator = ?, "
