@@ -8757,13 +8757,19 @@ class BeamMemory:
                 # the derived voices and the legacy mirror go with the row,
                 # matching the explicit-forget contract (#1131, #1035, #1126).
                 facts_deleted = False
+                forgotten_ids = []
                 for _, mid in trimmed:
                     if self.conn.execute(
                         "SELECT 1 FROM episodic_memory WHERE id = ? LIMIT 1", (mid,)
                     ).fetchone() is None:
-                        if BeamMemory._delete_derived_memory_rows(self.conn, mid):
+                        if BeamMemory._delete_derived_memory_rows(
+                            self.conn, mid, include_validations=False
+                        ):
                             facts_deleted = True
                         BeamMemory._delete_orphaned_legacy_mirror(self.conn, mid)
+                        forgotten_ids.append(mid)
+                if forgotten_ids:
+                    BeamMemory._delete_memory_validation_history(self.conn, forgotten_ids)
                 if facts_deleted:
                     BeamMemory._optimize_fts_table(self.conn, "fts_facts")
             # Inside the try: a failed commit (e.g. a deferred foreign key)
@@ -9637,7 +9643,9 @@ class BeamMemory:
             cursor.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
 
     @staticmethod
-    def _delete_derived_memory_rows(cursor, memory_id: str) -> bool:
+    def _delete_derived_memory_rows(
+        cursor, memory_id: str, *, include_validations: bool = True
+    ) -> bool:
         """Delete rows derived from a memory id that has no surviving parent.
 
         ``memoria_*`` rows carry ``source_memory_id`` and ``facts`` carries
@@ -9670,29 +9678,44 @@ class BeamMemory:
             ).rowcount > 0
         else:
             facts_deleted = False
-        if "memory_validations" in existing:
+        if include_validations:
             BeamMemory._delete_memory_validation_history(cursor, memory_id)
         return facts_deleted
 
     @staticmethod
-    def _delete_memory_validation_history(cursor, memory_id: str) -> None:
-        """Drop validation rows for a forgotten id and redact cross-memory quotes.
+    def _delete_memory_validation_history(cursor, memory_ids) -> None:
+        """Drop validation rows for forgotten ids and redact cross-memory quotes.
 
         A sleep conflict row is keyed by the superseded memory id but its
         ``new_content`` can quote the replacement, so clearing rows that name
-        the forgotten memory as ``replacement_id`` keeps that text out too.
+        a forgotten memory as ``replacement_id`` keeps that text out too.
+        Accepts one id or a batch so trim scans the table once per call.
         """
-        cursor.execute("DELETE FROM memory_validations WHERE memory_id = ?", (memory_id,))
+        ids = {memory_ids} if isinstance(memory_ids, str) else set(memory_ids)
+        if not ids:
+            return
+        if cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'memory_validations'"
+        ).fetchone() is None:
+            return
+        conn = getattr(cursor, "connection", cursor)
+        for chunk in _recall_id_batches(conn, ids, 1):
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"DELETE FROM memory_validations WHERE memory_id IN ({placeholders})",
+                chunk,
+            )
         for validation_id, raw_note in cursor.execute(
             "SELECT validation_id, note FROM memory_validations "
             "WHERE new_content IS NOT NULL AND new_content <> '' "
-            "AND note IS NOT NULL"
+            "AND note IS NOT NULL AND note LIKE '%\"replacement_id\"%'"
         ).fetchall():
             try:
                 note = json.loads(raw_note)
             except (TypeError, ValueError, RecursionError):
                 continue
-            if isinstance(note, dict) and note.get("replacement_id") == memory_id:
+            if isinstance(note, dict) and note.get("replacement_id") in ids:
                 cursor.execute(
                     "UPDATE memory_validations SET new_content = NULL "
                     "WHERE validation_id = ?",
