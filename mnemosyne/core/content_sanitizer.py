@@ -100,7 +100,7 @@ def _store_blob(raw_bytes: bytes) -> str:
     return sha256
 
 
-def sanitize_content(content: str) -> Tuple[str, Dict]:
+def _sanitize_content(content: str, *, store_blob: bool) -> Tuple[str, Dict]:
     """
     Inspect content for binary-shaped payloads and extract to blob storage.
 
@@ -121,7 +121,7 @@ def sanitize_content(content: str) -> Tuple[str, Dict]:
         parsed = _parse_data_uri(content)
         if parsed:
             mime_type, raw_bytes = parsed
-            sha256 = _store_blob(raw_bytes)
+            sha256 = _store_blob(raw_bytes) if store_blob else _compute_sha256(raw_bytes)
             blob_meta = {
                 "blob_ref": f"blob://sha256/{sha256}",
                 "original_size": len(raw_bytes),
@@ -137,7 +137,7 @@ def sanitize_content(content: str) -> Tuple[str, Dict]:
     # Rule 2: size hard cap
     if original_size > SIZE_HARD_CAP:
         raw_bytes = content.encode("utf-8")
-        sha256 = _store_blob(raw_bytes)
+        sha256 = _store_blob(raw_bytes) if store_blob else _compute_sha256(raw_bytes)
         blob_meta = {
             "blob_ref": f"blob://sha256/{sha256}",
             "original_size": original_size,
@@ -152,7 +152,7 @@ def sanitize_content(content: str) -> Tuple[str, Dict]:
     # Rule 3: high-entropy (likely encoded blob)
     if original_size > SIZE_BASE64_CHECK and _looks_like_base64_blob(content):
         raw_bytes = content.encode("utf-8")
-        sha256 = _store_blob(raw_bytes)
+        sha256 = _store_blob(raw_bytes) if store_blob else _compute_sha256(raw_bytes)
         entropy = round(_shannon_entropy(content), 2)
         blob_meta = {
             "blob_ref": f"blob://sha256/{sha256}",
@@ -167,3 +167,18 @@ def sanitize_content(content: str) -> Tuple[str, Dict]:
         )
 
     return content, blob_meta
+
+
+def sanitize_content(content: str) -> Tuple[str, Dict]:
+    """Sanitize ``content``, storing any extracted blob. See ``_sanitize_content``."""
+    return _sanitize_content(content, store_blob=True)
+
+
+def stored_content_form(content: str) -> str:
+    """The content ``sanitize_content`` would store, without writing any blob.
+
+    Lookup paths (e.g. matching a previously stored mirror on remove) use
+    this to recognize a stored stub for content that may never have been
+    admitted; computing the stub must not itself write to blob storage.
+    """
+    return _sanitize_content(content, store_blob=False)[0]
