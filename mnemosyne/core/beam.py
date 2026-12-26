@@ -8757,6 +8757,7 @@ class BeamMemory:
                 # the derived voices and the legacy mirror go with the row,
                 # matching the explicit-forget contract (#1131, #1035, #1126).
                 facts_deleted = False
+                forgotten_ids = []
                 for _, mid in trimmed:
                     if self.conn.execute(
                         "SELECT 1 FROM episodic_memory WHERE id = ? LIMIT 1", (mid,)
@@ -8764,6 +8765,9 @@ class BeamMemory:
                         if BeamMemory._delete_derived_memory_rows(self.conn, mid):
                             facts_deleted = True
                         BeamMemory._delete_orphaned_legacy_mirror(self.conn, mid)
+                        forgotten_ids.append(mid)
+                if forgotten_ids:
+                    BeamMemory._delete_memory_validation_history(self.conn, forgotten_ids)
                 if facts_deleted:
                     BeamMemory._optimize_fts_table(self.conn, "fts_facts")
             # Inside the try: a failed commit (e.g. a deferred foreign key)
@@ -9672,6 +9676,54 @@ class BeamMemory:
         return False
 
     @staticmethod
+    def _delete_memory_validation_history(cursor, memory_ids) -> None:
+        """Drop validation rows for forgotten ids and redact cross-memory quotes.
+
+        A sleep conflict row is keyed by the superseded memory id but its
+        ``new_content`` can quote the replacement, so clearing rows that name
+        a forgotten memory as ``replacement_id`` keeps that text out too.
+        Accepts one id or a batch so trim scans the table once per call.
+        """
+        ids = {memory_ids} if isinstance(memory_ids, str) else set(memory_ids)
+        if not ids:
+            return
+        if cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'memory_validations'"
+        ).fetchone() is None:
+            return
+        conn = getattr(cursor, "connection", cursor)
+        for chunk in _recall_id_batches(conn, ids, 1):
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"DELETE FROM memory_validations WHERE memory_id IN ({placeholders})",
+                chunk,
+            )
+        redact_ids = []
+        for validation_id, raw_note in cursor.execute(
+            "SELECT validation_id, note FROM memory_validations "
+            "WHERE validator = 'llm_conflict' "
+            "AND new_content IS NOT NULL AND new_content <> '' "
+            "AND note IS NOT NULL AND note LIKE '%\"replacement_id\"%'"
+        ).fetchall():
+            try:
+                note = json.loads(raw_note)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if not isinstance(note, dict):
+                continue
+            replacement_id = note.get("replacement_id")
+            if isinstance(replacement_id, str) and replacement_id in ids:
+                redact_ids.append(validation_id)
+        for chunk in _recall_id_batches(conn, redact_ids):
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                "UPDATE memory_validations SET new_content = NULL "
+                f"WHERE validation_id IN ({placeholders})",
+                chunk,
+            )
+
+    @staticmethod
     def _forget_consolidated_fact_source(cursor, memory_id: str) -> None:
         """Remove a known source and erase a fully attributed fact when its last source is gone.
 
@@ -9776,6 +9828,7 @@ class BeamMemory:
             cursor.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
         if BeamMemory._delete_derived_memory_rows(cursor, memory_id):
             BeamMemory._optimize_fts_table(cursor, "fts_facts")
+        BeamMemory._delete_memory_validation_history(cursor, memory_id)
         BeamMemory._forget_consolidated_fact_source(cursor, memory_id)
 
     def forget_working(self, memory_id: str) -> bool:

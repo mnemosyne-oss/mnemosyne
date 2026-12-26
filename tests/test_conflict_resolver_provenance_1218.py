@@ -53,9 +53,10 @@ def test_apply_records_provenance(resolver):
 
 
 def test_provenance_keeps_no_memory_text(resolver):
-    """Forgetting a memory does not reach this table, so no text may land in it."""
+    """The resolver audit row holds no memory text, before and after forget."""
     beam, old, new = resolver
     beam.resolve_cross_session_conflicts()
+    assert "9090" not in json.dumps(_audit(beam))
     beam.forget_working(old)
     beam.forget_working(new)
     assert "9090" not in json.dumps(_audit(beam))
