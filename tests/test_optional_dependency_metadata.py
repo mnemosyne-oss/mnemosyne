@@ -52,6 +52,11 @@ def test_effective_embedding_requirements(
     """Keep the floor and the Intel wheel exception in both extras."""
     environment = {
         "sys_platform": platform,
+        "platform_system": {
+            "darwin": "Darwin",
+            "linux": "Linux",
+            "win32": "Windows",
+        }[platform],
         "platform_machine": machine,
         "python_version": python_version,
         "python_full_version": f"{python_version}.0",
@@ -72,3 +77,136 @@ def test_effective_embedding_requirements(
         assert len(fastembed) == 1
         assert len(ort) == 1
         assert ort[0].specifier == Requirement(f"onnxruntime{expected_ort}").specifier
+
+
+PYPROJECT_PLATFORMS = {
+    "linux_x86_64_py311": {
+        "sys_platform": "linux",
+        "platform_system": "Linux",
+        "platform_machine": "x86_64",
+        "python_version": "3.11",
+    },
+    "linux_aarch64_py314": {
+        "sys_platform": "linux",
+        "platform_system": "Linux",
+        "platform_machine": "aarch64",
+        "python_version": "3.14",
+    },
+    "macos_intel_py310": {
+        "sys_platform": "darwin",
+        "platform_system": "Darwin",
+        "platform_machine": "x86_64",
+        "python_version": "3.10",
+    },
+    "macos_intel_py313": {
+        "sys_platform": "darwin",
+        "platform_system": "Darwin",
+        "platform_machine": "x86_64",
+        "python_version": "3.13",
+    },
+    "macos_intel_py314": {
+        "sys_platform": "darwin",
+        "platform_system": "Darwin",
+        "platform_machine": "x86_64",
+        "python_version": "3.14",
+    },
+    "macos_arm_py314": {
+        "sys_platform": "darwin",
+        "platform_system": "Darwin",
+        "platform_machine": "arm64",
+        "python_version": "3.14",
+    },
+    "windows_amd64_py314": {
+        "sys_platform": "win32",
+        "platform_system": "Windows",
+        "platform_machine": "AMD64",
+        "python_version": "3.14",
+    },
+}
+
+WHEEL_PLATFORMS = (
+    "linux_x86_64_py311",
+    "linux_aarch64_py314",
+    "macos_intel_py310",
+    "macos_intel_py313",
+    "macos_intel_py314",
+    "macos_arm_py314",
+    "windows_amd64_py314",
+)
+
+
+@pytest.fixture(scope="module")
+def pyproject_extras():
+    source = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    return tomllib.loads(source)["project"]["optional-dependencies"]
+
+
+def _pyproject_environment(platform, extra):
+    environment = dict(PYPROJECT_PLATFORMS[platform])
+    environment["python_full_version"] = environment["python_version"] + ".0"
+    environment["extra"] = extra
+    return environment
+
+
+def _selected_packages(extras, extra, platform):
+    environment = _pyproject_environment(platform, extra)
+    return {
+        requirement.name
+        for declaration in extras[extra]
+        for requirement in (Requirement(declaration),)
+        if requirement.marker is None or requirement.marker.evaluate(environment)
+    }
+
+
+@pytest.mark.parametrize("platform", WHEEL_PLATFORMS)
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ("llm", {"ctransformers", "llama-cpp-python", "huggingface-hub"}),
+        ("mcp", {"mcp", "anyio"}),
+        ("sync", {"cryptography"}),
+    ],
+)
+def test_individual_extras_select_expected_packages(
+    pyproject_extras, platform, extra, expected
+):
+    """Pin the package set for extras whose dependencies do not vary by OS."""
+    assert _selected_packages(pyproject_extras, extra, platform) == expected
+
+
+@pytest.mark.parametrize("platform", WHEEL_PLATFORMS)
+def test_all_extra_matches_union_of_covered_extras(pyproject_extras, platform):
+    """`all` must select the union of the per-extra package sets.
+
+    The package sets matter, not marker string counts: `all` can keep selecting
+    a package after its dedicated extra stops selecting it.
+    """
+    covered = ("llm", "embeddings", "mcp", "sync")
+    expected = set()
+    for extra in covered:
+        expected.update(_selected_packages(pyproject_extras, extra, platform))
+    assert _selected_packages(pyproject_extras, "all", platform) == expected
+
+
+def test_lockfile_selected_packages_match_pyproject(pyproject_extras):
+    """The lock carries the same selected package sets as pyproject.toml."""
+    from packaging.markers import Marker
+
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    package = next(
+        entry for entry in lock["package"] if entry["name"] == "mnemosyne-memory"
+    )
+    locked_extras = package["optional-dependencies"]
+    for extra in ("llm", "embeddings", "mcp", "sync", "all"):
+        for platform in PYPROJECT_PLATFORMS:
+            environment = _pyproject_environment(platform, extra)
+            locked = {
+                entry["name"]
+                for entry in locked_extras.get(extra, [])
+                if entry.get("marker") is None
+                or Marker(entry["marker"]).evaluate(environment)
+            }
+            assert locked == _selected_packages(pyproject_extras, extra, platform), (
+                extra,
+                platform,
+            )

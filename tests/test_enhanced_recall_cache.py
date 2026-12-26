@@ -275,7 +275,7 @@ def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     )
 
 
-@pytest.mark.parametrize("previous_version", range(6, 32))
+@pytest.mark.parametrize("previous_version", range(6, 33))
 def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     enhanced, monkeypatch, tmp_path: Path, previous_version: int
 ):
@@ -304,6 +304,7 @@ def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     Version 29 predates date and source filtering of the opt-in fact merge.
     Version 30 predates filtering linear FTS candidates before the pool limit.
     Version 31 predates checking unfiltered MATCH presence when the eligible pool is empty.
+    Version 32 predates the opt-in CJK bigram query-coverage floor.
     The ``v2:`` key prefix stays fixed for QueryCache.
     """
     memory, calls = enhanced
@@ -1463,6 +1464,50 @@ def test_real_cyrillic_recall_replaces_stale_generation_18(
         if target is not memory:
             _close_memory(target)
         _close_memory(memory)
+
+
+def test_cjk_bigram_recomputes_persisted_empty_generation_32(monkeypatch, tmp_path):
+    monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.delenv("MNEMOSYNE_LEXICAL_GATE_MIN", raising=False)
+    query = "定時実行のバッチが前回の処理と重なって二重に動かないようにするには、どんな方法がありますか？"
+    note = (
+        "cronジョブの重複実行対策として、ジョブ開始時にファイルロックを使い排他制御を行う。"
+        "ロック取得に失敗した場合は前回の実行が残っているとみなし、そのまま終了してログに警告を出力する。"
+        "実行時間が長引くケースに備え、タイムアウトは三十分に設定する。"
+        "定義は毎日二時に起動し、同一ホストで複数台が動く場合は対象ホストを限定すること。"
+    )
+    db_path = tmp_path / "memories.db"
+    previous = BeamMemory(session_id="cjk-cache", db_path=db_path)
+    try:
+        wanted = previous.remember(note, source="fact", importance=0.5)
+        with monkeypatch.context() as legacy:
+            legacy.setattr(BeamMemory, "_ENHANCED_RECALL_CACHE_VERSION", 32)
+            # Generation 32 used Jaccard without the query-coverage floor.
+            legacy.setattr(beam_module, "_cjk_lexical_terms", lambda _text: set())
+            assert _call(previous, query, _track_recall=False) == []
+        keys = previous._query_cache._conn.execute("SELECT normalized FROM query_cache").fetchall()
+        assert len(keys) == 1
+        stale_key = keys[0][0]
+    finally:
+        _close_memory(previous)
+
+    upgraded = BeamMemory(session_id="cjk-cache", db_path=db_path)
+    try:
+        upgraded._query_cache = QueryCache(db_path=tmp_path / "query_cache.db")
+        assert upgraded._query_cache.get_opaque(stale_key) == []
+        misses = upgraded._query_cache.stats()["misses"]
+        fresh = _call(upgraded, query, _track_recall=False)
+        assert [row["id"] for row in fresh] == [wanted]
+        assert fresh[0]["content"] == note
+        assert upgraded._query_cache.stats()["misses"] == misses + 1
+        hits = upgraded._query_cache.stats()["hits"]
+        assert _call(upgraded, query, _track_recall=False) == fresh
+        assert upgraded._query_cache.stats()["hits"] == hits + 1
+    finally:
+        _close_memory(upgraded)
 
 
 def test_enhanced_cache_key_version_bump_invalidates_literal_flag_ranking_change(
