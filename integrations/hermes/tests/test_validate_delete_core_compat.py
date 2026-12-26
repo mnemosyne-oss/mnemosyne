@@ -24,11 +24,31 @@ def test_validate_delete_removes_memory_and_its_history(tmp_path, monkeypatch, o
         mid = json.loads(provider.handle_tool_call(
             "mnemosyne_remember", {"content": "secret to delete"}
         ))["memory_id"]
-        provider.handle_tool_call(
+        updated = json.loads(provider.handle_tool_call(
             "mnemosyne_validate",
             {"memory_id": mid, "action": "update", "validator": "me",
              "new_content": "updated secret"},
-        )
+        ))
+        assert updated.get("status") == "validation_update", updated
+        conn = provider._beam.conn
+        assert conn.execute(
+            "SELECT new_content FROM memory_validations WHERE memory_id = ?",
+            (mid,),
+        ).fetchone()[0] == "updated secret"
+        # Conflict rows under other memories: one quotes the memory being
+        # deleted, one quotes another memory, one has a note that is not JSON.
+        for key, note in (
+            ("quotes-deleted", json.dumps({"replacement_id": mid})),
+            ("quotes-other", json.dumps({"replacement_id": "someone-else"})),
+            ("broken-note", '{"replacement_id"'),
+        ):
+            conn.execute(
+                "INSERT INTO memory_validations "
+                "(memory_id, validator, action, new_content, note) "
+                "VALUES (?, 'llm_conflict', 'invalidated', 'updated secret', ?)",
+                (key, note),
+            )
+        conn.commit()
 
         result = json.loads(provider.handle_tool_call(
             "mnemosyne_validate",
@@ -36,7 +56,6 @@ def test_validate_delete_removes_memory_and_its_history(tmp_path, monkeypatch, o
         ))
 
         assert "error" not in result, result
-        conn = provider._beam.conn
         assert conn.execute(
             "SELECT COUNT(*) FROM working_memory WHERE id = ?", (mid,)
         ).fetchone()[0] == 0
@@ -44,5 +63,13 @@ def test_validate_delete_removes_memory_and_its_history(tmp_path, monkeypatch, o
             "SELECT action, new_content FROM memory_validations WHERE memory_id = ?",
             (mid,),
         )] == [("delete", None)]
+        assert dict(tuple(row) for row in conn.execute(
+            "SELECT memory_id, new_content FROM memory_validations "
+            "WHERE validator = 'llm_conflict'"
+        )) == {
+            "quotes-deleted": None,
+            "quotes-other": "updated secret",
+            "broken-note": "updated secret",
+        }
     finally:
         provider.shutdown()
