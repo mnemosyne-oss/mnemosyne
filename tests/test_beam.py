@@ -730,7 +730,7 @@ def test_vec_working_repair_accepts_no_work_terminal_states(monkeypatch, termina
         "status": terminal_status,
     }
     monkeypatch.setattr(beam_module, "vec_working_coverage", lambda _conn: coverage)
-    monkeypatch.setattr(beam_module, "_backfill_vec_working_from_memory_embeddings", lambda _conn: 0)
+    monkeypatch.setattr(beam_module, "_backfill_vec_working_from_memory_embeddings", lambda _conn, *, commit: 0)
 
     conn = sqlite3.connect(":memory:")
     try:
@@ -794,13 +794,13 @@ def test_vec_working_repair_reports_unavailable_coverage(monkeypatch, coverage_e
         },
     ])
     monkeypatch.setattr(beam_module, "vec_working_coverage", lambda _conn: next(coverage_results))
-    monkeypatch.setattr(beam_module, "_backfill_vec_working_from_memory_embeddings", lambda _conn: 1)
+    monkeypatch.setattr(beam_module, "_backfill_vec_working_from_memory_embeddings", lambda _conn, *, commit: 1)
 
-    class _Connection:
-        def commit(self):
-            pass
-
-    result = beam_module.repair_vec_working(_Connection())
+    conn = sqlite3.connect(":memory:")
+    try:
+        result = beam_module.repair_vec_working(conn)
+    finally:
+        conn.close()
 
     assert result["status"] == "error"
     assert coverage_error_key in result["error"]
@@ -819,13 +819,13 @@ def test_vec_working_repair_requires_complete_available_postcheck(monkeypatch):
         },
     ])
     monkeypatch.setattr(beam_module, "vec_working_coverage", lambda _conn: next(coverage_results))
-    monkeypatch.setattr(beam_module, "_backfill_vec_working_from_memory_embeddings", lambda _conn: 1)
+    monkeypatch.setattr(beam_module, "_backfill_vec_working_from_memory_embeddings", lambda _conn, *, commit: 1)
 
-    class _Connection:
-        def commit(self):
-            pass
-
-    result = beam_module.repair_vec_working(_Connection())
+    conn = sqlite3.connect(":memory:")
+    try:
+        result = beam_module.repair_vec_working(conn)
+    finally:
+        conn.close()
 
     assert result["status"] == "error"
     assert "coverage unavailable" in result["error"]

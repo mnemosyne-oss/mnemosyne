@@ -13,6 +13,7 @@ Supports --fix mode: auto-installs missing dependencies.
 import importlib.metadata  # noqa: F401  (monkeypatched by tests; runtime_diagnostics calls .version)
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime
@@ -155,6 +156,33 @@ def _sqlite_integrity_diagnostics(conn) -> dict[str, str]:
     return {"quick_check": result, "detail": ""}
 
 
+def _read_only_bank_stats(conn: sqlite3.Connection, db_path: Path) -> dict:
+    """Count the surfaces shown by diagnose without initializing a bank."""
+    from mnemosyne.core.beam import _episodic_vector_stats
+
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    legacy_total = sessions = working_total = episodic_total = vectors = 0
+    vec_type = "none"
+    if "memories" in tables:
+        legacy_total, sessions = conn.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT session_id) FROM memories"
+        ).fetchone()
+    if "working_memory" in tables:
+        working_total = conn.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0]
+    if "episodic_memory" in tables:
+        episodic_total = conn.execute("SELECT COUNT(*) FROM episodic_memory").fetchone()[0]
+        vectors, vec_type = _episodic_vector_stats(conn)
+    return {
+        "database": str(db_path),
+        "total_memories": legacy_total,
+        "total_sessions": sessions,
+        "beam": {
+            "working_memory": {"total": working_total},
+            "episodic_memory": {"total": episodic_total, "vectors": vectors, "vec_type": vec_type},
+        },
+    }
+
+
 def run_diagnostics(
     *,
     repair_vec_working: bool = False,
@@ -171,8 +199,8 @@ def run_diagnostics(
     Args:
         repair_vec_working: If true, idempotently backfill missing rows in the
             dedicated working-memory sqlite-vec table from memory_embeddings.
-        dry_run: With repair_vec_working, report what would be repaired without
-            writing.
+        dry_run: Inspect the existing bank without initializing or writing it.
+            With repair_vec_working, report what would be repaired.
         bank: Optional named bank to diagnose. When provided, diagnostics run
             against the bank's own SQLite DB (data/banks/<bank>/mnemosyne.db).
             When None, the default/profile-root DB is used.
@@ -217,15 +245,33 @@ def run_diagnostics(
     log("env", "checks_executable", "OK", runtime_executable)["scope"] = runtime_scope
 
     # --- Database state ---
+    inspection_conn = None
     try:
-        from mnemosyne.core.memory import Mnemosyne
-        if db_path is not None:
-            mem = Mnemosyne(session_id="hermes_default", bank=bank, db_path=db_path)
-        elif bank:
-            mem = Mnemosyne(session_id="hermes_default", bank=bank)
+        if dry_run:
+            from mnemosyne.core.banks import get_bank_db_path_read_only
+            from mnemosyne.core.memory import _default_data_dir
+            from mnemosyne.doctor import _load_optional_sqlite_vec, open_readonly_doctor_db
+
+            target = (
+                Path(db_path).expanduser()
+                if db_path is not None
+                else get_bank_db_path_read_only(bank or "default", data_dir=_default_data_dir())
+            )
+            inspection_conn = open_readonly_doctor_db(target)
+            _load_optional_sqlite_vec(inspection_conn)
+            conn = inspection_conn
+            stats = _read_only_bank_stats(conn, target)
         else:
-            mem = Mnemosyne()
-        stats = mem.get_stats()
+            from mnemosyne.core.memory import Mnemosyne
+
+            if db_path is not None:
+                mem = Mnemosyne(session_id="hermes_default", bank=bank, db_path=db_path)
+            elif bank:
+                mem = Mnemosyne(session_id="hermes_default", bank=bank)
+            else:
+                mem = Mnemosyne()
+            conn = mem.beam.conn
+            stats = mem.get_stats()
 
         # PII-safe: counts and config only, never content
         log("db", "legacy_total", str(stats.get("total_memories", 0)))
@@ -251,7 +297,7 @@ def run_diagnostics(
             resolved_db = stats.get("database", "unknown")
 
         try:
-            integrity = _sqlite_integrity_diagnostics(mem.beam.conn)
+            integrity = _sqlite_integrity_diagnostics(conn)
             quick_check = integrity["quick_check"]
             log(
                 "db",
@@ -263,7 +309,7 @@ def run_diagnostics(
             log("db", "sqlite_quick_check", "ERROR", str(exc))
 
         try:
-            orphan_diag = _memory_orphan_diagnostics(mem.beam.conn)
+            orphan_diag = _memory_orphan_diagnostics(conn)
             log("db", "foreign_keys_enabled", "YES" if orphan_diag["foreign_keys_enabled"] else "NO")
             log("db", "gists_total", str(orphan_diag["gists_total"]))
             log("db", "gists_with_memory_id", str(orphan_diag["gists_with_memory_id"]))
@@ -280,7 +326,7 @@ def run_diagnostics(
             if not db_path_str or db_path_str == "unknown":
                 log("db", "hygiene_noise_summary", "SKIPPED", "database path unavailable")
             else:
-                hygiene = _noise_summary(Path(db_path_str), limit=200)
+                hygiene = _noise_summary(Path(db_path_str), limit=200, conn=inspection_conn)
                 log("db", "hygiene_noise_scanned", str(hygiene.get("total_scanned", 0)))
                 log("db", "hygiene_noise_candidates", str(hygiene.get("total_candidates", 0)))
                 log("db", "hygiene_noise_ratio", str(hygiene.get("candidate_ratio", 0.0)))
@@ -291,12 +337,12 @@ def run_diagnostics(
         try:
             from mnemosyne.core.beam import repair_vec_working as _repair_vec_working, vec_working_coverage
             if repair_vec_working:
-                vec_working = _repair_vec_working(mem.beam.conn, dry_run=dry_run)
+                vec_working = _repair_vec_working(conn, dry_run=dry_run)
                 after = vec_working.get("after", {})
                 log("db", "vec_working_repair_status", vec_working.get("status", "unknown"))
                 log("db", "vec_working_repair_inserted", str(vec_working.get("inserted", 0)))
             else:
-                after = vec_working_coverage(mem.beam.conn)
+                after = vec_working_coverage(conn)
                 vec_working = None
             log("db", "vec_working_status", after.get("status", "unknown"))
             log("db", "vec_working_available", "YES" if after.get("vec_working_available") else "NO")
@@ -316,6 +362,9 @@ def run_diagnostics(
                 log("db", "vec_working_coverage", "ERROR", str(exc))
     except Exception as e:
         log("db", "stats", "ERROR", str(e))
+    finally:
+        if inspection_conn is not None:
+            inspection_conn.close()
 
     # --- Environment variables (presence only, never values) ---
     env_vars = [

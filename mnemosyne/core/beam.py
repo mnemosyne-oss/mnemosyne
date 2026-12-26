@@ -5398,7 +5398,72 @@ def _store_working_embedding(conn: sqlite3.Connection, memory_id: str, embedding
         )
 
 
-def _backfill_vec_working_from_memory_embeddings(conn: sqlite3.Connection) -> int:
+def _episodic_vector_stats(
+    conn: sqlite3.Connection, where_str: str = "", params: Sequence[str] = ()
+) -> tuple[int, str]:
+    """Return episodic vector coverage in recall's fallback order."""
+    cursor = conn.cursor()
+    # Report the vector coverage that recall *actually* uses, in
+    # priority order. Previously this only counted the sqlite-vec ANN
+    # table (vec_episodes). When the SQLite build can't load the
+    # sqlite-vec extension, that table never exists and the count is
+    # always 0 -- even though semantic recall is fully functional via
+    # the binary-vector voice (episodic_memory.binary_vector) or the
+    # float32 JSON embeddings (memory_embeddings). Reporting 0 there is
+    # misleading and trips a false "episodic vectors=0, run sleep" hint
+    # in diagnose. Fall back to whichever representation is populated.
+    def _filtered(extra_pred: str) -> str:
+        # Append a predicate to the (optional) author/channel filter,
+        # reusing `where_str`/`params` so both filtered and unfiltered
+        # callers stay correct.
+        joiner = " AND" if where_str else " WHERE"
+        return f"{where_str}{joiner} {extra_pred}"
+
+    vec_count = 0
+    vec_type = "none"
+    if _vec_available(conn):
+        try:
+            vec_count = cursor.execute("SELECT COUNT(*) FROM vec_episodes").fetchone()[0]
+            vec_type = _effective_vec_type(conn)
+        except Exception:
+            logger.info("vec_episodes count failed; falling back to non-ANN vectors", exc_info=True)
+    if vec_count == 0:
+        # Binary-vector voice: packed Hamming vector stored inline.
+        try:
+            vec_count = cursor.execute(
+                f"SELECT COUNT(*) FROM episodic_memory{_filtered('binary_vector IS NOT NULL')}",
+                params,
+            ).fetchone()[0]
+            if vec_count:
+                vec_type = "binary"
+        except Exception:
+            logger.info("binary_vector count failed", exc_info=True)
+    if vec_count == 0:
+        # Float32 JSON embeddings (brute-force cosine fallback).
+        try:
+            vec_count = cursor.execute(
+                f"SELECT COUNT(*) FROM episodic_memory"
+                f"{_filtered('id IN (SELECT memory_id FROM memory_embeddings)')}",
+                params,
+            ).fetchone()[0]
+            if vec_count:
+                vec_type = "json"
+        except Exception:
+            logger.info("memory_embeddings count failed", exc_info=True)
+    # No usable vectors of any kind -> no backend is serving recall.
+    # Normalize vec_type to "none" so an empty-but-present ANN table
+    # (vec_episodes exists with 0 rows -> _effective_vec_type would say
+    # "int8"/"float32") doesn't report a backend that has nothing to
+    # serve. Keeps the (vectors=0 <-> vec_type="none") contract stable
+    # across environments with and without the sqlite-vec extension.
+    if vec_count == 0:
+        vec_type = "none"
+    return vec_count, vec_type
+
+
+def _backfill_vec_working_from_memory_embeddings(
+    conn: sqlite3.Connection, *, commit: bool = True
+) -> int:
     """Idempotently mirror fallback working embeddings into vec_working."""
     if not _wm_vec_available(conn) or np is None:
         return 0
@@ -5418,7 +5483,7 @@ def _backfill_vec_working_from_memory_embeddings(conn: sqlite3.Connection) -> in
     inserted = 0
     for _wm_id, wm_rowid, embedding_json in rows:
         embedding = json.loads(embedding_json)
-        _vec_table_insert(conn, "vec_working", int(wm_rowid), embedding)
+        _vec_table_insert(conn, "vec_working", int(wm_rowid), embedding, commit=commit)
         inserted += 1
     return inserted
 
@@ -5532,7 +5597,8 @@ def repair_vec_working(conn: sqlite3.Connection, *, dry_run: bool = False) -> Di
     """Backfill missing vec_working rows from memory_embeddings.
 
     The operation is idempotent and preserves ``memory_embeddings`` as the
-    compatibility store. ``dry_run`` reports the current gap without writing.
+    compatibility store. The caller retains control of an existing transaction.
+    ``dry_run`` reports the current gap without writing.
     """
     before = vec_working_coverage(conn)
     result: Dict[str, Any] = {"before": before, "dry_run": dry_run, "inserted": 0}
@@ -5546,8 +5612,9 @@ def repair_vec_working(conn: sqlite3.Connection, *, dry_run: bool = False) -> Di
         result["after"] = before
         return result
     try:
-        result["inserted"] = _backfill_vec_working_from_memory_embeddings(conn)
-        conn.commit()
+        with _write_locked_transaction(conn, max_attempts=1):
+            inserted = _backfill_vec_working_from_memory_embeddings(conn, commit=False)
+        result["inserted"] = inserted
     except Exception as exc:
         result["status"] = "error"
         result["error"] = f"{type(exc).__name__}: {exc}"
@@ -14390,61 +14457,7 @@ class BeamMemory:
         total = cursor.fetchone()[0]
         cursor.execute(f"SELECT timestamp FROM episodic_memory{where_str} ORDER BY timestamp DESC LIMIT 1", params)
         last = cursor.fetchone()
-        # Report the vector coverage that recall *actually* uses, in
-        # priority order. Previously this only counted the sqlite-vec ANN
-        # table (vec_episodes). When the SQLite build can't load the
-        # sqlite-vec extension, that table never exists and the count is
-        # always 0 -- even though semantic recall is fully functional via
-        # the binary-vector voice (episodic_memory.binary_vector) or the
-        # float32 JSON embeddings (memory_embeddings). Reporting 0 there is
-        # misleading and trips a false "episodic vectors=0, run sleep" hint
-        # in diagnose. Fall back to whichever representation is populated.
-        def _filtered(extra_pred: str) -> str:
-            # Append a predicate to the (optional) author/channel filter,
-            # reusing `where_str`/`params` so both filtered and unfiltered
-            # callers stay correct.
-            joiner = " AND" if where_clauses else " WHERE"
-            return f"{where_str}{joiner} {extra_pred}"
-
-        vec_count = 0
-        vec_type = "none"
-        if _vec_available(self.conn):
-            try:
-                vec_count = cursor.execute("SELECT COUNT(*) FROM vec_episodes").fetchone()[0]
-                vec_type = _effective_vec_type(self.conn)
-            except Exception:
-                logger.info("vec_episodes count failed; falling back to non-ANN vectors", exc_info=True)
-        if vec_count == 0:
-            # Binary-vector voice: packed Hamming vector stored inline.
-            try:
-                vec_count = cursor.execute(
-                    f"SELECT COUNT(*) FROM episodic_memory{_filtered('binary_vector IS NOT NULL')}",
-                    params,
-                ).fetchone()[0]
-                if vec_count:
-                    vec_type = "binary"
-            except Exception:
-                logger.info("binary_vector count failed", exc_info=True)
-        if vec_count == 0:
-            # Float32 JSON embeddings (brute-force cosine fallback).
-            try:
-                vec_count = cursor.execute(
-                    f"SELECT COUNT(*) FROM episodic_memory"
-                    f"{_filtered('id IN (SELECT memory_id FROM memory_embeddings)')}",
-                    params,
-                ).fetchone()[0]
-                if vec_count:
-                    vec_type = "json"
-            except Exception:
-                logger.info("memory_embeddings count failed", exc_info=True)
-        # No usable vectors of any kind -> no backend is serving recall.
-        # Normalize vec_type to "none" so an empty-but-present ANN table
-        # (vec_episodes exists with 0 rows -> _effective_vec_type would say
-        # "int8"/"float32") doesn't report a backend that has nothing to
-        # serve. Keeps the (vectors=0 <-> vec_type="none") contract stable
-        # across environments with and without the sqlite-vec extension.
-        if vec_count == 0:
-            vec_type = "none"
+        vec_count, vec_type = _episodic_vector_stats(self.conn, where_str, params)
         return {"total": total, "last": last[0] if last else None, "vectors": vec_count, "vec_type": vec_type}
 
     def get_memoria_stats(self) -> Dict:
