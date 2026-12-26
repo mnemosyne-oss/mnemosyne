@@ -96,6 +96,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from mnemosyne.core import fleet_census
+from mnemosyne.core.fleet_census import root_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -256,19 +257,6 @@ def total_budget_seconds() -> Optional[float]:
     ) / 1000.0
 
 
-def root_db_path(fleet_root: Path) -> Path:
-    """Return the ROOT bank path for a fleet root.
-
-    Mirrors :func:`fleet_census.shared_db_path` precedence so the root is
-    resolved the same way the census resolves the surface:
-    ``MNEMOSYNE_HOME`` wins, else ``<fleet_root>/mnemosyne``; then
-    ``data/mnemosyne.db``. R7 §(b) names this bank the second-ranked
-    canonical holder.
-    """
-    mnemosyne_home = os.environ.get("MNEMOSYNE_HOME") or str(Path(fleet_root) / "mnemosyne")
-    return Path(mnemosyne_home) / "data" / "mnemosyne.db"
-
-
 def fleet_root_for_bank(bank: Path) -> Optional[Path]:
     """Derive the fleet root that CONTAINS ``bank``, or ``None``.
 
@@ -380,6 +368,7 @@ class HandshakeDecision:
     elapsed_ms: float = 0.0
     probes_run: int = 0
     probed_banks: List[str] = field(default_factory=list)
+    excluded_dirs: List[str] = field(default_factory=list)
     read_at_utc: Optional[str] = None
     read_at_local: Optional[str] = None
     local_zone: Optional[str] = None
@@ -440,6 +429,7 @@ class HandshakeDecision:
                 "pair": list(self.pair),
                 "upserting_bank": self.home_bank,
                 "probed_banks": list(self.probed_banks),
+                **({"excluded_dirs": list(self.excluded_dirs)} if self.excluded_dirs else {}),
                 "probes_run": self.probes_run,
                 "federation_chain": [self._public(e) for e in self.chain],
                 "chain_length": len(self.chain),
@@ -740,6 +730,7 @@ def _probe_scope(
     probe_timeout_s: float = DEFAULT_PER_PROBE_TIMEOUT_S,
     deadline: Optional[float] = None,
     total_budget_s: Optional[float] = None,
+    excluded: Optional[List[str]] = None,
 ) -> Tuple[List[PeerSpec], List[Dict[str, Any]]]:
     """Return ``(ordered_peers, failures)`` for one upsert.
 
@@ -792,13 +783,18 @@ def _probe_scope(
     surface = shared_db if shared_db is not None else (
         fleet_census.shared_db_path(fleet_root) if fleet_root is not None else None
     )
+    named = (surface, root_bank)  # as spelled, before symlinks are followed
     surface = _resolve(surface) if surface is not None else None
     root_bank = _resolve(root_bank) if root_bank is not None else None
 
     if banks is not None:
         raw_candidates = [_resolve(Path(b)) for b in banks]
     elif fleet_root is not None:
-        raw_candidates = sorted({_resolve(Path(b)) for b in fleet_census.discover_banks(_resolve(fleet_root))})
+        walk_root = _resolve(fleet_root)
+        applied = fleet_census.resolve_exclusions(walk_root, keep=named)
+        if excluded is not None:
+            excluded.extend(applied)
+        raw_candidates = sorted({_resolve(Path(b)) for b in fleet_census.discover_banks(walk_root, exclude=applied)})
     else:
         raw_candidates = []
 
@@ -992,6 +988,7 @@ def probe_fleet(
         probe_timeout_s=timeout_s,
         deadline=deadline,
         total_budget_s=budget_s,
+        excluded=decision.excluded_dirs,
     )
     decision.failed.extend(scope_failures)
     decision.refused = bool(scope_failures)

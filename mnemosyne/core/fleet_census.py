@@ -65,12 +65,14 @@ which clock they hold, and the two are never mixed.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import sqlite3
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +80,11 @@ logger = logging.getLogger(__name__)
 #: captured at import time, so a test (or a narrowed maintenance run) can
 #: point the census at a fixture.
 FLEET_ROOT_ENV = "MNEMOSYNE_FLEET_ROOT"
+
+#: Directories the operator leaves out of bank discovery, ``os.pathsep``
+#: separated, relative to the fleet root or absolute under it. Empty by
+#: default, and read on every call like the root.
+FLEET_EXCLUDE_ENV = "MNEMOSYNE_FLEET_EXCLUDE"
 
 #: Opt-out for the every-sleep census walk: ``MNEMOSYNE_FLEET_CENSUS=0``
 #: (or any value in :data:`_FALSY`). Checked at CALL time, never cached — a
@@ -163,19 +170,224 @@ def shared_db_path(root: Path) -> Path:
     return Path(mnemosyne_home) / "data" / "shared" / "mnemosyne.db"
 
 
-def discover_banks(root: Path) -> List[Path]:
+def root_db_path(fleet_root: Path) -> Path:
+    """Return the ROOT bank path for a fleet root.
+
+    Mirrors :func:`fleet_census.shared_db_path` precedence so the root is
+    resolved the same way the census resolves the surface:
+    ``MNEMOSYNE_HOME`` wins, else ``<fleet_root>/mnemosyne``; then
+    ``data/mnemosyne.db``. R7 §(b) names this bank the second-ranked
+    canonical holder.
+    """
+    mnemosyne_home = os.environ.get("MNEMOSYNE_HOME") or str(Path(fleet_root) / "mnemosyne")
+    return Path(mnemosyne_home) / "data" / "mnemosyne.db"
+
+
+def _below(path: Path, resolved_root: Path) -> Path:
+    """Return ``path`` relative to the root, under any spelling of the root."""
+    for ancestor in reversed(path.parents):
+        if ancestor.exists() and os.path.samefile(ancestor, resolved_root):
+            return path.relative_to(ancestor)
+    raise ValueError("not below the fleet root")
+
+
+def _anchor(path: Path) -> Path:
+    """The starting directory of an absolute path. POSIX ``//`` is ``/``."""
+    return Path(path.anchor if os.name == "nt" else os.sep)
+
+
+def _plain_target(link: str) -> str:
+    """A link target without Windows' extended-length prefix."""
+    if link.startswith("\\\\?\\UNC\\"):  # a share: keep its leading slashes
+        return "\\\\" + link[8:]
+    if link.startswith("\\\\?\\"):
+        return link[4:]
+    return link
+
+
+def _is_link(path: Path) -> bool:
+    """A symlink, or on Windows a junction."""
+    if path.is_symlink():
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        return os.lstat(path).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except FileNotFoundError:
+        return False
+
+
+def _lookup(path: Path) -> List[Path]:
+    """Every entry the filesystem passes through to reach ``path``.
+
+    Links are followed one at a time, so each result has a link-free parent:
+    a directory is on the way to ``path`` exactly when one of them is inside
+    it. Raises ``OSError`` on a link loop or an unreadable link.
+    """
+    if not path.is_absolute():
+        if path.drive:
+            raise OSError(errno.EINVAL, "drive-relative path", str(path))
+        path = Path.cwd() / path
+    current, pending = _anchor(path), list(path.parts[1:])
+    visited: List[Path] = []
+    links = 0
+    while pending:
+        part = pending.pop(0)
+        if part == "..":  # after any link before it, as the kernel does
+            current = current.parent
+            continue
+        step = current / part
+        visited.append(step)
+        if not _is_link(step):
+            current = step
+            continue
+        links += 1
+        if links > 40:
+            raise OSError(errno.ELOOP, "too many links", str(path))
+        target = Path(_plain_target(os.readlink(step)))
+        if target.is_absolute():
+            current, pending = _anchor(target), list(target.parts[1:]) + pending
+        else:
+            pending = list(target.parts) + pending
+    return visited
+
+
+def _spellings(path: Path) -> List[Path]:
+    """:func:`_lookup` for ``path`` as written and with ``~`` expanded."""
+    found = _lookup(path)
+    try:
+        expanded = path.expanduser()
+    except RuntimeError:
+        return found
+    return found + _lookup(expanded) + [expanded.resolve()]
+
+
+def _directory_entry(parent: Path, part: str) -> str:
+    """Return the spelling that scandir (and therefore the walk) will see."""
+    def checked_dir(info: os.stat_result) -> bool:
+        return stat.S_ISDIR(info.st_mode) and not (
+            os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        )
+
+    requested = os.lstat(parent / part)
+    if not checked_dir(requested):
+        raise ValueError("reached through a symlink")
+    with os.scandir(parent) as entries:
+        if any(entry.name == part for entry in entries):
+            return part
+
+    # An alternate spelling can name the same entry on a case-insensitive
+    # filesystem. Never follow links or substitute a different case-only peer.
+    match = None
+    if requested.st_ino:
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    info = os.lstat(entry.path)
+                except FileNotFoundError:
+                    continue
+                if checked_dir(info) and os.path.samestat(info, requested):
+                    if match is not None:
+                        raise ValueError("ambiguous directory spelling")
+                    match = entry.name
+    if match is None:
+        raise ValueError("no matching directory entry")
+    return match
+
+
+def resolve_exclusions(root: Path, *, keep: Sequence[Optional[Path]] = ()) -> List[str]:
+    """Return the usable ``MNEMOSYNE_FLEET_EXCLUDE`` entries for ``root``.
+
+    Sorted POSIX paths relative to the resolved root. An entry that cannot be
+    honoured exactly is dropped with a warning, so a mistake widens the search
+    rather than narrowing it: a glob, ``..``, anything that is not an existing
+    directory strictly below the root, a path through a directory symlink, or
+    a directory holding the root bank, the shared bank or a path in ``keep``.
+    """
+    # Not stripped: "browser " and "browser" can be two different folders.
+    entries = [e for e in os.environ.get(FLEET_EXCLUDE_ENV, "").split(os.pathsep) if e]
+    if not entries:
+        return []
+    try:
+        resolved_root = Path(root).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return []
+    try:
+        banks = (root_db_path(resolved_root), shared_db_path(resolved_root), *keep)
+        protected = [
+            spelling
+            for bank in banks
+            if bank is not None
+            for spelling in _spellings(Path(bank))
+        ]
+        protected_ids = set()
+        for spelling in {str(path) for path in protected}:
+            try:
+                info = os.stat(spelling)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                protected_ids.add((info.st_dev, info.st_ino))
+    except (OSError, RuntimeError) as exc:
+        # Without knowing what must stay searched, exclude nothing.
+        logger.warning("fleet discovery: ignoring %s (%s)", FLEET_EXCLUDE_ENV, type(exc).__name__)
+        return []
+    kept = set()
+    for entry in entries:
+        try:
+            path = Path(entry).expanduser()
+            if any(c in entry for c in "*?["):
+                reason = "globs are not supported"
+            elif ".." in path.parts:
+                reason = "'..' is not supported"
+            elif path.anchor and not path.is_absolute():
+                reason = "drive-relative paths are not supported"
+            else:
+                relative = _below(path, resolved_root) if path.is_absolute() else path
+                lexical = resolved_root / relative
+                if not relative.parts:
+                    reason = "not below the fleet root"
+                elif not os.path.isdir(lexical):
+                    reason = "not a directory"
+                else:
+                    canonical = resolved_root
+                    pieces = []
+                    for part in relative.parts:
+                        pieces.append(_directory_entry(canonical, part))
+                        canonical /= pieces[-1]
+                    info = canonical.stat()
+                    if (info.st_dev, info.st_ino) in protected_ids or any(
+                        p.parts[:len(canonical.parts)] == canonical.parts for p in protected
+                    ):
+                        reason = "holds the root or shared bank"
+                    else:
+                        kept.add("/".join(pieces))
+                        continue
+        except (OSError, RuntimeError, ValueError) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        logger.warning("fleet discovery: ignoring %s entry %r (%s)", FLEET_EXCLUDE_ENV, entry, reason)
+    return sorted(kept)
+
+
+def discover_banks(root: Path, *, exclude: Optional[Sequence[str]] = None) -> List[Path]:
     """Return candidate bank files under ``root`` (non-empty ``*.db``).
 
     Candidates still have to prove they hold a ``conflicts`` table when
     read; this only spares the reader a connect on obviously-empty files.
     Snapshot and backup pruning use the resolved root, while returned paths
     preserve the caller's root spelling.
+
+    ``exclude`` is the result of :func:`resolve_exclusions`; ``None`` resolves
+    it here. Pass it when the same list is also reported.
     """
     root = Path(root)
     candidates: List[Path] = []
     if not root.is_dir():
         return candidates
     resolved_root = root.resolve()
+    excluded = set(resolve_exclusions(root) if exclude is None else exclude)
     root_is_snapshot_tree = resolved_root.name == "state-snapshots"
     profile_collections: set[Path] = set()
     for dirpath, dirnames, filenames in os.walk(root):
@@ -204,6 +416,7 @@ def discover_banks(root: Path) -> List[Path]:
             if d not in _SKIP_DIR_NAMES
             and (d != "backup" or not is_backup_parent)
             and (not in_snapshot_tree or not d.endswith(".partial"))
+            and (not excluded or "/".join((*relative_parts, d)) not in excluded)
         )
         for filename in sorted(filenames):
             if not filename.endswith(".db"):
@@ -302,7 +515,8 @@ def census(root: Optional[Path] = None, banks: Optional[List[Path]] = None) -> D
         never excuses two home banks holding the same pair).
     """
     root_path = (Path(root).expanduser() if root is not None else default_fleet_root()).resolve()
-    raw_banks = list(banks) if banks is not None else discover_banks(root_path)
+    excluded = resolve_exclusions(root_path) if banks is None else []
+    raw_banks = list(banks) if banks is not None else discover_banks(root_path, exclude=excluded)
     # Paths are the identity twins are keyed on, so normalize before
     # reading: resolve() makes a relative root or caller-supplied relative
     # banks absolute (``Path.as_uri()`` raises ValueError on relative
@@ -335,6 +549,9 @@ def census(root: Optional[Path] = None, banks: Optional[List[Path]] = None) -> D
         "utc_offset_seconds": int(offset.total_seconds()) if offset else 0,
         "banks": [],
         "unreadable": [],
+        # What discovery was told to skip. ``bound_holds`` says nothing about
+        # banks under these directories.
+        "excluded": excluded,
     }
 
     labels: List[str] = []
