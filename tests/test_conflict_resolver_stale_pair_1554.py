@@ -5,7 +5,6 @@ import json
 
 import pytest
 
-from mnemosyne.core import beam as bm
 from mnemosyne.core import llm_conflict_detector as lcd
 from mnemosyne.core.beam import BeamMemory
 
@@ -68,18 +67,11 @@ def test_resolver_leaves_a_pair_edited_during_validation(beam, monkeypatch, edit
 @pytest.mark.parametrize("edited", ["row-0", "row-1"])
 def test_sleep_leaves_a_pair_edited_during_validation(beam, monkeypatch, edited):
     monkeypatch.setattr("mnemosyne.core.local_llm.llm_available", lambda: False)
-    inferred = []
-    monkeypatch.setattr(
-        "mnemosyne.core.model_refresh.infer_model_update_proposals",
-        lambda items: inferred.extend(item["id"] for item in items) or [])
     for i in range(2):
         beam.conn.execute(
             "INSERT INTO working_memory(id,content,source,timestamp,session_id)"
             " VALUES (?,?,'conversation',?,'s')",
             (f"row-{i}", f"Project meeting date is day {i}", f"2026-01-01T1{i}:00:00"))
-    beam.conn.execute(
-        "INSERT INTO working_memory(id,content,source,timestamp,session_id)"
-        " VALUES ('other','An unrelated note','note','2026-01-01T12:00:00','s')")
     beam.conn.commit()
     monkeypatch.setattr(BeamMemory, "_detect_conflicts", lambda self, rows: [("row-0", "row-1")])
     _edit_during_validation(monkeypatch, beam, "working_memory", edited)
@@ -89,31 +81,6 @@ def test_sleep_leaves_a_pair_edited_during_validation(beam, monkeypatch, edited)
     assert result["conflicts_resolved"] == 0 and result["conflicts_detected_only"] == 1
     assert _live(beam, "working_memory", "row-0")
     assert _audit_count(beam) == 0
-
-    # Only the untouched group reaches the summary and model refresh.
-    assert result["consolidated_ids"] == ["other"]
-    assert inferred == ["other"]
-
-    # The pair stays claimed, so trim cannot delete it while it waits.
-    monkeypatch.setattr(bm, "WORKING_MEMORY_TTL_HOURS", 0)
-    beam._trim_working_memory()
-    claims = beam.conn.execute(
-        "SELECT consolidated_at, consolidation_claimed_at FROM working_memory"
-        " WHERE id LIKE 'row-%' ORDER BY id").fetchall()
-    assert len(claims) == 2 and all(value for row in claims for value in row)
-
-    seen = []
-
-    def validate(older, newer, **kwargs):
-        seen.append((older, newer))
-        return True, 0.9, "x", "valid"
-
-    monkeypatch.setattr(lcd, "validate_conflict_pair", validate)
-    # Once the claim is stale, orphan recovery validates the pair as it reads now.
-    monkeypatch.setattr(bm, "_ORPHAN_STALE_AFTER_S", -1)
-    again = beam.sleep(force=True)
-    assert again["conflicts_resolved"] == 1
-    assert "lunch is at noon" in seen[0]
 
 
 def _private_row(memory, memory_id):

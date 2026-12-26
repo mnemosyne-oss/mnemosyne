@@ -15328,8 +15328,6 @@ class BeamMemory:
         pairs_skipped_budget = 0
         superseded_older_ids = set()
         cross_scope_retired_ids = set()
-        # Rows edited while their pair was being validated.
-        changed_ids = set()
         # Validate same-source conflicts before building scope-specific summaries.
         for items in by_source.values():
             # --- Phase 1: heuristic conflict detection (no LLM) ---
@@ -15379,8 +15377,6 @@ class BeamMemory:
                                     ("working_memory", mid, content_map[mid])
                                     for mid in (older_id, newer_id)
                                 ))
-                                if not unchanged:
-                                    changed_ids.update((older_id, newer_id))
                                 invalidated = unchanged and self.invalidate(
                                     older_id, replacement_id=newer_id,
                                     bank="working_memory", replacement_bank="working_memory",
@@ -15453,15 +15449,11 @@ class BeamMemory:
                             "MNEMOSYNE_LLM_CONFLICT_DETECTION",
                         )
 
-        # A changed row is not summarised from the text read earlier. It keeps
-        # this pass's claim, which holds it exempt from trim, and orphan
-        # recovery hands it to a later pass once the claim is stale.
-        changed_ids -= superseded_older_ids
 
         for (source, aggregated_scope), items in grouped.items():
             items = [
                 item for item in items
-                if item["id"] not in cross_scope_retired_ids and item["id"] not in changed_ids
+                if item["id"] not in cross_scope_retired_ids
             ]
             if not items:
                 continue
