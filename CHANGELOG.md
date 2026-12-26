@@ -9,6 +9,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ### Added
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
+- **Hermes:** optional `MNEMOSYNE_HERMES_CONTEXT_FILTER=1` skips prompt echoes and direct opposite instructions before automatic prefetch deduplication (#1528).
 
 ### Fixed
 - **The federation handshake no longer re-walks the fleet for every queued conflict pair.** A queue drain now shares one bank enumeration, taken outside each probe's time budget and refreshed on long drains, and probes and settles one pair at a time; a bank created mid-drain can be missed until the refresh. One drain per bank and handshake setting runs at a time in a process (a caller inside its own transaction still drains inline), so a thread that queues a conflict during a drain returns before that pair is settled. A pair refused repeatedly, such as by an unreadable database under the fleet root (#1393), waits 60 s, doubling to 15 min. A pair already recorded leaves the queue, and one superseded while queued is recorded as resolved.
