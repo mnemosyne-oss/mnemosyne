@@ -337,6 +337,7 @@ CONFIG_DESCRIPTIONS = {
     "auto_sleep_enabled": "Run consolidation automatically on a background daemon.",
     "reflect_disabled_for_cron": "Skip reflection when running in a cron context.",
     "reflect_max_calls_per_session": "Maximum reflection passes per session.",
+    "session_end_consolidation": "Run consolidation when a Hermes session ends. Not written to a newly seeded `config.yaml`, so the environment variable stays effective.",
     "skip_contexts": "Comma separated host context names that should not write memories.",
     "read_only_contexts": "Comma separated host context names where Mnemosyne allows recall and prefetch but blocks writes and consolidation.",
 

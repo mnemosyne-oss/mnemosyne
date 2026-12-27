@@ -166,6 +166,7 @@ ENV_VAR_MAP: Dict[str, str] = {
     "auto_sleep_enabled": "MNEMOSYNE_AUTO_SLEEP_ENABLED",
     "reflect_disabled_for_cron": "MNEMOSYNE_REFLECT_DISABLED_FOR_CRON",
     "reflect_max_calls_per_session": "MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION",
+    "session_end_consolidation": "MNEMOSYNE_SESSION_END_CONSOLIDATION",
     "skip_contexts": "MNEMOSYNE_SKIP_CONTEXTS",
     "read_only_contexts": "MNEMOSYNE_READ_ONLY_CONTEXTS",
     "prefetch_content_chars": "MNEMOSYNE_PREFETCH_CONTENT_CHARS",
@@ -315,6 +316,7 @@ DEFAULTS: Dict[str, Any] = {
     "auto_sleep_enabled": True,
     "reflect_disabled_for_cron": True,
     "reflect_max_calls_per_session": 3,
+    "session_end_consolidation": True,
     "skip_contexts": "cron,flush,subagent,background,skill_loop",
     "read_only_contexts": "",
     "prefetch_content_chars": 2000,
@@ -355,6 +357,11 @@ DEFAULTS: Dict[str, Any] = {
     "ignore_patterns": "",
     "write_classifier": "",
 }
+
+
+# Never written by _seed(): a seeded value outranks the env var for good, which
+# would silently disarm an off switch set in .env (#1571).
+UNSEEDED_KEYS = frozenset({"session_end_consolidation"})
 
 
 def _default_config_path() -> Path:
@@ -463,6 +470,8 @@ class MnemosyneConfig:
             # Build the seed data: env var value if set, otherwise default
             seed_data: Dict[str, Any] = {}
             for key, default_val in DEFAULTS.items():
+                if key in UNSEEDED_KEYS:
+                    continue
                 env_var = ENV_VAR_MAP.get(key)
                 if env_var and env_var in os.environ:
                     env_val = os.environ[env_var]

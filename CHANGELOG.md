@@ -8,6 +8,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 ## [Unreleased]
 
 ### Added
+- **Off switch for session-end consolidation in Hermes (Refs #1571).** `session_end_consolidation: false` under `memory.mnemosyne` (`MNEMOSYNE_SESSION_END_CONSOLIDATION=false`) skips the `sleep()` run when a session ends and leaves auto-sleep, `mnemosyne_sleep` and the reflection budget alone. On by default. The provider now logs the effective switch and reflection budget with their source, and warns when a `config.yaml` value overrides the environment variable.
 - **Read-only memory contexts for Hermes (Refs #1508).** `read_only_contexts` (`MNEMOSYNE_READ_ONLY_CONTEXTS`) lists host contexts, such as `cron`, where recall and prefetch keep working but writes, recall tracking and consolidation are blocked. Unset by default.
 - **Leave chosen directories out of fleet bank discovery (Refs #1393).** `MNEMOSYNE_FLEET_EXCLUDE` lists directories under the fleet root that the census and federation handshake skip, so a locked foreign database no longer has to refuse every probe. Empty by default. Entries that hold the root or shared bank are ignored, and both the census report and the probe audit row record what was skipped.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.

@@ -237,6 +237,25 @@ can retry. The module first shipped in Core `4.0.0b6`; the standalone `0.7.7` pa
 requires Core `4.0.0` final. Legacy pairs retained through explicit
 adoption can predate that module; their cleanup keeps the fail-soft fallback.
 
+To stop the pass that runs when a session ends, for example when only a
+scheduler should consolidate, turn it off:
+
+```yaml
+memory:
+  mnemosyne:
+    session_end_consolidation: false
+```
+
+`MNEMOSYNE_SESSION_END_CONSOLIDATION=false` does the same if it is set before
+the provider initializes. Auto-sleep has its own switch (`auto_sleep`).
+
+A value in either `config.yaml` (Hermes, or Mnemosyne's own
+`mnemosyne/config.yaml`) takes precedence over the environment variable. Older
+Core releases created the Mnemosyne file automatically with
+`reflect_max_calls_per_session: 3`, which hides
+`MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION`. At startup the provider logs both
+settings with their source and warns about an ignored environment variable.
+
 Hermes logs the consolidation outcome, elapsed time, and available counts in
 a `worker finished` message. Non-error outcomes require `INFO` logging.
 A pass can report `outcome=consolidated` with both counts at zero if Core
