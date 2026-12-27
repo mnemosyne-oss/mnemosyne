@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -123,9 +124,16 @@ def _truthy(value: object) -> bool:
 
 # What each config.yaml said when it could last be read.
 _last_read: dict[Path, dict] = {}
+# Reads take turns, so a slow one cannot overwrite what a later one kept.
+_last_read_lock = threading.Lock()
 
 
 def _config_mapping(path: Path) -> dict:
+    with _last_read_lock:
+        return _read_config_mapping(path)
+
+
+def _read_config_mapping(path: Path) -> dict:
     """The settings in ``path``, or those last read from it if it is damaged.
 
     A damaged file must not drop an opt-out, nor send an opted-in host's prompts

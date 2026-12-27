@@ -378,3 +378,36 @@ def test_a_repaired_config_replaces_what_was_kept(tmp_path, monkeypatch):
         assert _resolved(tmp_path / "home") is enabled
         path.write_bytes(BROKEN["invalid-yaml"])
         assert _resolved(tmp_path / "home") is enabled
+
+
+def test_an_older_read_cannot_replace_a_newer_kept_value(tmp_path, monkeypatch):
+    """A reader that stalls while parsing must not undo a later opt-out."""
+    import threading
+
+    import yaml
+
+    path = tmp_path / "config.yaml"
+    path.write_text("host_llm_enabled: true\n", encoding="utf-8")
+    parsing, release = threading.Event(), threading.Event()
+    safe_load = yaml.safe_load
+
+    def stall_first(text):
+        if not parsing.is_set():
+            parsing.set()
+            release.wait(5)
+        return safe_load(text)
+
+    monkeypatch.setattr(yaml, "safe_load", stall_first)
+    older = threading.Thread(target=llm_backends._config_mapping, args=(path,))
+    older.start()
+    assert parsing.wait(5)
+    path.write_text("host_llm_enabled: false\n", encoding="utf-8")
+    newer = threading.Thread(target=llm_backends._config_mapping, args=(path,))
+    newer.start()
+    newer.join(0.5)  # Waits for the older read when reads take turns.
+    release.set()
+    older.join(5)
+    newer.join(5)
+
+    path.write_text("broken: [\n", encoding="utf-8")
+    assert llm_backends._config_mapping(path) == {"host_llm_enabled": False}
