@@ -16,6 +16,12 @@ import pytest
 import mnemosyne.core.beam as bm
 
 
+@pytest.fixture(autouse=True)
+def _age_expiry_opted_in(monkeypatch):
+    """These tests exercise the TTL trim, which is opt-in (#1406)."""
+    monkeypatch.setenv("MNEMOSYNE_WM_HARD_EXPIRY", "1")
+
+
 def _stamp(**delta) -> str:
     return (datetime.now(timezone.utc) - timedelta(**delta)).replace(tzinfo=None).isoformat()
 

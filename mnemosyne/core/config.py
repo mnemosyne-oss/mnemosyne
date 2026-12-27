@@ -103,6 +103,7 @@ ENV_VAR_MAP: Dict[str, str] = {
     # Tiers
     "wm_max_items": "MNEMOSYNE_WM_MAX_ITEMS",
     "wm_ttl_hours": "MNEMOSYNE_WM_TTL_HOURS",
+    "wm_hard_expiry": "MNEMOSYNE_WM_HARD_EXPIRY",
     "wm_bump_cap_hours": "MNEMOSYNE_WM_BUMP_CAP_HOURS",
     "wm_pinned_ids": "MNEMOSYNE_WM_PINNED_IDS",
     "ep_limit": "MNEMOSYNE_EP_LIMIT",
@@ -251,6 +252,7 @@ DEFAULTS: Dict[str, Any] = {
     # Tiers
     "wm_max_items": 10000,
     "wm_ttl_hours": 168,
+    "wm_hard_expiry": False,
     "wm_bump_cap_hours": 24,
     "wm_pinned_ids": "",
     "ep_limit": 50000,
@@ -359,6 +361,10 @@ DEFAULTS: Dict[str, Any] = {
     "write_classifier": "",
 }
 
+
+# Opt-ins that delete data. Neither seeding nor "config migrate" may copy one
+# process's environment into the file, where it would apply to every writer.
+NEVER_SEEDED = frozenset({"wm_hard_expiry"})
 
 # Never written by _seed(): a seeded value outranks the env var for good, which
 # would silently disarm an off switch set in .env (#1571).
@@ -471,7 +477,7 @@ class MnemosyneConfig:
             # Build the seed data: env var value if set, otherwise default
             seed_data: Dict[str, Any] = {}
             for key, default_val in DEFAULTS.items():
-                if key in UNSEEDED_KEYS:
+                if key in UNSEEDED_KEYS | NEVER_SEEDED:
                     continue
                 env_var = ENV_VAR_MAP.get(key)
                 if env_var and env_var in os.environ:
@@ -802,6 +808,8 @@ class MnemosyneConfig:
         """
         migrated = []
         for config_key, env_var in ENV_VAR_MAP.items():
+            if config_key in NEVER_SEEDED:
+                continue
             val = os.environ.get(env_var)
             if val is not None and val != "":
                 self.set(config_key, val)
@@ -887,6 +895,38 @@ def peek_bool(key: str, default: bool = False) -> bool:
         return default
     if isinstance(val, bool):
         return val
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def confirms_opt_in(key: str) -> bool:
+    """Whether an opt-in that deletes data is still granted right now.
+
+    Like :func:`peek_bool`, but a ``config.yaml`` that exists and cannot be
+    used (unreadable, invalid, blank, not a mapping) grants nothing. A rewrite
+    truncates the file first, and falling back to the environment then could
+    override a ``false`` in it.
+    """
+    path = _default_config_path()
+    values: Dict[str, Any] = {}
+    try:
+        if path.exists():
+            import yaml
+
+            text = path.read_text(encoding="utf-8")
+            data = yaml.safe_load(text)
+            # Comments alone set no key. An explicit "null" or "~" does not count.
+            comment_only = all(
+                not line.strip() or line.lstrip().startswith("#")
+                for line in text.splitlines()
+            )
+            if not text.strip() or not (
+                isinstance(data, dict) or (data is None and comment_only)
+            ):
+                return False
+            values = _flatten_yaml(data or {})
+    except Exception:
+        return False
+    val = values[key] if key in values else os.environ.get(ENV_VAR_MAP.get(key, ""))
     return str(val).strip().lower() in ("1", "true", "yes", "on")
 
 
