@@ -2614,7 +2614,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         """Log the effective consolidation guardrails and flag an ignored env var."""
         settings = (
             ("session_end_consolidation", "MNEMOSYNE_SESSION_END_CONSOLIDATION",
-             self._session_end_consolidation, self._session_end_source, lambda raw: _coerce_bool(raw, True)),
+             # The initializing home's value, not the current turn's.
+             self._write_slot().get("session_end_consolidation", self._session_end_default),
+             self._session_end_source, lambda raw: _coerce_bool(raw, True)),
             ("reflect max_calls_per_session", "MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION",
              self._reflect_max_calls_per_session, self._reflect_max_calls_source, lambda raw: _coerce_optional_int(raw, 3)),
         )

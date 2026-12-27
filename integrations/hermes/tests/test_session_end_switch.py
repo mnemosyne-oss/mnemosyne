@@ -145,3 +145,25 @@ def test_switch_needs_reinitialization():
     from mnemosyne.core.config import REQUIRES_RESTART
 
     assert "session_end_consolidation" in REQUIRES_RESTART
+
+
+def test_log_shows_the_initializing_homes_switch(monkeypatch, tmp_path, caplog):
+    home = contextvars.ContextVar("test_home", default=None)
+    monkeypatch.setattr(
+        mnemosyne_hermes, "_p1b_home_key", lambda h=None: str(h if h is not None else home.get())
+    )
+    monkeypatch.setattr(mnemosyne_hermes, "_p1b_current_key", home.get)
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+    provider = MnemosyneMemoryProvider()
+    home.set(str(tmp_path / "a"))
+    provider.initialize("a", hermes_home=str(tmp_path / "a"), agent_context="primary")
+
+    # Home b initializes while the turn still belongs to home a.
+    with caplog.at_level(logging.INFO, logger="mnemosyne_hermes"):
+        provider.initialize(
+            "b", hermes_home=str(tmp_path / "b"), agent_context="primary",
+            session_end_consolidation=False,
+        )
+
+    assert "session_end_consolidation=False (source: initialize() argument)" in caplog.text
