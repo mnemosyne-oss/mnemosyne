@@ -89,3 +89,19 @@ def test_removing_config_yaml_withdraws_the_opt_in(beam):
     new = beam.remember("a fact that arrives after the file was removed")
 
     assert _ids(beam) == {old, new}
+
+
+@pytest.mark.parametrize("content", ["", "wm_hard_expiry: [", "- a list\n"])
+def test_unusable_config_yaml_does_not_fall_back_to_the_env_opt_in(beam, monkeypatch, content):
+    # A rewrite truncates config.yaml first. The file may say "false" a moment
+    # later, so what cannot be read must not let the environment delete rows.
+    old = beam.remember("an old fact nobody summarised")
+    _age(beam, old)
+    config = MnemosyneConfig.get_instance()
+    config._config_path.parent.mkdir(parents=True, exist_ok=True)
+    config._config_path.write_text(content, encoding="utf-8")
+    monkeypatch.setenv("MNEMOSYNE_WM_HARD_EXPIRY", "1")
+
+    new = beam.remember("a fact that arrives during the rewrite")
+
+    assert _ids(beam) == {old, new}

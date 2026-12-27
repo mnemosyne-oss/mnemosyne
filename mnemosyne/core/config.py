@@ -882,6 +882,31 @@ def peek_bool(key: str, default: bool = False) -> bool:
     return str(val).strip().lower() in ("1", "true", "yes", "on")
 
 
+def confirms_opt_in(key: str) -> bool:
+    """Whether an opt-in that deletes data is still granted right now.
+
+    Like :func:`peek_bool`, but a ``config.yaml`` that exists and cannot be
+    used (unreadable, invalid, blank, not a mapping) grants nothing. A rewrite
+    truncates the file first, and falling back to the environment then could
+    override a ``false`` in it.
+    """
+    path = _default_config_path()
+    values: Dict[str, Any] = {}
+    try:
+        if path.exists():
+            import yaml
+
+            text = path.read_text(encoding="utf-8")
+            data = yaml.safe_load(text)
+            if not text.strip() or not (data is None or isinstance(data, dict)):
+                return False
+            values = _flatten_yaml(data or {})
+    except Exception:
+        return False
+    val = values[key] if key in values else os.environ.get(ENV_VAR_MAP.get(key, ""))
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
 def resolve_llm_enabled() -> bool:
     """Read the global LLM switch without loading or configuring a backend."""
     return os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
