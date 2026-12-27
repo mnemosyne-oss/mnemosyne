@@ -287,3 +287,15 @@ def _register_cjk_bigram_for_test_connections(monkeypatch):
         return conn
 
     monkeypatch.setattr(sqlite3, "connect", _test_connect)
+
+
+@pytest.fixture(autouse=True)
+def _reset_embedding_init_failure(monkeypatch):
+    """Reset the embedding init-failure record around every test.
+
+    _MODEL_INIT_FAILURE is module state: a rate-limit test that records a
+    failed load would otherwise make the next tests raise from the 30 s
+    cooldown instead of exercising their own paths.
+    """
+    from mnemosyne.core import embeddings
+    monkeypatch.setattr(embeddings, "_MODEL_INIT_FAILURE", None, raising=False)
