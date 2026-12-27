@@ -270,7 +270,7 @@ jobs:
           pip install -e ".[test]"
 
       - name: Run the access list tests
-        run: pytest tests/test_config_atomic_write_platform_acl.py -v
+        run: pytest tests/test_config_atomic_write_platform_acl.py -v --timeout-method=thread
 
   build:
     runs-on: ubuntu-latest
