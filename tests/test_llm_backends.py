@@ -335,3 +335,31 @@ def test_empty_core_value_still_overrides_the_environment(tmp_path, monkeypatch,
     (tmp_path / "config.yaml").write_text(line + "\n", encoding="utf-8")
 
     assert _resolved(tmp_path / "home") is False
+
+
+def test_binding_a_beam_to_a_home_reads_that_home(tmp_path, monkeypatch):
+    """The provider's home may differ from the one in the environment."""
+    from mnemosyne.core.beam import BeamMemory
+
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
+    home = tmp_path / "bound"
+    home.mkdir()
+    path = home / "config.yaml"
+    path.write_text("memory:\n  mnemosyne:\n    host_llm_enabled: false\n", encoding="utf-8")
+    beam = BeamMemory(session_id="s", db_path=tmp_path / "beam.db")
+    beam._host_llm_hermes_home = str(home)
+
+    _break(path, BROKEN["invalid-yaml"])
+
+    assert _resolved(home) is False
+
+
+def test_a_repaired_config_replaces_what_was_kept(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    path = tmp_path / "config.yaml"
+    for enabled in (True, False, True):
+        path.write_text(f"host_llm_enabled: {str(enabled).lower()}\n", encoding="utf-8")
+        assert _resolved(tmp_path / "home") is enabled
+        path.write_bytes(BROKEN["invalid-yaml"])
+        assert _resolved(tmp_path / "home") is enabled

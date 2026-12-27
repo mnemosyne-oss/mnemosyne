@@ -34,7 +34,7 @@ from mnemosyne.core._connection_gc import collect_connection_cycles
 from mnemosyne.core.config import resolve_beam_runtime, peek
 from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
 from mnemosyne.core.journal import journal_mode
-from mnemosyne.core.llm_backends import beam_host_llm_config
+from mnemosyne.core.llm_backends import beam_host_llm_config, read_host_llm_settings
 from mnemosyne.core.recall_provenance import append_recall_provenance
 from mnemosyne.core.sqlite_config import configure_busy_timeout
 
@@ -7784,6 +7784,17 @@ class BeamMemory:
     """
     BEAM memory interface.
     """
+
+    @property
+    def _host_llm_hermes_home(self) -> Optional[str]:
+        """The Hermes home whose profile decides this Beam's host LLM opt-in."""
+        return self.__dict__.get("_host_llm_home")
+
+    @_host_llm_hermes_home.setter
+    def _host_llm_hermes_home(self, home: Optional[str]) -> None:
+        self.__dict__["_host_llm_home"] = home
+        if home:
+            read_host_llm_settings(home)
 
     def __init__(self, session_id: str = "default", db_path: Path = None,
                  author_id: str = None, author_type: str = None,

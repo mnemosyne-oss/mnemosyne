@@ -97,12 +97,19 @@ def set_host_llm_backend(backend: Optional[LLMBackend]) -> None:
     global _backend
     _backend = backend
     if backend is not None:
-        # Read the setting now, so a file that breaks before the first
-        # consolidation run still has a last value to keep.
-        try:
-            _resolve_host_llm_opt_in()
-        except Exception:
-            logger.debug("Could not read the host LLM setting.", exc_info=True)
+        read_host_llm_settings()
+
+
+def read_host_llm_settings(hermes_home: Optional[str] = None) -> None:
+    """Read the opt-in ahead of time.
+
+    A file that breaks before the first consolidation run then still has a
+    last value to keep.
+    """
+    try:
+        _resolve_host_llm_opt_in(hermes_home)
+    except Exception:
+        logger.debug("Could not read the host LLM setting.", exc_info=True)
 
 
 def get_host_llm_backend() -> Optional[LLMBackend]:
