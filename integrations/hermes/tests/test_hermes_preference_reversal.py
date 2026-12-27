@@ -41,3 +41,19 @@ def test_first_prefetch_after_reversal(provider, first, last, verb, separator):
         "SELECT preference FROM memoria_preferences WHERE session_id = ? ORDER BY id", (provider._beam.session_id,)
     )
     assert [row[0] for row in rows] == [old, new]
+
+def test_prefetch_uses_message_order_across_sessions(provider):
+    beam = provider._beam
+    item = "the blue dashboard layout"
+    old, new = f"I like {item}", f"I hate  {item}"
+    # Replay the earlier message last, then add a higher index in another session.
+    beam.extract_and_store_facts(new + ".", message_idx=20)
+    beam.extract_and_store_facts(old + ".", message_idx=10)
+    beam.conn.execute(
+        "INSERT INTO memoria_preferences (session_id, preference, topic, message_idx) VALUES (?, ?, ?, ?)",
+        ("foreign", old, item, 999),
+    )
+    beam.conn.commit()
+    result = provider.prefetch(f"What do I like about {item}?", session_id="example")
+    assert f"[Preference] I hate {item}" in " ".join(result.split())
+    assert f"[Preference] {old}" not in result
