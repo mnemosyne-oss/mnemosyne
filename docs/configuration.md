@@ -60,7 +60,7 @@ This path defaults to `~/.hermes/` because Hermes persists that directory across
 |---|---|---|
 | `MNEMOSYNE_WM_MAX_ITEMS` | `10000` | Maximum **unconsolidated** items in working memory before eviction |
 | `MNEMOSYNE_WM_TTL_HOURS` | `168` | TTL in hours for working memory. `sleep()` picks up **unconsolidated** entries older than half of it |
-| `MNEMOSYNE_WM_HARD_EXPIRY` | `0` | Opt in to deleting unconsolidated entries older than the TTL. **This deletes content that was never summarised.** Ignored while `config.yaml` exists but is blank or unreadable; never written into a newly seeded `config.yaml` |
+| `MNEMOSYNE_WM_HARD_EXPIRY` | `0` | Opt in to deleting unconsolidated entries older than the TTL. **This deletes content that was never summarised.** Ignored while `config.yaml` exists but is blank or unreadable; never copied into `config.yaml` by seeding or `config migrate` |
 
 Age alone does not delete an entry. Unconsolidated entries stay until `sleep()` summarises them, `forget()` removes them, or their session exceeds `WM_MAX_ITEMS` (oldest first).
 

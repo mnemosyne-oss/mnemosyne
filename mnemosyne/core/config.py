@@ -359,8 +359,8 @@ DEFAULTS: Dict[str, Any] = {
 }
 
 
-# Opt-ins that delete data. Seeding must not copy one process's environment
-# into the file, where it would apply to every writer.
+# Opt-ins that delete data. Neither seeding nor "config migrate" may copy one
+# process's environment into the file, where it would apply to every writer.
 NEVER_SEEDED = frozenset({"wm_hard_expiry"})
 
 def _default_config_path() -> Path:
@@ -800,6 +800,8 @@ class MnemosyneConfig:
         """
         migrated = []
         for config_key, env_var in ENV_VAR_MAP.items():
+            if config_key in NEVER_SEEDED:
+                continue
             val = os.environ.get(env_var)
             if val is not None and val != "":
                 self.set(config_key, val)

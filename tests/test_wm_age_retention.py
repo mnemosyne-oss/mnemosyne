@@ -108,12 +108,26 @@ def test_unusable_config_yaml_does_not_fall_back_to_the_env_opt_in(beam, monkeyp
 
 
 def test_seeding_config_yaml_never_stores_the_environment_opt_in(beam, monkeypatch):
-    # An unrelated "config set" seeds the whole file. One shell's variable must
+    # Seeding writes the whole file. One shell's variable must
     # not become a standing order to delete for every writer of that file.
     monkeypatch.setenv("MNEMOSYNE_WM_HARD_EXPIRY", "1")
     config = MnemosyneConfig.get_instance()
     config._config_path.unlink(missing_ok=True)
 
-    config.set("wm_bump_cap_hours", 12)
+    config.ensure_seeded()
 
-    assert "wm_hard_expiry" not in config._config_path.read_text(encoding="utf-8")
+    seeded = config._config_path.read_text(encoding="utf-8")
+    assert "wm_bump_cap_hours" in seeded
+    assert "wm_hard_expiry" not in seeded
+
+
+def test_config_migrate_never_stores_the_environment_opt_in(beam, monkeypatch):
+    # A bulk export must not turn a "false" shared by every writer into "true".
+    config = MnemosyneConfig.get_instance()
+    config.set("wm_hard_expiry", False)
+    monkeypatch.setenv("MNEMOSYNE_WM_HARD_EXPIRY", "1")
+
+    migrated = config.migrate_from_env()
+
+    assert "wm_hard_expiry" not in migrated
+    assert config.get_bool("wm_hard_expiry") is False
