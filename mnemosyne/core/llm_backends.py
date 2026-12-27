@@ -96,6 +96,13 @@ def set_host_llm_backend(backend: Optional[LLMBackend]) -> None:
     """
     global _backend
     _backend = backend
+    if backend is not None:
+        # Read the setting now, so a file that breaks before the first
+        # consolidation run still has a last value to keep.
+        try:
+            _resolve_host_llm_opt_in()
+        except Exception:
+            logger.debug("Could not read the host LLM setting.", exc_info=True)
 
 
 def get_host_llm_backend() -> Optional[LLMBackend]:
@@ -107,19 +114,39 @@ def _truthy(value: object) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
-def _config_mapping(path: Path) -> Optional[dict]:
-    """The settings in ``path``: empty without a file, None if it cannot be read."""
+# What each config.yaml said when it could last be read.
+_last_read: dict[Path, dict] = {}
+
+
+def _config_mapping(path: Path) -> dict:
+    """The settings in ``path``, or those last read from it if it is damaged.
+
+    A damaged file must not drop an opt-out, nor send an opted-in host's prompts
+    to the remote endpoint instead. A file never read successfully counts as
+    saying nothing.
+    """
     import yaml
 
+    from mnemosyne.core.config import _flatten_yaml
+
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        # An existing file without a byte in it is a save in progress.
+        if not text and path in _last_read:
+            raise ValueError("file is empty")
+        data = yaml.safe_load(text)
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError("not a mapping")
+        _flatten_yaml(data)  # A self-referencing mapping recurses forever.
     except (FileNotFoundError, NotADirectoryError):
-        return {}
+        data = {}
     except Exception:
-        return None
-    if data is None:
-        return {}
-    return data if isinstance(data, dict) else None
+        logger.warning("Cannot read %s; keeping what it last said.", path)
+        return _last_read.get(path, {})
+    _last_read[path] = data
+    return data
 
 
 def _resolve_host_llm_opt_in(hermes_home: Optional[str] = None) -> tuple[Optional[bool], bool]:
@@ -152,20 +179,16 @@ def _resolve_host_llm_opt_in(hermes_home: Optional[str] = None) -> tuple[Optiona
     core_path = _default_config_path(hermes_home)
     core = _config_mapping(core_path)
     settings = _config_mapping(Path(home, "config.yaml")) if home else {}
-    if core is None or settings is None:
-        # The file may hold an opt-out, so do not let anything else opt in.
-        broken = core_path if core is None else Path(home, "config.yaml")
-        logger.warning("Host LLM stays off: %s cannot be read.", broken)
-        return False, False
-
     for key in ("memory", "mnemosyne"):
         settings = settings.get(key)
         settings = settings if isinstance(settings, dict) else {}
     value = settings.get("host_llm_enabled")
     profile = None if value is None else _truthy(value)
 
-    value = _flatten_yaml(core).get("host_llm_enabled")
-    if value is None:
+    flat = _flatten_yaml(core)
+    if "host_llm_enabled" in flat:
+        value = flat["host_llm_enabled"]  # Present but empty still wins.
+    else:
         value = os.environ.get(ENV_VAR_MAP["host_llm_enabled"])
     return profile, value is not None and _truthy(value)
 

@@ -249,35 +249,89 @@ def test_force_local_keeps_fallbacks_off_the_remote_endpoint(monkeypatch, path):
     assert sent == []
 
 
-@pytest.mark.parametrize("broken_file", ["core", "profile"])
-@pytest.mark.parametrize(
-    "content",
-    [b"host_llm_enabled: false\n  broken: [\n", b"- not a mapping\n", b"\xff\xfe", None],
-    ids=["invalid-yaml", "not-a-mapping", "not-utf-8", "a-directory"],
-)
-def test_unreadable_config_keeps_the_host_llm_off(tmp_path, monkeypatch, broken_file, content):
-    """It may hold an opt-out, so the environment must not switch the host on."""
-    core, home = tmp_path / "data", tmp_path / "home"
-    core.mkdir()
-    home.mkdir()
-    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(core))
-    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
-    path = (core if broken_file == "core" else home) / "config.yaml"
+def _resolved(home):
+    with llm_backends.beam_host_llm_config(str(home)):
+        return llm_backends.host_llm_enabled()
+
+
+def _break(path, content):
+    path.unlink()
     if content is None:
         path.mkdir()
     else:
         path.write_bytes(content)
 
-    with llm_backends.beam_host_llm_config(str(home)):
-        assert llm_backends.host_llm_enabled() is False
+
+BROKEN = {
+    "invalid-yaml": b"host_llm_enabled: false\n  broken: [\n",
+    "not-a-mapping": b"- not a mapping\n",
+    "not-utf-8": b"\xff\xfe\x00",
+    "recursive": b"loop: &loop {self: *loop}\n",
+    "truncated-to-nothing": b"",
+    "a-directory": None,
+}
 
 
-@pytest.mark.parametrize("content", [None, "", "# nothing set\n"], ids=["missing", "empty", "comment"])
-def test_config_without_settings_leaves_the_environment_in_charge(tmp_path, monkeypatch, content):
+@pytest.mark.parametrize("broken_file", ["core", "profile"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])
+@pytest.mark.parametrize("content", BROKEN.values(), ids=BROKEN.keys())
+def test_unreadable_config_keeps_what_it_last_said(
+    tmp_path, monkeypatch, broken_file, enabled, content,
+):
+    """A damaged file must neither drop an opt-out nor reroute an opted-in host."""
+    core, home = tmp_path / "data", tmp_path / "home"
+    core.mkdir()
+    home.mkdir()
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(core))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", str(not enabled).lower())
+    value = str(enabled).lower()
+    if broken_file == "core":
+        path = core / "config.yaml"
+        path.write_text(f"host_llm_enabled: {value}\n", encoding="utf-8")
+    else:
+        path = home / "config.yaml"
+        path.write_text(
+            f"memory:\n  mnemosyne:\n    host_llm_enabled: {value}\n", encoding="utf-8",
+        )
+    assert _resolved(home) is enabled
+
+    _break(path, content)
+
+    assert _resolved(home) is enabled
+
+
+def test_registering_a_backend_reads_the_setting(tmp_path, monkeypatch):
+    """The file may break before the first consolidation run."""
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
+    path = tmp_path / "config.yaml"
+    path.write_text("host_llm_enabled: false\n", encoding="utf-8")
+    set_host_llm_backend(CallableLLMBackend("hermes", lambda *a, **k: "text"))
+
+    _break(path, BROKEN["invalid-yaml"])
+
+    assert _resolved(tmp_path / "home") is False
+
+
+@pytest.mark.parametrize(
+    "content", [None, b"", b"# nothing set\n", BROKEN["invalid-yaml"]],
+    ids=["missing", "empty", "comment", "broken-from-the-start"],
+)
+def test_config_that_never_said_anything_leaves_the_environment_in_charge(
+    tmp_path, monkeypatch, content,
+):
     monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
     if content is not None:
-        (tmp_path / "config.yaml").write_text(content, encoding="utf-8")
+        (tmp_path / "config.yaml").write_bytes(content)
 
-    with llm_backends.beam_host_llm_config(str(tmp_path / "home")):
-        assert llm_backends.host_llm_enabled() is True
+    assert _resolved(tmp_path / "home") is True
+
+
+@pytest.mark.parametrize("line", ["host_llm_enabled:", "host_llm_enabled: null"])
+def test_empty_core_value_still_overrides_the_environment(tmp_path, monkeypatch, line):
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
+    (tmp_path / "config.yaml").write_text(line + "\n", encoding="utf-8")
+
+    assert _resolved(tmp_path / "home") is False

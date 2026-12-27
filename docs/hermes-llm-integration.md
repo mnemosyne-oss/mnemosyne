@@ -35,9 +35,9 @@ An opt-in in the Hermes profile covers the Hermes adapter only. An adapter
 registered by another host needs the setting in Core's `config.yaml` or the
 environment. An opt-out in the profile applies to every adapter.
 
-If one of the two `config.yaml` files exists but cannot be read or parsed, the
-host LLM stays off and Mnemosyne logs a warning, because the file may hold an
-opt-out.
+If one of the two `config.yaml` files is damaged while Mnemosyne is running, the
+setting last read from it stays in effect and a warning is logged. A file that
+never could be read counts as not setting anything.
 
 This needs a `mnemosyne-memory` release newer than 4.2.5. Version 4.2.5 and
 earlier ignore the profile setting and read Core's `config.yaml` or
