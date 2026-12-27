@@ -2993,7 +2993,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
         # Fall back to hermes_home basename
         hermes_home = (
-            self._binding_slot().get("hermes_home")
+            self.__dict__.get("_init_home")
+            or self._binding_slot().get("hermes_home")
             or getattr(self, "_hermes_home", "")
             or ""
         )
@@ -3146,6 +3147,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def _resolve_read_slot(self) -> Dict[str, Any]:
         bindings = self.__dict__.setdefault("_bindings", {})
+        init_key = self.__dict__.get("_init_binding_key")
+        if init_key is not None:
+            return bindings.setdefault(
+                init_key,
+                {"beam": None, "agent_identity": "", "session_id": "hermes_default"},
+            )
         ambient = self.__dict__.setdefault("_ambient_key", "default")
         turn_key = self._current_binding_key()
         if turn_key is None:
@@ -3417,13 +3424,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # handles — no silent reroute either way.
         self.__dict__["_init_binding_key"] = init_key
         self.__dict__["_ambient_key"] = init_key
-        if self._memory is not None:
+        slot = self._write_slot()
+        prior_mem = slot.pop("memory", None)
+        if prior_mem is not None:
             try:
-                self._memory.close()
+                prior_mem.close()
             except Exception:
                 logger.debug("Mnemosyne: could not close prior wrapper", exc_info=True)
-        self._memory = None
-        slot = self._write_slot()
         slot["hermes_home"] = self._hermes_home
         slot["profile_isolation_enabled"] = init_isolated
         self._beam = None

@@ -379,10 +379,11 @@ def test_sleep_worker_rechecks_policy_after_snapshot(
         sleep_beam.sleep.assert_called_once_with()
 
 
+@pytest.mark.parametrize("trigger", ["auto_sleep", "session_end"])
 def test_packaged_session_end_worker_ignores_other_home_read_only_binding(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, trigger
 ):
-    """A writable session's admitted session-end sleep runs after another home binds read-only."""
+    """A writable session's consolidation worker runs after another home binds read-only."""
     import sys
     import types
     import mnemosyne_hermes
@@ -428,7 +429,7 @@ def test_packaged_session_end_worker_ignores_other_home_read_only_binding(
         def lock_for_worker():
             monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
             # Another home initializes as read-only and becomes the active/ambient binding
-            # before the session-end worker acquires beam_lock.
+            # before the consolidation worker acquires beam_lock.
             turn.update(home=str(home_b), profile="profile_b")
             provider.initialize(
                 "sess-b",
@@ -444,12 +445,22 @@ def test_packaged_session_end_worker_ignores_other_home_read_only_binding(
             monkeypatch.setattr(mnemosyne_hermes, "_get_beam_class", lambda: constructor)
             return ensure_lock()
 
-        def reserve(*_args):
-            monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
-            return None
+        if trigger == "auto_sleep":
+            snapshot = (2, 1, sleep_args, "default", "primary")
 
-        monkeypatch.setattr(provider, "_reserve_reflection_budget_locked", reserve)
-        provider.on_session_end([])
+            def capture(*_args):
+                monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+                return snapshot
+
+            monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+            provider._maybe_auto_sleep()
+        else:
+            def reserve(*_args):
+                monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+                return None
+
+            monkeypatch.setattr(provider, "_reserve_reflection_budget_locked", reserve)
+            provider.on_session_end([])
 
         constructor.assert_called_once()
         assert {key: constructor.call_args.kwargs[key] for key in sleep_args} == sleep_args

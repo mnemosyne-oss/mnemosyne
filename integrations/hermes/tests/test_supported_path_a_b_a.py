@@ -631,3 +631,52 @@ def test_a_b_a_mixed_profile_isolation_keeps_both_homes_available(
         assert stored_b["status"] == "stored", stored_b
     finally:
         provider.shutdown()
+
+
+def test_isolated_init_under_another_homes_turn_selects_new_home_bank(
+    tmp_path, fake_host
+):
+    """Initializing isolated Home B under Home A's turn must select B's own bank."""
+    home_a = _seed_home(tmp_path, "bank-a")
+    home_b = _seed_home(tmp_path, "bank-b")
+    for home in (home_a, home_b):
+        (home / "config.yaml").write_text(
+            "memory:\n  mnemosyne:\n    profile_isolation: true\n",
+            encoding="utf-8",
+        )
+
+    provider = register_memory_provider(_RegisteringCtx())
+    try:
+        fake_host.update(home=str(home_a), profile="default")
+        provider.initialize(
+            "sess-a",
+            hermes_home=str(home_a),
+            agent_identity="profile_a",
+            auto_sleep=False,
+        )
+        memory_a = provider._memory
+        beam_a = provider._beam
+        assert beam_a is not None
+
+        # Keep Home A's turn active while initializing Home B with generic identity.
+        fake_host.update(home=str(home_a), profile="default")
+        provider.initialize(
+            "sess-b",
+            hermes_home=str(home_b),
+            agent_identity="primary",
+            auto_sleep=False,
+        )
+
+        # Verify Home A's slot and wrapper remain untouched.
+        assert provider._beam is beam_a
+        assert provider._memory is memory_a
+
+        b_key = f"{home_b}\x1fdefault"
+        slot_b = provider.__dict__["_bindings"][b_key]
+        expected_b_db = (
+            home_b / "mnemosyne" / "data" / "banks" / "bank-b" / "mnemosyne.db"
+        ).resolve()
+        assert slot_b["beam"] is not None
+        assert slot_b["beam"].db_path.resolve() == expected_b_db
+    finally:
+        provider.shutdown()
