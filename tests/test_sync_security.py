@@ -533,3 +533,21 @@ def test_remote_status_is_authenticated_and_read_only(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+def test_sync_install_hint_names_extra_only_on_supported_systems(monkeypatch):
+    from mnemosyne.core import sync
+
+    monkeypatch.setattr(sync.platform, "system", lambda: "Linux")
+    assert sync._sync_install_hint() == (
+        "Install with: pip install mnemosyne-memory[sync]"
+    )
+
+
+def test_sync_install_hint_avoids_extra_on_unsupported_systems(monkeypatch):
+    from mnemosyne.core import sync
+
+    monkeypatch.setattr(sync.platform, "system", lambda: "OpenBSD")
+    hint = sync._sync_install_hint()
+    assert "pip install mnemosyne-memory[sync]" not in hint
+    assert "system package manager" in hint
+

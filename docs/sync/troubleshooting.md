@@ -92,12 +92,17 @@ mnemosyne sync --db-path /path/to/surface.db --remote https://192.168.1.50:8765
 ImportError: SyncEncryption requires 'cryptography>=41.0'
 ```
 
-**Cause:** The `[sync]` extras weren't installed.
+**Cause:** No encryption backend is installed. On Linux, macOS, and Windows, the `[sync]` extra selects `cryptography>=41.0`. On other systems (including Android, FreeBSD, and OpenBSD), the extra selects nothing because `cryptography` does not publish wheels there.
 
 **Fix:**
 
 ```bash
+# Linux, macOS, Windows
 pip install "mnemosyne-memory[sync]"
+
+# Other systems: install cryptography directly
+pip install "cryptography>=41.0"
+# or install the cryptography package with your system package manager
 ```
 
 ### Encrypted payload errors on the server
