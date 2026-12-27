@@ -104,6 +104,24 @@ def memory(tmp_path, monkeypatch):
             "We don't need to archive the draft but always keep the final report.",
             [("always keep the final report", 1)],
         ),
+        (
+            "We don't need to archive the draft but Alice must send the report.",
+            [("must send the report", 1)],
+        ),
+        (
+            "We don't need to archive the draft yet Alice Meyer needs to send the report.",
+            [("needs to send the report", 1)],
+        ),
+        (
+            "We don't need to archive the draft but Alice is required to send the report.",
+            [("required to send the report", 1)],
+        ),
+        ("We don't need to archive the draft but Nobody must send the report.", []),
+        ("We don't need to archive the draft but the team never needs to publish the final report.", []),
+        ("We don't need to archive the draft but the team not required to publish the report.", []),
+        ("We don't need to archive the draft but NOTHING needs to change in the report.", []),
+        ("We don't need to archive the draft but NOT EVERYONE needs to send the report.", []),
+        ("We don't need to archive the draft but expect Alice to need to send it.", []),
         ("We don't\nneed to archive the draft.", []),
         ("We don’t \r\n\tneed to archive the draft.", []),
         ("We don't.\nNeed to archive the draft.", [("Need to archive the draft", 1)]),
@@ -139,6 +157,14 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
             ["I like the blue dashboard layout"],
         ),
         ("An unpaired “ is here. I like the blue dashboard layout.", ["I like the blue dashboard layout"]),
+        (
+            'An unpaired " is here. I like the 6" wide dashboard layout.',
+            ['I like the 6" wide dashboard layout'],
+        ),
+        (
+            "An unpaired “ is here. I like the 6” wide dashboard layout.",
+            ["I like the 6” wide dashboard layout"],
+        ),
         ("I like the blue dashboard layout.", ["I like the blue dashboard layout"]),
         (
             'Morgan said "I like the green dashboard layout" but I like the blue dashboard layout.',
@@ -172,6 +198,170 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
         ("Morgan said, '90s music is timeless. I like the blue dashboard layout.'", []),
         ("'90s music is timeless. I like the blue dashboard layout.'", []),
         ("Morgan said '90s music is timeless. I like these old layouts'.", []),
+        *(
+            pytest.param(
+                f"Morgan said {opening}90s music is timeless. I like the blue dashboard layout "
+                f"and listen to {apostrophe}em{ending}.{closing}",
+                [],
+                id=f"em-elision-{style}-{suffix}",
+            )
+            for style, opening, apostrophe, closing in [
+                ("straight", "'", "'", "'"),
+                ("curly-left", "‘", "‘", "’"),
+                ("curly-right", "‘", "’", "’"),
+            ]
+            for suffix, ending in [
+                ("adverb", " nightly"),
+                ("comma", ", especially at night"),
+                ("ellipsis", "… especially at night"),
+            ]
+        ),
+        *(
+            pytest.param(
+                f"Morgan said {opening}90s music is timeless. I like the blue dashboard layout. "
+                f"{apostrophe}Em{punctuation} I listen to them nightly.{closing}",
+                [],
+                id=f"capitalized-em-elision-{style}-{mark}",
+            )
+            for style, opening, apostrophe, closing in [
+                ("straight", "'", "'", "'"),
+                ("curly-left", "‘", "‘", "’"),
+                ("curly-right", "‘", "’", "’"),
+            ]
+            for mark, punctuation in [("question-mark", "?"), ("ellipsis", "…"), ("comma", ",")]
+        ),
+        (
+            "Morgan said '90s lyrics are timeless. I like these old layouts. We whispered 'em quietly.'",
+            [],
+        ),
+        (
+            "Morgan said ‘90s lyrics are timeless. I like these old layouts. We whispered ‘em quietly.’",
+            [],
+        ),
+        (
+            "The crowd shouted '90s slogans. I like the blue dashboard layout. Morgan said 'hello'.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted ‘90s slogans. I like the blue dashboard layout. Morgan said ‘hello’.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted ’90s slogans. I like the blue dashboard layout. Morgan said ‘hello’.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted '90s slogans. I like the blue dashboard layout. "
+            "Morgan said '...I love the old dashboard layout.'",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted ‘90s slogans. I like the blue dashboard layout. "
+            "Morgan said ‘...I love the old dashboard layout.’",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted '90s slogans. I like the blue dashboard layout. "
+            "Morgan said 'Em, I love the old dashboard layout.'",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "The crowd shouted ‘90s slogans. I like the blue dashboard layout. "
+            "Morgan said ‘Em, I love the old dashboard layout.’",
+            ["I like the blue dashboard layout"],
+        ),
+        *(
+            pytest.param(
+                f"Morgan said {opening}90s music is timeless. I like the blue dashboard layout. "
+                f"Riley said {opening}Really?{closing}{tail}",
+                [],
+                id=f"inner-closer-before-{mark}-{style}",
+            )
+            for style, opening, closing in [("straight", "'", "'"), ("curly", "‘", "’")]
+            for mark, tail in [
+                ("em-dash", f"—then left.{closing}"),
+                ("en-dash", f"–then left.{closing}"),
+                ("hyphen", f"-then left.{closing}"),
+                ("ellipsis", f"…{closing}"),
+                ("double-quote", f'" and left.{closing}'),
+            ]
+        ),
+        *(
+            pytest.param(
+                f"The crowd shouted {opening}90s slogans. I like the blue dashboard layout. "
+                f"Morgan paused…{opening}hello.{closing}{tail}",
+                ["I like the blue dashboard layout"],
+                id=f"opener-after-ellipsis-{style}-{len(tail)}",
+            )
+            for style, opening, closing in [("straight", "'", "'"), ("curly", "‘", "’")]
+            for tail in ("", " We left.")
+        ),
+        *(
+            pytest.param(
+                f"The crowd shouted {opening}90s slogans. I like the blue dashboard layout. "
+                f"Morgan whispered {opening}Em{punctuation} I love the old dashboard layout.{closing}",
+                ["I like the blue dashboard layout"],
+                id=f"whispered-hesitation-{style}-{mark}",
+            )
+            for style, opening, closing in [("straight", "'", "'"), ("curly", "‘", "’")]
+            for mark, punctuation in [
+                ("comma", ","),
+                ("ellipsis", "…"),
+                ("three-dots", "..."),
+                ("em-dash", "—"),
+                ("spaced-em-dash", " —"),
+                ("question-mark", "?"),
+            ]
+        ),
+        *(
+            pytest.param(
+                f"The crowd shouted {opening}90s slogans. I like the blue dashboard layout. "
+                f"Morgan {speech_verb} {opening}Em{punctuation} I love the old dashboard layout.{closing}",
+                ["I like the blue dashboard layout"],
+                id=f"{speech_verb}-hesitation-{style}-{mark}",
+            )
+            for speech_verb in ("murmured", "muttered")
+            for style, opening, closing in [("straight", "'", "'"), ("curly", "‘", "’")]
+            for mark, punctuation in [("comma", ","), ("ellipsis", "…"), ("question-mark", "?")]
+        ),
+        (
+            "The crowd shouted '90s slogans. I like the blue dashboard layout. "
+            "Morgan mumbled quietly, 'Em? I love the old dashboard layout.'",
+            ["I like the blue dashboard layout"],
+        ),
+        # A later stray closing mark shows the decade opened a real quotation.
+        (
+            "Morgan said '90s music is timeless. I like the blue dashboard layout. "
+            "Riley murmured 'Em?' and left.'",
+            [],
+        ),
+        (
+            "Morgan said ‘90s music is timeless. I like the blue dashboard layout. "
+            "Riley murmured ‘Em?’ and left.’",
+            [],
+        ),
+        (
+            "Morgan said '90s music is timeless. I like the blue dashboard layout. "
+            "Riley said 'hello' and left.'",
+            [],
+        ),
+        (
+            "The crowd shouted '90s slogans. I like the blue dashboard layout. "
+            "Morgan said 'hello'.",
+            ["I like the blue dashboard layout"],
+        ),
+        ("Morgan shouted '90s music is timeless. I love the old dashboard layout.'", []),
+        ("Morgan shouted ‘90s music is timeless. I love the old dashboard layout.’", []),
+        (
+            "Morgan shouted '90s music is timeless. I like these old layouts'. "
+            "I like the blue dashboard layout. Morgan said 'hello'.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan shouted ‘90s music is timeless. I like these old layouts’. "
+            "I like the blue dashboard layout. Morgan said ‘hello’.",
+            ["I like the blue dashboard layout"],
+        ),
         (
             "In the '90s we used old dashboards. I like the blue dashboard layout. That bike is James'.",
             ["I like the blue dashboard layout"],
@@ -233,6 +423,86 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
         ),
         (
             "Morgan said “6” across the table. I like the blue dashboard layout.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            'Morgan shouted "I rolled a 6" across the table. '
+            'I like the blue dashboard layout. Morgan said "hello".',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan shouted “I rolled a 6” across the table. "
+            "I like the blue dashboard layout. Morgan said “hello”.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            'Morgan said "I rolled a 6" across the table. '
+            'I like the blue dashboard layout. Morgan said "...hello".',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan said “I rolled a 6” across the table. "
+            "I like the blue dashboard layout. Morgan said “...hello”.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            'Morgan said "I rolled a 6" across the table. '
+            'I like the blue dashboard layout. Morgan said, "...I love the old dashboard layout."',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan said “I rolled a 6” across the table. "
+            "I like the blue dashboard layout. Morgan said, “...I love the old dashboard layout.”",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            'Morgan said "I love the old dashboard layout. I rolled a 6" across the table. '
+            'I like the blue dashboard layout.',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan said “I love the old dashboard layout. I rolled a 6” across the table. "
+            "I like the blue dashboard layout.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            'Morgan said " I love the old dashboard layout. I rolled a 6" across the table. '
+            'I like the blue dashboard layout.',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan said “ I love the old dashboard layout. I rolled a 6” across the table. "
+            "I like the blue dashboard layout.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            'Morgan shouted " I love the old dashboard layout. I rolled a 6" across the table. '
+            'I like the blue dashboard layout.',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan shouted “ I love the old dashboard layout. I rolled a 6” across the table. "
+            "I like the blue dashboard layout.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            'Morgan said "The shelf is 6" across the front. I love the old dashboard layout." '
+            'I like the blue dashboard layout. Morgan said "hello".',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan said “The shelf is 6” across the front. I love the old dashboard layout.” "
+            "I like the blue dashboard layout. Morgan said “hello”.",
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            'Morgan said "6" across the table. I like the blue dashboard layout. '
+            'Morgan said "I love the old dashboard layout."',
+            ["I like the blue dashboard layout"],
+        ),
+        (
+            "Morgan said “6” across the table. I like the blue dashboard layout. "
+            "Morgan said “I love the old dashboard layout.”",
             ["I like the blue dashboard layout"],
         ),
         (
