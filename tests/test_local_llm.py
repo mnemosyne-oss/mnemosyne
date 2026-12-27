@@ -1,5 +1,6 @@
 import builtins
 import importlib
+import json
 import logging
 import os
 import subprocess
@@ -29,6 +30,77 @@ def _isolate_model_selection(monkeypatch):
     """
     monkeypatch.delenv("MNEMOSYNE_LLM_REPO", raising=False)
     monkeypatch.delenv("MNEMOSYNE_LLM_FILE", raising=False)
+
+
+@pytest.mark.parametrize(
+    ("yaml_flag", "env_flag", "host_registered", "host_error", "expected"),
+    [
+        (None, "true", True, False, ["Host summary.", ["host"]]),
+        (True, None, True, False, ["Host summary.", ["host"]]),
+        (True, "false", True, False, ["Host summary.", ["host"]]),
+        (False, "true", True, False, ["Remote summary.", ["remote"]]),
+        (True, "false", True, True, ["Local summary.", ["host", "local"]]),
+        (None, None, True, False, ["Remote summary.", ["remote"]]),
+        (True, None, False, False, ["Remote summary.", ["remote"]]),
+    ],
+    ids=[
+        "env", "yaml", "yaml-over-env-off", "yaml-off-over-env", "yaml-host-error",
+        "default-off-with-host", "yaml-opt-in-without-host",
+    ],
+)
+def test_consolidation_resolves_host_opt_in_before_dispatch(
+    tmp_path, yaml_flag, env_flag, host_registered, host_error, expected
+):
+    """The YAML decision must reach the real host and fallback routing paths."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("MNEMOSYNE_")}
+    env.update(
+        HOME=str(tmp_path), HERMES_HOME=str(tmp_path), MNEMOSYNE_DATA_DIR=str(tmp_path),
+        MNEMOSYNE_LLM_ENABLED="true", MNEMOSYNE_LLM_BASE_URL="http://127.0.0.1:1/v1",
+    )
+    if yaml_flag is not None:
+        (tmp_path / "config.yaml").write_text(
+            f"host_llm_enabled: {str(yaml_flag).lower()}\n", encoding="utf-8"
+        )
+    if env_flag is not None:
+        env["MNEMOSYNE_HOST_LLM_ENABLED"] = env_flag
+
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import json
+import sys
+from mnemosyne.core import local_llm
+from mnemosyne.core.llm_backends import CallableLLMBackend, set_host_llm_backend
+
+calls = []
+def complete(*args, **kwargs):
+    calls.append("host")
+    if sys.argv[1] == "1":
+        raise RuntimeError("synthetic host failure")
+    return "Host summary."
+
+def remote(*args, **kwargs):
+    calls.append("remote")
+    return "Remote summary."
+
+def local(*args, **kwargs):
+    calls.append("local")
+    return "Local summary."
+
+if sys.argv[2] == "1":
+    set_host_llm_backend(CallableLLMBackend("fixture", complete))
+local_llm._call_remote_llm = remote
+local_llm._call_local_llm = local
+summary = local_llm.summarize_memories(["The observatory will install a thermal regulator."])
+print(json.dumps([summary, calls]))
+""", str(int(host_error)), str(int(host_registered))],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert json.loads(result.stdout) == expected
 
 
 class TestLocalModelDownloadNotice:
@@ -808,18 +880,16 @@ class TestModelCacheDirOverride:
         monkeypatch.setattr(local_llm, "MODEL_CACHE_DIR", Path(path))
         monkeypatch.setattr(local_llm, "MODEL_CACHE_DIR_FROM_ENV", from_env, raising=False)
 
-    _DEFAULT = Path.home() / ".hermes" / "mnemosyne" / "models"
-
     def test_unset_keeps_the_historical_location(self, monkeypatch):
         with _model_cache_env(monkeypatch, None) as module:
-            assert module.MODEL_CACHE_DIR == self._DEFAULT
+            assert module.MODEL_CACHE_DIR == Path.home() / ".hermes" / "mnemosyne" / "models"
             assert module.MODEL_CACHE_DIR_FROM_ENV is False
 
     @pytest.mark.parametrize("blank", ["", "   ", "\t"])
     def test_blank_value_keeps_the_historical_location(self, monkeypatch, blank):
         """Per spec, unset and empty behave identically."""
         with _model_cache_env(monkeypatch, blank) as module:
-            assert module.MODEL_CACHE_DIR == self._DEFAULT
+            assert module.MODEL_CACHE_DIR == Path.home() / ".hermes" / "mnemosyne" / "models"
             assert module.MODEL_CACHE_DIR_FROM_ENV is False
 
     def test_set_value_relocates_and_expands_tilde(self, monkeypatch):
@@ -839,6 +909,8 @@ class TestModelCacheDirOverride:
         built-in default, so the assertion holds when the developer running the
         suite has MNEMOSYNE_MODEL_CACHE_DIR set in their own environment.
         """
+        # The shared harness selects a fresh HOME for this test.
+        importlib.reload(local_llm)
         before = (local_llm.MODEL_CACHE_DIR, local_llm.MODEL_CACHE_DIR_FROM_ENV)
 
         with _model_cache_env(monkeypatch, "/tmp/leak-check") as module:
@@ -848,6 +920,8 @@ class TestModelCacheDirOverride:
 
     def test_module_state_is_restored_when_the_body_raises(self, monkeypatch):
         """A failing assertion must not leak the overridden path either."""
+        # The shared harness selects a fresh HOME for this test.
+        importlib.reload(local_llm)
         before = (local_llm.MODEL_CACHE_DIR, local_llm.MODEL_CACHE_DIR_FROM_ENV)
 
         with pytest.raises(RuntimeError, match="boom"):

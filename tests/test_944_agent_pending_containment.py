@@ -85,3 +85,12 @@ def test_staging_does_not_instruct_the_agent_to_self_apply(tmp_path, package):
     result = run_worker(tmp_path, package, "messages")
     assert result["staged"] == ["staged", "staged"]
     assert all("mnemosyne_apply_pending" not in message for message in result["messages"])
+
+
+@pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
+def test_staged_result_tells_the_agent_the_write_is_not_saved(tmp_path, package):
+    """The agent must be able to tell the user the write is pending, not saved."""
+    result = run_worker(tmp_path, package, "staged_message")
+    for message in result.values():
+        assert "cannot be applied from inside the agent" in message, result
+        assert "Tell the user" in message and "not saved" in message, result

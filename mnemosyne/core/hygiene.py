@@ -40,6 +40,12 @@ from mnemosyne.core.filters import (
 
 logger = logging.getLogger(__name__)
 
+DELETE_OVERRIDE_ERROR = (
+    "Explicit delete override includes candidates not suggested for deletion; "
+    "review the audit and use --force (CLI), force=True (Python core), "
+    "or force=true (MCP) to override deliberately."
+)
+
 # ---------------------------------------------------------------------------
 # Schema: hygiene_audit_log table
 # ---------------------------------------------------------------------------
@@ -85,6 +91,7 @@ class NoiseCandidate:
 
 _ALLOWED_HYGIENE_TABLES = {"working_memory", "memories", "episodic_memory"}
 _ALLOWED_HYGIENE_ACTIONS = {"delete", "archive", "keep", "flag"}
+ACTION_OVERRIDE_ERROR = f"action must be one of {sorted(_ALLOWED_HYGIENE_ACTIONS)}"
 
 # Base table -> sqlite-vec mirror for the delete cascade below. FTS needs
 # no handling: the em_ad/wm_ad triggers maintain fts_episodes/fts_working
@@ -150,6 +157,7 @@ def _hygiene_delete_cascade(
         if not BeamMemory._memory_has_surviving_parent(cursor, memory_id):
             BeamMemory._delete_derived_memory_rows(cursor, memory_id)
             BeamMemory._delete_orphaned_legacy_mirror(cursor, memory_id)
+            BeamMemory._delete_memory_validation_history(cursor, memory_id)
     except Exception:
         cursor.execute("ROLLBACK TO SAVEPOINT hygiene_delete")
         cursor.execute("RELEASE hygiene_delete")
@@ -724,12 +732,27 @@ def hygiene_status(
 # Cleanup
 # ---------------------------------------------------------------------------
 
+def validate_delete_override(candidates: List[NoiseCandidate], action: str, force: bool) -> Optional[str]:
+    """Validate cleanup overrides before opening or mutating a bank."""
+    if type(force) is not bool:
+        return "force must be a boolean"
+    if not isinstance(action, str) or action not in _ALLOWED_HYGIENE_ACTIONS:
+        return ACTION_OVERRIDE_ERROR
+    if action == "delete" and not force and any(
+        c.suggested_action != "delete" for c in candidates
+    ):
+        return DELETE_OVERRIDE_ERROR
+    return None
+
+
 def clean_noise(
     db_path: Path,
     candidates: List[NoiseCandidate],
     action: str = "archive",
     confirm: bool = False,
     dry_run: bool = True,
+    *,
+    force: bool = False,
 ) -> CleanResult:
     """Process noise candidates and apply cleanup actions.
 
@@ -737,11 +760,13 @@ def clean_noise(
         db_path: Path to the mnemosyne SQLite database.
         candidates: Candidates from ``audit_noise()``.
         action: Override action for all candidates: ``delete``, ``archive``,
-            ``flag``, or ``keep``.  If empty, uses each candidate's
+            ``flag``, or ``keep``. If ``keep``, uses each candidate's
             ``suggested_action``.
         confirm: Must be True for any destructive action.  If False,
             only dry-run analysis is performed.
         dry_run: If True, no changes are made; returns what *would* happen.
+        force: Literal True permits an explicit delete override of candidates
+            not suggested for deletion. Does not replace confirmation.
 
     Returns:
         ``CleanResult`` with counts and any errors. Applied archives of rows
@@ -749,6 +774,11 @@ def clean_noise(
         Dry-run counts remain candidate-based (no current-row inspection).
     """
     result = CleanResult()
+
+    override_error = validate_delete_override(candidates, action, force)
+    if override_error:
+        result.errors.append(override_error)
+        return result
 
     if dry_run:
         for c in candidates:
@@ -767,7 +797,10 @@ def clean_noise(
         result.errors.append("Confirmation required for non-dry-run cleanup. Pass confirm=True.")
         return result
 
+    from mnemosyne.core.beam import _register_cjk_bigram
+
     conn = sqlite3.connect(str(db_path))
+    _register_cjk_bigram(conn)
     conn.row_factory = sqlite3.Row
     vec_loaded = _hygiene_ensure_vec(conn)
 
@@ -960,7 +993,10 @@ def restore_archived(
     Returns:
         Number of entries restored.
     """
+    from mnemosyne.core.beam import _register_cjk_bigram
+
     conn = sqlite3.connect(str(db_path))
+    _register_cjk_bigram(conn)
     conn.row_factory = sqlite3.Row
     restored = 0
 

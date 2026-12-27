@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import sys
 import threading
+import types
 from pathlib import Path
 
 import pytest
@@ -353,4 +354,145 @@ def test_acquire_waits_for_final_release_to_finish(tmp_path, provider_class, mon
         monkeypatch.setattr(adapter, "unregister_hermes_host_llm", real_unregister)
         leaving.shutdown()
         joining.shutdown()
+        set_host_llm_backend(None)
+
+
+@pytest.mark.parametrize("cron_first", (True, False))
+def test_read_only_and_skipped_peer_share_route_until_last_shutdown(tmp_path, provider_class, cron_first):
+    cron = provider_class()
+    skipped = provider_class()
+    try:
+        cron.initialize(
+            "cron", hermes_home=str(tmp_path / "cron"),
+            agent_context="cron", read_only_contexts=["cron"],
+        )
+        assert cron._beam is not None
+        skipped.initialize("skip", hermes_home=str(tmp_path / "skip"), agent_context="subagent")
+        assert skipped._beam is None
+        backend = get_host_llm_backend()
+        assert backend is not None
+
+        first, last = (cron, skipped) if cron_first else (skipped, cron)
+        first.shutdown()
+        assert get_host_llm_backend() is backend
+        last.shutdown()
+        assert get_host_llm_backend() is None
+    finally:
+        cron.shutdown()
+        skipped.shutdown()
+        set_host_llm_backend(None)
+
+
+def test_failed_read_only_reinit_preserves_host_route(tmp_path, provider_class, monkeypatch):
+    provider = provider_class()
+    module = sys.modules[provider_class.__module__]
+    try:
+        home = str(tmp_path / "hermes")
+        provider.initialize("primary", hermes_home=home)
+        backend = get_host_llm_backend()
+        assert backend is not None
+
+        def unavailable(**_kwargs):
+            raise OSError("Profile database is unavailable")
+
+        monkeypatch.setattr(module, "_get_beam_class", lambda: unavailable)
+        provider.initialize(
+            "cron", hermes_home=home, agent_context="cron", read_only_contexts=["cron"],
+        )
+        assert provider._beam is None
+        assert isinstance(provider._init_error, OSError)
+        assert provider._owns_host_llm_backend
+        assert get_host_llm_backend() is backend
+        provider.shutdown()
+        assert get_host_llm_backend() is None
+    finally:
+        provider.shutdown()
+        set_host_llm_backend(None)
+
+
+def test_read_only_cold_start_registers_route_before_failed_open(tmp_path, provider_class, monkeypatch):
+    provider = provider_class()
+    module = sys.modules[provider_class.__module__]
+    previous_backend = get_host_llm_backend()
+    backends_at_open = []
+
+    def unavailable(**_kwargs):
+        backends_at_open.append(get_host_llm_backend())
+        raise OSError("Profile database is unavailable")
+
+    try:
+        set_host_llm_backend(None)
+        monkeypatch.setattr(module, "_get_beam_class", lambda: unavailable)
+        provider.initialize(
+            "cron", hermes_home=str(tmp_path / "hermes"),
+            agent_context="cron", read_only_contexts=["cron"],
+        )
+        assert provider._beam is None
+        assert isinstance(provider._init_error, OSError)
+        assert len(backends_at_open) == 1
+        backend = backends_at_open[0]
+        assert backend is not None
+        assert get_host_llm_backend() is backend
+        assert provider._owns_host_llm_backend
+        provider.shutdown()
+        assert get_host_llm_backend() is None
+    finally:
+        provider.shutdown()
+        set_host_llm_backend(previous_backend)
+
+
+@pytest.mark.parametrize("read_only_open", ("succeeds", "fails"))
+@pytest.mark.parametrize("other_binding", ("open_fails", "validation_fails", "skipped"))
+def test_read_only_binding_keeps_lease_when_another_home_is_unavailable(
+    tmp_path, monkeypatch, read_only_open, other_binding
+):
+    """Only the packaged adapter retains one binding per Hermes home."""
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.syspath_prepend(str(INTEGRATION_SRC))
+    # Without the host every home shares one binding key.
+    host = types.ModuleType("hermes_constants")
+    host.get_hermes_home = lambda: None
+    host.hermes_home_key = str
+    monkeypatch.setitem(sys.modules, "hermes_constants", host)
+    module = importlib.import_module("mnemosyne_hermes")
+    provider = module.MnemosyneMemoryProvider()
+    real_beam_class = module._get_beam_class
+
+    def unavailable_beam():
+        return _raise_init_failure
+
+    try:
+        if read_only_open == "fails":
+            monkeypatch.setattr(module, "_get_beam_class", unavailable_beam)
+        provider.initialize(
+            "cron", hermes_home=str(tmp_path / "cron"),
+            agent_context="cron", read_only_contexts=["cron"],
+        )
+        backend = get_host_llm_backend()
+        assert backend is not None
+        monkeypatch.setattr(module, "_get_beam_class", real_beam_class)
+
+        other_home = str(tmp_path / "other")
+        if other_binding == "open_fails":
+            monkeypatch.setattr(module, "_get_beam_class", unavailable_beam)
+            provider.initialize("other", hermes_home=other_home)
+        elif other_binding == "validation_fails":
+            def invalid_tools(**_kwargs):
+                raise ValueError("synthetic unknown tool")
+
+            monkeypatch.setattr(provider, "_configured_tool_schemas", invalid_tools)
+            with pytest.raises(ValueError):
+                provider.initialize("other", hermes_home=other_home)
+        else:
+            provider.initialize("other", hermes_home=other_home, agent_context="subagent")
+
+        assert provider._owns_host_llm_backend
+        assert module._host_llm_owner_count == 1
+        assert get_host_llm_backend() is backend
+
+        provider.shutdown()
+        assert module._host_llm_owner_count == 0
+        assert get_host_llm_backend() is None
+    finally:
+        provider.shutdown()
         set_host_llm_backend(None)

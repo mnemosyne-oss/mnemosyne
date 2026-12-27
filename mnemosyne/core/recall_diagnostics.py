@@ -160,9 +160,9 @@ class _TierStats:
         scoring fallback path (fires when FTS+vec both produced
         zero candidates).
 
-    Sum over tiers per call = total kept rows that recall() emitted
-    (excluding the entity-aware expansion path which is a separate
-    signal source).
+    Tier totals cover the FTS, vector, and empty-pool fallback paths.
+    Episodic Kana supplements appear in Explain. Entity-aware expansion
+    is also outside these tier totals.
     """
     calls_with_hits: int = 0
     total_hits: int = 0

@@ -836,7 +836,7 @@ def test_write_approval_rejects_before_pending_persistence(
     )
     assert payload["approved_update_batch"]["staged_count"] == 3
     assert payload["approved_update_batch"]["message"] == (
-        "3 writes staged for human review; they have not been committed. Agent-side approval is unavailable."
+        "Not saved yet. 3 writes are staged. They wait for human approval and cannot be applied from inside the agent. Tell the user they are pending, not saved."
     )
     assert payload["approved_update_batch"]["pending_ids"] == [
         result["pending_id"] for result in payload["approved_update_batch"]["results"]

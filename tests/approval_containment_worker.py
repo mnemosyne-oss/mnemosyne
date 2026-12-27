@@ -73,7 +73,14 @@ def found(p, term):
     return any(term in row.get("content", "") for row in result.get("results", []))
 
 
-if mode == "deny":
+if mode == "staged_message":
+    a = provider("a")
+    single = json.loads(a.handle_tool_call("mnemosyne_remember", {"content": "quasar cobalt proposal only"}))
+    batch = json.loads(a.handle_tool_call("mnemosyne_batch", {"operations": [
+        {"action": "remember", "content": "nebula bronze proposal only"},
+    ]}))
+    output = {"single": single["message"], "batch": batch["message"]}
+elif mode == "deny":
     a = provider("a")
     seed = a._beam.remember("original seed remains unchanged", source="fact", scope="global")
     aid = stage(a, "quasar cobalt proposal only")
