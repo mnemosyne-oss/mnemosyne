@@ -437,7 +437,7 @@ class TestConfigReader:
         assert any("requires restart" in r.message.lower() for r in caplog.records)
 
     @pytest.mark.parametrize("operation", ["set", "reload"])
-    def test_host_llm_opt_out_warns_that_restart_is_required(self, temp_config, caplog, operation):
+    def test_host_llm_opt_out_does_not_require_restart(self, temp_config, caplog, operation):
         temp_config.set("host_llm_enabled", True)
         caplog.clear()
 
@@ -448,7 +448,7 @@ class TestConfigReader:
             assert "host_llm_enabled" in temp_config.reload()
 
         assert temp_config.get_bool("host_llm_enabled") is False
-        assert "Config key 'host_llm_enabled' requires restart" in caplog.text
+        assert "requires restart" not in caplog.text
 
     def test_no_yaml_no_crash(self, temp_config, monkeypatch):
         """Config works without a config.yaml file."""
@@ -529,3 +529,147 @@ class TestProfileCreate:
         assert not config_path.exists()
         config.ensure_seeded()
         assert config_path.exists()
+
+
+@pytest.mark.parametrize("writer", ["set", "set_many"])
+def test_reader_during_a_config_write_still_sees_the_opt_out(tmp_path, monkeypatch, writer):
+    """A reader must never fall back to the environment while YAML is rewritten."""
+    import yaml
+
+    from mnemosyne.core.config import MnemosyneConfig, peek_bool
+
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
+    MnemosyneConfig.reset_instance()
+    try:
+        config = MnemosyneConfig.get_instance()
+        config.set("host_llm_enabled", False)
+        path = tmp_path / "config.yaml"
+        path.chmod(0o640)
+        seen = []
+        real_dump = yaml.dump
+
+        def read_during_write(*args, **kwargs):
+            seen.append(peek_bool("host_llm_enabled"))
+            return real_dump(*args, **kwargs)
+
+        monkeypatch.setattr(yaml, "dump", read_during_write)
+        if writer == "set":
+            config.set("vec_type", "int8")
+        else:
+            config.set_many({"vec_type": "int8"})
+
+        assert seen == [False]
+        assert peek_bool("host_llm_enabled") is False
+        if os.name != "nt":
+            assert path.stat().st_mode & 0o777 == 0o640
+        assert not list(tmp_path.glob("*.tmp"))
+    finally:
+        MnemosyneConfig.reset_instance()
+
+
+def test_config_write_keeps_a_symlinked_file(tmp_path, monkeypatch):
+    from mnemosyne.core.config import MnemosyneConfig
+
+    target = tmp_path / "dotfiles.yaml"
+    target.write_text("host_llm_enabled: false\n", encoding="utf-8")
+    data = tmp_path / "data"
+    data.mkdir()
+    try:
+        (data / "config.yaml").symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(data))
+    MnemosyneConfig.reset_instance()
+    try:
+        MnemosyneConfig.get_instance().set("vec_type", "int8")
+        assert (data / "config.yaml").is_symlink()
+        assert "vec_type: int8" in target.read_text(encoding="utf-8")
+    finally:
+        MnemosyneConfig.reset_instance()
+
+
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="POSIX ownership")
+def test_config_write_keeps_the_owner_of_the_replaced_file(tmp_path, monkeypatch):
+    from mnemosyne.core import config as config_module
+
+    path = tmp_path / "config.yaml"
+    path.write_text("host_llm_enabled: false\n", encoding="utf-8")
+    owner = path.stat()
+    calls = []
+    monkeypatch.setattr(os, "chown", lambda *args: calls.append(args))
+
+    with config_module._atomic_config_write(path) as handle:
+        handle.write("host_llm_enabled: true\n")
+
+    # Separate calls, so a refused owner cannot take the group down with it.
+    assert [(uid, gid) for _, uid, gid in calls] == [(-1, owner.st_gid), (owner.st_uid, -1)]
+    # Ownership belongs on the replacement, before it takes the target's place.
+    for chowned, _, _ in calls:
+        # The draft sits in a staging folder of its own next to the target.
+        staging = Path(chowned).parent
+        assert staging.parent == path.parent
+        assert staging.suffix == ".tmp"
+
+
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="POSIX ownership")
+@pytest.mark.parametrize("refused", ("group", "owner"))
+def test_config_write_stops_when_ownership_cannot_be_kept(tmp_path, monkeypatch, refused):
+    from mnemosyne.core import config as config_module
+
+    path = tmp_path / "config.yaml"
+    path.write_text("host_llm_enabled: false\n", encoding="utf-8")
+
+    def chown(_target, uid, gid):
+        if (gid if refused == "group" else uid) != -1:
+            raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "chown", chown)
+
+    with pytest.raises(PermissionError, match=f"cannot keep its {refused}"):
+        with config_module._atomic_config_write(path) as handle:
+            handle.write("host_llm_enabled: true\n")
+
+    assert path.read_text(encoding="utf-8") == "host_llm_enabled: false\n"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_config_write_refuses_a_hard_linked_file(tmp_path):
+    from mnemosyne.core import config as config_module
+
+    path = tmp_path / "config.yaml"
+    path.write_text("host_llm_enabled: true\n", encoding="utf-8")
+    peer = tmp_path / "peer.yaml"
+    os.link(path, peer)
+
+    with pytest.raises(OSError, match="hard link"):
+        with config_module._atomic_config_write(path) as handle:
+            handle.write("host_llm_enabled: false\n")
+
+    assert os.path.samefile(path, peer)
+    assert path.read_text(encoding="utf-8") == "host_llm_enabled: true\n"
+    assert sorted(tmp_path.iterdir()) == [path, peer]
+
+
+def test_config_cleanup_failure_does_not_hide_the_write_error(tmp_path, monkeypatch):
+    from mnemosyne.core import config as config_module
+
+    path = tmp_path / "config.yaml"
+    path.write_text("host_llm_enabled: false\n", encoding="utf-8")
+
+    attempts = []
+
+    def locked(target, **_kwargs):
+        attempts.append(target)
+        raise PermissionError("temporary file is locked")
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    with pytest.raises(RuntimeError, match="write failed"):
+        with config_module._atomic_config_write(path):
+            raise RuntimeError("write failed")
+
+    # Removed once, then once more with the read-only bit cleared.
+    # Windows has no staging folder: the draft itself carries the suffix there.
+    drafts = attempts if os.name == "nt" else [attempt.parent for attempt in attempts]
+    assert [draft.suffix for draft in drafts] == [".tmp", ".tmp"]
+    assert path.read_text(encoding="utf-8") == "host_llm_enabled: false\n"

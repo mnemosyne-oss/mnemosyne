@@ -152,8 +152,8 @@ def register_hermes_host_llm() -> bool:
     """Install :class:`HermesAuxLLMBackend` in the Mnemosyne host-LLM registry.
 
     Returns True on success, False if the Mnemosyne registry is unavailable.
-    Registration alone does not change Mnemosyne behavior — the user still
-    has to set ``MNEMOSYNE_HOST_LLM_ENABLED=true``.
+    Registration alone does not change Mnemosyne behavior. The user must
+    enable ``host_llm_enabled`` through configuration or the environment.
     """
     try:
         from mnemosyne.core.llm_backends import set_host_llm_backend

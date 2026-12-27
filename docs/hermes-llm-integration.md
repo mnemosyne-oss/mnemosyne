@@ -17,12 +17,27 @@ running inside Hermes — without dragging Hermes' auth into Mnemosyne core.
 
 ## Behavior
 
-The host backend is **disabled by default** to preserve existing standalone
-behavior after upgrading. To opt in:
+The host backend is **disabled by default**. To enable it in the active
+Hermes profile's `config.yaml`:
 
-```bash
-export MNEMOSYNE_HOST_LLM_ENABLED=true
+```yaml
+memory:
+  mnemosyne:
+    host_llm_enabled: true
 ```
+
+Mnemosyne checks the Hermes profile, then Core's `config.yaml`, then
+`MNEMOSYNE_HOST_LLM_ENABLED`, and defaults to `false`. A consolidation run
+uses the value resolved at the start of that run for all sessions. Settings
+changed on disk take effect on the next run without restarting Hermes.
+
+An opt-in in the Hermes profile covers the Hermes adapter only. An adapter
+registered by another host needs the setting in Core's `config.yaml` or the
+environment. An opt-out in the profile applies to every adapter.
+
+This needs a `mnemosyne-memory` release newer than 4.2.5. Version 4.2.5 and
+earlier ignore the profile setting and read Core's `config.yaml` or
+`MNEMOSYNE_HOST_LLM_ENABLED` once at startup.
 
 When enabled and a host backend is registered (which happens automatically
 when Mnemosyne is loaded as a Hermes memory provider):
@@ -50,27 +65,30 @@ and proceeds with the existing remote/local fallback chain.
 
 ## Configuration
 
+Mnemosyne replaces `config.yaml` as a whole when it writes it, so the folder
+that holds the file must be writable too, not only the file.
+
 ```bash
-# Required: opt in to the host backend.
-MNEMOSYNE_HOST_LLM_ENABLED=true
+# One way to opt in. The Hermes profile or Core's config.yaml also work.
+export MNEMOSYNE_HOST_LLM_ENABLED=true
 
 # Optional: override the host default compression provider/model for
 # Mnemosyne calls. Leave unset to inherit Hermes' auxiliary.compression
 # resolution. These are NOT credentials — Hermes still owns auth, OAuth
 # refresh, and transport.
-MNEMOSYNE_HOST_LLM_PROVIDER=openai-codex
-MNEMOSYNE_HOST_LLM_MODEL=gpt-5.1-mini
+export MNEMOSYNE_HOST_LLM_PROVIDER=openai-codex
+export MNEMOSYNE_HOST_LLM_MODEL=gpt-5.1-mini
 
 # Optional: prompt context budget when the host is the chosen path.
 # Default 32000. The existing MNEMOSYNE_LLM_N_CTX (default 2048) is
 # calibrated for the local GGUF model and is far too small for typical Codex/GPT
 # context windows — using it as the host budget produces wastefully many
 # small chunks and lossy multi-chunk summaries.
-MNEMOSYNE_HOST_LLM_N_CTX=32000
+export MNEMOSYNE_HOST_LLM_N_CTX=32000
 
 # Existing global gate. When false, ALL LLM-backed memory operations
 # are disabled, including the host path.
-MNEMOSYNE_LLM_ENABLED=true
+export MNEMOSYNE_LLM_ENABLED=true
 ```
 
 To control the default host model without Mnemosyne-specific overrides,
@@ -142,11 +160,6 @@ summaries used an LLM. With no usable LLM the command can still succeed using
 AAAK and logs a fallback warning. A `--dry-run` previews eligible work
 without invoking an LLM. Its method and usage counts do not predict the actual
 backend.
-
-For consolidation inside Hermes, set `host_llm_enabled: true` in
-Mnemosyne's `config.yaml` or export `MNEMOSYNE_HOST_LLM_ENABLED=true` before
-starting Hermes. Mnemosyne reads this setting at startup. When both are
-present, the YAML value takes precedence.
 
 ## For other agents
 
