@@ -595,15 +595,16 @@ _VERSION_STRING_RE = re.compile(
 _EN_REQUIREMENT_START = r"(?:needs? to|required to)\b"
 # Negation can wrap once within a paragraph, including CRLF and indentation.
 _EN_REQUIREMENT_SPACE = r"(?:[^\S\r\n]*(?:\r\n?|\n)[^\S\r\n]*|[^\S\r\n]+)"
+_EN_NEVER = rf"never(?:{_EN_REQUIREMENT_SPACE}ever)*"
 _EN_NON_REQUIREMENT_PREFIX_RE = re.compile(
     rf"\b(?:no|not|(?:do|does|did|are|is|was|were)n['’]t"
-    rf"|(?:won['’]t|no{_EN_REQUIREMENT_SPACE}longer)"
+    rf"|(?:won['’]t|no{_EN_REQUIREMENT_SPACE}longer|{_EN_NEVER})"
     rf"(?:{_EN_REQUIREMENT_SPACE}be(?={_EN_REQUIREMENT_SPACE}required to\b))?)"
     rf"{_EN_REQUIREMENT_SPACE}(?={_EN_REQUIREMENT_START})",
     re.IGNORECASE,
 )
 _EN_NEVER_REQUIRED_RE = re.compile(
-    rf"never{_EN_REQUIREMENT_SPACE}(?:have|need|be{_EN_REQUIREMENT_SPACE}required){_EN_REQUIREMENT_SPACE}to\b",
+    rf"{_EN_NEVER}{_EN_REQUIREMENT_SPACE}(?:have|need|be{_EN_REQUIREMENT_SPACE}required){_EN_REQUIREMENT_SPACE}to\b",
     re.IGNORECASE,
 )
 _EN_REQUIREMENT_SUBJECT = (
@@ -666,8 +667,9 @@ def _english_instruction_matches(pattern: re.Pattern[str], content: str):
     pos = 0
     while match := pattern.search(content, pos):
         pos = match.end()
+        # The match stops at a line break, but "to" may follow on the next line.
         if match.start() not in negated_starts and not _EN_NEVER_REQUIRED_RE.match(
-            content, match.start(), pos
+            content, match.start()
         ):
             yield match
             continue
