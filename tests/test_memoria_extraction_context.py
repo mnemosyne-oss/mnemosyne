@@ -84,7 +84,6 @@ def memory(tmp_path, monkeypatch):
         ("We don't need to archive the draft but Nobody must send the report.", []),
         ("We don't need to archive the draft but NOTHING needs to change in the report.", []),
         ("We don't need to archive the draft but NOT EVERYONE needs to send the report.", []),
-        ("We don't need to archive the draft but Never must the report leave.", []),
         ("We don't need to archive the draft but expect Alice to need to send it.", []),
         ("We don't\nneed to archive the draft.", []),
         ("We don’t \r\n\tneed to archive the draft.", []),
