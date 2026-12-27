@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 # Keys that require a process restart to take effect.
 # Changing them via config.yaml at runtime will warn but not apply.
 REQUIRES_RESTART: Set[str] = {
+    "session_end_consolidation",
     "data_dir",
     "db_path",
     "home",
@@ -107,6 +108,7 @@ ENV_VAR_MAP: Dict[str, str] = {
     # Tiers
     "wm_max_items": "MNEMOSYNE_WM_MAX_ITEMS",
     "wm_ttl_hours": "MNEMOSYNE_WM_TTL_HOURS",
+    "wm_hard_expiry": "MNEMOSYNE_WM_HARD_EXPIRY",
     "wm_bump_cap_hours": "MNEMOSYNE_WM_BUMP_CAP_HOURS",
     "wm_pinned_ids": "MNEMOSYNE_WM_PINNED_IDS",
     "ep_limit": "MNEMOSYNE_EP_LIMIT",
@@ -171,6 +173,7 @@ ENV_VAR_MAP: Dict[str, str] = {
     "auto_sleep_enabled": "MNEMOSYNE_AUTO_SLEEP_ENABLED",
     "reflect_disabled_for_cron": "MNEMOSYNE_REFLECT_DISABLED_FOR_CRON",
     "reflect_max_calls_per_session": "MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION",
+    "session_end_consolidation": "MNEMOSYNE_SESSION_END_CONSOLIDATION",
     "skip_contexts": "MNEMOSYNE_SKIP_CONTEXTS",
     "read_only_contexts": "MNEMOSYNE_READ_ONLY_CONTEXTS",
     "prefetch_content_chars": "MNEMOSYNE_PREFETCH_CONTENT_CHARS",
@@ -254,6 +257,7 @@ DEFAULTS: Dict[str, Any] = {
     # Tiers
     "wm_max_items": 10000,
     "wm_ttl_hours": 168,
+    "wm_hard_expiry": False,
     "wm_bump_cap_hours": 24,
     "wm_pinned_ids": "",
     "ep_limit": 50000,
@@ -320,6 +324,7 @@ DEFAULTS: Dict[str, Any] = {
     "auto_sleep_enabled": True,
     "reflect_disabled_for_cron": True,
     "reflect_max_calls_per_session": 3,
+    "session_end_consolidation": True,
     "skip_contexts": "cron,flush,subagent,background,skill_loop",
     "read_only_contexts": "",
     "prefetch_content_chars": 2000,
@@ -360,6 +365,15 @@ DEFAULTS: Dict[str, Any] = {
     "ignore_patterns": "",
     "write_classifier": "",
 }
+
+
+# Opt-ins that delete data. Neither seeding nor "config migrate" may copy one
+# process's environment into the file, where it would apply to every writer.
+NEVER_SEEDED = frozenset({"wm_hard_expiry"})
+
+# Never written by _seed(): a seeded value outranks the env var for good, which
+# would silently disarm an off switch set in .env (#1571).
+UNSEEDED_KEYS = frozenset({"session_end_consolidation"})
 
 
 _ACCESS_ACL = "system.posix_acl_access"
@@ -791,6 +805,8 @@ class MnemosyneConfig:
             # Build the seed data: env var value if set, otherwise default
             seed_data: Dict[str, Any] = {}
             for key, default_val in DEFAULTS.items():
+                if key in UNSEEDED_KEYS | NEVER_SEEDED:
+                    continue
                 env_var = ENV_VAR_MAP.get(key)
                 if env_var and env_var in os.environ:
                     env_val = os.environ[env_var]
@@ -1120,6 +1136,8 @@ class MnemosyneConfig:
         """
         migrated = []
         for config_key, env_var in ENV_VAR_MAP.items():
+            if config_key in NEVER_SEEDED:
+                continue
             val = os.environ.get(env_var)
             if val is not None and val != "":
                 self.set(config_key, val)
@@ -1205,6 +1223,38 @@ def peek_bool(key: str, default: bool = False, *, config_path: Optional[Path] = 
         return default
     if isinstance(val, bool):
         return val
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def confirms_opt_in(key: str) -> bool:
+    """Whether an opt-in that deletes data is still granted right now.
+
+    Like :func:`peek_bool`, but a ``config.yaml`` that exists and cannot be
+    used (unreadable, invalid, blank, not a mapping) grants nothing. A rewrite
+    truncates the file first, and falling back to the environment then could
+    override a ``false`` in it.
+    """
+    path = _default_config_path()
+    values: Dict[str, Any] = {}
+    try:
+        if path.exists():
+            import yaml
+
+            text = path.read_text(encoding="utf-8")
+            data = yaml.safe_load(text)
+            # Comments alone set no key. An explicit "null" or "~" does not count.
+            comment_only = all(
+                not line.strip() or line.lstrip().startswith("#")
+                for line in text.splitlines()
+            )
+            if not text.strip() or not (
+                isinstance(data, dict) or (data is None and comment_only)
+            ):
+                return False
+            values = _flatten_yaml(data or {})
+    except Exception:
+        return False
+    val = values[key] if key in values else os.environ.get(ENV_VAR_MAP.get(key, ""))
     return str(val).strip().lower() in ("1", "true", "yes", "on")
 
 

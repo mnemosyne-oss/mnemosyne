@@ -107,3 +107,32 @@ def test_session_end_respects_budget_without_calling_sleep():
     provider.on_session_end([])
 
     assert _fake_beam(provider).sleep_calls == 0
+
+
+def test_session_end_switch_off_skips_without_spending_budget():
+    provider = _provider()
+    provider._session_end_consolidation = False
+
+    provider.on_session_end([])
+
+    assert _fake_beam(provider).sleep_calls == 0
+    assert provider._reflect_calls_this_session == 0
+
+
+def test_session_end_switch_reads_environment(monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_SESSION_END_CONSOLIDATION", "false")
+
+    assert MnemosyneMemoryProvider()._session_end_consolidation is False
+
+
+def test_session_end_switch_reads_provider_config(monkeypatch):
+    provider = _provider()
+    monkeypatch.setattr(
+        provider,
+        "_read_config_key",
+        lambda key: False if key == "session_end_consolidation" else None,
+    )
+
+    provider._apply_provider_config({})
+
+    assert provider._session_end_consolidation is False

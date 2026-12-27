@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from functools import wraps
 
 from mnemosyne.core._connection_gc import collect_connection_cycles
-from mnemosyne.core.config import resolve_beam_runtime, peek
+from mnemosyne.core.config import get_config, resolve_beam_runtime, peek, confirms_opt_in
 from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
 from mnemosyne.core.journal import journal_mode
 from mnemosyne.core.llm_backends import beam_host_llm_config, read_host_llm_settings
@@ -596,8 +596,14 @@ _EN_REQUIREMENT_START = r"(?:needs? to|required to)\b"
 # Negation can wrap once within a paragraph, including CRLF and indentation.
 _EN_REQUIREMENT_SPACE = r"(?:[^\S\r\n]*(?:\r\n?|\n)[^\S\r\n]*|[^\S\r\n]+)"
 _EN_NON_REQUIREMENT_PREFIX_RE = re.compile(
-    rf"\b(?:no|not|(?:do|does|did|are|is|was|were)n['’]t)"
+    rf"\b(?:no|not|(?:do|does|did|are|is|was|were)n['’]t"
+    rf"|(?:won['’]t|no{_EN_REQUIREMENT_SPACE}longer)"
+    rf"(?:{_EN_REQUIREMENT_SPACE}be(?={_EN_REQUIREMENT_SPACE}required to\b))?)"
     rf"{_EN_REQUIREMENT_SPACE}(?={_EN_REQUIREMENT_START})",
+    re.IGNORECASE,
+)
+_EN_NEVER_REQUIRED_RE = re.compile(
+    rf"never{_EN_REQUIREMENT_SPACE}(?:have|need|be{_EN_REQUIREMENT_SPACE}required){_EN_REQUIREMENT_SPACE}to\b",
     re.IGNORECASE,
 )
 _EN_REQUIREMENT_SUBJECT = (
@@ -608,11 +614,14 @@ _EN_COORDINATED_REQUIREMENT_RE = re.compile(
     # "And always" can still be part of the negated obligation.
     rf"\b(?:and|but|yet)\s+{_EN_REQUIREMENT_SUBJECT}(?=must\b|{_EN_REQUIREMENT_START})"
     r"|\b(?:but|yet)\s+(?=always\b|never\b)"
+    r"|\b(?:but|yet)\s+(?:(?:i|you|we|they|he|she|it|one)\s+)?(?=should\s+(?:always|never)\b)"
+    # After "and" only an explicit subject starts a new clause.
+    r"|\band\s+(?:i|you|we|they|he|she|it|one)\s+(?=should\s+(?:always|never)\b)"
     rf"|\b(?:but|yet)\s+(?:the|a|an|our|your|their)\s+(?:(?!(?:never|not)\b)[\w-]+\s+){{1,3}}?"
     rf"(?=must\b|{_EN_REQUIREMENT_START})"
     # A capitalized name, but not one that negates the obligation itself.
     r"|\b(?:but|yet)\s+(?!(?:no|nobody|none|neither|nothing|not|never)\b)"
-    r"(?-i:[A-Z][\w'’-]*(?:\s+[A-Z][\w'’-]*){0,2})\s+"
+    r"(?-i:[A-Z][\w'’-]*(?:\s+(?!(?i:never|not)\b)[A-Z][\w'’-]*){0,2})\s+"
     r"(?:(?:am|are|is|was|were)\s+(?=required to\b))?"
     rf"(?=must\b|{_EN_REQUIREMENT_START})",
     re.IGNORECASE,
@@ -657,7 +666,9 @@ def _english_instruction_matches(pattern: re.Pattern[str], content: str):
     pos = 0
     while match := pattern.search(content, pos):
         pos = match.end()
-        if match.start() not in negated_starts:
+        if match.start() not in negated_starts and not _EN_NEVER_REQUIRED_RE.match(
+            content, match.start(), pos
+        ):
             yield match
             continue
         # A greedy match may include a new obligation in the same sentence.
@@ -8908,7 +8919,13 @@ class BeamMemory:
             pass
 
     def _trim_working_memory(self):
-        """Keep working_memory within size/time limits.
+        """Keep working_memory within its size limit.
+
+        Age alone does not delete a row: the TTL only makes it eligible
+        for sleep(), and a row nobody summarised stays (#1406). The
+        opt-in ``wm_hard_expiry`` setting also deletes unconsolidated,
+        unpinned rows past the TTL, although nothing summarised them.
+        Consolidated and pinned rows are never trimmed.
 
         Post-E3: consolidated rows (consolidated_at IS NOT NULL) are
         exempt from trim. The "originals stay" contract means they
@@ -8936,12 +8953,18 @@ class BeamMemory:
         # keep-newest-N survivor set is the true newest by instant.
         # Pinned rows are exempt from trim (matching sleep()'s exemption):
         # they are neither TTL-deleted nor displaced from the survivor set.
+        # Deleting needs the grant to still be there: the shared reader keeps
+        # its cache when config.yaml is removed, so confirm a True on disk.
+        hard_expiry = get_config().get_bool(
+            "wm_hard_expiry", False
+        ) and confirms_opt_in("wm_hard_expiry")
+        expired = f"{_SQL_CHRONO_TS} < ? OR" if hard_expiry else ""
         trim_where = f"""
             WHERE session_id = ?
               AND consolidated_at IS NULL
               AND (pinned IS NULL OR pinned = 0)
               AND (
-                {_SQL_CHRONO_TS} < ? OR
+                {expired}
                 id NOT IN (
                     SELECT id FROM working_memory
                     WHERE session_id = ? AND consolidated_at IS NULL
@@ -8951,7 +8974,12 @@ class BeamMemory:
                 )
               )
         """
-        params = (self.session_id, cutoff, self.session_id, WORKING_MEMORY_MAX_ITEMS)
+        params = (
+            self.session_id,
+            *((cutoff,) if hard_expiry else ()),
+            self.session_id,
+            WORKING_MEMORY_MAX_ITEMS,
+        )
         # #1164: the wm_ad trigger clears only fts_working. vec_working
         # (keyed by rowid) and the memory_embeddings fallback (keyed by id)
         # are cleared here for the same rows: the trim set is read once
