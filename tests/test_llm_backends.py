@@ -247,3 +247,37 @@ def test_force_local_keeps_fallbacks_off_the_remote_endpoint(monkeypatch, path):
         monkeypatch.setattr(model_refresh, "sleep_model_refresh_enabled", lambda: True)
         model_refresh.infer_model_update_proposals([{"id": "m1", "content": "Alice likes tea."}])
     assert sent == []
+
+
+@pytest.mark.parametrize("broken_file", ["core", "profile"])
+@pytest.mark.parametrize(
+    "content",
+    [b"host_llm_enabled: false\n  broken: [\n", b"- not a mapping\n", b"\xff\xfe", None],
+    ids=["invalid-yaml", "not-a-mapping", "not-utf-8", "a-directory"],
+)
+def test_unreadable_config_keeps_the_host_llm_off(tmp_path, monkeypatch, broken_file, content):
+    """It may hold an opt-out, so the environment must not switch the host on."""
+    core, home = tmp_path / "data", tmp_path / "home"
+    core.mkdir()
+    home.mkdir()
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(core))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
+    path = (core if broken_file == "core" else home) / "config.yaml"
+    if content is None:
+        path.mkdir()
+    else:
+        path.write_bytes(content)
+
+    with llm_backends.beam_host_llm_config(str(home)):
+        assert llm_backends.host_llm_enabled() is False
+
+
+@pytest.mark.parametrize("content", [None, "", "# nothing set\n"], ids=["missing", "empty", "comment"])
+def test_config_without_settings_leaves_the_environment_in_charge(tmp_path, monkeypatch, content):
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
+    if content is not None:
+        (tmp_path / "config.yaml").write_text(content, encoding="utf-8")
+
+    with llm_backends.beam_host_llm_config(str(tmp_path / "home")):
+        assert llm_backends.host_llm_enabled() is True

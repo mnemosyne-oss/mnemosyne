@@ -17,10 +17,15 @@ backend just routes to whichever provider/model the host has authenticated.
 
 from __future__ import annotations
 
+import logging
+import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Optional, Protocol
+
+logger = logging.getLogger(__name__)
 
 
 class LLMBackend(Protocol):
@@ -98,8 +103,32 @@ def get_host_llm_backend() -> Optional[LLMBackend]:
     return _backend
 
 
+def _truthy(value: object) -> bool:
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _config_mapping(path: Path) -> Optional[dict]:
+    """The settings in ``path``: empty without a file, None if it cannot be read."""
+    import yaml
+
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except Exception:
+        return None
+    if data is None:
+        return {}
+    return data if isinstance(data, dict) else None
+
+
 def _resolve_host_llm_opt_in(hermes_home: Optional[str] = None) -> tuple[Optional[bool], bool]:
-    from mnemosyne.core.config import _default_config_path, peek_bool
+    from mnemosyne.core.config import (
+        ENV_VAR_MAP,
+        _default_config_path,
+        _flatten_yaml,
+        peek_bool,
+    )
     from mnemosyne.hermes_config import read_hermes_config_key
 
     if not hermes_home:
@@ -111,10 +140,34 @@ def _resolve_host_llm_opt_in(hermes_home: Optional[str] = None) -> tuple[Optiona
         except Exception:
             # Standalone Core or a host without a resolved turn home.
             pass
-    value = read_hermes_config_key(hermes_home, "host_llm_enabled")
-    profile = None if value is None else str(value).strip().lower() in ("1", "true", "yes", "on")
-    config_path = _default_config_path(hermes_home) if hermes_home else None
-    return profile, peek_bool("host_llm_enabled", config_path=config_path)
+    try:
+        import yaml  # noqa: F401
+    except ImportError:
+        # Without PyYAML there is no Core file to read, only the profile's.
+        value = read_hermes_config_key(hermes_home, "host_llm_enabled")
+        profile = None if value is None else _truthy(value)
+        return profile, peek_bool("host_llm_enabled")
+
+    home = hermes_home or os.environ.get("HERMES_HOME")
+    core_path = _default_config_path(hermes_home)
+    core = _config_mapping(core_path)
+    settings = _config_mapping(Path(home, "config.yaml")) if home else {}
+    if core is None or settings is None:
+        # The file may hold an opt-out, so do not let anything else opt in.
+        broken = core_path if core is None else Path(home, "config.yaml")
+        logger.warning("Host LLM stays off: %s cannot be read.", broken)
+        return False, False
+
+    for key in ("memory", "mnemosyne"):
+        settings = settings.get(key)
+        settings = settings if isinstance(settings, dict) else {}
+    value = settings.get("host_llm_enabled")
+    profile = None if value is None else _truthy(value)
+
+    value = _flatten_yaml(core).get("host_llm_enabled")
+    if value is None:
+        value = os.environ.get(ENV_VAR_MAP["host_llm_enabled"])
+    return profile, value is not None and _truthy(value)
 
 
 def host_llm_enabled(backend: Optional[LLMBackend] = None) -> bool:
