@@ -711,15 +711,15 @@ unsupported_pending = module._stage_pending_write({
     "content": "allowed but unsupported",
 })
 # Explicit approval-OFF compatibility replay for write-policy validation.
-previous_approval = module._write_approval_enabled
-module._write_approval_enabled = lambda: False
+previous_load = hc.load_config
+hc.load_config = lambda: {"memory": {"write_approval": False}}
 try:
     approved_update_apply = json.loads(provider.handle_tool_call(
         "mnemosyne_apply_pending",
         {"pending_ids": approved_pending_ids + [unsupported_pending]},
     ))
 finally:
-    module._write_approval_enabled = previous_approval
+    hc.load_config = previous_load
 
 non_content = json.loads(provider.handle_tool_call("mnemosyne_batch", {"operations": [
     {"action": "update", "memory_id": allowed_id, "importance": 0.9},
@@ -737,14 +737,14 @@ allowed_pending = module._stage_pending_write({
     "tool": "mnemosyne_remember", "content": "allowed pending content"
 })
 # Explicit approval-OFF compatibility replay for write-policy validation.
-previous_approval = module._write_approval_enabled
-module._write_approval_enabled = lambda: False
+previous_load = hc.load_config
+hc.load_config = lambda: {"memory": {"write_approval": False}}
 try:
     apply_response = provider.handle_tool_call(
         "mnemosyne_apply_pending", {"pending_ids": [rejected_pending, allowed_pending]}
     )
 finally:
-    module._write_approval_enabled = previous_approval
+    hc.load_config = previous_load
 
 print(json.dumps({
     "remember": json.loads(remember),
@@ -933,14 +933,14 @@ def stage(action, memory_id, **payload):
 
 def apply(pending_id):
     # This tests retry/cleanup under explicitly disabled approval, not authorization.
-    previous_approval = module._write_approval_enabled
-    module._write_approval_enabled = lambda: False
+    previous_load = hc.load_config
+    hc.load_config = lambda: {"memory": {"write_approval": False}}
     try:
         return json.loads(provider.handle_tool_call(
             "mnemosyne_apply_pending", {"pending_ids": [pending_id]}
         ))
     finally:
-        module._write_approval_enabled = previous_approval
+        hc.load_config = previous_load
 
 
 def exists(pending_id):

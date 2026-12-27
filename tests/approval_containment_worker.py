@@ -116,6 +116,16 @@ elif mode == "unreadable":
         def broken():
             raise OSError("config cannot be read")
         config.load_config = broken
+    elif how == "recovers":
+        calls = []
+        def flaky():
+            calls.append(None)
+            if len(calls) % 2:
+                raise OSError("config cannot be read")
+            return {"memory": {"write_approval": True}}
+        config.load_config = flaky
+    elif how == "submodule_missing":
+        del sys.modules["hermes_cli.config"]
     elif how == "cfg_get_missing":
         del config.cfg_get
     elif how == "cfg_get_raises":

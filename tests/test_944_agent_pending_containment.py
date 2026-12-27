@@ -97,7 +97,8 @@ def test_staged_result_tells_the_agent_the_write_is_not_saved(tmp_path, package)
 
 
 @pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
-@pytest.mark.parametrize("how", ["raises", "malformed", "not_mapping", "cfg_get_missing", "cfg_get_raises"])
+@pytest.mark.parametrize("how", ["raises", "malformed", "not_mapping", "cfg_get_missing", "cfg_get_raises",
+                                  "recovers", "submodule_missing"])
 def test_unreadable_approval_setting_denies_replay(tmp_path, package, how):
     """An unknown setting must not let the agent apply what was staged for approval."""
     result = run_worker(tmp_path, package, "unreadable", how=how)

@@ -45,23 +45,27 @@ import uuid
 # Write-approval gate: when memory.write_approval is enabled, writes are
 # staged to pending/memory/<id>.json instead of committed directly.
 # apply_pending() replays approved records through the BEAM write path.
+def _is_approval_on(raw) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"on", "true", "yes", "1", "approve", "enabled"}
+    return False
+
+
 def _write_approval_enabled() -> bool:
     """Check if memory.write_approval is enabled in Hermes config."""
     try:
         from hermes_cli.config import load_config, cfg_get
         cfg = load_config()
         raw = cfg_get(cfg, "memory", "write_approval", default=False)
-        if isinstance(raw, bool):
-            return raw
-        if isinstance(raw, str):
-            return raw.strip().lower() in {"on", "true", "yes", "1", "approve", "enabled"}
-        return False
+        return _is_approval_on(raw)
     except Exception:
         return False
 
 
-def _approval_setting_unreadable() -> bool:
-    """Whether the host's approval setting cannot be determined.
+def _replay_approval_state() -> str:
+    """Read the host's approval setting once: "off", "on" or "unknown".
 
     A host without ``hermes_cli`` has no approval setting at all. Anything else
     that stops the setting from being read, including a damaged config.yaml the
@@ -71,27 +75,30 @@ def _approval_setting_unreadable() -> bool:
         try:
             from hermes_cli.config import load_config, cfg_get
         except ModuleNotFoundError as exc:
-            if (exc.name or "").split(".")[0] == "hermes_cli":
-                return False
+            if exc.name == "hermes_cli":
+                return "off"
             raise
-        # Both host calls: an error in either one reads as "off" above.
-        cfg_get(load_config(), "memory", "write_approval", default=False)
+        # The value decided on comes from this read, so a failure elsewhere
+        # cannot leave an enabled setting looking readable and unused.
+        raw = cfg_get(load_config(), "memory", "write_approval", default=False)
+        if _is_approval_on(raw):
+            return "on"
         from hermes_constants import get_hermes_home
         path = Path(get_hermes_home()) / "config.yaml"
         try:
             text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return path.is_symlink()
+            return "unknown" if path.is_symlink() else "off"
         import yaml
         data = yaml.safe_load(text)
-        return data is not None and not isinstance(data, dict)
+        return "off" if data is None or isinstance(data, dict) else "unknown"
     except Exception as exc:
         # The type only: parser messages quote the file, which can hold keys.
         logger.warning(
             "Cannot read memory.write_approval (%s); agent replay is denied.",
             type(exc).__name__,
         )
-        return True
+        return "unknown"
 
 
 def _agent_pending_replay_error() -> Optional[str]:
@@ -101,12 +108,14 @@ def _agent_pending_replay_error() -> Optional[str]:
     Approval-OFF replay retains its existing compatibility behavior. A setting
     that cannot be read denies replay, since it may have been enabled.
     """
-    if _write_approval_enabled():
-        reason = "while memory.write_approval is enabled"
-    elif _approval_setting_unreadable():
-        reason = "because memory.write_approval cannot be read"
-    else:
+    state = "on" if _write_approval_enabled() else _replay_approval_state()
+    if state == "off":
         return None
+    reason = (
+        "while memory.write_approval is enabled"
+        if state == "on"
+        else "because memory.write_approval cannot be read"
+    )
     return json.dumps({
         "status": "approval_required",
         "error": "agent_pending_replay_disabled",
