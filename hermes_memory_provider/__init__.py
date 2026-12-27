@@ -1869,6 +1869,17 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._reflect_max_calls_per_session = _parse_env_optional_int("MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION", 3)
         self._reflect_calls_this_session = 0
         self._reflect_budget_lock = threading.Lock()
+        # Separate off switch for the sleep() run in on_session_end (#1571).
+        # The call budget above would also stop auto-sleep and mnemosyne_sleep.
+        self._session_end_consolidation = _parse_env_bool("MNEMOSYNE_SESSION_END_CONSOLIDATION", True)
+        self._session_end_source = (
+            "environment MNEMOSYNE_SESSION_END_CONSOLIDATION"
+            if os.environ.get("MNEMOSYNE_SESSION_END_CONSOLIDATION") else "default"
+        )
+        self._reflect_max_calls_source = (
+            "environment MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION"
+            if os.environ.get("MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION") else "default"
+        )
         self._ignore_patterns: List[str] = []  # Regex patterns to filter from memory
         # Explicit initialize() policy kwargs remain sticky across runtime
         # config reloads and provider re-initialization. Empty values are real
@@ -2117,12 +2128,36 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._reflect_disabled_for_cron = _coerce_bool(disabled_for_cron, self._reflect_disabled_for_cron)
 
         max_calls = kwargs.get("max_calls_per_session", kwargs.get("reflect_max_calls_per_session"))
+        max_calls_source = "initialize() argument"
         if max_calls is None:
             max_calls = reflect_cfg.get("max_calls_per_session")
+            if kwargs.get("reflect") is None and max_calls is not None:
+                max_calls_source = self._config_source("reflect")
         if max_calls is None:
             max_calls = self._read_config_key("reflect_max_calls_per_session")
+            if max_calls is not None:
+                max_calls_source = self._config_source("reflect_max_calls_per_session")
         if max_calls is not None:
             self._reflect_max_calls_per_session = _coerce_optional_int(max_calls, self._reflect_max_calls_per_session)
+            self._reflect_max_calls_source = max_calls_source
+
+        session_end = kwargs.get("session_end_consolidation")
+        session_end_source = "initialize() argument"
+        if session_end is None:
+            session_end = self._read_config_key("session_end_consolidation")
+            if session_end is not None:
+                session_end_source = self._config_source("session_end_consolidation")
+        if session_end is not None:
+            self._session_end_consolidation = _coerce_bool(session_end, True)
+            self._session_end_source = session_end_source
+        else:
+            # An older Core does not map the env var, so read it directly.
+            raw = os.environ.get("MNEMOSYNE_SESSION_END_CONSOLIDATION")
+            self._session_end_consolidation = _coerce_bool(raw, True)
+            self._session_end_source = (
+                "environment MNEMOSYNE_SESSION_END_CONSOLIDATION" if raw else "default"
+            )
+        self._log_consolidation_settings()
 
         # vector_type: pass through to BeamMemory if supported, log if not yet wired
         vector_type = kwargs.get("vector_type") or self._read_config_key("vector_type")
@@ -2323,6 +2358,34 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
         return None
 
+    def _config_source(self, key: str) -> str:
+        """Name where _read_config_key() found ``key``, for the startup log."""
+        from mnemosyne.core.config import get_config
+
+        if read_hermes_config_key(getattr(self, "_hermes_home", None), key) is not None:
+            return "Hermes config.yaml"
+        config = get_config()
+        if key in getattr(config, "_yaml_cache", {}):
+            return str(config.config_path)
+        return f"environment MNEMOSYNE_{key.upper()}"
+
+    def _log_consolidation_settings(self) -> None:
+        """Log the effective consolidation guardrails and flag an ignored env var."""
+        settings = (
+            ("session_end_consolidation", "MNEMOSYNE_SESSION_END_CONSOLIDATION",
+             self._session_end_consolidation, self._session_end_source, lambda raw: _coerce_bool(raw, True)),
+            ("reflect max_calls_per_session", "MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION",
+             self._reflect_max_calls_per_session, self._reflect_max_calls_source, lambda raw: _coerce_optional_int(raw, 3)),
+        )
+        for name, env, value, source, parse in settings:
+            logger.info("Mnemosyne: %s=%s (source: %s)", name, value, source)
+            raw = os.environ.get(env)
+            if raw and source != "default" and not source.startswith("environment") and parse(raw) != value:
+                logger.warning(
+                    "Mnemosyne: %s is set but ignored because %s takes precedence (%s=%s)",
+                    env, source, name, value,
+                )
+
     def _configured_tool_schemas(self) -> List[Dict[str, Any]]:
         """Return schemas filtered by memory.mnemosyne.tools, if configured.
 
@@ -2392,6 +2455,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             {"key": "auto_sleep", "description": "Auto-run sleep() when working memory exceeds threshold. Set false to disable. Backward-compatible with MNEMOSYNE_AUTO_SLEEP_ENABLED env var.", "default": True},
             {"key": "sleep_threshold", "description": "Working memory count before auto-sleep triggers", "default": 50},
             {"key": "reflect", "description": "Reflection/sleep guardrails. Supports disabled_for_cron (default true) and max_calls_per_session (default 3; negative disables cap). Env: MNEMOSYNE_REFLECT_DISABLED_FOR_CRON, MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION.", "default": {"disabled_for_cron": True, "max_calls_per_session": 3}},
+            {"key": "session_end_consolidation", "description": "Run sleep() when a session ends. Set false to leave consolidation to auto-sleep, mnemosyne_sleep or your scheduler. Env: MNEMOSYNE_SESSION_END_CONSOLIDATION.", "default": True},
             {"key": "vector_type", "description": "Vector storage type (note: not yet wired to BeamMemory at runtime; reserved for future use)", "choices": ["float32", "int8", "bit"], "default": "int8"},
             {"key": "ignore_patterns", "description": "Regex patterns to filter from memory storage (one per line in config, or comma-separated). Memories matching any pattern are skipped.", "default": []},
             {"key": "write_classifier", "description": "Write admission mode. 'off' applies only ignore_patterns; 'warn' runs noise and secret classification but allows classified writes; 'strict' rejects classified writes. An initialize() kwarg overrides memory.mnemosyne.write_classifier in Hermes config.", "choices": ["off", "warn", "strict"], "default": "off"},
@@ -5128,6 +5192,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             timeout = self.SESSION_END_SLEEP_TIMEOUT_SECONDS
             with self._ensure_beam_access_lock():
                 if self._is_read_only_context():
+                    return
+                if not self._session_end_consolidation:
+                    logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(
+                        self._reflection_skip_response("session_end_consolidation_disabled", "session_end")))
                     return
                 skip = self._reserve_reflection_budget("session_end")
                 if skip is not None:

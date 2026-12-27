@@ -470,6 +470,12 @@ memory:
 
 When `true`, Mnemosyne automatically runs the sleep consolidation cycle (`consolidate_to_episodic()`) on session start and end. This offloads working memories into the episodic tier for long-term storage. Set to `false` if you only want to trigger sleep manually via the `mnemosyne_sleep` tool.
 
+### session_end_consolidation
+
+**Type:** `bool` | **Default:** `true` | **Env:** `MNEMOSYNE_SESSION_END_CONSOLIDATION`
+
+Set to `false` to skip the consolidation run when a Hermes session ends. Auto-sleep, the `mnemosyne_sleep` tool and the reflection budget are not affected. A value in a `config.yaml` takes precedence over the environment variable.
+
 ### sleep_threshold
 
 **Type:** `int` | **Default:** `20`

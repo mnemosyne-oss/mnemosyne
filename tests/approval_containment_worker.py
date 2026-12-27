@@ -70,7 +70,8 @@ def contents(p, name):
 
 def found(p, term):
     result = json.loads(p.handle_tool_call("mnemosyne_recall", {"query": term, "limit": 5}))
-    return any(term in row.get("content", "") for row in result.get("results", []))
+    assert "error" not in result and "results" in result, result
+    return any(term in row.get("content", "") for row in result["results"])
 
 
 if mode == "staged_message":
@@ -143,6 +144,10 @@ elif mode == "public_early":
         def get(self, *args):
             accesses["arguments"] += 1
             return dict.get(self, *args)
+
+        def __contains__(self, key):
+            accesses["arguments"] += 1
+            return dict.__contains__(self, key)
 
         def __getitem__(self, key):
             accesses["arguments"] += 1
