@@ -30,7 +30,7 @@ import operator
 from dataclasses import dataclass, field
 
 from mnemosyne.core._connection_gc import collect_connection_cycles
-from mnemosyne.core.config import resolve_beam_runtime, peek
+from mnemosyne.core.config import get_config, resolve_beam_runtime, peek, confirms_opt_in
 from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
 from mnemosyne.core.journal import journal_mode
 from mnemosyne.core.recall_provenance import append_recall_provenance
@@ -8897,7 +8897,13 @@ class BeamMemory:
             pass
 
     def _trim_working_memory(self):
-        """Keep working_memory within size/time limits.
+        """Keep working_memory within its size limit.
+
+        Age alone does not delete a row: the TTL only makes it eligible
+        for sleep(), and a row nobody summarised stays (#1406). The
+        opt-in ``wm_hard_expiry`` setting also deletes unconsolidated,
+        unpinned rows past the TTL, although nothing summarised them.
+        Consolidated and pinned rows are never trimmed.
 
         Post-E3: consolidated rows (consolidated_at IS NOT NULL) are
         exempt from trim. The "originals stay" contract means they
@@ -8925,12 +8931,18 @@ class BeamMemory:
         # keep-newest-N survivor set is the true newest by instant.
         # Pinned rows are exempt from trim (matching sleep()'s exemption):
         # they are neither TTL-deleted nor displaced from the survivor set.
+        # Deleting needs the grant to still be there: the shared reader keeps
+        # its cache when config.yaml is removed, so confirm a True on disk.
+        hard_expiry = get_config().get_bool(
+            "wm_hard_expiry", False
+        ) and confirms_opt_in("wm_hard_expiry")
+        expired = f"{_SQL_CHRONO_TS} < ? OR" if hard_expiry else ""
         trim_where = f"""
             WHERE session_id = ?
               AND consolidated_at IS NULL
               AND (pinned IS NULL OR pinned = 0)
               AND (
-                {_SQL_CHRONO_TS} < ? OR
+                {expired}
                 id NOT IN (
                     SELECT id FROM working_memory
                     WHERE session_id = ? AND consolidated_at IS NULL
@@ -8940,7 +8952,12 @@ class BeamMemory:
                 )
               )
         """
-        params = (self.session_id, cutoff, self.session_id, WORKING_MEMORY_MAX_ITEMS)
+        params = (
+            self.session_id,
+            *((cutoff,) if hard_expiry else ()),
+            self.session_id,
+            WORKING_MEMORY_MAX_ITEMS,
+        )
         # #1164: the wm_ad trigger clears only fts_working. vec_working
         # (keyed by rowid) and the memory_embeddings fallback (keyed by id)
         # are cleared here for the same rows: the trim set is read once

@@ -267,7 +267,8 @@ CONFIG_DESCRIPTIONS = {
 
     # Working memory
     "wm_max_items": "Maximum rows retained in `working_memory` before eviction.",
-    "wm_ttl_hours": "Age at which a working memory row becomes eligible for consolidation or trim.",
+    "wm_ttl_hours": "TTL for working memory. Rows older than half of it are eligible for consolidation.",
+    "wm_hard_expiry": "Delete working memory older than the TTL even if it was never summarised.",
     "wm_bump_cap_hours": "Maximum window in which a recall can refresh a row's recency.",
     "wm_pinned_ids": "Comma separated memory IDs that are never evicted.",
 
