@@ -23,6 +23,41 @@ def memory(tmp_path, monkeypatch):
         ("We don’t need to archive the draft.", []),
         ("We do not need to archive the draft.", []),
         ("There is no need to archive the draft.", []),
+        ("We won't need to archive the draft.", []),
+        ("We won’t need to archive the draft.", []),
+        ("We no longer need to archive the draft.", []),
+        ("We never have to archive it.", []),
+        ("We never need to archive the draft.", []),
+        ("Never delete the logs.", [("Never delete the logs", 1)]),
+        (
+            "We never have to archive it but you must publish the final report.",
+            [("must publish the final report", 1)],
+        ),
+        (
+            "We never need to archive the draft but never delete the logs.",
+            [("never delete the logs", 1)],
+        ),
+        ("We are no longer required to archive the draft.", []),
+        ("We won’t be required to archive the draft.", []),
+        ("We will no longer be required to archive the draft.", []),
+        ("We no longer\nneed to archive the draft.", []),
+        ("We no longer\n\nNeed to archive the draft.", [("Need to archive the draft", 1)]),
+        (
+            "We won't need to archive the draft but you must publish the final report.",
+            [("must publish the final report", 1)],
+        ),
+        (
+            "We won’t need to archive the draft but you must publish the final report.",
+            [("must publish the final report", 1)],
+        ),
+        (
+            "We no longer need to archive the draft but you must publish the final report.",
+            [("must publish the final report", 1)],
+        ),
+        (
+            "We no longer need to archive the draft but you must not delete the final report.",
+            [("must not delete the final report", 1)],
+        ),
         ("We are not required to archive the draft.", []),
         ("We aren't required to archive the draft.", []),
         ("We aren’t required to archive the draft.", []),
@@ -91,6 +126,42 @@ def memory(tmp_path, monkeypatch):
         ("We don’t \r\n\tneed to archive the draft.", []),
         ("We don't.\nNeed to archive the draft.", [("Need to archive the draft", 1)]),
         ("We don't\n\nNeed to archive the draft.", [("Need to archive the draft", 1)]),
+        (
+            "We don't need to archive the draft but you should never be required to publish the report.",
+            [],
+        ),
+        (
+            "You should never be required to archive the draft and you should never delete the logs.",
+            [("never delete the logs", 1)],
+        ),
+        (
+            "We won't need to archive the draft but you should never delete the logs.",
+            [("never delete the logs", 1)],
+        ),
+        (
+            "We won't need to archive the draft yet they should always keep the logs.",
+            [("always keep the logs", 1)],
+        ),
+        (
+            "We won't need to archive the draft but you should delete the logs.",
+            [],
+        ),
+        (
+            "We won't need to archive the draft but you should never need to delete the logs.",
+            [],
+        ),
+        (
+            "We never need to archive the draft but Alice NEVER needs to publish the report.",
+            [],
+        ),
+        (
+            "We don't need to archive the draft but Alice Never needs to publish the report.",
+            [],
+        ),
+        (
+            "We don't need to archive the draft but Alice Meyer NOT required to publish the report.",
+            [],
+        ),
     ],
 )
 def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, expected):
@@ -101,6 +172,10 @@ def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, ex
         (memory_id,),
     )
     assert [tuple(row) for row in rows] == expected
+    raw = memory.conn.execute(
+        "SELECT content FROM working_memory WHERE id = ?", (memory_id,)
+    ).fetchone()
+    assert raw[0] == content
 
 
 @pytest.mark.parametrize(

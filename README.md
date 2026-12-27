@@ -237,6 +237,11 @@ work_mem = Mnemosyne(bank="work")
 work_mem.remember("Sprint review on Friday")
 ```
 
+English MEMORIA instruction extraction skips obligations negated by phrases
+such as `won’t need to` or `no longer need to`. A separate requirement that
+follows in the same sentence can still be stored. The original memory text is
+preserved.
+
 ### Advanced: BEAM Direct Access
 
 Direct reads with `beam.get(memory_id)`, `Mnemosyne.get()`, and MCP
