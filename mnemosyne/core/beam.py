@@ -30,7 +30,7 @@ import operator
 from dataclasses import dataclass, field
 
 from mnemosyne.core._connection_gc import collect_connection_cycles
-from mnemosyne.core.config import get_config, resolve_beam_runtime, peek
+from mnemosyne.core.config import get_config, resolve_beam_runtime, peek, peek_bool
 from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
 from mnemosyne.core.journal import journal_mode
 from mnemosyne.core.recall_provenance import append_recall_provenance
@@ -8688,7 +8688,11 @@ class BeamMemory:
         # keep-newest-N survivor set is the true newest by instant.
         # Pinned rows are exempt from trim (matching sleep()'s exemption):
         # they are neither TTL-deleted nor displaced from the survivor set.
-        hard_expiry = get_config().get_bool("wm_hard_expiry", False)
+        # Deleting needs the grant to still be there: the shared reader keeps
+        # its cache when config.yaml is removed, so confirm a True on disk.
+        hard_expiry = get_config().get_bool("wm_hard_expiry", False) and peek_bool(
+            "wm_hard_expiry", False
+        )
         expired = f"{_SQL_CHRONO_TS} < ? OR" if hard_expiry else ""
         trim_where = f"""
             WHERE session_id = ?

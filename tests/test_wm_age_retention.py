@@ -76,3 +76,16 @@ def test_config_yaml_opt_in_restores_age_expiry(beam):
     new = beam.remember("a fact that arrives after the idle time")
 
     assert _ids(beam) == {new}
+
+
+def test_removing_config_yaml_withdraws_the_opt_in(beam):
+    old = beam.remember("an old fact nobody summarised")
+    _age(beam, old)
+    config = MnemosyneConfig.get_instance()
+    config.set("wm_hard_expiry", True)
+    assert config.get_bool("wm_hard_expiry") is True  # cached by the running writer
+    config._config_path.unlink()
+
+    new = beam.remember("a fact that arrives after the file was removed")
+
+    assert _ids(beam) == {old, new}
