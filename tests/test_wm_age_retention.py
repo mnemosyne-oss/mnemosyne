@@ -91,7 +91,7 @@ def test_removing_config_yaml_withdraws_the_opt_in(beam):
     assert _ids(beam) == {old, new}
 
 
-@pytest.mark.parametrize("content", ["", "wm_hard_expiry: [", "- a list\n"])
+@pytest.mark.parametrize("content", ["", "wm_hard_expiry: [", "- a list\n", "null\n", "~\n"])
 def test_unusable_config_yaml_does_not_fall_back_to_the_env_opt_in(beam, monkeypatch, content):
     # A rewrite truncates config.yaml first. The file may say "false" a moment
     # later, so what cannot be read must not let the environment delete rows.
@@ -105,3 +105,15 @@ def test_unusable_config_yaml_does_not_fall_back_to_the_env_opt_in(beam, monkeyp
     new = beam.remember("a fact that arrives during the rewrite")
 
     assert _ids(beam) == {old, new}
+
+
+def test_seeding_config_yaml_never_stores_the_environment_opt_in(beam, monkeypatch):
+    # An unrelated "config set" seeds the whole file. One shell's variable must
+    # not become a standing order to delete for every writer of that file.
+    monkeypatch.setenv("MNEMOSYNE_WM_HARD_EXPIRY", "1")
+    config = MnemosyneConfig.get_instance()
+    config._config_path.unlink(missing_ok=True)
+
+    config.set("wm_bump_cap_hours", 12)
+
+    assert "wm_hard_expiry" not in config._config_path.read_text(encoding="utf-8")

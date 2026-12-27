@@ -359,6 +359,10 @@ DEFAULTS: Dict[str, Any] = {
 }
 
 
+# Opt-ins that delete data. Seeding must not copy one process's environment
+# into the file, where it would apply to every writer.
+NEVER_SEEDED = frozenset({"wm_hard_expiry"})
+
 def _default_config_path() -> Path:
     """Resolve the config.yaml path."""
     data_dir = os.environ.get("MNEMOSYNE_DATA_DIR")
@@ -465,6 +469,8 @@ class MnemosyneConfig:
             # Build the seed data: env var value if set, otherwise default
             seed_data: Dict[str, Any] = {}
             for key, default_val in DEFAULTS.items():
+                if key in NEVER_SEEDED:
+                    continue
                 env_var = ENV_VAR_MAP.get(key)
                 if env_var and env_var in os.environ:
                     env_val = os.environ[env_var]
@@ -898,7 +904,14 @@ def confirms_opt_in(key: str) -> bool:
 
             text = path.read_text(encoding="utf-8")
             data = yaml.safe_load(text)
-            if not text.strip() or not (data is None or isinstance(data, dict)):
+            # Comments alone set no key. An explicit "null" or "~" does not count.
+            comment_only = all(
+                not line.strip() or line.lstrip().startswith("#")
+                for line in text.splitlines()
+            )
+            if not text.strip() or not (
+                isinstance(data, dict) or (data is None and comment_only)
+            ):
                 return False
             values = _flatten_yaml(data or {})
     except Exception:
