@@ -1956,15 +1956,17 @@ def activate() -> dict[str, object]:
         return True
 
     package_name = "mnemosyne_hermes"
+    # Scan a snapshot: another thread may import while we do (issue #1495).
+    loaded = list(sys.modules.items())
     cached_package = sys.modules.get(package_name)
     if cached_package is not None and not from_selected_package(cached_package):
         names_to_remove = [
-            name for name in sys.modules
+            name for name, _ in loaded
             if name == package_name or name.startswith(package_name + ".")
         ]
     else:
         names_to_remove = [
-            name for name, module in sys.modules.items()
+            name for name, module in loaded
             if name.startswith(package_name + ".") and not from_selected_package(module)
         ]
     for name in names_to_remove:
