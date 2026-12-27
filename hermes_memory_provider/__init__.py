@@ -69,12 +69,13 @@ def _approval_setting_unreadable() -> bool:
     """
     try:
         try:
-            from hermes_cli.config import load_config
+            from hermes_cli.config import load_config, cfg_get
         except ModuleNotFoundError as exc:
             if (exc.name or "").split(".")[0] == "hermes_cli":
                 return False
             raise
-        load_config()
+        # Both host calls: an error in either one reads as "off" above.
+        cfg_get(load_config(), "memory", "write_approval", default=False)
         from hermes_constants import get_hermes_home
         path = Path(get_hermes_home()) / "config.yaml"
         try:

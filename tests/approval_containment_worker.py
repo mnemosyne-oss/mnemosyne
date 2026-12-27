@@ -116,6 +116,12 @@ elif mode == "unreadable":
         def broken():
             raise OSError("config cannot be read")
         config.load_config = broken
+    elif how == "cfg_get_missing":
+        del config.cfg_get
+    elif how == "cfg_get_raises":
+        def broken_get(*args, **kwargs):
+            raise TypeError("unexpected configuration shape")
+        config.cfg_get = broken_get
     else:
         # The host may answer with defaults when its file is damaged.
         approval["value"] = False
