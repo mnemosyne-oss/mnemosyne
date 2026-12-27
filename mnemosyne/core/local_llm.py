@@ -788,6 +788,40 @@ def warn_if_disabled_by_config() -> None:
     )
 
 
+_host_override_warning_logged = False
+
+
+def warn_if_host_opt_in_overridden() -> None:
+    """Warn once when config.yaml cancels the environment's host opt-in (#1157).
+
+    4.0.0 read the opt-in from ``MNEMOSYNE_HOST_LLM_ENABLED`` only. Since 4.2.5
+    ``host_llm_enabled`` in config.yaml wins, and a seeded file can say
+    ``false``, so host routing would otherwise stop without a word on upgrade.
+    """
+    global _host_override_warning_logged
+    if HOST_LLM_ENABLED or _host_override_warning_logged:
+        return
+    env_opt_in = os.environ.get("MNEMOSYNE_HOST_LLM_ENABLED", "").strip().lower()
+    if env_opt_in not in ("1", "true", "yes", "on"):
+        return
+    if "host_llm_enabled" not in peek_yaml_values():
+        return
+
+    from mnemosyne.core.llm_backends import get_host_llm_backend
+
+    if get_host_llm_backend() is None:
+        return
+    with _disabled_warning_lock:
+        if _host_override_warning_logged:
+            return
+        _host_override_warning_logged = True
+    logger.warning(
+        "config.yaml sets host_llm_enabled: false, which overrides "
+        "MNEMOSYNE_HOST_LLM_ENABLED=true, so the host LLM is not used. Set "
+        "host_llm_enabled: true in config.yaml and restart to use it."
+    )
+
+
 def llm_available() -> bool:
     """Check whether any LLM backend (host, remote, or local) is available.
 

@@ -264,6 +264,36 @@ def test_sleep_warns_once_when_config_yaml_switches_a_configured_llm_off(
     assert "example.invalid" not in done.stderr
 
 
+@pytest.mark.parametrize(
+    ("yaml_text", "extra_env", "expected"),
+    [
+        ("host_llm_enabled: false\n", {"REGISTER_HOST": "1", "MNEMOSYNE_HOST_LLM_ENABLED": "true"}, 1),
+        ("host_llm_enabled: false\n", {"MNEMOSYNE_HOST_LLM_ENABLED": "true"}, 0),
+        ("host_llm_enabled: false\n", {"REGISTER_HOST": "1"}, 0),
+        ("host_llm_enabled: false\n", {"REGISTER_HOST": "1", "MNEMOSYNE_HOST_LLM_ENABLED": "false"}, 0),
+        ("host_llm_enabled: true\n", {"REGISTER_HOST": "1", "MNEMOSYNE_HOST_LLM_ENABLED": "true"}, 0),
+        ("", {"REGISTER_HOST": "1", "MNEMOSYNE_HOST_LLM_ENABLED": "true"}, 0),
+    ],
+    ids=["overridden", "no-host", "no-env", "env-off", "yaml-on", "yaml-unset"],
+)
+def test_sleep_warns_once_when_config_yaml_overrides_the_host_opt_in(
+    tmp_path, yaml_text, extra_env, expected
+):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "config.yaml").write_text(yaml_text, encoding="utf-8")
+
+    done = subprocess.run(
+        [sys.executable, "-c", WARNING_CHILD],
+        env=_clean_env(tmp_path, data_dir, **extra_env), cwd=tmp_path,
+        capture_output=True, text=True, timeout=120,
+    )
+
+    assert done.returncode == 0, done.stderr
+    warnings = [line for line in done.stderr.splitlines() if "host_llm_enabled: false" in line]
+    assert len(warnings) == expected, done.stderr
+
+
 def test_direct_host_call_honours_the_off_switch(monkeypatch):
     from mnemosyne.core import llm_backends, local_llm
 

@@ -14231,6 +14231,7 @@ class BeamMemory:
         from mnemosyne.core.filters import current_write_policy
 
         local_llm.warn_if_disabled_by_config()
+        local_llm.warn_if_host_opt_in_overridden()
         sleep_write_policy = None
         cursor = self.conn.cursor()
         selection_time = datetime.now(timezone.utc)
