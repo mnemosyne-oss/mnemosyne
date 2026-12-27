@@ -59,7 +59,10 @@ This path defaults to `~/.hermes/` because Hermes persists that directory across
 | Variable | Default | Description |
 |---|---|---|
 | `MNEMOSYNE_WM_MAX_ITEMS` | `10000` | Maximum **unconsolidated** items in working memory before eviction |
-| `MNEMOSYNE_WM_TTL_HOURS` | `168` | TTL in hours for **unconsolidated** working memory entries |
+| `MNEMOSYNE_WM_TTL_HOURS` | `168` | TTL in hours for working memory. `sleep()` picks up **unconsolidated** entries older than half of it |
+| `MNEMOSYNE_WM_HARD_EXPIRY` | `0` | Opt in to deleting unconsolidated entries older than the TTL. **This deletes content that was never summarised.** Ignored while `config.yaml` exists but is blank or unreadable; never copied into `config.yaml` by seeding or `config migrate` |
+
+Age alone does not delete an entry. Unconsolidated entries stay until `sleep()` summarises them, `forget()` removes them, or their session exceeds `WM_MAX_ITEMS` (oldest first).
 
 Consolidated rows (those stamped `consolidated_at` by `sleep()`) are exempt from both limits. They remain queryable through `recall()` until explicitly removed via `forget()`. This is by design — the E3 additive memory contract guarantees that consolidated content persists.
 
@@ -469,6 +472,12 @@ memory:
 **Type:** `bool` | **Default:** `true`
 
 When `true`, Mnemosyne automatically runs the sleep consolidation cycle (`consolidate_to_episodic()`) on session start and end. This offloads working memories into the episodic tier for long-term storage. Set to `false` if you only want to trigger sleep manually via the `mnemosyne_sleep` tool.
+
+### session_end_consolidation
+
+**Type:** `bool` | **Default:** `true` | **Env:** `MNEMOSYNE_SESSION_END_CONSOLIDATION`
+
+Set to `false` to skip the consolidation run when a Hermes session ends. Auto-sleep, the `mnemosyne_sleep` tool and the reflection budget are not affected. A value in a `config.yaml` takes precedence over the environment variable.
 
 ### sleep_threshold
 
