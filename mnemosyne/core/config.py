@@ -367,7 +367,14 @@ _NO_ATTRIBUTE = getattr(errno, "ENODATA", None)
 
 
 def _read_acl(target: Path) -> Optional[bytes]:
-    """The Linux access ACL of ``target``, or None where there is none."""
+    """The access list of ``target``, or None where there is none.
+
+    A Linux POSIX access ACL, a macOS ACL or a Windows DACL.
+    """
+    if sys.platform == "win32":
+        return _windows_dacl(target)
+    if sys.platform == "darwin":
+        return _mac_acl(target)
     if not hasattr(os, "getxattr"):
         return None
     try:
@@ -379,6 +386,36 @@ def _read_acl(target: Path) -> Optional[bytes]:
 
 
 _MAC_ACL_EXTENDED = 0x00000100
+
+
+def _mac_acl(target: Path) -> Optional[bytes]:
+    """The ACL of ``target`` as text, or None where there is none (macOS)."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.acl_get_file.restype = ctypes.c_void_p
+    libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    libc.acl_to_text.restype = ctypes.c_void_p
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+
+    acl = libc.acl_get_file(os.fsencode(target), _MAC_ACL_EXTENDED)
+    if not acl:
+        code = ctypes.get_errno()
+        if code in (errno.ENOENT, errno.ENOTSUP):
+            return None
+        raise OSError(code, os.strerror(code))
+    try:
+        text = libc.acl_to_text(acl, None)
+        if not text:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        try:
+            return ctypes.string_at(text)
+        finally:
+            libc.acl_free(text)
+    finally:
+        libc.acl_free(acl)
 
 
 def _copy_mac_acl(source: Optional[Path], target: Path) -> None:
@@ -420,8 +457,35 @@ def _copy_mac_acl(source: Optional[Path], target: Path) -> None:
         libc.acl_free(acl)
 
 
-def _create_with_windows_dacl(source: Path, name: str, flags: int) -> int:
-    """Create ``name`` with the DACL of ``source`` already on it (Windows).
+def _windows_dacl(source: Path) -> bytes:
+    """The security descriptor holding the DACL of ``source`` (Windows)."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    get_security = advapi32.GetFileSecurityW
+    get_security.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    get_security.restype = wintypes.BOOL
+
+    dacl_information = 0x00000004
+    needed = wintypes.DWORD()
+    get_security(str(source), dacl_information, None, 0, ctypes.byref(needed))
+    descriptor = ctypes.create_string_buffer(needed.value or 1)
+    if not get_security(
+        str(source), dacl_information, descriptor, needed.value, ctypes.byref(needed)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return descriptor.raw[: needed.value]
+
+
+def _create_with_windows_dacl(dacl: bytes, name: str, flags: int) -> int:
+    """Create ``name`` with ``dacl`` already on it (Windows).
 
     Setting it at creation leaves no moment in which the draft has the
     folder's permissions instead.
@@ -437,17 +501,7 @@ def _create_with_windows_dacl(source: Path, name: str, flags: int) -> int:
             ("bInheritHandle", wintypes.BOOL),
         ]
 
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    get_security = advapi32.GetFileSecurityW
-    get_security.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    get_security.restype = wintypes.BOOL
     create_file = kernel32.CreateFileW
     create_file.argtypes = [
         wintypes.LPCWSTR,
@@ -460,15 +514,7 @@ def _create_with_windows_dacl(source: Path, name: str, flags: int) -> int:
     ]
     create_file.restype = wintypes.HANDLE
 
-    dacl_information = 0x00000004
-    needed = wintypes.DWORD()
-    get_security(str(source), dacl_information, None, 0, ctypes.byref(needed))
-    descriptor = ctypes.create_string_buffer(needed.value or 1)
-    if not get_security(
-        str(source), dacl_information, descriptor, needed.value, ctypes.byref(needed)
-    ):
-        raise ctypes.WinError(ctypes.get_last_error())
-
+    descriptor = ctypes.create_string_buffer(dacl, len(dacl))
     attributes = SecurityAttributes(
         ctypes.sizeof(SecurityAttributes), ctypes.cast(descriptor, ctypes.c_void_p), False
     )
@@ -509,7 +555,7 @@ def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[byt
                 _copy_mac_acl(target, temporary)
             except OSError as exc:
                 raise OSError(exc.errno, cannot_keep) from exc
-        return None
+        return acl
     try:
         if acl is not None:
             # The ACL sets the permission bits itself. A chmod with the mode
@@ -536,6 +582,8 @@ def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[byt
 def _check_unchanged(target: Path, previous: os.stat_result, acl: Optional[bytes]) -> None:
     """Refuse to publish permissions that ``target`` no longer has."""
     current = target.stat()
+    if current.st_nlink > 1:
+        raise OSError(f"Not writing {target}: it has gained another hard link.")
     if (current.st_mode, current.st_uid, current.st_gid, _read_acl(target)) != (
         previous.st_mode,
         previous.st_uid,
@@ -580,9 +628,13 @@ def _atomic_config_write(path: Path):
             if sys.platform == "darwin":
                 _copy_mac_acl(None, staging)
 
+        dacl = None
+        if previous is not None and sys.platform == "win32":
+            dacl = _windows_dacl(target)
+
         def opener(name: str, flags: int) -> int:
-            if previous is not None and sys.platform == "win32":
-                return _create_with_windows_dacl(target, name, flags)
+            if dacl is not None:
+                return _create_with_windows_dacl(dacl, name, flags)
             return os.open(name, flags, create_mode)
 
         with open(temporary, "x", encoding="utf-8", opener=opener) as handle:
@@ -603,6 +655,8 @@ def _atomic_config_write(path: Path):
         # Permissions come last: the file stays private while it is written.
         if previous is not None:
             acl = _copy_mode_and_acl(target, temporary, previous.st_mode)
+            if dacl is not None:
+                acl = dacl  # the draft has the list read before it was written
         for attempt in range(5):
             # Checked right before the swap. No call compares and replaces in
             # one step, so a change in that instant still goes unnoticed.

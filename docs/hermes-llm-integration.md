@@ -65,8 +65,9 @@ and proceeds with the existing remote/local fallback chain.
 
 ## Configuration
 
-Mnemosyne replaces `config.yaml` as a whole when it writes it, so the folder
-that holds the file must be writable too, not only the file.
+Mnemosyne replaces its own `mnemosyne/config.yaml` as a whole when it writes
+it, so the folder that holds that file must be writable too, not only the file.
+The Hermes profile's `config.yaml` is not affected.
 
 ```bash
 # One way to opt in. The Hermes profile or Core's config.yaml also work.

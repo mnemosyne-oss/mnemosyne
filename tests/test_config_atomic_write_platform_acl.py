@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from mnemosyne.core import config as config_module
 from mnemosyne.core.config import _atomic_config_write
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="needs Windows DACLs")
@@ -88,3 +89,32 @@ def test_macos_inherited_acl_is_not_added_to_the_file_or_the_draft(config_file):
         handle.write("a: 2\n")
 
     assert _mac_acl(config_file) == []
+
+
+@windows_only
+def test_windows_dacl_changed_during_the_write_is_refused(config_file):
+    with pytest.raises(OSError, match="permissions changed"):
+        with _atomic_config_write(config_file) as handle:
+            _run("icacls", str(config_file), "/deny", "*S-1-5-32-546:(R)")
+            handle.write("a: 2\n")
+
+    assert config_file.read_text(encoding="utf-8") == "a: 1\n"
+
+
+@macos_only
+def test_macos_acl_changed_after_it_was_copied_is_refused(config_file, monkeypatch):
+    copy = config_module._copy_mode_and_acl
+
+    def copy_then_revoke(target, temporary, mode):
+        copied = copy(target, temporary, mode)
+        _run("chmod", "+a", "user:nobody deny read", str(target))
+        return copied
+
+    monkeypatch.setattr(config_module, "_copy_mode_and_acl", copy_then_revoke)
+
+    with pytest.raises(OSError, match="permissions changed"):
+        with _atomic_config_write(config_file) as handle:
+            handle.write("a: 2\n")
+
+    assert config_file.read_text(encoding="utf-8") == "a: 1\n"
+

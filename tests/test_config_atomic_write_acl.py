@@ -370,3 +370,15 @@ def test_special_mode_bits_survive_next_to_an_acl(config_file, monkeypatch):
 
     # The fake ACL sets no permission bits, so the draft's own 0o600 remain.
     assert os.stat(config_file).st_mode & 0o7777 == 0o4600
+
+
+def test_hard_link_made_during_the_write_is_refused(config_file, tmp_path):
+    alias = tmp_path / "alias.yaml"
+
+    with pytest.raises(OSError, match="hard link"):
+        with _atomic_config_write(Path(config_file)) as handle:
+            os.link(config_file, alias)
+            handle.write("a: 2\n")
+
+    assert alias.read_text(encoding="utf-8") == "a: 1\n"
+    assert os.path.samefile(config_file, alias)

@@ -27,6 +27,12 @@ from mnemosyne.extraction.diagnostics import get_diagnostics, reset_extraction_s
 
 
 @pytest.fixture(autouse=True)
+def _allow_remote_calls(monkeypatch):
+    """A developer's own force-local switch must not skip the remote tier."""
+    monkeypatch.delenv("MNEMOSYNE_FORCE_LOCAL", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _clear_extract_cache():
     """Extraction memo is process-global; isolate tests that reuse content."""
     _EXTRACT_CACHE.clear()
