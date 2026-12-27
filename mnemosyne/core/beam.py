@@ -603,6 +603,8 @@ _EN_COORDINATED_REQUIREMENT_RE = re.compile(
     rf"\b(?:and|but|yet)\s+{_EN_REQUIREMENT_SUBJECT}(?=must\b|{_EN_REQUIREMENT_START})"
     r"|\b(?:but|yet)\s+(?=always\b|never\b)"
     r"|\b(?:but|yet)\s+(?:(?:i|you|we|they|he|she|it|one)\s+)?(?=should\s+(?:always|never)\b)"
+    # After "and" only an explicit subject starts a new clause.
+    r"|\band\s+(?:i|you|we|they|he|she|it|one)\s+(?=should\s+(?:always|never)\b)"
     rf"|\b(?:but|yet)\s+(?:the|a|an|our|your|their)\s+(?:(?!(?:never|not)\b)[\w-]+\s+){{1,3}}?"
     rf"(?=must\b|{_EN_REQUIREMENT_START})"
     # A capitalized name, but not one that negates the obligation itself.

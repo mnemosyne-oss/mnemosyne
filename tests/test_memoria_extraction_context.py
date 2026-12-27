@@ -131,6 +131,10 @@ def memory(tmp_path, monkeypatch):
             [],
         ),
         (
+            "You should never be required to archive the draft and you should never delete the logs.",
+            [("never delete the logs", 1)],
+        ),
+        (
             "We won't need to archive the draft but you should never delete the logs.",
             [("never delete the logs", 1)],
         ),
