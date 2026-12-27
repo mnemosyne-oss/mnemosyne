@@ -162,6 +162,22 @@ def memory(tmp_path, monkeypatch):
             "We don't need to archive the draft but Alice Meyer NOT required to publish the report.",
             [],
         ),
+        ("You should never ever need to delete the logs.", []),
+        ("You should never ever have to delete the logs.", []),
+        ("You should never ever be required to delete the logs.", []),
+        ("You should never\never need to delete the logs.", []),
+        ("You should never ever\nneed to delete the logs.", []),
+        ("You should never be required\nto delete the logs.", []),
+        ("You should never be\r\n  required to delete the logs.", []),
+        ("You should never ever delete the logs.", [("never ever delete the logs", 1)]),
+        (
+            "You should never be required\nto archive the draft but never delete the logs.",
+            [("never delete the logs", 1)],
+        ),
+        (
+            "You should never ever need to archive the draft but you must publish the report.",
+            [("must publish the report", 1)],
+        ),
     ],
 )
 def test_memoria_instruction_preserves_the_scope_of_negation(memory, content, expected):
