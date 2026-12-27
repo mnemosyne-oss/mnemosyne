@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 # Keys that require a process restart to take effect.
 # Changing them via config.yaml at runtime will warn but not apply.
 REQUIRES_RESTART: Set[str] = {
+    "session_end_consolidation",
     "data_dir",
     "db_path",
     "home",

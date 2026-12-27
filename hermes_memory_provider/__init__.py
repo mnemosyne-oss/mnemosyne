@@ -5158,15 +5158,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # the daemon-thread pattern already used by _maybe_auto_sleep above:
         # the thread keeps running in the background if it overruns, but the
         # main shutdown path is freed after the join timeout.
-        if not self._session_end_consolidation:
-            logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(
-                self._reflection_skip_response("session_end_consolidation_disabled", "session_end")))
-            return
         try:
             logger.info("Mnemosyne session end — running consolidation")
             timeout = self.SESSION_END_SLEEP_TIMEOUT_SECONDS
             with self._ensure_beam_access_lock():
                 if self._is_read_only_context():
+                    return
+                if not self._session_end_consolidation:
+                    logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(
+                        self._reflection_skip_response("session_end_consolidation_disabled", "session_end")))
                     return
                 skip = self._reserve_reflection_budget("session_end")
                 if skip is not None:

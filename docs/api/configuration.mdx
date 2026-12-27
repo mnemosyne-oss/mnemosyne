@@ -106,7 +106,7 @@ environment and are **not** settable in `config.yaml`; they are listed separatel
 | `recency_halflife` | `MNEMOSYNE_RECENCY_HALFLIFE` | `168` | no | Hours until the recency decay factor halves. |
 | `reflect_disabled_for_cron` | `MNEMOSYNE_REFLECT_DISABLED_FOR_CRON` | `true` | no | Skip reflection when running in a cron context. |
 | `reflect_max_calls_per_session` | `MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION` | `3` | no | Maximum reflection passes per session. |
-| `session_end_consolidation` | `MNEMOSYNE_SESSION_END_CONSOLIDATION` | `true` | no | Run consolidation when a Hermes session ends. Not written to a newly seeded `config.yaml`, so the environment variable stays effective. |
+| `session_end_consolidation` | `MNEMOSYNE_SESSION_END_CONSOLIDATION` | `true` | **yes** | Run consolidation when a Hermes session ends. Not written to a newly seeded `config.yaml`, so the environment variable stays effective. |
 | `shared_db_path` | `MNEMOSYNE_SHARED_DB_PATH` | *(unset)* | **yes** | Path to the shared cross-agent surface database. |
 | `shmr_batch_size` | `MNEMOSYNE_SHMR_BATCH_SIZE` | `50` | no | Memories per SHMR harmonization batch. |
 | `shmr_harmony_threshold` | `MNEMOSYNE_SHMR_HARMONY_THRESHOLD` | `0.60` [^shmr_harmony_threshold] (declared `0.5`) | no | Harmony score required to merge a cluster into a belief. |

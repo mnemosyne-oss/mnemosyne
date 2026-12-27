@@ -1965,7 +1965,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._reflect_calls_this_session = 0
         # Separate off switch for the sleep() run in on_session_end (#1571).
         # The call budget above would also stop auto-sleep and mnemosyne_sleep.
-        self._session_end_consolidation = _parse_env_bool("MNEMOSYNE_SESSION_END_CONSOLIDATION", True)
+        # initialize() stores each home's value in its own binding.
+        self._session_end_default = _parse_env_bool("MNEMOSYNE_SESSION_END_CONSOLIDATION", True)
         self._session_end_source = (
             "environment MNEMOSYNE_SESSION_END_CONSOLIDATION"
             if os.environ.get("MNEMOSYNE_SESSION_END_CONSOLIDATION") else "default"
@@ -3048,6 +3049,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     @_beam.setter
     def _beam(self, value):
         self._write_slot()["beam"] = value
+
+    @property
+    def _session_end_consolidation(self) -> bool:
+        return self._binding_slot().get("session_end_consolidation", self._session_end_default)
+
+    @_session_end_consolidation.setter
+    def _session_end_consolidation(self, value):
+        self._write_slot()["session_end_consolidation"] = value
 
     def _surface_slot(self) -> Dict[str, Any]:
         # Standalone tools may use these resources before a private binding exists.
@@ -6134,15 +6143,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # main shutdown path is freed after the join timeout.
         if not self._beam:
             return
-        if not self._session_end_consolidation:
-            logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(
-                self._reflection_skip_response("session_end_consolidation_disabled", "session_end")))
-            return
         try:
             logger.info("Mnemosyne session end — running consolidation")
             timeout = self.SESSION_END_SLEEP_TIMEOUT_SECONDS
             with self._ensure_beam_access_lock():
                 if self._is_read_only_context():
+                    return
+                if not self._session_end_consolidation:
+                    logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(
+                        self._reflection_skip_response("session_end_consolidation_disabled", "session_end")))
                     return
                 skip = self._reserve_reflection_budget_locked("session_end")
                 if skip is not None:

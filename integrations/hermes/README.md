@@ -250,7 +250,9 @@ memory:
 the provider initializes. Auto-sleep has its own switch (`auto_sleep`).
 
 A value in either `config.yaml` (Hermes, or Mnemosyne's own
-`mnemosyne/config.yaml`) takes precedence over the environment variable. Older
+`mnemosyne/config.yaml` under the Hermes home, or
+`$MNEMOSYNE_DATA_DIR/config.yaml` when that variable is set) takes precedence
+over the environment variable. Older
 Core releases created the Mnemosyne file automatically with
 `reflect_max_calls_per_session: 3`, which hides
 `MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION`. At startup the provider logs both
