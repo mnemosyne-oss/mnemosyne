@@ -290,7 +290,7 @@ results = beam.recall("editor preferences", top_k=5)
 ```
 
 **BEAM** (Bilevel Episodic-Associative Memory):
-- **Working memory** -- Hot context, auto-injected before LLM calls, TTL-based eviction
+- **Working memory** -- Hot context, auto-injected before LLM calls, size-capped
 - **Episodic memory** -- Long-term storage with sqlite-vec + FTS5 hybrid search
 - **TripleStore** -- Temporal knowledge graph with version chains
 

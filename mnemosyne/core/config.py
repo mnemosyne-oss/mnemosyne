@@ -102,6 +102,7 @@ ENV_VAR_MAP: Dict[str, str] = {
     # Tiers
     "wm_max_items": "MNEMOSYNE_WM_MAX_ITEMS",
     "wm_ttl_hours": "MNEMOSYNE_WM_TTL_HOURS",
+    "wm_hard_expiry": "MNEMOSYNE_WM_HARD_EXPIRY",
     "wm_bump_cap_hours": "MNEMOSYNE_WM_BUMP_CAP_HOURS",
     "wm_pinned_ids": "MNEMOSYNE_WM_PINNED_IDS",
     "ep_limit": "MNEMOSYNE_EP_LIMIT",
@@ -249,6 +250,7 @@ DEFAULTS: Dict[str, Any] = {
     # Tiers
     "wm_max_items": 10000,
     "wm_ttl_hours": 168,
+    "wm_hard_expiry": False,
     "wm_bump_cap_hours": 24,
     "wm_pinned_ids": "",
     "ep_limit": 50000,

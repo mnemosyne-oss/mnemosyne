@@ -1,7 +1,7 @@
 ---
 title: "Configuration"
 version: 4.2.5
-config_key_count: 118
+config_key_count: 119
 env_only_count: 53
 generated_at: "auto"
 ---
@@ -23,13 +23,13 @@ and `wm_max_items` are equivalent.
 Keys marked **restart** are read once at startup. Changing them at runtime warns
 and does not take effect until the process restarts.
 
-There are **118 configuration keys**. A further
+There are **119 configuration keys**. A further
 **53 environment variables** are read directly from the
 environment and are **not** settable in `config.yaml`; they are listed separately below.
 
 ---
 
-## Configuration keys (118)
+## Configuration keys (119)
 
 | Config key | Environment variable | Default | Restart | Description |
 |------------|----------------------|---------|---------|-------------|
@@ -147,9 +147,10 @@ environment and are **not** settable in `config.yaml`; they are listed separatel
 | `vec_type` | `MNEMOSYNE_VEC_TYPE` | `int8` | **yes** | sqlite-vec element type: `int8`, `float32`, or `bit`. |
 | `vec_weight` | `MNEMOSYNE_VEC_WEIGHT` | `0.5` | no | Vector similarity weight in hybrid ranking. Normalized with the next two to sum to 1.0. |
 | `wm_bump_cap_hours` | `MNEMOSYNE_WM_BUMP_CAP_HOURS` | `24` | no | Maximum window in which a recall can refresh a row's recency. |
+| `wm_hard_expiry` | `MNEMOSYNE_WM_HARD_EXPIRY` | `false` | no | Delete working memory older than the TTL even if it was never summarised. |
 | `wm_max_items` | `MNEMOSYNE_WM_MAX_ITEMS` | `10000` | no | Maximum rows retained in `working_memory` before eviction. |
 | `wm_pinned_ids` | `MNEMOSYNE_WM_PINNED_IDS` | *(unset)* | no | Comma separated memory IDs that are never evicted. |
-| `wm_ttl_hours` | `MNEMOSYNE_WM_TTL_HOURS` | `168` | no | Age at which a working memory row becomes eligible for consolidation or trim. |
+| `wm_ttl_hours` | `MNEMOSYNE_WM_TTL_HOURS` | `168` | no | TTL for working memory. Rows older than half of it are eligible for consolidation. |
 | `write_classifier` | `MNEMOSYNE_WRITE_CLASSIFIER` | *(unset)* | no | Write classifier mode controlling which content is stored. |
 
 ### Keys whose effective default bypasses `config.py` (22)

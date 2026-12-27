@@ -28,6 +28,12 @@ ENTITY = b"SecretCorp7f3a9c"
 OVERFLOW_TOKEN = b"overflow998877"
 
 
+@pytest.fixture(autouse=True)
+def _age_expiry_opted_in(monkeypatch):
+    """These tests exercise the TTL trim, which is opt-in (#1406)."""
+    monkeypatch.setenv("MNEMOSYNE_WM_HARD_EXPIRY", "1")
+
+
 def _raw_db_artifacts(db_path: Path) -> dict[str, bytes]:
     out: dict[str, bytes] = {}
     for suffix in ("", "-wal", "-shm"):
