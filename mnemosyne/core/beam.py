@@ -8659,8 +8659,9 @@ class BeamMemory:
 
         Age alone does not delete a row: the TTL only makes it eligible
         for sleep(), and a row nobody summarised stays (#1406). The
-        opt-in ``wm_hard_expiry`` setting also deletes rows past the TTL,
-        summarised or not.
+        opt-in ``wm_hard_expiry`` setting also deletes unconsolidated,
+        unpinned rows past the TTL, although nothing summarised them.
+        Consolidated and pinned rows are never trimmed.
 
         Post-E3: consolidated rows (consolidated_at IS NOT NULL) are
         exempt from trim. The "originals stay" contract means they
