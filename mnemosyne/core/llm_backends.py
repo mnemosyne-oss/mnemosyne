@@ -143,6 +143,14 @@ def _config_mapping(path: Path) -> dict:
             raise ValueError("file is empty")
         data = yaml.safe_load(text)
         if data is None:
+            # Blank lines or "null" where settings were is damage too. Comments
+            # are something a person wrote, so they do clear them.
+            comments = text.strip() and all(
+                not line.strip() or line.lstrip().startswith("#")
+                for line in text.splitlines()
+            )
+            if _last_read.get(path) and not comments:
+                raise ValueError("settings are gone")
             data = {}
         if not isinstance(data, dict):
             raise ValueError("not a mapping")

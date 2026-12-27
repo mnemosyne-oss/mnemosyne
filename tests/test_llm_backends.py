@@ -268,6 +268,8 @@ BROKEN = {
     "not-utf-8": b"\xff\xfe\x00",
     "recursive": b"loop: &loop {self: *loop}\n",
     "truncated-to-nothing": b"",
+    "only-blank-lines": b"\n\n",
+    "explicit-null": b"null\n",
     "a-directory": None,
 }
 
@@ -298,6 +300,19 @@ def test_unreadable_config_keeps_what_it_last_said(
     _break(path, content)
 
     assert _resolved(home) is enabled
+
+
+def test_commenting_everything_out_clears_the_last_value(tmp_path, monkeypatch):
+    """Unlike a blank file, comments are something a person wrote."""
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "true")
+    path = tmp_path / "config.yaml"
+    path.write_text("host_llm_enabled: false\n", encoding="utf-8")
+    assert _resolved(tmp_path / "home") is False
+
+    path.write_text("# host_llm_enabled: false\n", encoding="utf-8")
+
+    assert _resolved(tmp_path / "home") is True
 
 
 def test_registering_a_backend_reads_the_setting(tmp_path, monkeypatch):
