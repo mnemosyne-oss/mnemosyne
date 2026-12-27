@@ -523,16 +523,111 @@ def test_initialize_takes_read_only_policy_from_the_new_home(
     home_a = _seed_home(tmp_path, "policy-home-a")
     home_b = _seed_home(tmp_path, "policy-home-b")
     provider = register_memory_provider(_RegisteringCtx())
+    try:
+        fake_host["home"] = str(home_a)
+        provider.initialize(
+            "sess-a", hermes_home=str(home_a), agent_context=a_context,
+            read_only_contexts="cron",
+        )
+        provider.initialize(
+            "sess-b", hermes_home=str(home_b), agent_context=b_context,
+            read_only_contexts="cron",
+        )
 
-    fake_host["home"] = str(home_a)
-    provider.initialize(
-        "sess-a", hermes_home=str(home_a), agent_context=a_context,
-        read_only_contexts="cron",
+        slot = provider.__dict__["_bindings"][str(home_b)]
+        assert (slot.get("beam") is not None) is b_read_only
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    "home_a_isolated, home_b_isolated",
+    [(True, False), (False, True)],
+)
+def test_a_b_a_mixed_profile_isolation_keeps_both_homes_available(
+    tmp_path, fake_host, home_a_isolated, home_b_isolated
+):
+    """Mixed per-home profile_isolation must keep both homes available across turns."""
+    home_a = _seed_home(tmp_path, "mixed-iso-a")
+    home_b = _seed_home(tmp_path, "mixed-iso-b")
+    (home_a / "config.yaml").write_text(
+        f"memory:\n  mnemosyne:\n    profile_isolation: {str(home_a_isolated).lower()}\n",
+        encoding="utf-8",
     )
-    provider.initialize(
-        "sess-b", hermes_home=str(home_b), agent_context=b_context,
-        read_only_contexts="cron",
+    (home_b / "config.yaml").write_text(
+        f"memory:\n  mnemosyne:\n    profile_isolation: {str(home_b_isolated).lower()}\n",
+        encoding="utf-8",
     )
 
-    slot = provider.__dict__["_bindings"][str(home_b)]
-    assert (slot.get("beam") is not None) is b_read_only
+    provider = register_memory_provider(_RegisteringCtx())
+    try:
+        fake_host.update(home=str(home_a), profile="profile_a")
+        provider.initialize(
+            "sess-a",
+            hermes_home=str(home_a),
+            agent_context="cron",
+            agent_identity="profile_a",
+            read_only_contexts=["cron"],
+            auto_sleep=False,
+        )
+        beam_a = provider._beam
+        memory_a = provider._memory
+        assert beam_a is not None
+        assert provider._profile_isolation_enabled is home_a_isolated
+        assert provider._is_read_only_context() is True
+        assert beam_a.remember(
+            "Home A amber lighthouse fact.", scope="global", importance=0.95
+        )
+        before_a = beam_a.conn.execute(
+            "SELECT id, recall_count, last_recalled FROM working_memory ORDER BY id"
+        ).fetchall()
+
+        # Initialize Home B with opposite profile_isolation via config.yaml (kwarg omitted).
+        fake_host.update(home=str(home_b), profile="profile_b")
+        provider.initialize(
+            "sess-b",
+            hermes_home=str(home_b),
+            agent_context="primary",
+            agent_identity="profile_b",
+            read_only_contexts=[],
+            auto_sleep=False,
+        )
+        beam_b = provider._beam
+        assert beam_b is not None
+        assert beam_b is not beam_a
+        assert provider._profile_isolation_enabled is home_b_isolated
+        assert provider._is_read_only_context() is False
+
+        # Return to Home A: Beam must stay available and read-only policy intact.
+        fake_host.update(home=str(home_a), profile="profile_a")
+        assert provider._beam is beam_a
+        assert provider._memory is memory_a
+        assert provider._profile_isolation_enabled is home_a_isolated
+        assert provider._is_read_only_context() is True
+
+        recalled_a = json.loads(
+            provider.handle_tool_call("mnemosyne_recall", {"query": "amber lighthouse"})
+        )
+        assert recalled_a.get("status") != "memory_unavailable", recalled_a
+        assert any("amber lighthouse" in row["content"] for row in recalled_a["results"])
+        blocked_a = json.loads(
+            provider.handle_tool_call("mnemosyne_remember", {"content": "Must be blocked."})
+        )
+        assert "read-only" in blocked_a["error"]
+        assert beam_a.conn.execute(
+            "SELECT id, recall_count, last_recalled FROM working_memory ORDER BY id"
+        ).fetchall() == before_a
+
+        # Return to Home B: Beam and writable mode must remain intact.
+        fake_host.update(home=str(home_b), profile="profile_b")
+        assert provider._beam is beam_b
+        assert provider._profile_isolation_enabled is home_b_isolated
+        assert provider._is_read_only_context() is False
+        stored_b = json.loads(
+            provider.handle_tool_call(
+                "mnemosyne_remember", {"content": "Home B writable memory."}
+            )
+        )
+        assert stored_b["status"] == "stored", stored_b
+    finally:
+        provider.shutdown()
