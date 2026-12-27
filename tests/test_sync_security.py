@@ -551,3 +551,41 @@ def test_sync_install_hint_avoids_extra_on_unsupported_systems(monkeypatch):
     assert "pip install mnemosyne-memory[sync]" not in hint
     assert "system package manager" in hint
 
+@pytest.mark.parametrize(
+    ("system", "supported"),
+    [("Linux", True), ("OpenBSD", False)],
+)
+@pytest.mark.parametrize(
+    "operation", ["derive_key", "encrypt_payload", "decrypt_payload"]
+)
+def test_missing_backend_errors_include_platform_install_hint(
+    monkeypatch, system, supported, operation
+):
+    import builtins
+
+    from mnemosyne.core import sync
+
+    monkeypatch.setattr(sync.platform, "system", lambda: system)
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name.startswith(("cryptography", "nacl", "argon2")):
+            raise ImportError(f"No module named {name!r}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    key = b"0" * 32
+    call = {
+        "derive_key": lambda: sync.SyncEncryption.derive_key("passphrase"),
+        "encrypt_payload": lambda: sync.SyncEncryption.encrypt_payload({}, key),
+        "decrypt_payload": lambda: sync.SyncEncryption.decrypt_payload("AAAA", key),
+    }[operation]
+    with pytest.raises(ImportError) as exc_info:
+        call()
+    message = str(exc_info.value)
+    if supported:
+        assert "pip install mnemosyne-memory[sync]" in message
+    else:
+        assert "pip install mnemosyne-memory[sync]" not in message
+        assert "system package manager" in message
+

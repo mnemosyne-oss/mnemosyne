@@ -122,8 +122,9 @@ Failed to apply event abc123: Expecting value: line 1 column 1 (char 0)
 **Fix:**
 
 1. Verify both devices use the same `MNEMOSYNE_SYNC_KEY`
-2. If using passphrases, verify the passphrase is identical
-3. Keys are not recoverable — if you lose the key, previously encrypted data is unreadable
+2. Verify both devices use the same encryption backend (`cryptography` or `PyNaCl`); a Fernet payload cannot be decrypted by a PyNaCl-only client, and changing backends can make existing ciphertext unreadable
+3. If using passphrases, verify the passphrase is identical
+4. Keys are not recoverable — if you lose the key, previously encrypted data is unreadable
 
 ---
 

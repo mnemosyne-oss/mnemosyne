@@ -404,6 +404,8 @@ pip install mnemosyne-memory[all]        # Includes everything on those systems
 
 On other systems, the extras select nothing because these packages do not publish wheels there; install `cryptography` or `PyNaCl` directly with pip or your system package manager.
 
+**Keep the same backend on every syncing client.** Payloads encrypted with `cryptography` (Fernet) cannot be decrypted by a `PyNaCl`-only client, and vice versa: decryption tries Fernet whenever `cryptography` is installed and does not fall back to PyNaCl on a decrypt failure. Changing backends after events have been encrypted can make existing ciphertext unreadable, even with the same key.
+
 If neither is installed, `--encrypt` will print a clear error with install instructions.
 
 ---
