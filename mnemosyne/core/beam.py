@@ -591,7 +591,7 @@ _EN_NON_REQUIREMENT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _EN_NEVER_REQUIRED_RE = re.compile(
-    rf"never{_EN_REQUIREMENT_SPACE}(?:have|need){_EN_REQUIREMENT_SPACE}to\b",
+    rf"never{_EN_REQUIREMENT_SPACE}(?:have|need|be{_EN_REQUIREMENT_SPACE}required){_EN_REQUIREMENT_SPACE}to\b",
     re.IGNORECASE,
 )
 _EN_REQUIREMENT_SUBJECT = (

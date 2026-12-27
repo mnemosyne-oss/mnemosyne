@@ -127,6 +127,10 @@ def memory(tmp_path, monkeypatch):
         ("We don't.\nNeed to archive the draft.", [("Need to archive the draft", 1)]),
         ("We don't\n\nNeed to archive the draft.", [("Need to archive the draft", 1)]),
         (
+            "We don't need to archive the draft but you should never be required to publish the report.",
+            [],
+        ),
+        (
             "We won't need to archive the draft but you should never delete the logs.",
             [("never delete the logs", 1)],
         ),
