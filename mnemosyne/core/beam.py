@@ -602,11 +602,12 @@ _EN_COORDINATED_REQUIREMENT_RE = re.compile(
     # "And always" can still be part of the negated obligation.
     rf"\b(?:and|but|yet)\s+{_EN_REQUIREMENT_SUBJECT}(?=must\b|{_EN_REQUIREMENT_START})"
     r"|\b(?:but|yet)\s+(?=always\b|never\b)"
+    r"|\b(?:but|yet)\s+(?:(?:i|you|we|they|he|she|it|one)\s+)?(?=should\s+(?:always|never)\b)"
     rf"|\b(?:but|yet)\s+(?:the|a|an|our|your|their)\s+(?:(?!(?:never|not)\b)[\w-]+\s+){{1,3}}?"
     rf"(?=must\b|{_EN_REQUIREMENT_START})"
     # A capitalized name, but not one that negates the obligation itself.
     r"|\b(?:but|yet)\s+(?!(?:no|nobody|none|neither|nothing|not|never)\b)"
-    r"(?-i:[A-Z][\w'’-]*(?:\s+[A-Z][\w'’-]*){0,2})\s+"
+    r"(?-i:[A-Z][\w'’-]*(?:\s+(?!(?i:never|not)\b)[A-Z][\w'’-]*){0,2})\s+"
     r"(?:(?:am|are|is|was|were)\s+(?=required to\b))?"
     rf"(?=must\b|{_EN_REQUIREMENT_START})",
     re.IGNORECASE,
