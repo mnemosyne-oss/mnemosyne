@@ -720,7 +720,10 @@ def _english_quote_spans(content: str):
             introduces_speech = intro is not None and intro["speech"] is not None
             if not introduces_speech and not (
                 content.startswith("Em", end)
-                and _EN_EM_SPEECH_TAG_RE.search(content, max(0, start - 64), start)
+                and (
+                    (intro is not None and intro[0].startswith(":"))
+                    or _EN_EM_SPEECH_TAG_RE.search(content, max(0, start - 64), start)
+                )
             ):
                 continue
         starts_clause = (
@@ -796,7 +799,8 @@ def _english_quote_spans(content: str):
 
 _EN_HEDGE = r"(?:do\s+not|don['’]t)\s+think(?:\s+that)?"
 _EN_PREFERENCE_QUALIFIER = re.compile(
-    rf"\b(?:(?P<condition>if|unless|whether)(?:\s+I\s+{_EN_HEDGE})?|{_EN_HEDGE})\s+\Z", re.I
+    rf"\b(?:(?P<condition>if|unless|whether)(?:\s+I(?:\s+[a-z]+ly,?)*\s+{_EN_HEDGE})?"
+    rf"|{_EN_HEDGE})\s+\Z", re.I
 )
 _EN_PREFERENCE_CONTRAST = re.compile(r"\bbut\s+(?=I\b)", re.I)
 
