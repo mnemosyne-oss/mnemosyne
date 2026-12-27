@@ -7,6 +7,8 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+## [4.2.6] - 2026-12-27
+
 ### Fixed
 - **Saving a setting no longer wipes a `config.yaml` that cannot be read (#1157).** `config set`, `config migrate` and `profile apply` used to treat such a file as empty and replace it with only the new values, which removed `llm_enabled: false` and switched the LLM back on. They now leave the file unchanged and say which file to fix. A file that holds something other than `key: value` settings is refused the same way.
 - **A config rewrite keeps setuid, setgid and sticky bits when the file has a Linux access ACL.**

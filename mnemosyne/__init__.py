@@ -10,7 +10,7 @@ Example:
     >>> results = recall("user preferences")
 """
 
-__version__ = "4.2.5"
+__version__ = "4.2.6"
 __author__ = "Abdias J"
 __license__ = "MIT"
 
