@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -23,10 +24,11 @@ def _run(*command):
 
 
 def _dacl(path):
-    """(protected, sorted ACEs) of the file, from its SDDL."""
-    sddl = _run(
-        "powershell", "-NoProfile", "-Command", f"(Get-Acl -LiteralPath '{path}').Sddl"
-    ).strip()
+    """(protected, sorted ACEs) of the file, from the SDDL ``icacls`` saves."""
+    with tempfile.TemporaryDirectory() as folder:
+        saved = Path(folder) / "acl"
+        _run("icacls", str(path), "/save", str(saved))
+        sddl = saved.read_text(encoding="utf-16").splitlines()[1]
     flags, aces = re.search(r"D:([A-Z_]*)((?:\([^)]*\))*)", sddl).groups()
     return "P" in flags, sorted(re.findall(r"\([^)]*\)", aces))
 
