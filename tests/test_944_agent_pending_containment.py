@@ -94,3 +94,14 @@ def test_staged_result_tells_the_agent_the_write_is_not_saved(tmp_path, package)
     for message in result.values():
         assert "cannot be applied from inside the agent" in message, result
         assert "Tell the user" in message and "not saved" in message, result
+
+
+@pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
+@pytest.mark.parametrize("how", ["raises", "malformed", "not_mapping"])
+def test_unreadable_approval_setting_denies_replay(tmp_path, package, how):
+    """An unknown setting must not let the agent apply what was staged for approval."""
+    result = run_worker(tmp_path, package, "unreadable", how=how)
+    assert result == {
+        "status": "approval_required", "direct": "approval_required",
+        "exposed": False, "pending_unchanged": True, "contents": [],
+    }

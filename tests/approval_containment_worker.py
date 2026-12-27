@@ -107,6 +107,25 @@ elif mode == "restart":
     b = provider("b")
     output = {"a_found": a_found, "b_found": found(b, "saffron atlas"),
               "pending_unchanged": pending_snapshot() == json.loads((root / "pending-snapshot.json").read_text())}
+elif mode == "unreadable":
+    a = provider("a")
+    pid = stage(a, "quasar cobalt proposal only")
+    snapshot = pending_snapshot()
+    how = options["how"]
+    if how == "raises":
+        def broken():
+            raise OSError("config cannot be read")
+        config.load_config = broken
+    else:
+        # The host may answer with defaults when its file is damaged.
+        approval["value"] = False
+        text = {"malformed": "memory: [unclosed\n", "not_mapping": "- just\n- a list\n"}[how]
+        (root / "a/config.yaml").write_text(text)
+    response = json.loads(a.handle_tool_call("mnemosyne_apply_pending", {"pending_ids": [pid]}))
+    direct = json.loads(a._handle_apply_pending({"pending_ids": [pid]}))
+    output = {"status": response.get("status"), "direct": direct.get("status"),
+              "exposed": a.has_tool("mnemosyne_apply_pending"),
+              "pending_unchanged": pending_snapshot() == snapshot, "contents": contents(a, "a")}
 elif mode == "discovery":
     home = root / "a"
     home.mkdir(parents=True)

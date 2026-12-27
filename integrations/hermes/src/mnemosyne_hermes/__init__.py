@@ -61,21 +61,58 @@ def _write_approval_enabled() -> bool:
         return False
 
 
+def _approval_setting_unreadable() -> bool:
+    """Whether the host's approval setting cannot be determined.
+
+    A host without ``hermes_cli`` has no approval setting at all. Anything else
+    that stops the setting from being read, including a damaged config.yaml the
+    host would silently replace with defaults, counts as unknown.
+    """
+    try:
+        try:
+            from hermes_cli.config import load_config
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".")[0] == "hermes_cli":
+                return False
+            raise
+        load_config()
+        from hermes_constants import get_hermes_home
+        path = Path(get_hermes_home()) / "config.yaml"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return path.is_symlink()
+        import yaml
+        data = yaml.safe_load(text)
+        return data is not None and not isinstance(data, dict)
+    except Exception as exc:
+        # The type only: parser messages quote the file, which can hold keys.
+        logger.warning(
+            "Cannot read memory.write_approval (%s); agent replay is denied.",
+            type(exc).__name__,
+        )
+        return True
+
+
 def _agent_pending_replay_error() -> Optional[str]:
     """Deny agent replay before touching pending records (#944).
 
     No host-authenticated human replay capability exists on this tool path.
-    Approval-OFF replay retains its existing compatibility behavior.
+    Approval-OFF replay retains its existing compatibility behavior. A setting
+    that cannot be read denies replay, since it may have been enabled.
     """
-    if not _write_approval_enabled():
+    if _write_approval_enabled():
+        reason = "while memory.write_approval is enabled"
+    elif _approval_setting_unreadable():
+        reason = "because memory.write_approval cannot be read"
+    else:
         return None
     return json.dumps({
         "status": "approval_required",
         "error": "agent_pending_replay_disabled",
         "message": (
             "Pending writes require trusted human approval. Agent-side replay "
-            "is disabled while memory.write_approval is enabled; "
-            "pending records are unchanged."
+            f"is disabled {reason}; pending records are unchanged."
         ),
     })
 

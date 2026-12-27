@@ -578,8 +578,9 @@ and are not available through ordinary memory recall until committed.
 This is temporary containment for #944, not a working human approval UI. No
 authenticated human replay path is supplied here. Do not turn approval off as
 an approval step: doing so re-enables agent writes and compatibility replay.
-Existing configuration-resolution behavior and other durable mutation tools
-are unchanged; this does not guarantee approval of every persistent change.
+If the approval setting cannot be read, for example because `config.yaml` is
+damaged, replay is denied as well. How writes are staged in that state, and
+other durable mutation tools, are unchanged; this does not guarantee approval of every persistent change.
 
 
 No required config. Everything defaults to `~/.mnemosyne/`. Optional overrides:

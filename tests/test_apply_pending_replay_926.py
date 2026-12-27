@@ -575,14 +575,15 @@ def test_apply_pending_concurrent_providers_mutate_once(
 
         def apply(provider):
             start.wait(timeout=1)
-            # Compatibility replay is explicitly approval-OFF; this is not human approval.
-            with patch.object(module, "_write_approval_enabled", return_value=False):
-                return json.loads(provider._handle_apply_pending({
-                    "pending_ids": ["shared01"],
-                }))
+            return json.loads(provider._handle_apply_pending({
+                "pending_ids": ["shared01"],
+            }))
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            results = list(executor.map(apply, providers))
+        # Compatibility replay is explicitly approval-OFF; this is not human approval.
+        # One patch around both workers: per-thread patches of a module global race.
+        with patch.object(module, "_write_approval_enabled", return_value=False):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                results = list(executor.map(apply, providers))
 
         assert mutation_count == 1
         assert sum(result["applied_count"] for result in results) == 1
