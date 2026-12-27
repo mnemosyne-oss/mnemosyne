@@ -599,7 +599,7 @@ _EN_COORDINATED_REQUIREMENT_RE = re.compile(
     rf"|\b(?:but|yet)\s+(?:the|a|an|our|your|their)\s+(?:[\w-]+\s+){{1,3}}?"
     rf"(?=must\b|{_EN_REQUIREMENT_START})"
     # A capitalized name, but not one that negates the obligation itself.
-    r"|\b(?:but|yet)\s+(?!(?:no|nobody|none|neither)\b)"
+    r"|\b(?:but|yet)\s+(?!(?:no|nobody|none|neither|nothing|not|never)\b)"
     r"(?-i:[A-Z][\w'’-]*(?:\s+[A-Z][\w'’-]*){0,2})\s+"
     r"(?:(?:am|are|is|was|were)\s+(?=required to\b))?"
     rf"(?=must\b|{_EN_REQUIREMENT_START})",
