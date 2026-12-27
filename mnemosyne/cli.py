@@ -2356,7 +2356,11 @@ def run_cli():
             handler(sys.argv[2:])
         except SystemExit:
             raise
-        except Exception:
+        except Exception as exc:
+            from mnemosyne.core.config import ConfigLockError
+            if isinstance(exc, ConfigLockError):
+                # Written for the user: which file is locked, change not saved.
+                _fail(exc.strerror, exit_code=1)
             _fail("cli_unexpected_failure", exit_code=1)
     else:
         print(f"Unknown command: {command}", file=sys.stderr)
