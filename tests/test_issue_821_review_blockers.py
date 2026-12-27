@@ -711,6 +711,9 @@ unsupported_pending = module._stage_pending_write({
     "content": "allowed but unsupported",
 })
 # Explicit approval-OFF compatibility replay for write-policy validation.
+config_file = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+previous_config = config_file.read_text() if config_file.exists() else None
+config_file.write_text("memory:\\n  write_approval: false\\n")
 previous_load = hc.load_config
 hc.load_config = lambda: {"memory": {"write_approval": False}}
 try:
@@ -720,6 +723,10 @@ try:
     ))
 finally:
     hc.load_config = previous_load
+    if previous_config is None:
+        config_file.unlink()
+    else:
+        config_file.write_text(previous_config)
 
 non_content = json.loads(provider.handle_tool_call("mnemosyne_batch", {"operations": [
     {"action": "update", "memory_id": allowed_id, "importance": 0.9},
@@ -737,6 +744,9 @@ allowed_pending = module._stage_pending_write({
     "tool": "mnemosyne_remember", "content": "allowed pending content"
 })
 # Explicit approval-OFF compatibility replay for write-policy validation.
+config_file = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+previous_config = config_file.read_text() if config_file.exists() else None
+config_file.write_text("memory:\\n  write_approval: false\\n")
 previous_load = hc.load_config
 hc.load_config = lambda: {"memory": {"write_approval": False}}
 try:
@@ -745,6 +755,10 @@ try:
     )
 finally:
     hc.load_config = previous_load
+    if previous_config is None:
+        config_file.unlink()
+    else:
+        config_file.write_text(previous_config)
 
 print(json.dumps({
     "remember": json.loads(remember),
@@ -933,6 +947,9 @@ def stage(action, memory_id, **payload):
 
 def apply(pending_id):
     # This tests retry/cleanup under explicitly disabled approval, not authorization.
+    config_file = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+    previous_config = config_file.read_text() if config_file.exists() else None
+    config_file.write_text("memory:\\n  write_approval: false\\n")
     previous_load = hc.load_config
     hc.load_config = lambda: {"memory": {"write_approval": False}}
     try:
@@ -941,6 +958,10 @@ def apply(pending_id):
         ))
     finally:
         hc.load_config = previous_load
+        if previous_config is None:
+            config_file.unlink()
+        else:
+            config_file.write_text(previous_config)
 
 
 def exists(pending_id):

@@ -126,6 +126,10 @@ elif mode == "unreadable":
         config.load_config = flaky
     elif how == "submodule_missing":
         del sys.modules["hermes_cli.config"]
+    elif how == "file_recovers":
+        # Defaults from the host, then a file that reads fine and says "on".
+        approval["value"] = False
+        (root / "a/config.yaml").write_text("memory:\n  write_approval: true\n")
     elif how == "cfg_get_missing":
         del config.cfg_get
     elif how == "cfg_get_raises":

@@ -91,7 +91,15 @@ def _replay_approval_state() -> str:
             return "unknown" if path.is_symlink() else "off"
         import yaml
         data = yaml.safe_load(text)
-        return "off" if data is None or isinstance(data, dict) else "unknown"
+        if data is None:
+            return "off"
+        if not isinstance(data, dict):
+            return "unknown"
+        # The host may have answered with defaults while the file was unreadable.
+        memory = data.get("memory")
+        if isinstance(memory, dict) and _is_approval_on(memory.get("write_approval")):
+            return "on"
+        return "off"
     except Exception as exc:
         # The type only: parser messages quote the file, which can hold keys.
         logger.warning(
