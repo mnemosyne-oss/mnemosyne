@@ -158,14 +158,13 @@ class TestBeamE6AutoMigrate(unittest.TestCase):
         beam1 = BeamMemory(db_path=self.db_path)
         self.assertEqual(self._annotations_count(), 1)
 
-        # Re-open BeamMemory without closing beam1's connection — the
-        # thread-local connection cache is the production pattern, so
-        # this exercises what really happens when callers ask for a
-        # BeamMemory twice in one session.
+        # Re-open BeamMemory without closing beam1's connection, which is
+        # what happens when callers ask for a BeamMemory twice in one
+        # session.
         beam2 = BeamMemory(db_path=self.db_path)
         self.assertEqual(self._annotations_count(), 1)
-        # Sanity: both instances point at the same shared connection.
-        self.assertIs(beam1.conn, beam2.conn)
+        # beam1 is still alive, so beam2 gets its own connection (#1584).
+        self.assertIsNot(beam1.conn, beam2.conn)
 
     def test_opt_out_skips_migration_and_warns(self):
         """MNEMOSYNE_AUTO_MIGRATE=0 leaves legacy rows in place and emits
