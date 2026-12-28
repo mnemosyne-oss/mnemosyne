@@ -636,10 +636,10 @@ def test_a_b_a_mixed_profile_isolation_keeps_both_homes_available(
 def test_isolated_init_under_another_homes_turn_selects_new_home_bank(
     tmp_path, fake_host
 ):
-    """Initializing isolated Home B under Home A's turn must select B's own bank."""
-    home_a = _seed_home(tmp_path, "bank-a")
-    home_b = _seed_home(tmp_path, "bank-b")
-    for home in (home_a, home_b):
+    """Initializing isolated bravo under alpha's turn must select bravo's own bank."""
+    alpha = _seed_home(tmp_path, "alpha")
+    bravo = _seed_home(tmp_path, "bravo")
+    for home in (alpha, bravo):
         (home / "config.yaml").write_text(
             "memory:\n  mnemosyne:\n    profile_isolation: true\n",
             encoding="utf-8",
@@ -647,36 +647,120 @@ def test_isolated_init_under_another_homes_turn_selects_new_home_bank(
 
     provider = register_memory_provider(_RegisteringCtx())
     try:
-        fake_host.update(home=str(home_a), profile="default")
+        fake_host.update(home=str(alpha), profile="default")
         provider.initialize(
-            "sess-a",
-            hermes_home=str(home_a),
-            agent_identity="profile_a",
+            "sess-alpha",
+            hermes_home=str(alpha),
+            agent_identity="primary",
             auto_sleep=False,
         )
-        memory_a = provider._memory
-        beam_a = provider._beam
-        assert beam_a is not None
+        memory_alpha = provider._memory
+        beam_alpha = provider._beam
+        assert beam_alpha is not None
+        expected_alpha_db = (
+            alpha / "mnemosyne" / "data" / "banks" / "alpha" / "mnemosyne.db"
+        ).resolve()
+        assert beam_alpha.db_path.resolve() == expected_alpha_db
 
-        # Keep Home A's turn active while initializing Home B with generic identity.
-        fake_host.update(home=str(home_a), profile="default")
+        # Keep alpha's turn active while initializing bravo with generic identity.
+        fake_host.update(home=str(alpha), profile="default")
         provider.initialize(
-            "sess-b",
-            hermes_home=str(home_b),
+            "sess-bravo",
+            hermes_home=str(bravo),
             agent_identity="primary",
             auto_sleep=False,
         )
 
-        # Verify Home A's slot and wrapper remain untouched.
-        assert provider._beam is beam_a
-        assert provider._memory is memory_a
+        # Verify alpha's slot and wrapper remain untouched.
+        assert provider._beam is beam_alpha
+        assert provider._memory is memory_alpha
 
-        b_key = f"{home_b}\x1fdefault"
-        slot_b = provider.__dict__["_bindings"][b_key]
-        expected_b_db = (
-            home_b / "mnemosyne" / "data" / "banks" / "bank-b" / "mnemosyne.db"
+        bravo_key = f"{bravo}\x1fdefault"
+        slot_bravo = provider.__dict__["_bindings"][bravo_key]
+        expected_bravo_db = (
+            bravo / "mnemosyne" / "data" / "banks" / "bravo" / "mnemosyne.db"
         ).resolve()
-        assert slot_b["beam"] is not None
-        assert slot_b["beam"].db_path.resolve() == expected_b_db
+        assert slot_bravo["beam"] is not None
+        assert slot_bravo["beam"].db_path.resolve() == expected_bravo_db
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("source", ["kwarg", "config_yaml"])
+def test_unconfigured_home_inherits_prior_profile_isolation(
+    tmp_path, fake_host, source
+):
+    """A home with no profile_isolation setting inherits the prior default."""
+    alpha = _seed_home(tmp_path, "alpha")
+    bravo = _seed_home(tmp_path, "bravo")
+    charlie = _seed_home(tmp_path, "charlie")
+
+    alpha_kwargs = {}
+    if source == "kwarg":
+        alpha_kwargs["profile_isolation"] = True
+    else:
+        (alpha / "config.yaml").write_text(
+            "memory:\n  mnemosyne:\n    profile_isolation: true\n",
+            encoding="utf-8",
+        )
+    (charlie / "config.yaml").write_text(
+        "memory:\n  mnemosyne:\n    profile_isolation: false\n",
+        encoding="utf-8",
+    )
+
+    provider = register_memory_provider(_RegisteringCtx())
+    try:
+        fake_host.update(home=str(alpha), profile="default")
+        provider.initialize(
+            "sess-alpha",
+            hermes_home=str(alpha),
+            agent_identity="primary",
+            auto_sleep=False,
+            **alpha_kwargs,
+        )
+        beam_alpha = provider._beam
+        assert beam_alpha is not None
+        expected_alpha_db = (
+            alpha / "mnemosyne" / "data" / "banks" / "alpha" / "mnemosyne.db"
+        ).resolve()
+        assert beam_alpha.db_path.resolve() == expected_alpha_db
+
+        # bravo has no explicit profile_isolation setting and inherits True.
+        fake_host.update(home=str(bravo), profile="default")
+        provider.initialize(
+            "sess-bravo",
+            hermes_home=str(bravo),
+            agent_identity="primary",
+            auto_sleep=False,
+        )
+        beam_bravo = provider._beam
+        assert beam_bravo is not None
+        expected_bravo_db = (
+            bravo / "mnemosyne" / "data" / "banks" / "bravo" / "mnemosyne.db"
+        ).resolve()
+        assert beam_bravo.db_path.resolve() == expected_bravo_db
+
+        # charlie explicitly disables profile_isolation and uses its unisolated DB.
+        fake_host.update(home=str(charlie), profile="default")
+        provider.initialize(
+            "sess-charlie",
+            hermes_home=str(charlie),
+            agent_identity="primary",
+            auto_sleep=False,
+        )
+        beam_charlie = provider._beam
+        assert beam_charlie is not None
+        expected_charlie_db = (
+            charlie / "mnemosyne" / "data" / "mnemosyne.db"
+        ).resolve()
+        assert beam_charlie.db_path.resolve() == expected_charlie_db
+
+        # Switching back keeps both isolated Beams intact.
+        fake_host.update(home=str(alpha), profile="default")
+        assert provider._beam is beam_alpha
+        assert provider._profile_isolation_enabled is True
+        fake_host.update(home=str(bravo), profile="default")
+        assert provider._beam is beam_bravo
+        assert provider._profile_isolation_enabled is True
     finally:
         provider.shutdown()

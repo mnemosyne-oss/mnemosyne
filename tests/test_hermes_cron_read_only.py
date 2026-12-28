@@ -380,7 +380,7 @@ def test_sleep_worker_rechecks_policy_after_snapshot(
 
 
 @pytest.mark.parametrize("trigger", ["auto_sleep", "session_end"])
-def test_packaged_session_end_worker_ignores_other_home_read_only_binding(
+def test_packaged_consolidation_worker_ignores_other_home_read_only_binding(
     monkeypatch, tmp_path, trigger
 ):
     """A writable session's consolidation worker runs after another home binds read-only."""

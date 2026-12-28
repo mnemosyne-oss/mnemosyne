@@ -3072,6 +3072,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     @_profile_isolation_enabled.setter
     def _profile_isolation_enabled(self, value: bool) -> None:
         flag = bool(value)
+        self.__dict__["_profile_isolation_enabled_default"] = flag
         init_home_key = self.__dict__.get("_init_home_key")
         if init_home_key is not None:
             self.__dict__["_init_profile_isolation"] = flag
@@ -3081,7 +3082,6 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if isinstance(bindings, dict) and init_key is not None and init_key in bindings:
                 bindings[init_key]["profile_isolation_enabled"] = flag
             return
-        self.__dict__["_profile_isolation_enabled_default"] = flag
         bindings = self.__dict__.setdefault("_bindings", {})
         home_key = _p1b_current_key()
         if home_key is None:
