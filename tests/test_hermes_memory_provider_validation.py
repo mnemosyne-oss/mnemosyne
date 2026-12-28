@@ -251,6 +251,11 @@ def test_validate_delete_cascades_support_rows(tmp_path, monkeypatch, provider_c
             "VALUES (?, 'fact', 'note', 'test', 1.0, CURRENT_TIMESTAMP)",
             (memory_id,),
         )
+        conn.execute(
+            "INSERT INTO memory_validations (memory_id, validator, action, new_content) "
+            "VALUES (?, 'Albedo', 'update', ?)",
+            (memory_id, f"stale fact text for {memory_id}"),
+        )
         conn.commit()
 
     def count(table, memory_id):
@@ -276,6 +281,15 @@ def test_validate_delete_cascades_support_rows(tmp_path, monkeypatch, provider_c
     for table in ("gists", "memory_embeddings", "annotations"):
         assert count(table, delete_id) == 0, f"{table} orphaned by delete"
         assert count(table, keep_id) == keep_counts[table]
+    assert [tuple(row) for row in conn.execute(
+        "SELECT action, new_content FROM memory_validations WHERE memory_id = ?",
+        (delete_id,),
+    )] == [("delete", None)]
+    assert conn.execute(
+        "SELECT COUNT(*) FROM memory_validations WHERE memory_id = ? "
+        "AND new_content = ?",
+        (keep_id, f"stale fact text for {keep_id}"),
+    ).fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("provider_cls", PROVIDER_CLASSES,

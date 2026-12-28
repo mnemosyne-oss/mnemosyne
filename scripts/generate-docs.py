@@ -267,7 +267,8 @@ CONFIG_DESCRIPTIONS = {
 
     # Working memory
     "wm_max_items": "Maximum rows retained in `working_memory` before eviction.",
-    "wm_ttl_hours": "Age at which a working memory row becomes eligible for consolidation or trim.",
+    "wm_ttl_hours": "TTL for working memory. Rows older than half of it are eligible for consolidation.",
+    "wm_hard_expiry": "Delete working memory older than the TTL even if it was never summarised.",
     "wm_bump_cap_hours": "Maximum window in which a recall can refresh a row's recency.",
     "wm_pinned_ids": "Comma separated memory IDs that are never evicted.",
 
@@ -337,7 +338,9 @@ CONFIG_DESCRIPTIONS = {
     "auto_sleep_enabled": "Run consolidation automatically on a background daemon.",
     "reflect_disabled_for_cron": "Skip reflection when running in a cron context.",
     "reflect_max_calls_per_session": "Maximum reflection passes per session.",
+    "session_end_consolidation": "Run consolidation when a Hermes session ends. Not written to a newly seeded `config.yaml`, so the environment variable stays effective.",
     "skip_contexts": "Comma separated host context names that should not write memories.",
+    "read_only_contexts": "Comma separated host context names where Mnemosyne allows recall and prefetch but blocks writes and consolidation.",
 
     # Prefetch and turn limits
     "prefetch_content_chars": "Truncate prefetched memory content to this many characters. `0` disables truncation.",
