@@ -2644,6 +2644,32 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _is_read_only_context(self) -> bool:
         return self._slot_is_read_only(self._binding_slot())
 
+    def _record_binding_target(self, db_path: Optional[Path]) -> None:
+        """Note which database the initializing binding targets, and when.
+
+        Recorded before the open, so a binding whose open fails still counts.
+        """
+        if db_path is None:
+            return
+        self._binding_generation = getattr(self, "_binding_generation", 0) + 1
+        slot = self._write_slot()
+        slot["db_path"] = Path(db_path).expanduser().resolve()
+        slot["generation"] = self._binding_generation
+
+    def _latest_binding(self, home_key: str, db_path: Any) -> Optional[Dict[str, Any]]:
+        """The most recently initialized binding of *home_key* on *db_path*."""
+        if db_path is None:
+            return None
+        target = Path(db_path).expanduser().resolve()
+        matches = [
+            slot
+            for slot in list(self.__dict__.get("_bindings", {}).values())
+            if slot.get("db_path") == target
+            and slot.get("hermes_home")
+            and _p1b_home_key(slot["hermes_home"]) == home_key
+        ]
+        return max(matches, key=lambda slot: slot["generation"], default=None)
+
     def _read_only_recall_kwargs(self) -> Dict[str, bool]:
         """Keep read-only recall from writing recall credit or query provenance.
 
@@ -3471,6 +3497,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         slot["hermes_home"] = self._hermes_home
         slot["profile_isolation_enabled"] = init_isolated
         slot["profile"] = init_profile
+        slot.pop("db_path", None)
         self._beam = None
         self._init_error = None
         self._unavailable_reason_code = "never_initialized"
@@ -3581,6 +3608,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         if bank_name == "default"
                         else private_data_dir / "banks" / bank_name / "mnemosyne.db"
                     )
+                self._record_binding_target(private_db_path)
                 from mnemosyne.core.memory import Mnemosyne
                 # Import first: the module's import-time init_db() must run
                 # outside the private-handle scope (#1582).
@@ -3605,6 +3633,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     if self._hermes_home
                     else None
                 )
+                self._record_binding_target(db_path)
                 beam_kwargs = {"session_id": self._session_id, "db_path": db_path}
                 if kwargs.get("channel_id"):
                     beam_kwargs["channel_id"] = kwargs["channel_id"]
@@ -4303,15 +4332,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                                 # An isolated binding built without a profile name
                                 # is not overwritten when the same home comes back
                                 # under one, so look for that successor as well.
-                                if not origin_profile and any(
-                                    slot.get("hermes_home")
-                                    and _p1b_home_key(slot["hermes_home"]) == origin_home_key
-                                    and getattr(slot.get("beam"), "db_path", None)
-                                    == sleep_args.get("db_path")
-                                    and self._slot_is_read_only(slot)
-                                    for slot in list(self.__dict__.get("_bindings", {}).values())
-                                ):
-                                    return
+                                # The newest init of that database decides.
+                                if not origin_profile:
+                                    latest = self._latest_binding(
+                                        origin_home_key, sleep_args.get("db_path")
+                                    )
+                                    if latest is not None and self._slot_is_read_only(latest):
+                                        return
                             BeamClass = _get_beam_class()
                             sleep_beam = BeamClass(
                                 **sleep_args,
