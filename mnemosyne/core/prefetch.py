@@ -6,6 +6,7 @@ Mnemosyne core prefetch rendering — host-agnostic.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from contextlib import nullcontext
@@ -181,6 +182,62 @@ def _prefetch_is_rrf_row(row: Dict[str, Any]) -> bool:
     return isinstance(voices, dict) and not _PREFETCH_RRF_VOICES.isdisjoint(voices)
 
 
+def _prefetch_min_vector_cosine() -> float:
+    """Absolute cosine floor a vector contribution must clear to count as
+    topical evidence for silent injection.
+
+    Rank-derived RRF signals say WHERE a row landed, not HOW CLOSE it is:
+    after the scale rescale a rank-2 vector-only row carries a topic signal
+    of ~0.98 however unrelated its embedding is, so the rank gate alone
+    would silently inject anything the vector voice returned. The episodic
+    ANN voice already refuses candidates below an absolute cosine
+    (beam.EM_VEC_ADMIT); injection demands the same KIND of absolute
+    standard on every vector path (the numpy-fallback and WM tiers apply
+    no voice-level floor). It is a deliberately separate knob from
+    MNEMOSYNE_EM_VEC_ADMIT: explicit recall may stay permissive for
+    exploration while silent per-turn injection keeps its own hygiene
+    threshold. Default matches the ANN standard; read at call time like
+    the other prefetch knobs; invalid values fall back to the default.
+    """
+    try:
+        value = float(os.environ.get("MNEMOSYNE_PREFETCH_MIN_VECTOR_COSINE", "0.62"))
+    except (TypeError, ValueError):
+        return 0.62
+    if not math.isfinite(value) or not (0.0 < value <= 1.0):
+        return 0.62
+    return value
+
+
+def _prefetch_vector_cosine_ok(
+    row: Dict[str, Any], min_vector_cosine: Optional[float] = None
+) -> bool:
+    """True when the row's vector voice may count as topical evidence.
+
+    Fails CLOSED: a vector contribution without a carried, finite, numeric
+    raw cosine is unverifiable and must not satisfy the topic gate on rank
+    alone. The producer (beam.recall polyphonic path) attaches
+    ``vector_cosine`` from the voice metadata; rows shaped by the engine
+    without it are older/third-party and lose only the vector voice -- an
+    independent graph/fact voice or a fact/entity flag still carries them.
+    Never reads the ``similarity`` (cos+1)/2 proxy: on an absolute cosine
+    standard an anti-correlated row scores 0.30 there.
+    """
+    voices = row.get("voice_scores")
+    if not isinstance(voices, dict) or "vector" not in voices:
+        return True
+    cosine = row.get("vector_cosine")
+    if isinstance(cosine, bool) or not isinstance(cosine, (int, float)):
+        return False
+    if not math.isfinite(float(cosine)):
+        return False
+    floor = (
+        min_vector_cosine
+        if min_vector_cosine is not None
+        else _prefetch_min_vector_cosine()
+    )
+    return float(cosine) >= floor
+
+
 def _prefetch_gate_score(row: Dict[str, Any]) -> float:
     """The row's fused score expressed on the 0-1 scale the gates expect.
 
@@ -192,7 +249,9 @@ def _prefetch_gate_score(row: Dict[str, Any]) -> float:
     return _prefetch_rrf_norm(score) if _prefetch_is_rrf_row(row) else score
 
 
-def _prefetch_topic_signal(row: Dict[str, Any]) -> float:
+def _prefetch_topic_signal(
+    row: Dict[str, Any], min_vector_cosine: Optional[float] = None
+) -> float:
     """Best available non-importance relevance signal for a recall row."""
     signal = max(
         float(row.get("keyword_score") or 0.0),
@@ -205,13 +264,20 @@ def _prefetch_topic_signal(row: Dict[str, Any]) -> float:
     # entirely (their topical entries are the same values as the top-level
     # fields above, and importance/recency_decay are not topical evidence),
     # and the temporal voice is excluded on the RRF side for the same reason
-    # recency_decay is.
+    # recency_decay is. The vector voice additionally needs the absolute
+    # cosine floor: its rank contribution is rescaled to 0.98 at rank 2, so
+    # without the floor the topic gate stops rejecting anything the vector
+    # voice returns, however unrelated. A sub-floor vector contributes zero
+    # topical evidence here instead of vetoing the row -- a surviving
+    # graph/fact voice or a fact/entity flag carries it on its own merits.
     if _prefetch_is_rrf_row(row):
         voices = row["voice_scores"]
+        vector_ok = _prefetch_vector_cosine_ok(row, min_vector_cosine)
         topical = [
             float(value)
             for name, value in voices.items()
             if name in _PREFETCH_RRF_TOPICAL_VOICES
+            and (name != "vector" or vector_ok)
             and isinstance(value, (int, float))
             and not isinstance(value, bool)
         ]
@@ -257,9 +323,11 @@ def _prefetch_is_raw(row: Dict[str, Any]) -> bool:
     return source in _PREFETCH_RAW_SOURCES or content.startswith("[USER]") or content.startswith("[IDENTITY]")
 
 
-def _prefetch_adjusted_score(row: Dict[str, Any]) -> float:
+def _prefetch_adjusted_score(
+    row: Dict[str, Any], min_vector_cosine: Optional[float] = None
+) -> float:
     score = _prefetch_gate_score(row)
-    signal = _prefetch_topic_signal(row)
+    signal = _prefetch_topic_signal(row, min_vector_cosine)
     importance = min(max(float(row.get("importance") or 0.0), 0.0), 1.0)
     return (score * 0.65 + signal * 0.35 + importance * 0.05) * _prefetch_source_quality(row)
 
@@ -313,6 +381,10 @@ class PrefetchProfile:
     min_importance: float = 0.65
     min_topic_signal: float = 0.08
     raw_min_topic_signal: float = 0.18
+    # None -> MNEMOSYNE_PREFETCH_MIN_VECTOR_COSINE / 0.62 default: the
+    # absolute cosine a polyphonic vector contribution must clear to count
+    # as topical evidence for silent injection.
+    min_vector_cosine: Optional[float] = None
     content_char_limit: int = 0                  # 0 -> use env / untruncated
     drop_low_quality: bool = True
     dedup: bool = True
@@ -594,12 +666,17 @@ def render_bank_source(
     # also have a real topical signal. Raw transcript rows need a
     # stronger topical signal than distilled facts/preferences.
     filtered = []
+    _floor = (
+        profile.min_vector_cosine
+        if profile.min_vector_cosine is not None
+        else _prefetch_min_vector_cosine()
+    )
     for r in results:
         if profile.drop_low_quality and _is_low_quality_prefetch(r.get("content", "")):
             continue
         if profile.exclude_assistant and _prefetch_source_quality(r) <= 0:
             continue
-        signal = _prefetch_topic_signal(r)
+        signal = _prefetch_topic_signal(r, _floor)
         score = _prefetch_gate_score(r)
         importance = float(r.get("importance") or 0.0)
         required_signal = profile.raw_min_topic_signal if _prefetch_is_raw(r) else profile.min_topic_signal
@@ -609,7 +686,7 @@ def render_bank_source(
             continue
         filtered.append(r)
 
-    filtered.sort(key=_prefetch_adjusted_score, reverse=True)
+    filtered.sort(key=lambda r: _prefetch_adjusted_score(r, _floor), reverse=True)
     if profile.semantic_dedup:
         filtered = _semantic_dedup_prefetch(filtered)
     # Cap back to the intended injection size after over-fetch+filter.

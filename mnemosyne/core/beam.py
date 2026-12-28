@@ -13667,6 +13667,21 @@ class BeamMemory:
 
             row_dict["score"] = score
             row_dict["voice_scores"] = dict(r.voice_scores)
+            # Carry the raw dense similarity so the prefetch gate can apply
+            # an ABSOLUTE cosine floor instead of trusting only rank-derived
+            # signals. Only the vector voice ever sets cosine_similarity;
+            # attach it solely when finite and numeric -- never the
+            # (cos+1)/2 "similarity" proxy, which scores an anti-correlated
+            # row at 0.30 and an orthogonal one at 0.50. The bit-blob
+            # backend's documented ~+0.1 bias rides along unchanged: it is
+            # the same value the ANN voice's own admission floor judged.
+            raw_cos = r.metadata.get("cosine_similarity")
+            if (
+                isinstance(raw_cos, (int, float))
+                and not isinstance(raw_cos, bool)
+                and math.isfinite(float(raw_cos))
+            ):
+                row_dict["vector_cosine"] = float(raw_cos)
             return row_dict
 
         ranked_rows = {}

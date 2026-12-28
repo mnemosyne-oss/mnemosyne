@@ -36,6 +36,7 @@ def _default_norm_k(monkeypatch):
     """Default-mapping tests must not inherit an operator override."""
     monkeypatch.delenv("MNEMOSYNE_RRF_NORM_K", raising=False)
     monkeypatch.delenv("MNEMOSYNE_PREFETCH_CONTENT_CHARS", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_PREFETCH_MIN_VECTOR_COSINE", raising=False)
 
 
 def _linear_row(**overrides):
@@ -74,6 +75,9 @@ def _rrf_row(**overrides):
         "importance": 0.6,
         "score": 0.0325,  # fused RRF: rank 1 + rank 2 across two voices
         "voice_scores": {"vector": 1.0 / 61.0, "fact": 1.0 / 62.0},
+        # Producer-faithful: the polyphonic path carries the raw dense
+        # cosine so the absolute floor can verify the vector voice.
+        "vector_cosine": 0.80,
         "trust_tier": "STATED",
         "source": "fact",
     }
@@ -269,3 +273,131 @@ def test_bank_source_caps_at_top_k():
     ]
     block = _render(rows, PrefetchProfile(name="test", top_k=2))
     assert block.count("anchor") == 2
+
+
+# --- Absolute cosine floor for the vector voice (dplush follow-up) ---------
+# The rank rescale gives a vector-only row signal ~0.98 at rank 2 and ~0.51
+# at rank 60, both past min_topic_signal, so without an absolute floor the
+# topic gate stops rejecting anything the vector voice returns, however
+# unrelated. The floor fails CLOSED: a vector contribution without a finite,
+# numeric cosine is unverifiable and cannot satisfy the gate on rank alone.
+
+def test_floor_rejects_vector_only_row_below_cosine():
+    # rank 1 in vector (rescaled signal ~1.0) but absolute cosine 0.30 is
+    # unrelated -- the exact case dplush flagged.
+    row = _rrf_row(
+        content="Unrelated weather note", vector_cosine=0.30,
+        voice_scores={"vector": 1.0 / 61.0}, score=1.0 / 61.0,
+    )
+    assert "Unrelated weather note" not in _render([row])
+
+
+def test_floor_admits_relevant_row_and_rejects_unrelated_one():
+    # The public-path pair dplush asked for: relevant fact admitted, the
+    # unrelated fact dropped, from the SAME rank-1 vector evidence.
+    relevant = _rrf_row(
+        id="g", content="The D91SE noise floor was measured", vector_cosine=0.80,
+        voice_scores={"vector": 1.0 / 61.0}, score=1.0 / 61.0,
+    )
+    unrelated = _rrf_row(
+        id="b", content="Groceries list for Tuesday", vector_cosine=0.30,
+        voice_scores={"vector": 1.0 / 62.0}, score=1.0 / 62.0,
+    )
+    block = _render([relevant, unrelated])
+    assert "noise floor" in block
+    assert "Groceries" not in block
+
+
+def test_floor_boundary_is_inclusive_and_uses_raw_cosine():
+    # 0.62 default inclusive; the (cos+1)/2 proxy would score an
+    # anti-correlated row (cos=-0.40 -> sim 0.30) and an orthogonal one
+    # (cos=0.0 -> sim 0.50) -- both must fail the raw-cosine floor.
+    vector_only = {"vector": 1.0 / 61.0}
+    at = _rrf_row(content="Right at admission", vector_cosine=0.62,
+                  voice_scores=vector_only, score=1.0 / 61.0)
+    neg = _rrf_row(content="Anti correlated junk", vector_cosine=-0.40,
+                   voice_scores=vector_only, score=1.0 / 61.0)
+    zero = _rrf_row(content="Orthogonal junk", vector_cosine=0.0,
+                    voice_scores=vector_only, score=1.0 / 61.0)
+    block = _render([at, neg, zero])
+    assert "Right at admission" in block
+    assert "Anti correlated" not in block
+    assert "Orthogonal" not in block
+
+
+def test_floor_fails_closed_on_missing_and_non_numeric_cosine():
+    missing = _rrf_row(content="No cosine carried", vector_cosine=None,
+                       voice_scores={"vector": 1.0 / 61.0})
+    del missing["vector_cosine"]
+    nan = _rrf_row(content="NaN cosine", vector_cosine=float("nan"),
+                   voice_scores={"vector": 1.0 / 61.0})
+    boolish = _rrf_row(content="Bool cosine", vector_cosine=True,
+                       voice_scores={"vector": 1.0 / 61.0})
+    inf = _rrf_row(content="Inf cosine", vector_cosine=float("inf"),
+                   voice_scores={"vector": 1.0 / 61.0})
+    for row in (missing, nan, boolish, inf):
+        assert row["content"] not in _render([row]), row["content"]
+
+
+def test_floor_does_not_veto_graph_or_fact_corroborated_rows():
+    # A sub-floor vector must not kill a row an independent topical voice
+    # carries on its own merits (that would be non-monotonic: disabling the
+    # vector voice would let the row through).
+    row = _rrf_row(
+        content="Graph-linked hardware note", vector_cosine=0.20,
+        voice_scores={"vector": 1.0 / 61.0, "graph": 1.0 / 62.0},
+        score=1.0 / 61.0,
+    )
+    assert "Graph-linked hardware note" in _render([row])
+
+
+def test_floor_still_applies_to_temporal_plus_vector():
+    # temporal is not topical evidence, so a temporal+vector row is still
+    # vector-only for the floor: sub-floor cosine drops it.
+    row = _rrf_row(
+        content="Recent but unrelated", vector_cosine=0.20,
+        voice_scores={"temporal": 1.0 / 61.0, "vector": 1.0 / 61.0},
+        score=1.0 / 61.0,
+    )
+    assert "Recent but unrelated" not in _render([row])
+
+
+def test_fact_match_flag_exempts_the_floor():
+    # Explicit structured relevance (fact/entity match) carries the row past
+    # the 0.20 signal floor regardless of vector cosine.
+    row = _rrf_row(
+        content="Low-cosine but fact matched", vector_cosine=0.20,
+        voice_scores={"vector": 1.0 / 61.0}, score=1.0 / 61.0,
+        fact_match=True,
+    )
+    assert "fact matched" in _render([row])
+
+
+def test_floor_env_override_and_garbage(monkeypatch):
+    row = _rrf_row(content="Moderate similarity note", vector_cosine=0.50,
+                   voice_scores={"vector": 1.0 / 61.0}, score=1.0 / 61.0)
+    monkeypatch.setenv("MNEMOSYNE_PREFETCH_MIN_VECTOR_COSINE", "0.40")
+    assert "Moderate similarity note" in _render([row])
+    # garbage / out-of-range fall back to the 0.62 default -> 0.50 rejected
+    for bad in ("not-a-number", "0", "-1", "2", "nan", "inf"):
+        monkeypatch.setenv("MNEMOSYNE_PREFETCH_MIN_VECTOR_COSINE", bad)
+        assert "Moderate similarity note" not in _render([row]), bad
+
+
+def test_floor_profile_field_overrides_env(monkeypatch):
+    # A profile-set floor wins over the environment default.
+    monkeypatch.setenv("MNEMOSYNE_PREFETCH_MIN_VECTOR_COSINE", "0.90")
+    row = _rrf_row(content="Profile floor case", vector_cosine=0.70,
+                   voice_scores={"vector": 1.0 / 61.0}, score=1.0 / 61.0)
+    assert "Profile floor case" not in _render([row])  # env 0.90 blocks it
+    profile = PrefetchProfile(name="test", min_vector_cosine=0.60)
+    assert "Profile floor case" in _render([row], profile)  # profile wins
+
+
+def test_floor_is_signal_not_a_global_veto_for_ranking():
+    # _prefetch_topic_signal itself must reflect the floor (not only the
+    # render loop), so callers that reuse it get the same contract.
+    low = _rrf_row(voice_scores={"vector": 1.0 / 61.0}, vector_cosine=0.30)
+    assert _prefetch_topic_signal(low) == 0.0
+    high = _rrf_row(voice_scores={"vector": 1.0 / 61.0}, vector_cosine=0.90)
+    assert _prefetch_topic_signal(high) >= 0.9
