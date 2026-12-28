@@ -4300,6 +4300,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                                     current_origin_slot
                                 ):
                                     return
+                                # An isolated binding built without a profile name
+                                # is not overwritten when the same home comes back
+                                # under one, so look for that successor as well.
+                                if not origin_profile and any(
+                                    slot.get("hermes_home")
+                                    and _p1b_home_key(slot["hermes_home"]) == origin_home_key
+                                    and getattr(slot.get("beam"), "db_path", None)
+                                    == sleep_args.get("db_path")
+                                    and self._slot_is_read_only(slot)
+                                    for slot in list(self.__dict__.get("_bindings", {}).values())
+                                ):
+                                    return
                             BeamClass = _get_beam_class()
                             sleep_beam = BeamClass(
                                 **sleep_args,
