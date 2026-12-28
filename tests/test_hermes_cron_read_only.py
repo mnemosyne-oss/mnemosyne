@@ -449,3 +449,238 @@ def test_core_registers_read_only_contexts_key(monkeypatch):
     assert ENV_VAR_MAP["read_only_contexts"] == "MNEMOSYNE_READ_ONLY_CONTEXTS"
     monkeypatch.setenv("MNEMOSYNE_READ_ONLY_CONTEXTS", "cron")
     assert get_config().get("read_only_contexts") == "cron"
+
+
+def _seed_label_filter_banks(provider_factory, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    legacy = importlib.import_module("hermes_memory_provider")
+    monkeypatch.setattr(legacy, "_mnemosyne_root", tmp_path)
+    shared_path = tmp_path / "shared_labels.db"
+
+    seed = provider_factory(
+        agent_context="primary",
+        shared_surface_path=str(shared_path),
+        shared_surface_read=True,
+    )
+    seed._ensure_surface_beam()
+    assert seed._surface_beam is not None
+
+    cases = (
+        ("match", "The orchid observatory schedule is pinned on the north board.", "stated", "instruction"),
+        ("wrong_veracity", "An orchid observatory sketch was inferred from field notes.", "inferred", "instruction"),
+        ("wrong_type", "The orchid observatory ledger artifact sits in cabinet three.", "stated", "artifact"),
+    )
+    private_ids = {}
+    shared_ids = {}
+    for label, content, veracity, memory_type in cases:
+        pid = seed._beam.remember(
+            f"Private: {content}",
+            importance=0.95,
+            scope="global",
+            source="decision",
+            veracity=veracity,
+            memory_type=memory_type,
+        )
+        sid = seed._surface_beam.remember(
+            f"Shared: {content}",
+            importance=0.95,
+            scope="global",
+            source="decision",
+            veracity=veracity,
+            memory_type=memory_type,
+        )
+        assert pid and sid
+        private_ids[label] = pid
+        shared_ids[label] = sid
+
+    private_path = Path(seed._beam.db_path)
+    before_private = records(seed._beam.conn)
+    before_shared = records(seed._surface_beam.conn)
+
+    cron = provider_factory(
+        agent_context="cron",
+        read_only_contexts=["cron"],
+        shared_surface_read=True,
+        shared_surface_path=str(shared_path),
+    )
+    assert cron._beam is not None
+    assert Path(cron._beam.db_path) == private_path
+    return cron, private_path, shared_path, private_ids, shared_ids, before_private, before_shared
+
+
+@pytest.mark.parametrize(
+    ("label_filters", "expected_labels"),
+    [
+        pytest.param({"veracity": " stated "}, ("match", "wrong_type"), id="veracity-only"),
+        pytest.param({"memory_type": " instruction "}, ("match", "wrong_veracity"), id="memory-type-only"),
+        pytest.param(
+            {"veracity": " stated ", "memory_type": " instruction "},
+            ("match",),
+            id="both-labels",
+        ),
+    ],
+)
+def test_read_only_cron_label_filters_preserve_tracking_and_provenance_suppression(
+    provider_factory, monkeypatch, tmp_path, label_filters, expected_labels
+):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
+    monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+    (
+        cron,
+        private_path,
+        shared_path,
+        private_ids,
+        shared_ids,
+        before_private,
+        before_shared,
+    ) = _seed_label_filter_banks(provider_factory, monkeypatch, tmp_path)
+
+    real_recall = beam_module.BeamMemory.recall
+    seen_calls = []
+
+    def spy_recall(self, *args, **kwargs):
+        seen_calls.append((Path(self.db_path), dict(kwargs)))
+        return real_recall(self, *args, **kwargs)
+
+    monkeypatch.setattr(beam_module.BeamMemory, "recall", spy_recall)
+
+    payload = json.loads(
+        cron.handle_tool_call(
+            "mnemosyne_recall",
+            {"query": "orchid observatory", "limit": 10, **label_filters},
+        )
+    )
+    assert "error" not in payload, payload
+    expected_ids = {private_ids[k] for k in expected_labels} | {
+        shared_ids[k] for k in expected_labels
+    }
+    assert {row["id"] for row in payload["results"]} == expected_ids
+
+    assert {path for path, _ in seen_calls} == {private_path, shared_path}
+    packaged = type(cron).__module__ == "mnemosyne_hermes"
+    for _, kwargs in seen_calls:
+        assert kwargs.get("_track_recall") is False
+        if packaged:
+            assert kwargs.get("_skip_provenance") is True
+        for key, raw in label_filters.items():
+            assert kwargs.get(key) == raw.strip()
+
+    assert records(cron._beam.conn) == before_private
+    with closing(sqlite3.connect(shared_path)) as conn:
+        assert records(conn) == before_shared
+    assert not Path(str(private_path) + ".recall_provenance.jsonl").exists()
+    assert not Path(str(shared_path) + ".recall_provenance.jsonl").exists()
+
+
+@pytest.mark.parametrize("target", ["private", "shared_eager", "shared_lazy"])
+@pytest.mark.parametrize(
+    "label_filters",
+    [
+        pytest.param({"veracity": "stated"}, id="veracity-only"),
+        pytest.param({"memory_type": "instruction"}, id="memory-type-only"),
+        pytest.param(
+            {"veracity": "stated", "memory_type": "instruction"},
+            id="both-labels",
+        ),
+    ],
+)
+def test_read_only_cron_label_filters_fail_closed_on_older_core_without_writes(
+    provider_factory, monkeypatch, tmp_path, target, label_filters
+):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
+    monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+    (
+        cron,
+        private_path,
+        shared_path,
+        private_ids,
+        shared_ids,
+        before_private,
+        before_shared,
+    ) = _seed_label_filter_banks(provider_factory, monkeypatch, tmp_path)
+
+    # Simulate Core 4.2.5 (has date/source on fact_recall, lacks veracity/memory_type).
+    def legacy_425_fact_recall(
+        query: str,
+        top_k: int = 30,
+        *,
+        from_date=None,
+        to_date=None,
+        source=None,
+        channel_id=None,
+        author_id=None,
+        author_type=None,
+        _cross_session=None,
+    ):
+        return []
+
+    older_recall_calls = []
+
+    def wrap_older(beam):
+        real_recall = beam.recall
+
+        def spy_older(*args, **kwargs):
+            older_recall_calls.append(dict(kwargs))
+            return real_recall(*args, **kwargs)
+
+        monkeypatch.setattr(beam, "fact_recall", legacy_425_fact_recall)
+        monkeypatch.setattr(beam, "recall", spy_older)
+
+    if target == "private":
+        wrap_older(cron._beam)
+    elif target == "shared_eager":
+        cron._ensure_surface_beam()
+        assert cron._surface_beam is not None
+        wrap_older(cron._surface_beam)
+    else:
+        assert cron._surface_beam is None
+        orig_ensure = cron._ensure_surface_beam
+
+        def ensure_legacy_surface():
+            orig_ensure()
+            if cron._surface_beam is not None and not getattr(
+                cron._surface_beam, "_legacy_wrapped", False
+            ):
+                wrap_older(cron._surface_beam)
+                cron._surface_beam._legacy_wrapped = True
+
+        monkeypatch.setattr(cron, "_ensure_surface_beam", ensure_legacy_surface)
+
+    blocked = json.loads(
+        cron.handle_tool_call(
+            "mnemosyne_recall",
+            {"query": "orchid observatory", "limit": 10, **label_filters},
+        )
+    )
+    assert "error" in blocked
+    assert "mnemosyne-memory" in blocked["error"]
+    assert "results" not in blocked
+    assert older_recall_calls == []
+    assert records(cron._beam.conn) == before_private
+    with closing(sqlite3.connect(shared_path)) as conn:
+        assert records(conn) == before_shared
+    assert not Path(str(private_path) + ".recall_provenance.jsonl").exists()
+    assert not Path(str(shared_path) + ".recall_provenance.jsonl").exists()
+
+    # Non-label filtered (source) and unfiltered read-only recalls remain supported
+    # on Core 4.2.5 and still suppress recall credit and provenance.
+    packaged = type(cron).__module__ == "mnemosyne_hermes"
+    for allowed_args in (
+        {"query": "orchid observatory", "limit": 10, "source": "decision"},
+        {"query": "orchid observatory", "limit": 10},
+    ):
+        older_recall_calls.clear()
+        ok = json.loads(cron.handle_tool_call("mnemosyne_recall", allowed_args))
+        assert "error" not in ok, ok
+        assert {row["id"] for row in ok["results"]} == (
+            set(private_ids.values()) | set(shared_ids.values())
+        )
+        assert len(older_recall_calls) == 1
+        assert older_recall_calls[0].get("_track_recall") is False
+        if packaged:
+            assert older_recall_calls[0].get("_skip_provenance") is True
+    assert records(cron._beam.conn) == before_private
+    with closing(sqlite3.connect(shared_path)) as conn:
+        assert records(conn) == before_shared
+    assert not Path(str(private_path) + ".recall_provenance.jsonl").exists()
+    assert not Path(str(shared_path) + ".recall_provenance.jsonl").exists()

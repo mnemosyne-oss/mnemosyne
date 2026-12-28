@@ -266,3 +266,45 @@ def test_beam_supports_label_recall_filters_edge_cases(tmp_path):
         _PartialFactRecallBeam(functools.partial(BeamMemory.fact_recall, object(), top_k=10)),
         ("veracity", "memory_type"),
     ) is True
+
+
+def test_read_only_context_forwards_label_filters_with_tracking_and_provenance_opt_out():
+    provider, private = _provider()
+    surface = MagicMock()
+    surface.recall.return_value = []
+    provider._shared_surface_read = True
+    provider._surface_beam = surface
+    provider._ensure_surface_beam = lambda: None
+    provider._is_read_only_context = lambda: True
+
+    payload = json.loads(
+        provider._handle_recall(
+            {
+                "query": "orchid",
+                "veracity": " stated ",
+                "memory_type": " instruction ",
+            }
+        )
+    )
+    assert "error" not in payload
+    for mock_beam in (private, surface):
+        kwargs = mock_beam.recall.call_args.kwargs
+        assert kwargs["veracity"] == "stated"
+        assert kwargs["memory_type"] == "instruction"
+        assert kwargs["_track_recall"] is False
+        assert kwargs["_skip_provenance"] is True
+
+
+def test_read_only_context_refuses_label_filters_on_older_core():
+    provider = mnemosyne_hermes.MnemosyneMemoryProvider()
+    legacy = _LegacyCore425Beam()
+    provider._beam = legacy
+    provider._is_read_only_context = lambda: True
+
+    blocked = json.loads(
+        provider._handle_recall({"query": "orchid", "veracity": "stated"})
+    )
+    assert "error" in blocked
+    assert "mnemosyne-memory" in blocked["error"]
+    assert "results" not in blocked
+    assert legacy.recall_calls == []
