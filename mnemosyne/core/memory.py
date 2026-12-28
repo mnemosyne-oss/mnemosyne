@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 from mnemosyne.core import embeddings as _embeddings
 from mnemosyne.core import beam as beam_module
 from mnemosyne.core._connection_gc import collect_connection_cycles
+from mnemosyne.core.connection_release import instance_connection
 from mnemosyne.core.beam import (
     BeamMemory,
     MemoryTransactionStateError,
@@ -444,25 +445,26 @@ class Mnemosyne:
         else:
             self.db_path = _default_db_path()
 
-        init_db(self.db_path)
-        self.conn = _get_connection(self.db_path)
+        with instance_connection(self.db_path):
+            init_db(self.db_path)
+            self.conn = _get_connection(self.db_path)
 
-        # Phase 8: Streaming + Patterns + Plugins (lazy init)
-        self._stream = None
-        self._compressor = None
-        self._pattern_detector = None
-        self._delta_sync = None
-        self._plugin_manager = None
+            # Phase 8: Streaming + Patterns + Plugins (lazy init)
+            self._stream = None
+            self._compressor = None
+            self._pattern_detector = None
+            self._delta_sync = None
+            self._plugin_manager = None
 
-        # Create beam with streaming emitter wired
-        self.beam = BeamMemory(session_id=session_id, db_path=self.db_path,
-                               author_id=author_id, author_type=author_type,
-                               channel_id=channel_id,
-                               event_emitter=self._stream_emit)
-        self.init_result = self.beam.init_result
-        # ``self.conn`` remains the core module cache. _get_connection
-        # coordinates it with BEAM, preserving core connection identity while
-        # direct wrappers dual-write through one transaction-capable handle.
+            # Create beam with streaming emitter wired
+            self.beam = BeamMemory(session_id=session_id, db_path=self.db_path,
+                                   author_id=author_id, author_type=author_type,
+                                   channel_id=channel_id,
+                                   event_emitter=self._stream_emit)
+            self.init_result = self.beam.init_result
+        # ``self.conn`` is ``self.beam.conn``: the wrapper and its Beam
+        # dual-write through one transaction-capable handle, which no other
+        # live instance uses.
 
     # ─── Phase 8: Streaming ─────────────────────────────────────────
 
