@@ -45,19 +45,95 @@ import uuid
 # Write-approval gate: when memory.write_approval is enabled, writes are
 # staged to pending/memory/<id>.json instead of committed directly.
 # apply_pending() replays approved records through the BEAM write path.
+def _is_approval_on(raw) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"on", "true", "yes", "1", "approve", "enabled"}
+    return False
+
+
 def _write_approval_enabled() -> bool:
     """Check if memory.write_approval is enabled in Hermes config."""
     try:
         from hermes_cli.config import load_config, cfg_get
         cfg = load_config()
         raw = cfg_get(cfg, "memory", "write_approval", default=False)
-        if isinstance(raw, bool):
-            return raw
-        if isinstance(raw, str):
-            return raw.strip().lower() in {"on", "true", "yes", "1", "approve", "enabled"}
-        return False
+        return _is_approval_on(raw)
     except Exception:
         return False
+
+
+def _replay_approval_state() -> str:
+    """Read the host's approval setting once: "off", "on" or "unknown".
+
+    A host without ``hermes_cli`` has no approval setting at all. Anything else
+    that stops the setting from being read, including a damaged config.yaml the
+    host would silently replace with defaults, counts as unknown.
+    """
+    try:
+        try:
+            from hermes_cli.config import load_config, cfg_get
+        except ModuleNotFoundError as exc:
+            if exc.name == "hermes_cli":
+                return "off"
+            raise
+        # The value decided on comes from this read, so a failure elsewhere
+        # cannot leave an enabled setting looking readable and unused.
+        raw = cfg_get(load_config(), "memory", "write_approval", default=False)
+        if _is_approval_on(raw):
+            return "on"
+        from hermes_constants import get_hermes_home
+        path = Path(get_hermes_home()) / "config.yaml"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return "unknown" if path.is_symlink() else "off"
+        import yaml
+        data = yaml.safe_load(text)
+        if data is None:
+            return "off"
+        if not isinstance(data, dict):
+            return "unknown"
+        # The host may have answered with defaults while the file was unreadable.
+        memory = data.get("memory")
+        if memory is None:
+            return "off"
+        if not isinstance(memory, dict):
+            return "unknown"
+        return "on" if _is_approval_on(memory.get("write_approval")) else "off"
+    except Exception as exc:
+        # The type only: parser messages quote the file, which can hold keys.
+        logger.warning(
+            "Cannot read memory.write_approval (%s); agent replay is denied.",
+            type(exc).__name__,
+        )
+        return "unknown"
+
+
+def _agent_pending_replay_error() -> Optional[str]:
+    """Deny agent replay before touching pending records (#944).
+
+    No host-authenticated human replay capability exists on this tool path.
+    Approval-OFF replay retains its existing compatibility behavior. A setting
+    that cannot be read denies replay, since it may have been enabled.
+    """
+    state = "on" if _write_approval_enabled() else _replay_approval_state()
+    if state == "off":
+        return None
+    reason = (
+        "while memory.write_approval is enabled"
+        if state == "on"
+        else "because memory.write_approval cannot be read"
+    )
+    return json.dumps({
+        "status": "approval_required",
+        "error": "agent_pending_replay_disabled",
+        "message": (
+            "Pending writes require trusted human approval. Agent-side replay "
+            f"is disabled {reason}; pending records are unchanged."
+        ),
+    })
 
 
 def _stage_pending_write(payload: Dict[str, Any],
@@ -1348,10 +1424,9 @@ APPLY_PENDING_SCHEMA = {
     "name": "mnemosyne_apply_pending",
     "description": (
         "Commit staged pending memory writes to Mnemosyne. "
-        "When memory.write_approval is enabled, calls to mnemosyne_remember "
-        "and mnemosyne_batch are staged to pending/memory/ instead of "
-        "written directly. This tool replays approved pending records "
-        "through the BEAM write path, committing them to the database."
+        "Available only when memory.write_approval is disabled. "
+        "When approval is enabled, agent-side replay is rejected and pending "
+        "records remain unchanged. This tool is not a trusted human approval path."
     ),
     "parameters": {
         "type": "object",
@@ -2450,10 +2525,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         strings instead of YAML ``null``.
         """
         configured = self._read_config_key("tools")
-        if configured is None:
-            return list(ALL_TOOL_SCHEMAS)
-        if isinstance(configured, str) and configured.strip().lower() in ("", "none", "null"):
-            return list(ALL_TOOL_SCHEMAS)
+        if configured is None or (
+            isinstance(configured, str) and configured.strip().lower() in ("", "none", "null")
+        ):
+            configured = [schema["name"] for schema in ALL_TOOL_SCHEMAS]
         if isinstance(configured, str):
             configured = [name.strip() for name in configured.replace(",", "\n").split("\n") if name.strip()]
         if not isinstance(configured, list):
@@ -2465,7 +2540,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             known = ", ".join(sorted(available))
             bad = ", ".join(str(name) for name in unknown)
             raise ValueError(f"Unknown Mnemosyne tool(s) in memory.mnemosyne.tools: {bad}. Known tools: {known}")
-        return [available[name] for name in configured]
+        replay_blocked = _agent_pending_replay_error() is not None
+        return [
+            available[name] for name in configured
+            if not (replay_blocked and name == "mnemosyne_apply_pending")
+        ]
 
     def has_tool(self, tool_name: str) -> bool:
         """Return whether a tool is currently exposed by this provider."""
@@ -3371,6 +3450,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
+        if tool_name == "mnemosyne_apply_pending":
+            denial = _agent_pending_replay_error()
+            if denial is not None:
+                return denial
         # Keep the live Beam stable for the entire operation. In particular,
         # callbacks must not observe the temporary scope used by pending replay.
         with self._ensure_beam_access_lock():
@@ -3600,7 +3683,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "status": "staged",
                 "pending_id": pid,
                 "content_preview": content[:100],
-                "message": "Write staged for approval. Use mnemosyne_apply_pending to commit.",
+                "message": "Not saved yet. This write is staged. It waits for human approval and cannot be applied from inside the agent. Tell the user it is pending, not saved.",
             })
 
         memory_id = self._beam.remember(
@@ -3690,7 +3773,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     "count": 0,
                     "filtered_count": len(results),
                     "results": results,
-                    "message": "0 writes staged for approval. Use mnemosyne_apply_pending to commit.",
+                    "message": "0 writes staged and nothing saved. All writes were filtered.",
                 })
             staged = []
             staged_actions = []
@@ -3744,7 +3827,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "count": len(staged),
                 "filtered_count": len(results) - len(staged),
                 "results": results,
-                "message": f"{len(staged)} writes staged for approval. Use mnemosyne_apply_pending to commit.",
+                "message": f"Not saved yet. {len(staged)} writes are staged. They wait for human approval and cannot be applied from inside the agent. Tell the user they are pending, not saved.",
             })
 
         return json.dumps(apply_beam_batch(
@@ -4533,9 +4616,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _handle_apply_pending(self, args: Dict[str, Any]) -> str:
         """Replay staged pending mutations through the BEAM write path.
 
-        Calls Beam methods directly, bypassing the write_approval gate so
-        approved records are committed without re-staging.
+        Agent replay is disabled while write approval is enabled. With
+        approval off, existing records replay without re-staging.
         """
+        denial = _agent_pending_replay_error()
+        if denial is not None:
+            return denial
         from hermes_constants import get_hermes_home
         from mnemosyne.core.veracity_consolidation import clamp_veracity
 
