@@ -30,7 +30,7 @@ import operator
 from dataclasses import dataclass, field
 
 from mnemosyne.core._connection_gc import collect_connection_cycles
-from mnemosyne.core.config import resolve_beam_runtime, peek
+from mnemosyne.core.config import get_config, resolve_beam_runtime, peek, confirms_opt_in
 from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
 from mnemosyne.core.journal import journal_mode
 from mnemosyne.core.recall_provenance import append_recall_provenance
@@ -579,6 +579,248 @@ import re
 _VERSION_STRING_RE = re.compile(
     r'([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)\s+v?(\d+\.\d+(?:\.\d+)?)'
 )
+
+_EN_REQUIREMENT_START = r"(?:needs? to|required to)\b"
+# Negation can wrap once within a paragraph, including CRLF and indentation.
+_EN_REQUIREMENT_SPACE = r"(?:[^\S\r\n]*(?:\r\n?|\n)[^\S\r\n]*|[^\S\r\n]+)"
+_EN_NEVER = rf"never(?:{_EN_REQUIREMENT_SPACE}ever)*"
+_EN_NON_REQUIREMENT_PREFIX_RE = re.compile(
+    rf"\b(?:no|not|(?:do|does|did|are|is|was|were)n['’]t"
+    rf"|(?:won['’]t|no{_EN_REQUIREMENT_SPACE}longer|{_EN_NEVER})"
+    rf"(?:{_EN_REQUIREMENT_SPACE}be(?={_EN_REQUIREMENT_SPACE}required to\b))?)"
+    rf"{_EN_REQUIREMENT_SPACE}(?={_EN_REQUIREMENT_START})",
+    re.IGNORECASE,
+)
+_EN_NEVER_REQUIRED_RE = re.compile(
+    rf"{_EN_NEVER}{_EN_REQUIREMENT_SPACE}(?:have|need|be{_EN_REQUIREMENT_SPACE}required){_EN_REQUIREMENT_SPACE}to\b",
+    re.IGNORECASE,
+)
+_EN_REQUIREMENT_SUBJECT = (
+    r"(?:(?:i|you|we|they|he|she|it|one)\s+)?"
+    r"(?:(?:am|are|is|was|were)\s+(?=required to\b))?"
+)
+_EN_COORDINATED_REQUIREMENT_RE = re.compile(
+    # "And always" can still be part of the negated obligation.
+    rf"\b(?:and|but|yet)\s+{_EN_REQUIREMENT_SUBJECT}(?=must\b|{_EN_REQUIREMENT_START})"
+    r"|\b(?:but|yet)\s+(?=always\b|never\b)"
+    r"|\b(?:but|yet)\s+(?:(?:i|you|we|they|he|she|it|one)\s+)?(?=should\s+(?:always|never)\b)"
+    # After "and" only an explicit subject starts a new clause.
+    r"|\band\s+(?:i|you|we|they|he|she|it|one)\s+(?=should\s+(?:always|never)\b)"
+    rf"|\b(?:but|yet)\s+(?:the|a|an|our|your|their)\s+(?:(?!(?:never|not)\b)[\w-]+\s+){{1,3}}?"
+    rf"(?=must\b|{_EN_REQUIREMENT_START})"
+    # A capitalized name, but not one that negates the obligation itself.
+    r"|\b(?:but|yet)\s+(?!(?:no|nobody|none|neither|nothing|not|never)\b)"
+    r"(?-i:[A-Z][\w'’-]*(?:\s+(?!(?i:never|not)\b)[A-Z][\w'’-]*){0,2})\s+"
+    r"(?:(?:am|are|is|was|were)\s+(?=required to\b))?"
+    rf"(?=must\b|{_EN_REQUIREMENT_START})",
+    re.IGNORECASE,
+)
+_EN_QUOTE_ENDS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+_EN_QUOTE_RE = re.compile(r"""["'“”‘’]""")
+_EN_DECADE_RE = re.compile(r"[0-9]{2}s\b", re.IGNORECASE)
+_EN_EM_ELISION_RE = re.compile(r"em\b", re.IGNORECASE)
+# These attributions can introduce a capitalized hesitation. A lowercase
+# pronoun can also be the object of the verb, as in "we whispered 'em quietly".
+_EN_EM_SPEECH_TAG_RE = re.compile(
+    r"\b(?:whispered|murmured|muttered|mumbled|sighed|remarked|answered|responded)"
+    r"(?:[^\S\r\n]+[a-z]+ly)?[,:]?\s*\Z",
+    re.IGNORECASE,
+)
+_EN_QUOTE_INTRO_RE = re.compile(
+    r"(?:^|[,:;(\]]|(?P<speech>\b(?:said|wrote|asked|replied|added|quoted|read|shouted)[,:]?))\s*\Z",
+    re.IGNORECASE,
+)
+_EN_AFTER_QUOTE_CLAUSE_RE = re.compile(
+    r"[^\S\r\n]+(?:and|but|or|yet|then)\s+(?:i|you|we|they|he|she|it)\b",
+    re.IGNORECASE,
+)
+_EN_AFTER_QUOTE_ATTRIBUTION_RE = re.compile(
+    r"[^\S\r\n]+(?:before|after|while)\s+[a-z]+ing\b",
+    re.IGNORECASE,
+)
+_EN_MEASUREMENT_MARK_RE = re.compile(
+    r"""(?:['’][^\S\r\n]*[0-9]|["'”’][^\S\r\n]*"""
+    r"(?:long(?![^\S\r\n]+ago\b)|wide|tall|high|deep|across|away)\b)",
+    re.IGNORECASE,
+)
+_EN_QUOTED_NUMBER_RE = re.compile(r"[^\S\r\n]*[+-]?\d+(?:[.,]\d+)*[^\S\r\n]*")
+_EN_NAME_POSSESSIVE_RE = re.compile(
+    r"(?i:\b(?:is|was|are|were|be))\s+[A-Z][\w-]*[sS]\Z",
+)
+
+
+def _english_instruction_matches(pattern: re.Pattern[str], content: str):
+    """Skip non-obligations and resume at a coordinated requirement."""
+    negated_starts = {m.end() for m in _EN_NON_REQUIREMENT_PREFIX_RE.finditer(content)}
+    pos = 0
+    while match := pattern.search(content, pos):
+        pos = match.end()
+        # The match stops at a line break, but "to" may follow on the next line.
+        if match.start() not in negated_starts and not _EN_NEVER_REQUIRED_RE.match(
+            content, match.start()
+        ):
+            yield match
+            continue
+        # A greedy match may include a new obligation in the same sentence.
+        following = _EN_COORDINATED_REQUIREMENT_RE.search(content, match.start(), pos)
+        if following:
+            pos = following.end()
+
+
+def _english_quote_spans(content: str):
+    """Pair quote delimiters in one forward scan, keeping outer spans."""
+    pending: dict[str, list[int]] = {end: [] for end in _EN_QUOTE_ENDS.values()}
+    decade_openings: dict[str, int] = {}
+    # Decade openers set aside for a newer quote, in case they close after all.
+    displaced_decades: dict[str, int] = {}
+    ends_by_start: dict[int, int | None] = {}
+    possible_closes: dict[str, tuple[int, int]] = {}
+    previous_opening: tuple[str, int] | None = None
+
+    def introduction_at(start: int) -> re.Match[str] | None:
+        return _EN_QUOTE_INTRO_RE.search(content, max(0, start - 64), start)
+
+    def may_be_closer(opening: int) -> bool:
+        """A straight mark after a sentence end that no word follows."""
+        after = content[opening + 1:opening + 2]
+        return (
+            content[opening] == "'" and content[opening - 1] in ".!?…"
+            and (not after or after.isspace() or after in ")]},;:—–-…\"”")
+        )
+
+    def close(delimiter: str, end: int) -> None:
+        decade = decade_openings.pop(delimiter, None)
+        if decade is not None:
+            ends_by_start[decade] = end
+        for opening in pending[delimiter]:
+            ends_by_start[opening] = end
+        pending[delimiter].clear()
+        possible_closes.pop(delimiter, None)
+
+    for token in _EN_QUOTE_RE.finditer(content):
+        delimiter = token.group()
+        start, end = token.span()
+        preceding_opening = previous_opening
+        previous_opening = None
+        after = content[end:end + 1]
+        before = content[max(0, start - 1):start]
+        after_word = after.isalnum() or after == "_"
+        closing = _EN_QUOTE_ENDS.get(delimiter)
+        if delimiter in "\"'" and (before.isalnum() or before == "_"):
+            closing = None
+        if before.isdecimal() and _EN_MEASUREMENT_MARK_RE.match(content, start):
+            # Keep feet and inch marks inside the surrounding quote. An
+            # adjacent opener around just the number establishes its own quote.
+            if not (
+                preceding_opening is not None
+                and preceding_opening[0] == delimiter
+                and _EN_QUOTED_NUMBER_RE.fullmatch(content, preceding_opening[1], start)
+            ):
+                # An inch-like mark can also end a quoted phrase. Keep it as
+                # a fallback for an opener with text or an introduction.
+                if delimiter in '"”' and pending[delimiter]:
+                    opening = pending[delimiter][0]
+                    if not content[opening + 1].isspace() or introduction_at(opening):
+                        possible_closes.setdefault(delimiter, (0, end))
+                continue
+        # An introduced decade abbreviation is only a tentative quote opener.
+        starts_decade = delimiter in "'‘" and _EN_DECADE_RE.match(content, end) is not None
+        if starts_decade and not introduction_at(start):
+            continue
+        if closing in decade_openings and _EN_EM_ELISION_RE.match(content, end):
+            # Keep an elision inside the quote unless there is a new speech introduction.
+            intro = introduction_at(start)
+            introduces_speech = intro is not None and intro["speech"] is not None
+            if not introduces_speech and not (
+                content.startswith("Em", end)
+                and _EN_EM_SPEECH_TAG_RE.search(content, max(0, start - 64), start)
+            ):
+                continue
+        starts_clause = (
+            delimiter in "'’" and after.isspace()
+            and _EN_AFTER_QUOTE_CLAUSE_RE.match(content, end) is not None
+        )
+        # A new opening ends the search for a clearer close of the old quote.
+        if (closing in possible_closes or closing in decade_openings) and (
+            delimiter in "‘“"
+            or after_word
+            or (
+                (delimiter == '"' or closing in decade_openings) and after and not after.isspace()
+                and (intro := introduction_at(start)) is not None and intro["speech"]
+            )
+        ):
+            if closing in possible_closes:
+                close(closing, possible_closes[closing][1])
+            else:
+                # The earlier decade mark belongs to the surrounding prose,
+                # unless a closing mark is later left over for it.
+                displaced_decades[closing] = decade_openings.pop(closing)
+        if (
+            delimiter in displaced_decades and delimiter not in decade_openings
+            # A straight closer is also held as a tentative opener; only a
+            # real opener may claim this mark first.
+            and all(may_be_closer(opening) for opening in pending.get(delimiter, ()))
+            and before and before in ".!?…" and not after_word
+        ):
+            ends_by_start[displaced_decades.pop(delimiter)] = end
+            continue
+        if pending.get(delimiter) or delimiter in decade_openings:
+            if delimiter not in "'’":
+                close(delimiter, end)
+            elif not after_word:
+                # The apostrophe after a word ending in s can mark possession.
+                if before.lower() == "s":
+                    ends_at_boundary = (
+                        not after.isspace()
+                        or _EN_AFTER_QUOTE_ATTRIBUTION_RE.match(content, end) is not None
+                    )
+                    if _EN_NAME_POSSESSIVE_RE.search(
+                        content, max(0, start - 64), start
+                    ):
+                        # A name at a boundary outranks a possible plural
+                        # possessive before a noun. Prefer a clearer close.
+                        priority = 2 if starts_clause or ends_at_boundary else 0
+                    elif starts_clause:
+                        priority = 4
+                    else:
+                        priority = 3 if ends_at_boundary else 1
+                    previous = possible_closes.get(delimiter)
+                    if previous is None or priority > previous[0]:
+                        possible_closes[delimiter] = (priority, end)
+                else:
+                    close(delimiter, end)
+        if closing is not None:
+            if starts_decade:
+                decade_openings[closing] = start
+            else:
+                pending[closing].append(start)
+            ends_by_start[start] = None
+            previous_opening = closing, end
+
+    for delimiter, (_, end) in list(possible_closes.items()):
+        close(delimiter, end)
+
+    last_end = 0
+    for start, end in ends_by_start.items():
+        if end is not None and start >= last_end:
+            yield start, end
+            last_end = end
+
+
+def _english_preference_matches(pattern: re.Pattern[str], content: str):
+    """Skip matches that start inside quotes, preserving quoted objects."""
+    quotes = _english_quote_spans(content)
+    span = next(quotes, None)
+    pos = 0
+    while match := pattern.search(content, pos):
+        while span is not None and span[1] <= match.start():
+            span = next(quotes, None)
+        if span is not None and span[0] <= match.start():
+            pos = span[1]
+            continue
+        yield match
+        pos = match.end()
+
 
 # A question states no instruction and no preference (#1527). English and
 # German only: the openers are an inverted verb or a question word.
@@ -6017,6 +6259,10 @@ def _query_dim_guidance(
     )
 
 
+# sqlite-vec rejects a KNN query whose k is above this.
+_VEC_KNN_MAX_K = 4096
+
+
 def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -> List[Dict]:
     """Search sqlite-vec and return rowids with distances.
 
@@ -6037,7 +6283,7 @@ def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -
     # Parameter binding (LIMIT ?) fails on some versions because xBestIndex
     # can't resolve the parameter value. We inline k safely since it's
     # always an integer computed internally.
-    k = int(k)
+    k = min(int(k), _VEC_KNN_MAX_K)
     try:
         if vec_type == "bit":
             rows = conn.execute(
@@ -6220,7 +6466,7 @@ def _vec_search_with_blobs(
     if norm > 0:
         emb_arr = emb_arr / norm
     emb_json = json.dumps(emb_arr.tolist())
-    k = int(k)
+    k = min(int(k), _VEC_KNN_MAX_K)
     try:
         if vec_type == "int8":
             q_blob = conn.execute(
@@ -8655,7 +8901,13 @@ class BeamMemory:
             pass
 
     def _trim_working_memory(self):
-        """Keep working_memory within size/time limits.
+        """Keep working_memory within its size limit.
+
+        Age alone does not delete a row: the TTL only makes it eligible
+        for sleep(), and a row nobody summarised stays (#1406). The
+        opt-in ``wm_hard_expiry`` setting also deletes unconsolidated,
+        unpinned rows past the TTL, although nothing summarised them.
+        Consolidated and pinned rows are never trimmed.
 
         Post-E3: consolidated rows (consolidated_at IS NOT NULL) are
         exempt from trim. The "originals stay" contract means they
@@ -8683,12 +8935,18 @@ class BeamMemory:
         # keep-newest-N survivor set is the true newest by instant.
         # Pinned rows are exempt from trim (matching sleep()'s exemption):
         # they are neither TTL-deleted nor displaced from the survivor set.
+        # Deleting needs the grant to still be there: the shared reader keeps
+        # its cache when config.yaml is removed, so confirm a True on disk.
+        hard_expiry = get_config().get_bool(
+            "wm_hard_expiry", False
+        ) and confirms_opt_in("wm_hard_expiry")
+        expired = f"{_SQL_CHRONO_TS} < ? OR" if hard_expiry else ""
         trim_where = f"""
             WHERE session_id = ?
               AND consolidated_at IS NULL
               AND (pinned IS NULL OR pinned = 0)
               AND (
-                {_SQL_CHRONO_TS} < ? OR
+                {expired}
                 id NOT IN (
                     SELECT id FROM working_memory
                     WHERE session_id = ? AND consolidated_at IS NULL
@@ -8698,7 +8956,12 @@ class BeamMemory:
                 )
               )
         """
-        params = (self.session_id, cutoff, self.session_id, WORKING_MEMORY_MAX_ITEMS)
+        params = (
+            self.session_id,
+            *((cutoff,) if hard_expiry else ()),
+            self.session_id,
+            WORKING_MEMORY_MAX_ITEMS,
+        )
         # #1164: the wm_ad trigger clears only fts_working. vec_working
         # (keyed by rowid) and the memory_embeddings fallback (keyed by id)
         # are cleared here for the same rows: the trim set is read once
@@ -8757,6 +9020,7 @@ class BeamMemory:
                 # the derived voices and the legacy mirror go with the row,
                 # matching the explicit-forget contract (#1131, #1035, #1126).
                 facts_deleted = False
+                forgotten_ids = []
                 for _, mid in trimmed:
                     if self.conn.execute(
                         "SELECT 1 FROM episodic_memory WHERE id = ? LIMIT 1", (mid,)
@@ -8764,6 +9028,9 @@ class BeamMemory:
                         if BeamMemory._delete_derived_memory_rows(self.conn, mid):
                             facts_deleted = True
                         BeamMemory._delete_orphaned_legacy_mirror(self.conn, mid)
+                        forgotten_ids.append(mid)
+                if forgotten_ids:
+                    BeamMemory._delete_memory_validation_history(self.conn, forgotten_ids)
                 if facts_deleted:
                     BeamMemory._optimize_fts_table(self.conn, "fts_facts")
             # Inside the try: a failed commit (e.g. a deferred foreign key)
@@ -9012,6 +9279,7 @@ class BeamMemory:
     def invalidate(
         self, memory_id: str, replacement_id: str = None, *,
         bank: Optional[str] = None,
+        replacement_bank: Optional[str] = None,
         defer_cache_invalidation: bool = False,
     ) -> bool:
         """
@@ -9025,12 +9293,14 @@ class BeamMemory:
         `episodic_memory`) when id values are shared across banks: without it,
         the target is resolved working-first, which can supersede the wrong
         bank's row when a duplicate id exists in both. `None` preserves the
-        existing working-first behavior.
+        existing working-first behavior. `replacement_bank` binds the replacement
+        lookup the same way.
         With defer_cache_invalidation=True, the caller must invalidate the
         query cache after committing its complete logical operation.
         """
-        if bank is not None and bank not in ("working_memory", "episodic_memory"):
-            raise ValueError(f"invalid bank: {bank!r}")
+        for name in (bank, replacement_bank):
+            if name is not None and name not in ("working_memory", "episodic_memory"):
+                raise ValueError(f"invalid bank: {name!r}")
         if replacement_id and replacement_id == memory_id:
             return False
 
@@ -9069,7 +9339,11 @@ class BeamMemory:
             target_where = "id = ? AND (session_id = ? OR scope = 'global')"
             target_params = (now, replacement_id, memory_id, self.session_id)
             if replacement_id:
-                for table in ("working_memory", "episodic_memory"):
+                replacement_banks = (
+                    (replacement_bank,) if replacement_bank is not None
+                    else ("working_memory", "episodic_memory")
+                )
+                for table in replacement_banks:
                     cursor.execute(
                         f"""SELECT 1 FROM {table}
                             WHERE id = ? AND (session_id = ? OR scope = 'global') {active}
@@ -9119,6 +9393,19 @@ class BeamMemory:
                 self.conn._after_commit_hooks.append(
                     lambda: self._invalidate_query_cache_after_commit("invalidate")
                 )
+        return True
+
+    def _reviewed_text_unchanged(self, reviewed: Tuple[Tuple[str, str, str], ...]) -> bool:
+        """True if every (table, id, content) still holds the text a verdict was
+        given for. Call inside the write transaction that acts on the verdict.
+        """
+        for table, memory_id, content in reviewed:
+            row = self.conn.execute(
+                f"SELECT content FROM {table} WHERE id = ?", (memory_id,)
+            ).fetchone()
+            if row is None or row[0] != content:
+                logger.info("Conflict pair changed during validation; left unresolved")
+                return False
         return True
 
     def _embedding_map(self, memory_ids: List[str]) -> Dict[str, np.ndarray]:
@@ -9672,6 +9959,54 @@ class BeamMemory:
         return False
 
     @staticmethod
+    def _delete_memory_validation_history(cursor, memory_ids) -> None:
+        """Drop validation rows for forgotten ids and redact cross-memory quotes.
+
+        A sleep conflict row is keyed by the superseded memory id but its
+        ``new_content`` can quote the replacement, so clearing rows that name
+        a forgotten memory as ``replacement_id`` keeps that text out too.
+        Accepts one id or a batch so trim scans the table once per call.
+        """
+        ids = {memory_ids} if isinstance(memory_ids, str) else set(memory_ids)
+        if not ids:
+            return
+        if cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'memory_validations'"
+        ).fetchone() is None:
+            return
+        conn = getattr(cursor, "connection", cursor)
+        for chunk in _recall_id_batches(conn, ids, 1):
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"DELETE FROM memory_validations WHERE memory_id IN ({placeholders})",
+                chunk,
+            )
+        redact_ids = []
+        for validation_id, raw_note in cursor.execute(
+            "SELECT validation_id, note FROM memory_validations "
+            "WHERE validator = 'llm_conflict' "
+            "AND new_content IS NOT NULL AND new_content <> '' "
+            "AND note IS NOT NULL AND note LIKE '%\"replacement_id\"%'"
+        ).fetchall():
+            try:
+                note = json.loads(raw_note)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if not isinstance(note, dict):
+                continue
+            replacement_id = note.get("replacement_id")
+            if isinstance(replacement_id, str) and replacement_id in ids:
+                redact_ids.append(validation_id)
+        for chunk in _recall_id_batches(conn, redact_ids):
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                "UPDATE memory_validations SET new_content = NULL "
+                f"WHERE validation_id IN ({placeholders})",
+                chunk,
+            )
+
+    @staticmethod
     def _forget_consolidated_fact_source(cursor, memory_id: str) -> None:
         """Remove a known source and erase a fully attributed fact when its last source is gone.
 
@@ -9776,6 +10111,7 @@ class BeamMemory:
             cursor.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
         if BeamMemory._delete_derived_memory_rows(cursor, memory_id):
             BeamMemory._optimize_fts_table(cursor, "fts_facts")
+        BeamMemory._delete_memory_validation_history(cursor, memory_id)
         BeamMemory._forget_consolidated_fact_source(cursor, memory_id)
 
     def forget_working(self, memory_id: str) -> bool:
@@ -10450,7 +10786,8 @@ class BeamMemory:
             'instruction_false_positives': ['i think you should leave', 'should behave', 'their work style'],
             'instruction_imperative': 'always|never|remember|use|keep|avoid|ensure|check|verify|run|test|build|deploy|push|pull|merge|commit|close|open|update|install|configure|set|enable|disable|add|remove|create|delete|start|stop|restart|reload|reset|try|implement|write|read|switch|move|copy|rename|send|reply|respond',
             'instruction': r'\b(?:always|never|must|must not|should(?: not)?(?=\s+(?:you|we|i|one)\s+(?:IMPVERBS))|need(?:s)? to(?: not)?|required to|prefer(?: not)? to|want to(?: avoid| ensure| use| keep))\s+([^.,;!?\n]{10,200})',
-            'preference': r'(?:'
+            'preference': (
+                r'(?:'
                 # First person (original) and second person
                 r'(?:I|You|you|YOU)(?: |\')?(?:like|love|prefer|hate|dislike|enjoy|use|stick with|switched to|moved to|changed to|want|need|tend to|usually|would rather|don\'t like|don\'t want|not a fan of|am okay with|am comfortable with|am used to|am happy with|am tired of|am sick of|prefer not to|try to avoid|find it easier to|find it better to|find it useful to)'
                 r'|'
@@ -10460,7 +10797,8 @@ class BeamMemory:
                 # Structural-start verbs (bullet/heading/em-dash clause start)
                 r'(?:(?<=^)|(?<=\n)|(?<=\-\s)|(?<=—\s))(?:Prefers|Likes|Loves|Hates|Dislikes|Wants|Needs|Tends to|Enjoys|Uses)'
                 r')'
-                r'\s+([^.,;!?\n]{10,200})',
+                r'\s+([^.,;!?\n]{10,200})'
+            ),
             'event_keywords': ['meeting', 'call', 'scheduled', 'happened', 'occurred', 'plan to', 'will be on', 'due on', 'release', 'deadline', 'launched', 'deployed', 'released', 'published', 'posted', 'started', 'began', 'finished', 'completed', 'ended', 'event', 'conference', 'workshop', 'appointment'],
             'named_months': r'((?:(?<!\w)\d{1,2}(?:st|nd|rd|th)?\s+(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b(?:(?:,\s*|\s+)\d{4}(?!\w)|(?!,?\s*\d)(?!\w))|(?<!\w)(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b\s+\d{1,2}(?:st|nd|rd|th)?(?:(?:,\s*|\s+)\d{4}(?!\w)|(?!,?\s*\d)(?!\w))))',
         },
@@ -10766,8 +11104,14 @@ class BeamMemory:
             # Instructions (IF support): language-aware
             _INSTRUCTION_FALSE_POSITIVES = pat['instruction_false_positives']
             _INSTR_IMPERATIVE_VERBS = pat['instruction_imperative']
-            _instr_re = pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS)
-            for m in _re.finditer(_instr_re, content, _re.IGNORECASE):
+            instr_pattern = _re.compile(
+                pat['instruction'].replace('IMPVERBS', _INSTR_IMPERATIVE_VERBS), _re.IGNORECASE
+            )
+            instruction_matches = (
+                _english_instruction_matches(instr_pattern, content)
+                if lang == "en" else instr_pattern.finditer(content)
+            )
+            for m in instruction_matches:
                 instr = m.group(0).strip()
                 topic = m.group(1).strip()[:60]
                 if sentences and _is_in_question(content, m.start(), sentences, lang):
@@ -10786,7 +11130,12 @@ class BeamMemory:
                 counts["instruction"] = counts.get("instruction", 0) + 1
 
             # Preferences (PF support): evolving user tastes — language-aware
-            for m in _re.finditer(pat['preference'], content, _re.IGNORECASE):
+            pref_pattern = _re.compile(pat['preference'], _re.IGNORECASE)
+            preference_matches = (
+                _english_preference_matches(pref_pattern, content)
+                if lang == "en" else pref_pattern.finditer(content)
+            )
+            for m in preference_matches:
                 if sentences and _is_in_question(content, m.start(), sentences, lang):
                     continue
                 pref = m.group(0).strip()
@@ -13011,7 +13360,8 @@ class BeamMemory:
         # enhanced/polyphonic return before this point.
         # Internal delegation (recall_enhanced) passes _skip_provenance=True
         # so its expanded query + doubled top_k are not mislogged.
-        if (not _skip_provenance
+        # An untracked recall is read-only and must not record the query.
+        if (_track_recall and not _skip_provenance
                 and os.environ.get("MNEMOSYNE_RECALL_PROVENANCE", "0") == "1"):
             append_recall_provenance(str(self.db_path), query, final_results, top_k)
 
@@ -15352,8 +15702,14 @@ class BeamMemory:
                             with _guarded_transaction(self.conn):
                                 if not self.conn.in_transaction:
                                     self.conn.execute("BEGIN IMMEDIATE")
-                                invalidated = self.invalidate(
-                                    older_id, replacement_id=newer_id, defer_cache_invalidation=True,
+                                unchanged = self._reviewed_text_unchanged(tuple(
+                                    ("working_memory", mid, content_map[mid])
+                                    for mid in (older_id, newer_id)
+                                ))
+                                invalidated = unchanged and self.invalidate(
+                                    older_id, replacement_id=newer_id,
+                                    bank="working_memory", replacement_bank="working_memory",
+                                    defer_cache_invalidation=True,
                                 )
                                 if invalidated:
                                     validation_cursor = self.conn.execute(
@@ -15422,8 +15778,12 @@ class BeamMemory:
                             "MNEMOSYNE_LLM_CONFLICT_DETECTION",
                         )
 
+
         for (source, aggregated_scope), items in grouped.items():
-            items = [item for item in items if item["id"] not in cross_scope_retired_ids]
+            items = [
+                item for item in items
+                if item["id"] not in cross_scope_retired_ids
+            ]
             if not items:
                 continue
             lines = [item["content"] for item in items]
@@ -15916,6 +16276,59 @@ class BeamMemory:
         # beam.sleep() calls above ran with _fleet_census=False.
         return self._attach_fleet_conflict_census(result)
 
+    def _supersede_with_provenance(self, older: Dict, newer: Dict, note: Dict) -> bool:
+        """Supersede `older` with `newer` and record why, as one unit.
+
+        Both are scanned rows: `_table` names the bank and `content` is the text
+        the verdict was given for.
+
+        Returns False, leaving the row untouched, when either text changed since
+        the scan, the row cannot be superseded or its `memory_validations` record
+        cannot be written.
+        The record holds no memory text: forgetting a memory does not remove it.
+        """
+        older_id, newer_id = older["id"], newer["id"]
+        owns_transaction = not self.conn.in_transaction
+        try:
+            with _guarded_transaction(self.conn):
+                # Begin before invalidate() so it joins this transaction
+                # instead of committing an unlogged supersession itself.
+                if owns_transaction:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                if not self._reviewed_text_unchanged(tuple(
+                    (row["_table"], row["id"], row["content"]) for row in (older, newer)
+                )):
+                    return False
+                if not self.invalidate(
+                    older_id, replacement_id=newer_id, bank=older["_table"],
+                    replacement_bank=newer["_table"], defer_cache_invalidation=True,
+                ):
+                    return False
+                cursor = self.conn.execute(
+                    "INSERT INTO memory_validations"
+                    " (memory_id, validator, action, new_content, note)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (older_id, "llm_conflict", "invalidated", "", json.dumps(note)),
+                )
+                if cursor.rowcount != 1:
+                    raise sqlite3.IntegrityError("Conflict provenance was not inserted")
+        except Exception as exc:
+            # Exception messages may contain memory content.
+            logger.warning(
+                "Cross-session conflict persistence failed (%s); pair left unresolved",
+                type(exc).__name__,
+            )
+            return False
+        if owns_transaction:
+            self._invalidate_query_cache_after_commit("resolve.conflict")
+        else:
+            self._invalidate_query_cache()
+            # A reader can refill the cache before the outer commit.
+            self.conn._after_commit_hooks.append(
+                lambda: self._invalidate_query_cache_after_commit("resolve.conflict")
+            )
+        return True
+
     def resolve_cross_session_conflicts(
         self,
         dry_run: bool = False,
@@ -15935,9 +16348,15 @@ class BeamMemory:
         (recall already filters `superseded_by IS NULL`, so the loser vanishes
         from every surface while its history is preserved).
 
+        An apply writes one `memory_validations` row (`validator='llm_conflict'`,
+        the replacement id, confidence and model in `note`) in the same
+        transaction as each supersession. If that row cannot be written, the
+        supersession is rolled back and the pair stays unresolved.
+
         Confirmation is LLM-backed via `validate_conflict_pair` only when
         `MNEMOSYNE_LLM_CONFLICT_DETECTION` is on *and* this is an explicit apply
-        (`dry_run=False`). A dry run is deterministic by default (no LLM calls,
+        (`dry_run=False`). With the flag off, detector pairs are reported in
+        `pairs_flagged` only: heuristics alone never supersede a row. A dry run is deterministic by default (no LLM calls,
         no memory supersession). Passing `llm_eval=True` invokes LLM vetting
         and can write cost records, but still never supersedes memories. Both
         modes return aggregate counters, not pair identities, similarity scores
@@ -16085,6 +16504,7 @@ class BeamMemory:
             grouped[key].sort(key=lambda x: (x.get("timestamp") or ""))
 
         from mnemosyne.core.llm_conflict_detector import (
+            CONFLICT_LLM_MODEL,
             LLM_CONFLICT_DETECTION_ENABLED,
             validate_conflict_pair,
         )
@@ -16144,7 +16564,11 @@ class BeamMemory:
                     continue
                 if older.get("superseded_by") or newer.get("superseded_by"):
                     continue
-                confirmed = True
+                # Heuristics alone never retire a row. Cosine similarity cannot
+                # tell a contradiction from a restatement, so without the flag
+                # (and without an llm_eval preview) the pair stays unresolved.
+                confirmed = LLM_CONFLICT_DETECTION_ENABLED
+                confidence = None
                 # LLM confirmation runs on an explicit apply when the env flag
                 # is on; a dry run is deterministic by default but can opt into
                 # LLM vetting via llm_eval=True. The preview reports aggregate
@@ -16207,7 +16631,12 @@ class BeamMemory:
                 # rules. A preview never calls invalidate(); a later apply may
                 # observe different state or validation responses.
                 mutated = dry_run
-                if not dry_run and self.invalidate(older_id, replacement_id=newer_id):
+                if not dry_run and self._supersede_with_provenance(
+                    older, newer,
+                    {"confidence": confidence, "replacement_id": newer_id,
+                     "model": CONFLICT_LLM_MODEL, "resolver": "cross_session",
+                     "bank": older["_table"], "replacement_bank": newer["_table"]},
+                ):
                     invalidated += 1
                     mutated = True
                 if mutated:
@@ -16241,6 +16670,13 @@ class BeamMemory:
                 except Exception:
                     logger.debug(
                         "cross-session verdict cache flush skipped", exc_info=True)
+
+        if pairs_flagged and not LLM_CONFLICT_DETECTION_ENABLED and not llm_eval:
+            logger.info(
+                "cross-session conflicts: %d pair(s) flagged, not superseding "
+                "(enable MNEMOSYNE_LLM_CONFLICT_DETECTION to resolve them)",
+                pairs_flagged,
+            )
 
         if dry_run:
             status = "dry_run"

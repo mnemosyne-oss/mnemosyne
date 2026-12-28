@@ -230,6 +230,7 @@ def hermetic_env(monkeypatch):
     silently point them at a different fleet.
     """
     for name in (
+        "MNEMOSYNE_FLEET_EXCLUDE",
         fleet_census.FLEET_ROOT_ENV,
         "MNEMOSYNE_SHARED_DB_PATH",
         "MNEMOSYNE_HOME",

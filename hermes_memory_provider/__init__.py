@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import threading
+import weakref
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -448,6 +449,8 @@ _active_provider_count: int = 0
 # acquire nor release this ownership lease. _host_llm_lock serializes every
 # lease transition with the register/unregister call it guards.
 _host_llm_owner_count: int = 0
+_host_llm_skipped_users = weakref.WeakSet()
+_host_llm_cleanup_pending = False
 _host_llm_lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
@@ -1848,6 +1851,17 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._reflect_max_calls_per_session = _parse_env_optional_int("MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION", 3)
         self._reflect_calls_this_session = 0
         self._reflect_budget_lock = threading.Lock()
+        # Separate off switch for the sleep() run in on_session_end (#1571).
+        # The call budget above would also stop auto-sleep and mnemosyne_sleep.
+        self._session_end_consolidation = _parse_env_bool("MNEMOSYNE_SESSION_END_CONSOLIDATION", True)
+        self._session_end_source = (
+            "environment MNEMOSYNE_SESSION_END_CONSOLIDATION"
+            if os.environ.get("MNEMOSYNE_SESSION_END_CONSOLIDATION") else "default"
+        )
+        self._reflect_max_calls_source = (
+            "environment MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION"
+            if os.environ.get("MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION") else "default"
+        )
         self._ignore_patterns: List[str] = []  # Regex patterns to filter from memory
         # Explicit initialize() policy kwargs remain sticky across runtime
         # config reloads and provider re-initialization. Empty values are real
@@ -1917,31 +1931,48 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             _active_provider_count = max(0, _active_provider_count - 1)
             _provider_active = (_active_provider_count > 0)
 
-    def _acquire_host_llm_backend_ownership(self) -> None:
-        """Register and record this initialized primary provider's lease once."""
+    def _acquire_host_llm_backend_ownership(
+        self, *, take_lease: bool = True, keep_existing: bool = False
+    ) -> None:
+        """Register the backend and track the provider's use of the route."""
         global _host_llm_owner_count
         with _host_llm_lock:
             if self._owns_host_llm_backend:
                 return
             try:
+                from mnemosyne.core.llm_backends import get_host_llm_backend
                 from hermes_memory_provider.hermes_llm_adapter import register_hermes_host_llm
-                if not register_hermes_host_llm():
-                    return
+
+                if not (keep_existing and get_host_llm_backend() is not None):
+                    if not register_hermes_host_llm():
+                        return
             except Exception as exc:
                 logger.debug("Mnemosyne could not register Hermes auxiliary LLM backend: %s", exc)
                 return
-            self._owns_host_llm_backend = True
-            _host_llm_owner_count += 1
+            if take_lease:
+                _host_llm_skipped_users.discard(self)
+                self._owns_host_llm_backend = True
+                _host_llm_owner_count += 1
+            else:
+                _host_llm_skipped_users.add(self)
 
-    def _release_host_llm_backend_ownership(self) -> None:
-        """Release this provider's lease and clear only after the final owner."""
-        global _host_llm_owner_count
+    def _release_host_llm_backend_ownership(self, *, keep_registered: bool = False) -> None:
+        """Release one lifecycle and finish deferred cleanup after its last user."""
+        global _host_llm_owner_count, _host_llm_cleanup_pending
         with _host_llm_lock:
-            if not self._owns_host_llm_backend:
-                return
-            self._owns_host_llm_backend = False
-            _host_llm_owner_count = max(0, _host_llm_owner_count - 1)
-            if _host_llm_owner_count == 0:
+            _host_llm_skipped_users.discard(self)
+            if self._owns_host_llm_backend:
+                self._owns_host_llm_backend = False
+                _host_llm_owner_count -= 1
+                if _host_llm_owner_count == 0 and not keep_registered:
+                    _host_llm_cleanup_pending = True
+            if (
+                not keep_registered
+                and _host_llm_cleanup_pending
+                and not _host_llm_owner_count
+                and not _host_llm_skipped_users
+            ):
+                _host_llm_cleanup_pending = False
                 try:
                     from hermes_memory_provider.hermes_llm_adapter import unregister_hermes_host_llm
                     unregister_hermes_host_llm()
@@ -2079,12 +2110,36 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._reflect_disabled_for_cron = _coerce_bool(disabled_for_cron, self._reflect_disabled_for_cron)
 
         max_calls = kwargs.get("max_calls_per_session", kwargs.get("reflect_max_calls_per_session"))
+        max_calls_source = "initialize() argument"
         if max_calls is None:
             max_calls = reflect_cfg.get("max_calls_per_session")
+            if kwargs.get("reflect") is None and max_calls is not None:
+                max_calls_source = self._config_source("reflect")
         if max_calls is None:
             max_calls = self._read_config_key("reflect_max_calls_per_session")
+            if max_calls is not None:
+                max_calls_source = self._config_source("reflect_max_calls_per_session")
         if max_calls is not None:
             self._reflect_max_calls_per_session = _coerce_optional_int(max_calls, self._reflect_max_calls_per_session)
+            self._reflect_max_calls_source = max_calls_source
+
+        session_end = kwargs.get("session_end_consolidation")
+        session_end_source = "initialize() argument"
+        if session_end is None:
+            session_end = self._read_config_key("session_end_consolidation")
+            if session_end is not None:
+                session_end_source = self._config_source("session_end_consolidation")
+        if session_end is not None:
+            self._session_end_consolidation = _coerce_bool(session_end, True)
+            self._session_end_source = session_end_source
+        else:
+            # An older Core does not map the env var, so read it directly.
+            raw = os.environ.get("MNEMOSYNE_SESSION_END_CONSOLIDATION")
+            self._session_end_consolidation = _coerce_bool(raw, True)
+            self._session_end_source = (
+                "environment MNEMOSYNE_SESSION_END_CONSOLIDATION" if raw else "default"
+            )
+        self._log_consolidation_settings()
 
         # vector_type: pass through to BeamMemory if supported, log if not yet wired
         vector_type = kwargs.get("vector_type") or self._read_config_key("vector_type")
@@ -2113,8 +2168,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         shared_surface_path = kwargs.get("shared_surface_path")
         if shared_surface_path is None:
             shared_surface_path = self._read_config_key("shared_surface_path")
-        if shared_surface_path:
-            self._shared_surface_path = Path(str(shared_surface_path)).expanduser()
+        self._shared_surface_path = (
+            Path(str(shared_surface_path)).expanduser() if shared_surface_path else None
+        )
 
         # skip_contexts: kwargs > config.yaml > env var (already set in __init__)
         _skip_raw = kwargs.get("skip_contexts")
@@ -2126,6 +2182,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 self._skip_contexts = _parsed if _parsed else set()
             elif isinstance(_skip_raw, (list, tuple, set)):
                 self._skip_contexts = set(str(s).strip() for s in _skip_raw if str(s).strip())
+
+        read_only = kwargs.get("read_only_contexts")
+        if read_only is None:
+            read_only = self._read_config_key("read_only_contexts")
+        if read_only is None:
+            read_only = os.environ.get("MNEMOSYNE_READ_ONLY_CONTEXTS", "")
+        if isinstance(read_only, str):
+            read_only = read_only.split(",")
+        self._read_only_contexts = {
+            context.strip().lower() for context in read_only
+            if isinstance(context, str) and context.strip()
+        } if isinstance(read_only, (list, tuple, set)) else set()
 
         # sync_roles: which conversation roles to autosave in sync_turn().
         # Default ["user"] avoids assistant transcript noise in automatic memory.
@@ -2156,11 +2224,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         shared_surface_read = kwargs.get("shared_surface_read")
         if shared_surface_read is None:
             shared_surface_read = self._read_config_key("shared_surface_read")
-        if shared_surface_read is not None:
-            if isinstance(shared_surface_read, str):
-                self._shared_surface_read = shared_surface_read.lower() in ("true", "1", "yes", "on")
-            else:
-                self._shared_surface_read = bool(shared_surface_read)
+        self._shared_surface_read = (
+            shared_surface_read.lower() in ("true", "1", "yes", "on")
+            if isinstance(shared_surface_read, str) else bool(shared_surface_read)
+        )
 
         # default_scope: overrides the scope argument for remember() calls when
         # scope is not explicitly set by the caller. "session" (default) limits
@@ -2234,6 +2301,22 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             or current_write_policy()
         )
 
+    _READ_ONLY_TOOLS = frozenset({
+        "mnemosyne_recall", "mnemosyne_recall_canonical", "mnemosyne_get",
+        "mnemosyne_stats", "mnemosyne_triple_query", "mnemosyne_graph_query",
+        "mnemosyne_scratchpad_read",
+    })
+
+    def _read_only_tool_allowed(self, tool_name: str) -> bool:
+        return tool_name in self._READ_ONLY_TOOLS or (
+            tool_name in ("mnemosyne_shared_recall", "mnemosyne_shared_stats")
+            and self._shared_surface_read
+        )
+
+    def _is_read_only_context(self) -> bool:
+        context = str(getattr(self, "_agent_context", "") or "").strip().lower()
+        return context in getattr(self, "_read_only_contexts", ())
+
     def _read_config_key(self, key: str) -> Any:
         """Read a single key, checking Hermes config first, then Mnemosyne config.
 
@@ -2256,6 +2339,34 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return val
 
         return None
+
+    def _config_source(self, key: str) -> str:
+        """Name where _read_config_key() found ``key``, for the startup log."""
+        from mnemosyne.core.config import get_config
+
+        if read_hermes_config_key(getattr(self, "_hermes_home", None), key) is not None:
+            return "Hermes config.yaml"
+        config = get_config()
+        if key in getattr(config, "_yaml_cache", {}):
+            return str(config.config_path)
+        return f"environment MNEMOSYNE_{key.upper()}"
+
+    def _log_consolidation_settings(self) -> None:
+        """Log the effective consolidation guardrails and flag an ignored env var."""
+        settings = (
+            ("session_end_consolidation", "MNEMOSYNE_SESSION_END_CONSOLIDATION",
+             self._session_end_consolidation, self._session_end_source, lambda raw: _coerce_bool(raw, True)),
+            ("reflect max_calls_per_session", "MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION",
+             self._reflect_max_calls_per_session, self._reflect_max_calls_source, lambda raw: _coerce_optional_int(raw, 3)),
+        )
+        for name, env, value, source, parse in settings:
+            logger.info("Mnemosyne: %s=%s (source: %s)", name, value, source)
+            raw = os.environ.get(env)
+            if raw and source != "default" and not source.startswith("environment") and parse(raw) != value:
+                logger.warning(
+                    "Mnemosyne: %s is set but ignored because %s takes precedence (%s=%s)",
+                    env, source, name, value,
+                )
 
     def _configured_tool_schemas(self) -> List[Dict[str, Any]]:
         """Return schemas filtered by memory.mnemosyne.tools, if configured.
@@ -2287,12 +2398,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             raise ValueError(f"Unknown Mnemosyne tool(s) in memory.mnemosyne.tools: {bad}. Known tools: {known}")
         return [available[name] for name in configured]
 
-    def _configured_tool_names(self) -> Set[str]:
-        return {schema["name"] for schema in self._configured_tool_schemas()}
-
     def has_tool(self, tool_name: str) -> bool:
         """Return whether a tool is currently exposed by this provider."""
-        return tool_name in self._configured_tool_names()
+        return any(schema["name"] == tool_name for schema in self.get_tool_schemas())
 
     def _reflection_skip_response(self, reason: str, trigger: str) -> Dict[str, Any]:
         """Structured skip payload for reflection/sleep guardrails."""
@@ -2325,6 +2433,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             {"key": "auto_sleep", "description": "Auto-run sleep() when working memory exceeds threshold. Set false to disable. Backward-compatible with MNEMOSYNE_AUTO_SLEEP_ENABLED env var.", "default": True},
             {"key": "sleep_threshold", "description": "Working memory count before auto-sleep triggers", "default": 50},
             {"key": "reflect", "description": "Reflection/sleep guardrails. Supports disabled_for_cron (default true) and max_calls_per_session (default 3; negative disables cap). Env: MNEMOSYNE_REFLECT_DISABLED_FOR_CRON, MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION.", "default": {"disabled_for_cron": True, "max_calls_per_session": 3}},
+            {"key": "session_end_consolidation", "description": "Run sleep() when a session ends. Set false to leave consolidation to auto-sleep, mnemosyne_sleep or your scheduler. Env: MNEMOSYNE_SESSION_END_CONSOLIDATION.", "default": True},
             {"key": "vector_type", "description": "Vector storage type (note: not yet wired to BeamMemory at runtime; reserved for future use)", "choices": ["float32", "int8", "bit"], "default": "int8"},
             {"key": "ignore_patterns", "description": "Regex patterns to filter from memory storage (one per line in config, or comma-separated). Memories matching any pattern are skipped.", "default": []},
             {"key": "write_classifier", "description": "Write admission mode. 'off' applies only ignore_patterns; 'warn' runs noise and secret classification but allows classified writes; 'strict' rejects classified writes. An initialize() kwarg overrides memory.mnemosyne.write_classifier in Hermes config.", "choices": ["off", "warn", "strict"], "default": "off"},
@@ -2332,6 +2441,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             {"key": "shared_surface_path", "description": "SQLite path for shared surface memories. Default is <mnemosyne>/data/shared/mnemosyne.db.", "default": "data/shared/mnemosyne.db"},
             {"key": "shared_surface_read", "description": "When true, mnemosyne_recall merges shared-surface results into private bank recall, tagging each result with its bank ('private' or 'surface'). Default false.", "default": False},
             {"key": "skip_contexts", "description": "Agent contexts where Mnemosyne should skip initialization. Comma-separated list. Defaults to 'cron,flush,subagent,background,skill_loop'. Set to empty string to enable all contexts. Also configurable via MNEMOSYNE_SKIP_CONTEXTS env var.", "default": "cron,flush,subagent,background,skill_loop"},
+            {"key": "read_only_contexts", "description": "Comma-separated agent contexts with read-only memory access. Also configurable via MNEMOSYNE_READ_ONLY_CONTEXTS.", "default": ""},
             {"key": "sync_roles", "description": "Conversation roles to autosave in sync_turn(). List of role names: 'user', 'assistant'. Default ['user'] saves user turns only to avoid assistant transcript noise. Set to ['user', 'assistant'] only if assistant transcript autosave is explicitly wanted, or [] to disable conversation autosave entirely. Does not affect explicit mnemosyne_remember calls. Identity signal capture is gated by user sync — excluding 'user' also disables identity extraction. Also configurable via MNEMOSYNE_SYNC_ROLES env var.", "default": ["user"]},
             {"key": "default_scope", "description": "Default scope for remember() calls when not explicitly specified. 'session' (default) limits memories to the current session. 'global' persists memories across sessions.", "choices": ["session", "global"], "default": "session"},
             {"key": "tools", "description": "Optional list of Mnemosyne tool names to expose to Hermes. Omit or set null to expose all tools. Set [] to expose no tools while keeping memory context/prefetch enabled. Unknown names raise a clear startup/config error.", "default": None},
@@ -2515,22 +2625,17 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # Apply provider-specific config from kwargs (Hermes-passed) or config.yaml fallback
         self._apply_provider_config(kwargs)
 
-        # Release a former primary lease before the skip context registers its
-        # backend. Releasing the final lease afterwards would clear that backend.
-        if self._agent_context in self._skip_contexts:
-            self._release_host_llm_backend_ownership()
+        read_only_context = self._is_read_only_context()
+        skip_context = self._agent_context in self._skip_contexts and not read_only_context
+        if skip_context:
+            self._release_host_llm_backend_ownership(keep_registered=True)
 
-        if self._agent_context in self._skip_contexts:
-            # Skip contexts retain their existing process-global registration.
-            # A primary registers only when its successful init acquires a lease,
-            # so a failed new primary cannot replace or clear this backend.
-            with _host_llm_lock:
-                try:
-                    from hermes_memory_provider.hermes_llm_adapter import register_hermes_host_llm
-                    if register_hermes_host_llm():
-                        logger.info("Mnemosyne registered Hermes auxiliary LLM backend for memory operations")
-                except Exception as exc:
-                    logger.debug("Mnemosyne could not register Hermes auxiliary LLM backend: %s", exc)
+        if read_only_context:
+            # Like skipped contexts, publish Hermes routing before DB work.
+            self._acquire_host_llm_backend_ownership(keep_existing=True)
+
+        if skip_context:
+            self._acquire_host_llm_backend_ownership(take_lease=False)
             if had_beam:
                 self._unavailable_reason_code = "reset_by_reinit"
                 self._unavailable_reason = (
@@ -2606,10 +2711,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._init_error = e
             self._unavailable_reason_code = "init_failed"
             self._unavailable_reason = ""
-            # A failed re-init releases only its own former primary lease.
-            # New failed primaries never registered a backend, so they must not
-            # clear an existing skip-context or peer registration.
-            self._release_host_llm_backend_ownership()
+            # Read-only initialization publishes routing before opening the
+            # database, so its lease survives the failure until shutdown.
+            if not read_only_context:
+                self._release_host_llm_backend_ownership()
 
         # C13: activate AFTER the BeamMemory init result is known. If
         # init succeeded (_beam is set) the provider is the live memory
@@ -2630,11 +2735,16 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._beam.canonical_owner_id = self._canonical_owner()
             self._beam.agent_context = self._agent_context
             self._activate_in_module()
-            self._acquire_host_llm_backend_ownership()
+            if not read_only_context:
+                self._acquire_host_llm_backend_ownership()
             self._init_audit_log()
 
 
     def system_prompt_block(self) -> str:
+        if self._beam and self._is_read_only_context():
+            return self._with_persona_block(
+                "# Mnemosyne Memory\nRead-only in this context. Use mnemosyne_recall to search."
+            )
         if self._beam:
             # Merge resolution (PR #106 + C27): keep PR #106's description
             # update that adds "identity" to the recognized memory kinds
@@ -2699,8 +2809,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         The profile selects which sources to merge (default: just the memory
         ``bank``), the recall knobs, and the filter/dedup toggles. The default
         ``general`` profile reproduces the prior single-source behavior exactly."""
-        if not self._beam or self._agent_context in self._skip_contexts:
+        if not self._beam or (self._agent_context in self._skip_contexts and not self._is_read_only_context()):
             return ""
+        if self._is_read_only_context() and self._agent_context.strip().lower() == "cron":
+            from mnemosyne.core.query_sanitize import strip_hermes_cron_envelope
+
+            query = strip_hermes_cron_envelope(query)
         query = _sanitize_prefetch_query(query)
         profile = _resolve_profile(self._prefetch_profile)
         blocks: List[str] = []
@@ -2785,6 +2899,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 ledger=self._verbatim_ledger,
                 active_session_id=getattr(self, "_active_session_id", ""),
                 lock=self._ensure_beam_access_lock(),
+                track_recall=not self._is_read_only_context(),
             )
         except Exception as e:
             logger.debug("Mnemosyne prefetch failed: %s", e)
@@ -2898,7 +3013,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "", messages=None) -> None:
         """Persist the turn to Mnemosyne episodic memory."""
-        if not self._beam or self._agent_context in self._skip_contexts:
+        if self._is_read_only_context() or not self._beam or self._agent_context in self._skip_contexts:
             return
         ledger_session_id = str(session_id or "").strip()
         ledger = getattr(self, "_verbatim_ledger", None)
@@ -2924,6 +3039,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._ensure_beam_access_lock():
+                if self._is_read_only_context():
+                    return
                 ledger_session_id = str(session_id or "").strip()
                 if ledger_session_id and not getattr(self, "_active_session_id", ""):
                     self._active_session_id = ledger_session_id
@@ -3106,6 +3223,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def _auto_sleep_snapshot_locked(self):
         """Return one immutable auto-sleep snapshot while Beam is locked."""
+        if self._is_read_only_context():
+            return None
         beam = self._beam
         if beam is None:
             return None
@@ -3152,8 +3271,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 def _sleep_isolated():
                     started = time.perf_counter()
                     try:
-                        BeamClass = _get_beam_class()
                         with beam_lock:
+                            if self._is_read_only_context():
+                                return
+                            BeamClass = _get_beam_class()
                             sleep_beam = BeamClass(**sleep_args)
                             result = sleep_beam.sleep()
                     except Exception as inner:
@@ -3170,7 +3291,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         """Return configured tool schemas; independent of Beam initialization state."""
-        return self._configured_tool_schemas()
+        schemas = self._configured_tool_schemas()
+        if self._is_read_only_context():
+            return [schema for schema in schemas if self._read_only_tool_allowed(schema["name"])]
+        return schemas
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         # Keep the live Beam stable for the entire operation. In particular,
@@ -3180,6 +3304,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def _handle_tool_call_locked(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         """Dispatch one tool while the provider-wide Beam lock is held."""
+        if self._is_read_only_context() and not self._read_only_tool_allowed(tool_name):
+            return json.dumps({"error": "Mnemosyne is read-only in this context."})
         if tool_name == "mnemosyne_batch" and bool(args.get("dry_run", False)):
             try:
                 if not self.has_tool(tool_name):
@@ -3594,6 +3720,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if isinstance(value, str) and value.strip():
                 filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
 
+        tracking = {"_track_recall": False} if self._is_read_only_context() else {}
+        recall_kwargs.update(tracking)
         recall_payload = self._beam.recall(query, **recall_kwargs, **filter_kwargs)
         explain_payload = None
         if explain:
@@ -3619,7 +3747,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if self._surface_beam is not None:
                 try:
                     surface_results = self._surface_beam.recall(
-                        query, top_k=top_k, **filter_kwargs
+                        query, top_k=top_k, **filter_kwargs, **tracking
                     )
                     for r in surface_results:
                         r["shared_surface"] = True
@@ -3744,7 +3872,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return json.dumps({"error": "query is required"})
         top_k = int(args.get("limit", 5))
         results = []
-        for r in self._surface_beam.recall(query, top_k=top_k):
+        tracking = {"_track_recall": False} if self._is_read_only_context() else {}
+        for r in self._surface_beam.recall(query, top_k=top_k, **tracking):
             r = dict(r)
             r["shared_surface"] = True
             r["bank"] = self._shared_surface_bank
@@ -4063,6 +4192,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     if gists_table is not None:
                         conn.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
                     conn.execute("DELETE FROM working_memory WHERE id = ?", (memory_id,))
+                    if not target_beam._memory_has_surviving_parent(conn, memory_id):
+                        target_beam._delete_memory_validation_history(conn, memory_id)
                 elif action == "update":
                     conn.execute(
                         "UPDATE working_memory SET content = ?, validator = ?, "
@@ -5020,6 +5151,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._turn_count = turn_number
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
+        if self._is_read_only_context():
+            return
         # Bound the consolidation call so a slow LLM (e.g., a Hermes-routed
         # network call) cannot block Hermes shutdown indefinitely. Mirrors
         # the daemon-thread pattern already used by _maybe_auto_sleep above:
@@ -5029,6 +5162,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.info("Mnemosyne session end — running consolidation")
             timeout = self.SESSION_END_SLEEP_TIMEOUT_SECONDS
             with self._ensure_beam_access_lock():
+                if self._is_read_only_context():
+                    return
+                if not self._session_end_consolidation:
+                    logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(
+                        self._reflection_skip_response("session_end_consolidation_disabled", "session_end")))
+                    return
                 skip = self._reserve_reflection_budget("session_end")
                 if skip is not None:
                     logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(skip))
@@ -5052,6 +5191,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 started = time.perf_counter()
                 try:
                     with beam_lock:
+                        if self._is_read_only_context():
+                            return
                         BeamClass = _get_beam_class()
                         sleep_beam = BeamClass(**sleep_args)
                         result = sleep_beam.sleep()
@@ -5073,6 +5214,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.debug("Mnemosyne session-end sleep failed: %s", e)
 
     def on_memory_write(self, action: str, target: str, content: str) -> None:
+        if self._is_read_only_context():
+            return
         if action not in ("add", "replace"):
             return
         try:
@@ -5082,6 +5225,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._ensure_beam_access_lock():
+                if self._is_read_only_context():
+                    return
                 beam = self._beam
                 if beam is None:
                     return
@@ -5124,9 +5269,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         drain_timed_out = thread is not None and thread.is_alive()
         self._session_end_thread = None
 
-        # Only a successfully initialized primary provider owns a backend lease.
-        # Releasing a non-owner (skip context or failed initialization) is a no-op;
-        # the final owner clears the global backend.
+        # The last lease schedules cleanup. A live skipped peer may still
+        # need the route, in which case its shutdown completes cleanup.
         self._release_host_llm_backend_ownership()
         # The consolidation worker owns this lock while sleeping. After the
         # bounded drain expires, reacquiring it here would turn the timeout into

@@ -254,20 +254,30 @@ def test_no_type_error_retry_or_refund(provider, monkeypatch):
     assert snapshot(provider) == before
 
 
-def test_default_apply_retains_heuristic_and_apply_audit(provider, monkeypatch):
-    """Missing dry_run still applies, gated as before, even with LLM flag off."""
-    monkeypatch.setattr(provider.lcd, "LLM_CONFLICT_DETECTION_ENABLED", False)
+def test_default_apply_confirms_and_records_apply_audit(provider):
+    """Missing dry_run applies LLM-confirmed pairs and audits the run."""
     before = snapshot(provider)
     result = execute(provider, {})
     assert result["status"] == "resolved" and result["invalidated"] == 3
     assert provider.p._reflect_calls_this_session == 1
-    assert not provider.transport_calls and not costs(provider)
+    assert len(provider.transport_calls) == 3
     after = snapshot(provider)
     assert after["memories"] != before["memories"]
     assert provider.cache._cache_version > before["cache_memory"][2]
     events = provider.audit.query()
     assert events[0]["action"] == "resolve_conflicts"
     assert json.loads(events[0]["metadata_json"])["invalidated"] == 3
+
+
+def test_apply_with_llm_flag_off_changes_nothing(provider, monkeypatch):
+    """Heuristics alone never supersede, so there is no apply to audit."""
+    monkeypatch.setattr(provider.lcd, "LLM_CONFLICT_DETECTION_ENABLED", False)
+    before = snapshot(provider)
+    result = execute(provider, {})
+    assert result["status"] == "no_op" and result["pairs_flagged"] == 3
+    assert result["invalidated"] == result["conflicts_resolved"] == 0
+    assert not provider.transport_calls and not costs(provider)
+    assert snapshot(provider) == before
 
 
 def test_restricted_and_unknown_tools_do_not_execute(provider, tmp_path):

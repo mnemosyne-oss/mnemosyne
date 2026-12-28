@@ -124,7 +124,7 @@ def test_retry_validation_failure_is_reported_not_raised(monkeypatch):
     assert provider._beam is None
     assert provider._retry_init_args is not None
 
-    def _bad_tools_config(self, key):
+    def _bad_tools_config(self, key, *, hermes_home=None):
         return ["not_a_real_tool"] if key == "tools" else None
 
     monkeypatch.setattr(MnemosyneMemoryProvider, "_read_config_key", _bad_tools_config)
@@ -143,7 +143,7 @@ def test_retry_validation_failure_is_reported_not_raised(monkeypatch):
 
 def test_explicit_initialize_still_raises_validation_error(monkeypatch):
     """The retry path's new except must not swallow #1063 for a direct call."""
-    def _bad_tools_config(self, key):
+    def _bad_tools_config(self, key, *, hermes_home=None):
         return ["not_a_real_tool"] if key == "tools" else None
 
     monkeypatch.setattr(MnemosyneMemoryProvider, "_read_config_key", _bad_tools_config)

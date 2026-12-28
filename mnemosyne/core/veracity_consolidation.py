@@ -402,6 +402,12 @@ class ConsolidatedFact:
     all_mentions_attributed: bool = False
 
 
+@dataclass(frozen=True)
+class _DrainFleetScope:
+    banks: List[Path]
+    excluded_dirs: List[str]
+
+
 class VeracityConsolidator:
     """
     Bayesian confidence consolidation with conflict detection.
@@ -865,8 +871,8 @@ class VeracityConsolidator:
             (fact_a_id, fact_b_id), Path(self.db_path), banks=banks
         )
 
-    def _enumerate_fleet_banks(self) -> Optional[List[Path]]:
-        """The census walk for one drain pass, or ``None`` to let each probe walk.
+    def _enumerate_fleet_banks(self) -> Optional[_DrainFleetScope]:
+        """Candidates and applied exclusions from one walk, or ``None`` to fall back.
 
         ``None`` whenever the gate would not walk anyway (disabled, no fleet),
         and when the walk fails or the root is gone; each probe then resolves
@@ -884,13 +890,16 @@ class VeracityConsolidator:
             if root is None:
                 return None
             root = root.resolve()
-            banks = fleet_census.discover_banks(root)
+            if not root.is_dir():
+                return None
+            excluded_dirs = fleet_census.resolve_exclusions(root)
+            banks = fleet_census.discover_banks(root, exclude=excluded_dirs)
             # Empty is a real answer only while the root is there. The walk
             # also returns [] for a missing root, and banks=[] would then skip
             # profiles that are back by the time of the probe.
             if not banks and not root.is_dir():
                 return None
-            return banks
+            return _DrainFleetScope(banks, excluded_dirs)
         except Exception:
             logger.warning(
                 "federation handshake: fleet enumeration failed", exc_info=True
@@ -1096,7 +1105,15 @@ class VeracityConsolidator:
         # A drain with the handshake off must not absorb a caller that has it
         # on: its rerun would write that caller's pair unchecked.
         key = (os.path.realpath(self.db_path), self._handshake_on())
+        # Nor may one that follows the environment absorb a pinned caller:
+        # the variable can be switched off while the drain runs. The reverse
+        # is safe, so a caller with it on joins a drain pinned on.
+        pinned_on = (key[0], True, "pinned")
+        if self._federation_probe is not None:
+            key += ("pinned",)
         with _DRAIN_GUARD:
+            if key[1] and pinned_on in _DRAINS:
+                key = pinned_on
             if key in _DRAINS:
                 _DRAINS[key] = True
                 return 0
@@ -1117,13 +1134,16 @@ class VeracityConsolidator:
                 with _DRAIN_GUARD:
                     _DRAINS.pop(key, None)
 
-    def _probe_queued(self, item, banks: Optional[List[Path]]):
+    def _probe_queued(self, item, scope: Optional[_DrainFleetScope]):
         """One queued pair's gate decision, or ``_PROBE_FAILED``."""
         fact_a_id, fact_b_id = item["fact_a_id"], item["fact_b_id"]
         try:
-            if banks is None:
+            if scope is None:
                 return self._federation_gate(fact_a_id, fact_b_id)
-            return self._federation_gate(fact_a_id, fact_b_id, banks=banks)
+            decision = self._federation_gate(fact_a_id, fact_b_id, banks=scope.banks)
+            if decision is not None:
+                decision.excluded_dirs = list(scope.excluded_dirs)
+            return decision
         except Exception:
             # The handshake contract is to classify, not to raise; anything
             # escaping it is a defect, and the queue -- not the caller's
@@ -1172,11 +1192,15 @@ class VeracityConsolidator:
         """
         settled = 0
         try:
-            self.conn.execute(self._PENDING_PAIR_TABLE_DDL)
-            queued = self.conn.execute(
-                "SELECT fact_a_id, fact_b_id, conflict_type, created_at "
-                "FROM conflict_probe_pending ORDER BY created_at"
-            ).fetchall()
+            # Under the write lock, so a thread sharing this consolidator
+            # cannot be halfway through removing rows.
+            with self._write_lock:
+                self.conn.execute(self._PENDING_PAIR_TABLE_DDL)
+                queued = self.conn.execute(
+                    "SELECT fact_a_id, fact_b_id, conflict_type, created_at "
+                    "FROM conflict_probe_pending ORDER BY created_at"
+                ).fetchall()
+                uncommitted = self.conn.in_transaction
         except sqlite3.Error:
             logger.warning(
                 "federation handshake: could not read the pending-pair queue",
@@ -1187,6 +1211,12 @@ class VeracityConsolidator:
         bank = os.path.realpath(self.db_path) if self.db_path else None
         if bank is None or str(self.db_path) == ":memory:":
             bank = id(self)
+        # A forgotten or re-queued row never comes back under its old key.
+        # Skipped while a transaction is open: its deletes may roll back.
+        if not (in_caller_transaction or uncommitted):
+            live = {_refusal_key(bank, item) for item in queued}
+            for key in [k for k in list(_REFUSALS) if k[0] == bank and k not in live]:
+                _REFUSALS.pop(key, None)
         now = time.monotonic()
         backing_off = self._handshake_on()  # nothing to wait for when off
         queued = [
@@ -1202,15 +1232,15 @@ class VeracityConsolidator:
         # budget, so no pair ever settles. Each pair is still settled before
         # the next one is probed. A bank created after the walk is not seen
         # until the list is refreshed; the age counts from the end of the walk.
-        banks, walked_at, walk_s = None, None, 0.0
+        scope, walked_at, walk_s = None, None, 0.0
 
         for item in queued:
             now = time.monotonic()
             if walked_at is None or now - walked_at > max(_DRAIN_SCOPE_MAX_AGE_S, 10 * walk_s):
-                banks = self._enumerate_fleet_banks()
+                scope = self._enumerate_fleet_banks()
                 walked_at = time.monotonic()
                 walk_s = walked_at - now
-            decision = self._probe_queued(item, banks)
+            decision = self._probe_queued(item, scope)
             if decision is _PROBE_FAILED:
                 continue
             fact_a_id = item["fact_a_id"]
@@ -1232,6 +1262,7 @@ class VeracityConsolidator:
                         _REFUSALS.pop(_refusal_key(bank, item), None)
                         continue  # The pair was removed or replaced while probing.
                     endpoints_exist = bool(pending[0])
+                    self._ensure_pair_lookup_index(cursor)
                     # A row already there (either orientation) settles the
                     # pair. Inserting would hit the unique index and keep it
                     # queued for good; nothing is written, so nothing stamped.
@@ -1283,6 +1314,22 @@ class VeracityConsolidator:
         return settled
 
     
+    @staticmethod
+    def _ensure_pair_lookup_index(cursor) -> None:
+        """Keep the recorded-pair lookup off a full scan of ``conflicts``.
+
+        A bank that predates the unique index, or that E8 refused for holding
+        duplicates, has nothing to search. A non-unique index accepts them.
+        """
+        if cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_conflicts_pair_norm'"
+        ).fetchone() is None:
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conflicts_pair_lookup "
+                "ON conflicts (min(fact_a_id, fact_b_id), max(fact_a_id, fact_b_id))"
+            )
+
     def _stamp_if_already_superseded(self, cursor, conflict_id: int,
                                      fact_a_id: str, fact_b_id: str) -> None:
         """Record a resolution that happened while the pair was queued.

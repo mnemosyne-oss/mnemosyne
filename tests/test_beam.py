@@ -1152,7 +1152,8 @@ class TestWorkingMemory:
         assert "USE TEMP B-TREE" not in global_plan
         assert "USE TEMP B-TREE" not in session_plan
 
-    def test_trim_old_memories(self, temp_db):
+    def test_trim_old_memories(self, temp_db, monkeypatch):
+        monkeypatch.setenv("MNEMOSYNE_WM_HARD_EXPIRY", "1")  # opt-in (#1406)
         beam = BeamMemory(session_id="s1", db_path=temp_db)
         # Insert old memory directly
         conn = sqlite3.connect(temp_db)
