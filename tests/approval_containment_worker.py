@@ -139,7 +139,8 @@ elif mode == "unreadable":
     else:
         # The host may answer with defaults when its file is damaged.
         approval["value"] = False
-        text = {"malformed": "memory: [unclosed\n", "not_mapping": "- just\n- a list\n"}[how]
+        text = {"malformed": "memory: [unclosed\n", "not_mapping": "- just\n- a list\n",
+                "bad_section": "memory:\n  - write_approval\n"}[how]
         (root / "a/config.yaml").write_text(text)
     response = json.loads(a.handle_tool_call("mnemosyne_apply_pending", {"pending_ids": [pid]}))
     direct = json.loads(a._handle_apply_pending({"pending_ids": [pid]}))

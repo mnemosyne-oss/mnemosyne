@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 
 from mnemosyne.core._connection_gc import collect_connection_cycles
 from mnemosyne.core.config import get_config, resolve_beam_runtime, peek, confirms_opt_in
+from mnemosyne.core.connection_release import claim_connection, instance_connection
 from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
 from mnemosyne.core.journal import journal_mode
 from mnemosyne.core.recall_provenance import append_recall_provenance
@@ -727,13 +728,16 @@ def _english_quote_spans(content: str):
         starts_decade = delimiter in "'‘" and _EN_DECADE_RE.match(content, end) is not None
         if starts_decade and not introduction_at(start):
             continue
-        if closing in decade_openings and _EN_EM_ELISION_RE.match(content, end):
-            # Keep an elision inside the quote unless there is a new speech introduction.
+        if delimiter in "'‘" and _EN_EM_ELISION_RE.match(content, end):
+            # An unintroduced 'em is an elision, not the start of quoted speech.
             intro = introduction_at(start)
             introduces_speech = intro is not None and intro["speech"] is not None
             if not introduces_speech and not (
                 content.startswith("Em", end)
-                and _EN_EM_SPEECH_TAG_RE.search(content, max(0, start - 64), start)
+                and (
+                    (intro is not None and intro[0].startswith(":"))
+                    or _EN_EM_SPEECH_TAG_RE.search(content, max(0, start - 64), start)
+                )
             ):
                 continue
         starts_clause = (
@@ -807,6 +811,14 @@ def _english_quote_spans(content: str):
             last_end = end
 
 
+_EN_HEDGE = r"(?:do\s+not|don['’]t)\s+think(?:\s+that)?"
+_EN_PREFERENCE_QUALIFIER = re.compile(
+    rf"\b(?:(?P<condition>if|unless|whether)(?:\s+I(?:\s+[a-z]+ly,?)*\s+{_EN_HEDGE})?"
+    rf"|{_EN_HEDGE})\s+\Z", re.I
+)
+_EN_PREFERENCE_CONTRAST = re.compile(r"\bbut\s+(?=I\b)", re.I)
+
+
 def _english_preference_matches(pattern: re.Pattern[str], content: str):
     """Skip matches that start inside quotes, preserving quoted objects."""
     quotes = _english_quote_spans(content)
@@ -818,8 +830,16 @@ def _english_preference_matches(pattern: re.Pattern[str], content: str):
         if span is not None and span[0] <= match.start():
             pos = span[1]
             continue
-        yield match
         pos = match.end()
+        qualifier = _EN_PREFERENCE_QUALIFIER.search(content, max(0, match.start() - 64), match.start())
+        if not qualifier:
+            yield match
+        elif not qualifier['condition']:
+            # Resume the same quote-aware scan at the first direct contrast.
+            for contrast in _EN_PREFERENCE_CONTRAST.finditer(content, match.start(1), match.end()):
+                if pattern.match(content, contrast.end()):
+                    pos = contrast.end()
+                    break
 
 
 # A question states no instruction and no preference (#1527). English and
@@ -2062,6 +2082,10 @@ def _detect_vec_type(conn: sqlite3.Connection) -> str:
             cursor.execute("RELEASE SAVEPOINT vec_type_probe")
             return True
         except Exception:
+            if not conn.in_transaction:
+                # SQLite rolled back the whole transaction (I/O error, disk
+                # full), so the savepoint is gone. Report that error.
+                raise
             cursor.execute("ROLLBACK TO SAVEPOINT vec_type_probe")
             cursor.execute("RELEASE SAVEPOINT vec_type_probe")
             return False
@@ -7824,8 +7848,14 @@ class BeamMemory:
         self._extraction_buffer = []  # Buffer for batch extraction
         self._event_emitter = event_emitter  # Streaming event callback
         self.db_path = self.db_path.expanduser().resolve()
+        with instance_connection(self.db_path):
+            self._open_storage()
+
+    def _open_storage(self) -> None:
+        """Set up the schema, this instance's connection and its stores."""
         self.init_result = init_beam(self.db_path)
         self.conn = _get_connection(self.db_path)
+        claim_connection(self.conn, self)
 
         # E6: ensure schema split + auto-migrate legacy TripleStore rows
         # to AnnotationStore. Honors MNEMOSYNE_AUTO_MIGRATE=0 for operators

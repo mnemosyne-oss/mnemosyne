@@ -180,6 +180,10 @@ embedding separately from `vec_working` index coverage. `--repair-vec-working`
 copies existing embeddings into the index; it does not create embeddings for
 vectorless rows.
 
+English MEMORIA extraction skips preference matches immediately qualified by
+`if`, `unless`, `whether`, or `don't think` (including `do not think`).
+This affects new derived preferences only; the original text is preserved.
+
 Human-readable `recall` output reads the current full content of selected
 working-memory, episodic-memory and MEMORIA hits. Ranking and scores stay the
 same; public `recall()` results, JSON output and cached payloads retain their

@@ -523,16 +523,376 @@ def test_initialize_takes_read_only_policy_from_the_new_home(
     home_a = _seed_home(tmp_path, "policy-home-a")
     home_b = _seed_home(tmp_path, "policy-home-b")
     provider = register_memory_provider(_RegisteringCtx())
+    try:
+        fake_host["home"] = str(home_a)
+        provider.initialize(
+            "sess-a", hermes_home=str(home_a), agent_context=a_context,
+            read_only_contexts="cron",
+        )
+        provider.initialize(
+            "sess-b", hermes_home=str(home_b), agent_context=b_context,
+            read_only_contexts="cron",
+        )
 
-    fake_host["home"] = str(home_a)
-    provider.initialize(
-        "sess-a", hermes_home=str(home_a), agent_context=a_context,
-        read_only_contexts="cron",
+        slot = provider.__dict__["_bindings"][str(home_b)]
+        assert (slot.get("beam") is not None) is b_read_only
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    "home_a_isolated, home_b_isolated",
+    [(True, False), (False, True)],
+)
+def test_a_b_a_mixed_profile_isolation_keeps_both_homes_available(
+    tmp_path, fake_host, home_a_isolated, home_b_isolated
+):
+    """Mixed per-home profile_isolation must keep both homes available across turns."""
+    home_a = _seed_home(tmp_path, "mixed-iso-a")
+    home_b = _seed_home(tmp_path, "mixed-iso-b")
+    (home_a / "config.yaml").write_text(
+        f"memory:\n  mnemosyne:\n    profile_isolation: {str(home_a_isolated).lower()}\n",
+        encoding="utf-8",
     )
-    provider.initialize(
-        "sess-b", hermes_home=str(home_b), agent_context=b_context,
-        read_only_contexts="cron",
+    (home_b / "config.yaml").write_text(
+        f"memory:\n  mnemosyne:\n    profile_isolation: {str(home_b_isolated).lower()}\n",
+        encoding="utf-8",
     )
 
-    slot = provider.__dict__["_bindings"][str(home_b)]
-    assert (slot.get("beam") is not None) is b_read_only
+    provider = register_memory_provider(_RegisteringCtx())
+    try:
+        fake_host.update(home=str(home_a), profile="profile_a")
+        provider.initialize(
+            "sess-a",
+            hermes_home=str(home_a),
+            agent_context="cron",
+            agent_identity="profile_a",
+            read_only_contexts=["cron"],
+            auto_sleep=False,
+        )
+        beam_a = provider._beam
+        memory_a = provider._memory
+        assert beam_a is not None
+        assert provider._profile_isolation_enabled is home_a_isolated
+        assert provider._is_read_only_context() is True
+        assert beam_a.remember(
+            "Home A amber lighthouse fact.", scope="global", importance=0.95
+        )
+        before_a = beam_a.conn.execute(
+            "SELECT id, recall_count, last_recalled FROM working_memory ORDER BY id"
+        ).fetchall()
+
+        # Initialize Home B with opposite profile_isolation via config.yaml (kwarg omitted).
+        fake_host.update(home=str(home_b), profile="profile_b")
+        provider.initialize(
+            "sess-b",
+            hermes_home=str(home_b),
+            agent_context="primary",
+            agent_identity="profile_b",
+            read_only_contexts=[],
+            auto_sleep=False,
+        )
+        beam_b = provider._beam
+        assert beam_b is not None
+        assert beam_b is not beam_a
+        assert provider._profile_isolation_enabled is home_b_isolated
+        assert provider._is_read_only_context() is False
+
+        # Return to Home A: Beam must stay available and read-only policy intact.
+        fake_host.update(home=str(home_a), profile="profile_a")
+        assert provider._beam is beam_a
+        assert provider._memory is memory_a
+        assert provider._profile_isolation_enabled is home_a_isolated
+        assert provider._is_read_only_context() is True
+
+        recalled_a = json.loads(
+            provider.handle_tool_call("mnemosyne_recall", {"query": "amber lighthouse"})
+        )
+        assert recalled_a.get("status") != "memory_unavailable", recalled_a
+        assert any("amber lighthouse" in row["content"] for row in recalled_a["results"])
+        blocked_a = json.loads(
+            provider.handle_tool_call("mnemosyne_remember", {"content": "Must be blocked."})
+        )
+        assert "read-only" in blocked_a["error"]
+        assert beam_a.conn.execute(
+            "SELECT id, recall_count, last_recalled FROM working_memory ORDER BY id"
+        ).fetchall() == before_a
+
+        # Return to Home B: Beam and writable mode must remain intact.
+        fake_host.update(home=str(home_b), profile="profile_b")
+        assert provider._beam is beam_b
+        assert provider._profile_isolation_enabled is home_b_isolated
+        assert provider._is_read_only_context() is False
+        stored_b = json.loads(
+            provider.handle_tool_call(
+                "mnemosyne_remember", {"content": "Home B writable memory."}
+            )
+        )
+        assert stored_b["status"] == "stored", stored_b
+    finally:
+        provider.shutdown()
+
+
+def test_isolated_init_under_another_homes_turn_selects_new_home_bank(
+    tmp_path, fake_host
+):
+    """Initializing isolated bravo under alpha's turn must select bravo's own bank."""
+    alpha = _seed_home(tmp_path, "alpha")
+    bravo = _seed_home(tmp_path, "bravo")
+    for home in (alpha, bravo):
+        (home / "config.yaml").write_text(
+            "memory:\n  mnemosyne:\n    profile_isolation: true\n",
+            encoding="utf-8",
+        )
+
+    provider = register_memory_provider(_RegisteringCtx())
+    try:
+        fake_host.update(home=str(alpha), profile="default")
+        provider.initialize(
+            "sess-alpha",
+            hermes_home=str(alpha),
+            agent_identity="primary",
+            auto_sleep=False,
+        )
+        memory_alpha = provider._memory
+        beam_alpha = provider._beam
+        assert beam_alpha is not None
+        expected_alpha_db = (
+            alpha / "mnemosyne" / "data" / "banks" / "alpha" / "mnemosyne.db"
+        ).resolve()
+        assert beam_alpha.db_path.resolve() == expected_alpha_db
+
+        # Keep alpha's turn active while initializing bravo with generic identity.
+        fake_host.update(home=str(alpha), profile="default")
+        provider.initialize(
+            "sess-bravo",
+            hermes_home=str(bravo),
+            agent_identity="primary",
+            auto_sleep=False,
+        )
+
+        # Verify alpha's slot and wrapper remain untouched.
+        assert provider._beam is beam_alpha
+        assert provider._memory is memory_alpha
+
+        bravo_key = f"{bravo}\x1fdefault"
+        slot_bravo = provider.__dict__["_bindings"][bravo_key]
+        expected_bravo_db = (
+            bravo / "mnemosyne" / "data" / "banks" / "bravo" / "mnemosyne.db"
+        ).resolve()
+        assert slot_bravo["beam"] is not None
+        assert slot_bravo["beam"].db_path.resolve() == expected_bravo_db
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("source", ["kwarg", "config_yaml"])
+def test_unconfigured_home_inherits_prior_profile_isolation(
+    tmp_path, fake_host, source
+):
+    """A home with no profile_isolation setting inherits the prior default."""
+    alpha = _seed_home(tmp_path, "alpha")
+    bravo = _seed_home(tmp_path, "bravo")
+    charlie = _seed_home(tmp_path, "charlie")
+
+    alpha_kwargs = {}
+    if source == "kwarg":
+        alpha_kwargs["profile_isolation"] = True
+    else:
+        (alpha / "config.yaml").write_text(
+            "memory:\n  mnemosyne:\n    profile_isolation: true\n",
+            encoding="utf-8",
+        )
+    (charlie / "config.yaml").write_text(
+        "memory:\n  mnemosyne:\n    profile_isolation: false\n",
+        encoding="utf-8",
+    )
+
+    provider = register_memory_provider(_RegisteringCtx())
+    try:
+        fake_host.update(home=str(alpha), profile="default")
+        provider.initialize(
+            "sess-alpha",
+            hermes_home=str(alpha),
+            agent_identity="primary",
+            auto_sleep=False,
+            **alpha_kwargs,
+        )
+        beam_alpha = provider._beam
+        assert beam_alpha is not None
+        expected_alpha_db = (
+            alpha / "mnemosyne" / "data" / "banks" / "alpha" / "mnemosyne.db"
+        ).resolve()
+        assert beam_alpha.db_path.resolve() == expected_alpha_db
+
+        # bravo has no explicit profile_isolation setting and inherits True.
+        fake_host.update(home=str(bravo), profile="default")
+        provider.initialize(
+            "sess-bravo",
+            hermes_home=str(bravo),
+            agent_identity="primary",
+            auto_sleep=False,
+        )
+        beam_bravo = provider._beam
+        assert beam_bravo is not None
+        expected_bravo_db = (
+            bravo / "mnemosyne" / "data" / "banks" / "bravo" / "mnemosyne.db"
+        ).resolve()
+        assert beam_bravo.db_path.resolve() == expected_bravo_db
+
+        # charlie explicitly disables profile_isolation and uses its unisolated DB.
+        fake_host.update(home=str(charlie), profile="default")
+        provider.initialize(
+            "sess-charlie",
+            hermes_home=str(charlie),
+            agent_identity="primary",
+            auto_sleep=False,
+        )
+        beam_charlie = provider._beam
+        assert beam_charlie is not None
+        expected_charlie_db = (
+            charlie / "mnemosyne" / "data" / "mnemosyne.db"
+        ).resolve()
+        assert beam_charlie.db_path.resolve() == expected_charlie_db
+
+        # Switching back keeps both isolated Beams intact.
+        fake_host.update(home=str(alpha), profile="default")
+        assert provider._beam is beam_alpha
+        assert provider._profile_isolation_enabled is True
+        fake_host.update(home=str(bravo), profile="default")
+        assert provider._beam is beam_bravo
+        assert provider._profile_isolation_enabled is True
+    finally:
+        provider.shutdown()
+
+
+def test_concurrent_read_only_init_does_not_hijack_other_threads_turn_binding(
+    tmp_path, monkeypatch
+):
+    """While read-only B initializes on one thread, writable A keeps its own turn slot."""
+    import contextvars
+    import sys
+    import threading
+    import types
+    from unittest.mock import Mock
+    import mnemosyne_hermes as plugin
+
+    home_a = _seed_home(tmp_path, "concurrent-a")
+    home_b = _seed_home(tmp_path, "concurrent-b")
+
+    turn_home = contextvars.ContextVar("concurrent_turn_home", default=None)
+    turn_profile = contextvars.ContextVar("concurrent_turn_profile", default=None)
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = turn_home.get
+    consts.hermes_home_key = lambda home=None: str(
+        home if home is not None else turn_home.get()
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = turn_profile.get
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    provider = register_memory_provider(_RegisteringCtx())
+    b_in_init = threading.Event()
+    allow_b_finish = threading.Event()
+    a_reached_lock = threading.Event()
+    thread_errors = []
+    real_get_beam = plugin._get_beam_class
+    real_ensure_lock = provider._ensure_beam_access_lock
+    sleep_beam = Mock()
+    sleep_constructor = Mock(return_value=sleep_beam)
+
+    try:
+        tok_a_home = turn_home.set(str(home_a))
+        tok_a_profile = turn_profile.set("profile_a")
+        try:
+            provider.initialize(
+                "sess-a",
+                hermes_home=str(home_a),
+                agent_context="primary",
+                auto_sleep=False,
+            )
+            beam_a = provider._beam
+            assert beam_a is not None
+            expected_db_a = beam_a.db_path
+            expected_session_a = beam_a.session_id
+
+            def hooked_get_beam():
+                if turn_home.get() == str(home_b):
+                    b_in_init.set()
+                    assert allow_b_finish.wait(timeout=5)
+                    return real_get_beam()
+                return sleep_constructor
+
+            monkeypatch.setattr(plugin, "_get_beam_class", hooked_get_beam)
+
+            def init_b():
+                th = turn_home.set(str(home_b))
+                tp = turn_profile.set("profile_b")
+                try:
+                    provider.initialize(
+                        "cron-b",
+                        hermes_home=str(home_b),
+                        agent_context="cron",
+                        read_only_contexts=["cron"],
+                        auto_sleep=False,
+                    )
+                except BaseException as exc:
+                    thread_errors.append(exc)
+                finally:
+                    turn_profile.reset(tp)
+                    turn_home.reset(th)
+
+            thread_b = threading.Thread(target=init_b)
+            thread_b.start()
+            assert b_in_init.wait(timeout=5)
+
+            # While B is paused mid-initialize(), A's concurrent reads still see A.
+            assert provider._is_read_only_context() is False
+            assert provider._beam is beam_a
+            assert provider.__dict__.get("_init_home") is None
+            assert provider.__dict__.get("_init_binding_key") is None
+
+            def hooked_ensure_lock():
+                if turn_home.get() == str(home_a):
+                    a_reached_lock.set()
+                return real_ensure_lock()
+
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", hooked_ensure_lock)
+
+            def end_a():
+                th = turn_home.set(str(home_a))
+                tp = turn_profile.set("profile_a")
+                try:
+                    provider.on_session_end([])
+                except BaseException as exc:
+                    thread_errors.append(exc)
+                finally:
+                    turn_profile.reset(tp)
+                    turn_home.reset(th)
+
+            thread_a = threading.Thread(target=end_a)
+            thread_a.start()
+            assert a_reached_lock.wait(timeout=5), (
+                "writable home A skipped on_session_end() before acquiring the lock"
+            )
+            allow_b_finish.set()
+            thread_b.join(timeout=5)
+            thread_a.join(timeout=5)
+            assert not thread_b.is_alive()
+            assert not thread_a.is_alive()
+            assert not thread_errors, thread_errors
+
+            sleep_constructor.assert_called_once()
+            assert sleep_constructor.call_args.kwargs["db_path"] == expected_db_a
+            assert sleep_constructor.call_args.kwargs["session_id"] == expected_session_a
+            sleep_beam.sleep.assert_called_once_with()
+        finally:
+            allow_b_finish.set()
+            turn_profile.reset(tok_a_profile)
+            turn_home.reset(tok_a_home)
+    finally:
+        provider.shutdown()
