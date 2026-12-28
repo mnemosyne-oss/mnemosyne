@@ -248,7 +248,8 @@ class CanonicalStore:
         writer_home: str = "",
         *,
         _expected_current: Optional[tuple[int, str]] = None,
-        _before_commit: Optional[Callable[[int], None]] = None,
+        _expect_absent: bool = False,
+        _before_commit: Optional[Callable[[Optional[int]], None]] = None,
     ) -> Optional[Dict]:
         """Upsert the canonical value for ``(owner_id, category, name)``.
 
@@ -263,7 +264,9 @@ class CanonicalStore:
         Returns ``None`` when the current write policy rejects ``body``;
         policy rejection does not modify the canonical slot or its history.
         If supplied, ``_expected_current`` must match the live (id, body) under
-        the write lock. A stale match returns ``None`` without writing.
+        the write lock. ``_expect_absent`` guards a previously empty slot.
+        A stale match leaves canonical history alone and passes None to
+        the proposal callback so it can record the conflict atomically.
 
         Raises ``ValueError`` if owner_id / category / name / body is empty —
         the slot key and value must all be non-blank for the uniqueness
@@ -294,10 +297,13 @@ class CanonicalStore:
             ).fetchone()
 
             # A forced import can replace the body while retaining the row ID.
-            if _expected_current is not None and (
-                current is None or (current["id"], current["body"]) != _expected_current
+            live = (current["id"], current["body"]) if current is not None else None
+            if (_expect_absent and current is not None) or (
+                _expected_current is not None and live != _expected_current
             ):
-                self.conn.rollback()
+                if _before_commit is not None:
+                    _before_commit(None)
+                self.conn.commit()
                 return None
 
             if current is not None and current["body"] == body:

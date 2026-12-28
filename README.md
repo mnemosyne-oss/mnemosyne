@@ -185,8 +185,10 @@ identical value is rejected with the existing name recorded, and a changed
 value requires supersession evidence. A shared value alone (for example,
 the same home city and birth city) leaves the proposal pending, as do
 ambiguous matches and concurrent changes to the target. Hermes diagnostics
-list pending proposals but cannot resolve them. Sleep does not automatically
-retry them.
+list proposals for the active owner but cannot resolve them. Each sleep
+pass records its own evidence, even when a previous proposal used the same
+wording. A proposal marked `stale_target` cannot be replayed manually after
+a concurrent change. Reject it and let fresh evidence drive a new proposal.
 An operator can inspect them with `list_model_refresh_proposals` in
 `mnemosyne.core.model_refresh` and use `reject_model_refresh_proposal`
 to close an unwanted proposal. Manual application uses the

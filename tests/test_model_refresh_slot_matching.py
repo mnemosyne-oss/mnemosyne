@@ -178,6 +178,9 @@ def test_equal_values_in_unrelated_slots_stay_pending(card, original, name, body
         ("home_city", "Home City", "Tokyo"),
         ("username", "handle", "necopinus"),
         ("language", "lang", "Prefers Rust."),
+        ("language", "lang", "Go"),
+        ("language", "lang", "C++"),
+        ("language", "lang", "C#"),
     ],
 )
 def test_renamed_duplicate_records_the_matched_slot(card, original, name, body):
@@ -297,3 +300,30 @@ def test_interrupted_metadata_save_rolls_back_renamed_write(card, monkeypatch):
         propose("Home City", "Berlin", **STRONG)
     assert not store.conn.in_transaction
     assert store.export_all() == before
+
+
+@pytest.mark.parametrize("initial", [None, "Tokyo"])
+def test_stale_proposal_cannot_overwrite_a_concurrent_write(card, tmp_path, monkeypatch, initial):
+    store, propose = card
+    if initial:
+        assert propose("city", initial)
+    remember = CanonicalStore.remember
+
+    def write_first(self, *args, **kwargs):
+        remember(store, "default", "model:user", "city", "Kyoto")
+        return remember(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CanonicalStore, "remember", write_first)
+        assert not propose("city", "Osaka", status="pending", **STRONG)
+    assert store.recall("default", "model:user", "city")["body"] == "Kyoto"
+
+    store.remember("default", "model:user", "city", "Kobe")
+    operator = BeamMemory(session_id="operator", db_path=tmp_path / "mnemo.db")
+    try:
+        pending, = model_refresh.list_model_refresh_proposals(operator)
+        result = model_refresh.apply_model_refresh_proposal(operator, pending["id"])
+        assert result["status"] == "pending"
+        assert store.recall("default", "model:user", "city")["body"] == "Kobe"
+    finally:
+        operator.conn.close()

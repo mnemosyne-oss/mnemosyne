@@ -356,17 +356,24 @@ def list_model_refresh_proposals(
     status: str = "pending",
     limit: int = 20,
 ) -> List[Dict[str, Any]]:
-    """List sleep model-refresh proposals stored in working memory."""
+    """List sleep proposals for the active canonical owner."""
 
+    owner = str(getattr(beam, "canonical_owner_id", "") or "").strip() or "default"
+    limit = int(limit)
     rows = beam.conn.execute(
         "SELECT id, content, source, metadata_json, timestamp, consolidated_at "
-        "FROM working_memory WHERE source = ? ORDER BY timestamp DESC LIMIT ?",
-        (PROPOSAL_SOURCE, int(limit)),
-    ).fetchall()
+        "FROM working_memory WHERE source = ? ORDER BY timestamp DESC",
+        (PROPOSAL_SOURCE,),
+    )
     out: List[Dict[str, Any]] = []
     for row in rows:
+        if len(out) == limit:
+            break
         item = dict(row)
         metadata = _load_metadata(item)
+        recorded = metadata.get("canonical_owner_id") or metadata.get("applied_owner_id") or "default"
+        if recorded != owner:
+            continue
         item["metadata"] = metadata
         if status and status != "all" and metadata.get("status", "pending") != status:
             continue
@@ -391,6 +398,8 @@ def apply_model_refresh_proposal(
     metadata = _load_metadata(row)
     if metadata.get("status", "pending") != "pending":
         return {"status": metadata.get("status"), "proposal_id": proposal_id, "metadata": metadata}
+    if metadata.get("stale_target"):
+        return {"status": "pending", "proposal_id": proposal_id, "metadata": metadata}
     if metadata.get("action", "update") != "update":
         raise ValueError("only update proposals can be applied")
     for key in ("category", "name", "body"):
@@ -400,11 +409,16 @@ def apply_model_refresh_proposal(
     from mnemosyne.core.canonical import CanonicalStore
 
     store = CanonicalStore(db_path=beam.db_path, conn=beam.conn)
-    if _matched_slot is not None:
-        metadata["name"] = _matched_slot["name"]
+    name = _matched_slot["name"] if _matched_slot is not None else metadata["name"]
     owner_id = owner_id or metadata.get("canonical_owner_id") or "default"
 
-    def mark_applied(canonical_id: int) -> None:
+    def record_result(canonical_id: Optional[int]) -> None:
+        if canonical_id is None:
+            # Manual recovery must not replay a stale automatic decision.
+            metadata["stale_target"] = True
+            _save_metadata(beam, proposal_id, metadata, commit=False)
+            return
+        metadata["name"] = name
         metadata["status"] = "applied"
         metadata["applied_by"] = validator or "system"
         metadata["applied_owner_id"] = owner_id
@@ -415,12 +429,13 @@ def apply_model_refresh_proposal(
     canonical = store.remember(
         owner_id,
         metadata["category"],
-        metadata["name"],
+        name,
         metadata["body"],
         source="sleep_model_refresh",
         confidence=coerce_confidence(metadata.get("confidence"), 0.5),
         _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
-        _before_commit=mark_applied,
+        _before_commit=record_result,
+        _expect_absent=auto_applied and _matched_slot is None,
         _expected_current=(
             (_matched_slot["id"], _matched_slot["body"]) if _matched_slot is not None else None
         ),
@@ -487,9 +502,16 @@ def _renamed_slots(rows: List[Dict], category: str, name: str, body: str) -> Lis
         return named
 
     tokens = _fact_tokens(body)
-    if not tokens:
-        return []
     normalized = " ".join(body.casefold().split())
+    if not tokens:
+        if normalized.rstrip(".") in _GENERIC_ANSWERS:
+            return []
+        # Short values like C++ can identify a known alias, not an unrelated setting.
+        return [
+            row for row in rows
+            if _same_slot(category, name, row["name"])
+            and normalized == " ".join(row["body"].casefold().split())
+        ]
     matches = []
     fragments = []
     label, sep, value = normalized.partition(":")
@@ -540,7 +562,7 @@ def maybe_auto_apply_model_refresh_proposal(
     if row is None:
         return False
     metadata = _load_metadata(row)
-    if metadata.get("status", "pending") != "pending":
+    if metadata.get("status", "pending") != "pending" or metadata.get("stale_target"):
         return False
     if metadata.get("action", "update") != "update":
         reject_model_refresh_proposal(
