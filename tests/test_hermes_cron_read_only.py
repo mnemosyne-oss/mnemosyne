@@ -370,12 +370,200 @@ def test_sleep_worker_rechecks_policy_after_snapshot(
         provider.on_session_end([])
     if switch_to_read_only:
         assert provider._is_read_only_context()
+    if trigger == "auto_sleep" and switch_to_read_only:
         constructor.assert_not_called()
         sleep_beam.sleep.assert_not_called()
     else:
         constructor.assert_called_once()
         assert {key: constructor.call_args.kwargs[key] for key in sleep_args} == sleep_args
         sleep_beam.sleep.assert_called_once_with()
+
+
+@pytest.mark.parametrize("trigger", ["auto_sleep", "session_end"])
+def test_packaged_consolidation_worker_ignores_other_home_read_only_binding(
+    monkeypatch, tmp_path, trigger
+):
+    """A writable session's consolidation worker runs after another home binds read-only."""
+    import sys
+    import types
+    import mnemosyne_hermes
+    from mnemosyne.core.config import MnemosyneConfig
+
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    home_a.mkdir()
+    home_b.mkdir()
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+
+    turn = {"home": str(home_a), "profile": "profile_a"}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: turn["home"]
+    consts.hermes_home_key = lambda home=None: str(
+        home if home is not None else turn["home"]
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = lambda: turn["profile"]
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    provider = mnemosyne_hermes.MnemosyneMemoryProvider()
+    try:
+        provider.initialize(
+            "sess-a", hermes_home=str(home_a), agent_context="primary", auto_sleep=False
+        )
+        beam_a = provider._beam
+        assert beam_a is not None
+        sleep_args = {"db_path": beam_a.db_path, "session_id": beam_a.session_id}
+
+        ensure_lock = provider._ensure_beam_access_lock
+        sleep_beam = Mock()
+        constructor = Mock(return_value=sleep_beam)
+
+        def lock_for_worker():
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+            # Another home initializes as read-only and becomes the active/ambient binding
+            # before the consolidation worker acquires beam_lock.
+            turn.update(home=str(home_b), profile="profile_b")
+            provider.initialize(
+                "sess-b",
+                hermes_home=str(home_b),
+                agent_context="cron",
+                read_only_contexts=["cron"],
+                auto_sleep=False,
+            )
+            assert provider._beam is not None
+            assert provider._is_read_only_context()
+            turn.update(home=None, profile=None)
+            assert provider._is_read_only_context()
+            monkeypatch.setattr(mnemosyne_hermes, "_get_beam_class", lambda: constructor)
+            return ensure_lock()
+
+        if trigger == "auto_sleep":
+            snapshot = (2, 1, sleep_args, "default", "primary")
+
+            def capture(*_args):
+                monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+                return snapshot
+
+            monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+            provider._maybe_auto_sleep()
+        else:
+            def reserve(*_args):
+                monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+                return None
+
+            monkeypatch.setattr(provider, "_reserve_reflection_budget_locked", reserve)
+            provider.on_session_end([])
+
+        constructor.assert_called_once()
+        assert {key: constructor.call_args.kwargs[key] for key in sleep_args} == sleep_args
+        sleep_beam.sleep.assert_called_once_with()
+        home_b_db = provider._beam.db_path
+        assert home_b_db != beam_a.db_path
+        with closing(sqlite3.connect(home_b_db)) as conn:
+            assert records(conn) == {"working_memory": (), "episodic_memory": ()}
+    finally:
+        provider.shutdown()
+        MnemosyneConfig.reset_instance()
+
+
+@pytest.mark.parametrize(
+    ("init_profile", "schedule_profile"),
+    [("default", "default"), ("default", None), (None, None)],
+)
+def test_packaged_auto_sleep_rechecks_origin_home_after_isolation_key_change(
+    monkeypatch, tmp_path, init_profile, schedule_profile
+):
+    """Auto-sleep skips when the same home changes binding key to read-only before sleep."""
+    import sys
+    import types
+    import mnemosyne_hermes
+    from mnemosyne.core.config import MnemosyneConfig
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+
+    turn = {"home": str(home), "profile": init_profile}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: turn["home"]
+    consts.hermes_home_key = lambda value=None: str(
+        value if value is not None else turn["home"]
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = lambda: turn["profile"]
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    provider = mnemosyne_hermes.MnemosyneMemoryProvider()
+    try:
+        provider.initialize(
+            "sess-primary",
+            hermes_home=str(home),
+            agent_context="primary",
+            profile_isolation=False,
+            auto_sleep=False,
+        )
+        old_beam = provider._beam
+        old_slot = provider._binding_slot()
+        assert old_beam is not None
+        assert not provider._is_read_only_context()
+        sleep_args = {"db_path": old_beam.db_path, "session_id": old_beam.session_id}
+        snapshot = (2, 1, sleep_args, "default", "primary")
+
+        ensure_lock = provider._ensure_beam_access_lock
+        sleep_beam = Mock()
+        constructor = Mock(return_value=sleep_beam)
+
+        def lock_for_worker():
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+            turn["home"] = str(home)
+            turn["profile"] = "default"
+            provider.initialize(
+                "sess-cron",
+                hermes_home=str(home),
+                agent_context="cron",
+                profile_isolation=True,
+                read_only_contexts=["cron"],
+                auto_sleep=False,
+            )
+            assert provider._beam is not None
+            assert provider._binding_slot() is not old_slot
+            assert provider._beam.db_path == old_beam.db_path
+            assert provider._is_read_only_context()
+            monkeypatch.setattr(mnemosyne_hermes, "_get_beam_class", lambda: constructor)
+            return ensure_lock()
+
+        def capture(*_args):
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+            return snapshot
+
+        monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+        if schedule_profile is None:
+            turn["home"] = None
+        turn["profile"] = schedule_profile
+        provider._maybe_auto_sleep()
+
+        constructor.assert_not_called()
+        sleep_beam.sleep.assert_not_called()
+    finally:
+        provider.shutdown()
+        MnemosyneConfig.reset_instance()
+
 
 def test_read_only_prompt_preserves_persona(provider_factory, monkeypatch, tmp_path):
     persona = tmp_path / "persona.md"
