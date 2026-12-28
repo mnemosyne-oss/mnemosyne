@@ -6260,6 +6260,10 @@ def _query_dim_guidance(
     )
 
 
+# sqlite-vec rejects a KNN query whose k is above this.
+_VEC_KNN_MAX_K = 4096
+
+
 def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -> List[Dict]:
     """Search sqlite-vec and return rowids with distances.
 
@@ -6280,7 +6284,7 @@ def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -
     # Parameter binding (LIMIT ?) fails on some versions because xBestIndex
     # can't resolve the parameter value. We inline k safely since it's
     # always an integer computed internally.
-    k = int(k)
+    k = min(int(k), _VEC_KNN_MAX_K)
     try:
         if vec_type == "bit":
             rows = conn.execute(
@@ -6463,7 +6467,7 @@ def _vec_search_with_blobs(
     if norm > 0:
         emb_arr = emb_arr / norm
     emb_json = json.dumps(emb_arr.tolist())
-    k = int(k)
+    k = min(int(k), _VEC_KNN_MAX_K)
     try:
         if vec_type == "int8":
             q_blob = conn.execute(
