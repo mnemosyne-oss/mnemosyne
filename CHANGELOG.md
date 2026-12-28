@@ -13,6 +13,9 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Leave chosen directories out of fleet bank discovery (Refs #1393).** `MNEMOSYNE_FLEET_EXCLUDE` lists directories under the fleet root that the census and federation handshake skip, so a locked foreign database no longer has to refuse every probe. Empty by default. Entries that hold the root or shared bank are ignored, and both the census report and the probe audit row record what was skipped.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
+### Changed
+- **Enable working-memory semantic admission by default (#1500).** `MNEMOSYNE_WM_SEM_GATE` now defaults to `EM_VEC_ADMIT` (`0.62` unless `MNEMOSYNE_EM_VEC_ADMIT` is set) instead of `0.0`, so strong semantic paraphrases in working memory qualify alongside lexical matches before hybrid ranking. Set `MNEMOSYNE_WM_SEM_GATE=0` to opt out and restore lexical-only working-memory admission. Enhanced recall refreshes cached results.
+
 ### Fixed
 - **Skip hedged and conditional English preference matches (Refs #1501, #1503).** Keep the source text without asserting a preference for “I don't think I like …” or “If I like …”.
 - **A large `top_k` no longer drops every episodic vector candidate (Fixes #1576).** From `top_k` 1366 up, recall asked sqlite-vec for more neighbours than its limit of 4096, logged a warning and continued without the episodic vector arm. The request is now capped at 4096.
