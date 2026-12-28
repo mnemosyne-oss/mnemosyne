@@ -474,8 +474,12 @@ def test_packaged_consolidation_worker_ignores_other_home_read_only_binding(
         MnemosyneConfig.reset_instance()
 
 
+@pytest.mark.parametrize(
+    ("init_profile", "schedule_profile"),
+    [("default", "default"), ("default", None), (None, None)],
+)
 def test_packaged_auto_sleep_rechecks_origin_home_after_isolation_key_change(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, init_profile, schedule_profile
 ):
     """Auto-sleep skips when the same home changes binding key to read-only before sleep."""
     import sys
@@ -491,7 +495,7 @@ def test_packaged_auto_sleep_rechecks_origin_home_after_isolation_key_change(
     monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
     MnemosyneConfig.reset_instance()
 
-    turn = {"home": str(home), "profile": "default"}
+    turn = {"home": str(home), "profile": init_profile}
     consts = types.ModuleType("hermes_constants")
     consts.get_hermes_home = lambda: turn["home"]
     consts.hermes_home_key = lambda value=None: str(
@@ -527,6 +531,8 @@ def test_packaged_auto_sleep_rechecks_origin_home_after_isolation_key_change(
 
         def lock_for_worker():
             monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+            turn["home"] = str(home)
+            turn["profile"] = "default"
             provider.initialize(
                 "sess-cron",
                 hermes_home=str(home),
@@ -547,6 +553,9 @@ def test_packaged_auto_sleep_rechecks_origin_home_after_isolation_key_change(
             return snapshot
 
         monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+        if schedule_profile is None:
+            turn["home"] = None
+        turn["profile"] = schedule_profile
         provider._maybe_auto_sleep()
 
         constructor.assert_not_called()

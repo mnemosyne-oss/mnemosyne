@@ -3470,6 +3470,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 logger.debug("Mnemosyne: could not close prior wrapper", exc_info=True)
         slot["hermes_home"] = self._hermes_home
         slot["profile_isolation_enabled"] = init_isolated
+        slot["profile"] = init_profile
         self._beam = None
         self._init_error = None
         self._unavailable_reason_code = "never_initialized"
@@ -4259,7 +4260,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 origin_home_key = (
                     _p1b_home_key(origin_home) if origin_home else _p1b_current_key()
                 )
-                origin_profile = _p1b_active_profile()
+                origin_profile = _p1b_active_profile() or origin_slot.get("profile")
+                origin_isolated = bool(origin_slot.get("profile_isolation_enabled", False))
                 snapshot = self._auto_sleep_snapshot_locked(expected_session_id)
             if snapshot is not None:
                 (
@@ -4283,10 +4285,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                             if self._slot_is_read_only(origin_slot):
                                 return
                             if origin_home_key is not None:
+                                current_isolated = self._is_home_profile_isolated(origin_home_key)
+                                if current_isolated and not origin_profile and not origin_isolated:
+                                    return
                                 current_origin_key = _p1b_binding_key(
                                     origin_home_key,
                                     origin_profile,
-                                    self._is_home_profile_isolated(origin_home_key),
+                                    current_isolated,
                                 )
                                 current_origin_slot = self.__dict__.get("_bindings", {}).get(
                                     current_origin_key
