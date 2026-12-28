@@ -565,6 +565,113 @@ def test_packaged_auto_sleep_rechecks_origin_home_after_isolation_key_change(
         MnemosyneConfig.reset_instance()
 
 
+@pytest.mark.parametrize(
+    ("before", "successor", "successor_fails", "consolidates"),
+    [
+        ((), "cron", False, False),
+        ((), "primary", False, True),
+        # The read-only successor's open fails; the worker could still open the file.
+        ((), "cron", True, False),
+        # An older read-only binding must not outlast a later writable init.
+        (("cron",), None, False, True),
+    ],
+)
+def test_packaged_auto_sleep_follows_latest_binding_of_unresolved_profile(
+    monkeypatch, tmp_path, before, successor, successor_fails, consolidates
+):
+    """An isolated binding built without a profile name can be replaced under one.
+
+    The newest initialization of the same home and database decides whether a
+    pending auto-sleep may still run.
+    """
+    import sys
+    import types
+    import mnemosyne_hermes
+    from mnemosyne.core.config import MnemosyneConfig
+    from mnemosyne.core.memory import Mnemosyne
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+
+    turn = {"home": str(home), "profile": None}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: turn["home"]
+    consts.hermes_home_key = lambda value=None: str(
+        value if value is not None else turn["home"]
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = lambda: turn["profile"]
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    provider = mnemosyne_hermes.MnemosyneMemoryProvider()
+
+    def init(context, profile):
+        turn["profile"] = profile
+        provider.initialize(
+            f"sess-{context}",
+            hermes_home=str(home),
+            agent_context=context,
+            profile_isolation=True,
+            read_only_contexts=["cron"],
+            auto_sleep=False,
+        )
+
+    try:
+        init("primary", None)
+        for context in before:
+            init(context, "default")
+            init("primary", None)
+        old_beam = provider._beam
+        assert old_beam is not None
+        sleep_args = {"db_path": old_beam.db_path, "session_id": old_beam.session_id}
+        snapshot = (2, 1, sleep_args, "default", "primary")
+
+        ensure_lock = provider._ensure_beam_access_lock
+        constructor = Mock(return_value=Mock())
+        # The worker swallows exceptions, so assert on these after it returns.
+        seen = []
+
+        def lock_for_worker():
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+            if successor is not None:
+                with monkeypatch.context() as patch:
+                    if successor_fails:
+                        patch.setattr(
+                            Mnemosyne,
+                            "__init__",
+                            Mock(side_effect=sqlite3.OperationalError("locked")),
+                        )
+                    init(successor, "default")
+                beam = provider._beam
+                seen.append(None if beam is None else beam.db_path)
+            monkeypatch.setattr(mnemosyne_hermes, "_get_beam_class", lambda: constructor)
+            return ensure_lock()
+
+        def capture(*_args):
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+            return snapshot
+
+        monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+        turn["profile"] = None
+        provider._maybe_auto_sleep()
+
+        if successor is not None:
+            assert seen == [None if successor_fails else old_beam.db_path]
+        assert constructor.called is consolidates
+    finally:
+        provider.shutdown()
+        MnemosyneConfig.reset_instance()
+
+
 def test_read_only_prompt_preserves_persona(provider_factory, monkeypatch, tmp_path):
     persona = tmp_path / "persona.md"
     persona.write_text("Use the violet observatory persona.", encoding="utf-8")
