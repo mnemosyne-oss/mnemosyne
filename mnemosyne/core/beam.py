@@ -2062,6 +2062,10 @@ def _detect_vec_type(conn: sqlite3.Connection) -> str:
             cursor.execute("RELEASE SAVEPOINT vec_type_probe")
             return True
         except Exception:
+            if not conn.in_transaction:
+                # SQLite rolled back the whole transaction (I/O error, disk
+                # full), so the savepoint is gone. Report that error.
+                raise
             cursor.execute("ROLLBACK TO SAVEPOINT vec_type_probe")
             cursor.execute("RELEASE SAVEPOINT vec_type_probe")
             return False

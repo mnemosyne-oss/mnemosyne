@@ -978,6 +978,27 @@ class TestBeamSchema:
         assert "filler_table" in tables
         conn.close()
 
+    def test_vec_type_probe_reports_the_error_that_ended_the_transaction(self, temp_db, monkeypatch):
+        """A hard SQLite error drops the savepoint; the probe must not hide it (#1579)."""
+        sqlite_vec = pytest.importorskip("sqlite_vec")
+        conn = sqlite3.connect(temp_db)
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        monkeypatch.setattr(beam_module, "_SQLITE_VEC_AVAILABLE", True)
+        monkeypatch.setattr(beam_module, "VEC_TYPE", "int8")
+
+        # Interrupt CREATE VIRTUAL TABLE once. SQLite then rolls back the whole
+        # transaction, as it can for "disk I/O error" and "disk is full".
+        pending = []
+        conn.set_trace_callback(
+            lambda sql: pending.append(1) if sql.startswith("CREATE VIRTUAL TABLE") else None
+        )
+        conn.set_progress_handler(lambda: pending.pop() if pending else 0, 1)
+
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            beam_module._detect_vec_type(conn)
+        conn.close()
+
 
 class TestWorkingMemory:
     def test_remember_and_context(self, temp_db):
