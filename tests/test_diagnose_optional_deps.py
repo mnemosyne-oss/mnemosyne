@@ -164,7 +164,8 @@ def test_diagnose_reports_memory_orphans_without_mutating_rows(tmp_path, monkeyp
         for table in ("working_memory", "memories", "episodic_memory", "gists", "memory_embeddings")
     }
     assert after_counts == before_counts
-    assert _entry(summary, "foreign_keys_enabled")["status"] == "NO"
+    # Diagnostics opens its own handle, so the fixture's PRAGMA does not reach it.
+    assert _entry(summary, "foreign_keys_enabled")["status"] == "YES"
     assert _entry(summary, "sqlite_quick_check")["status"] == "OK"
     assert _entry(summary, "gists_total")["status"] == "3"
     assert _entry(summary, "gists_orphan_memory_id")["status"] == "1"
