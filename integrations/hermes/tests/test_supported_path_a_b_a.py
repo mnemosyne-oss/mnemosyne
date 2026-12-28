@@ -764,3 +764,135 @@ def test_unconfigured_home_inherits_prior_profile_isolation(
         assert provider._profile_isolation_enabled is True
     finally:
         provider.shutdown()
+
+
+def test_concurrent_read_only_init_does_not_hijack_other_threads_turn_binding(
+    tmp_path, monkeypatch
+):
+    """While read-only B initializes on one thread, writable A keeps its own turn slot."""
+    import contextvars
+    import sys
+    import threading
+    import types
+    from unittest.mock import Mock
+    import mnemosyne_hermes as plugin
+
+    home_a = _seed_home(tmp_path, "concurrent-a")
+    home_b = _seed_home(tmp_path, "concurrent-b")
+
+    turn_home = contextvars.ContextVar("concurrent_turn_home", default=None)
+    turn_profile = contextvars.ContextVar("concurrent_turn_profile", default=None)
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = turn_home.get
+    consts.hermes_home_key = lambda home=None: str(
+        home if home is not None else turn_home.get()
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = turn_profile.get
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    provider = register_memory_provider(_RegisteringCtx())
+    b_in_init = threading.Event()
+    allow_b_finish = threading.Event()
+    a_reached_lock = threading.Event()
+    thread_errors = []
+    real_get_beam = plugin._get_beam_class
+    real_ensure_lock = provider._ensure_beam_access_lock
+    sleep_beam = Mock()
+    sleep_constructor = Mock(return_value=sleep_beam)
+
+    try:
+        tok_a_home = turn_home.set(str(home_a))
+        tok_a_profile = turn_profile.set("profile_a")
+        try:
+            provider.initialize(
+                "sess-a",
+                hermes_home=str(home_a),
+                agent_context="primary",
+                auto_sleep=False,
+            )
+            beam_a = provider._beam
+            assert beam_a is not None
+            expected_db_a = beam_a.db_path
+            expected_session_a = beam_a.session_id
+
+            def hooked_get_beam():
+                if turn_home.get() == str(home_b):
+                    b_in_init.set()
+                    assert allow_b_finish.wait(timeout=5)
+                    return real_get_beam()
+                return sleep_constructor
+
+            monkeypatch.setattr(plugin, "_get_beam_class", hooked_get_beam)
+
+            def init_b():
+                th = turn_home.set(str(home_b))
+                tp = turn_profile.set("profile_b")
+                try:
+                    provider.initialize(
+                        "cron-b",
+                        hermes_home=str(home_b),
+                        agent_context="cron",
+                        read_only_contexts=["cron"],
+                        auto_sleep=False,
+                    )
+                except BaseException as exc:
+                    thread_errors.append(exc)
+                finally:
+                    turn_profile.reset(tp)
+                    turn_home.reset(th)
+
+            thread_b = threading.Thread(target=init_b)
+            thread_b.start()
+            assert b_in_init.wait(timeout=5)
+
+            # While B is paused mid-initialize(), A's concurrent reads still see A.
+            assert provider._is_read_only_context() is False
+            assert provider._beam is beam_a
+            assert provider.__dict__.get("_init_home") is None
+            assert provider.__dict__.get("_init_binding_key") is None
+
+            def hooked_ensure_lock():
+                if turn_home.get() == str(home_a):
+                    a_reached_lock.set()
+                return real_ensure_lock()
+
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", hooked_ensure_lock)
+
+            def end_a():
+                th = turn_home.set(str(home_a))
+                tp = turn_profile.set("profile_a")
+                try:
+                    provider.on_session_end([])
+                except BaseException as exc:
+                    thread_errors.append(exc)
+                finally:
+                    turn_profile.reset(tp)
+                    turn_home.reset(th)
+
+            thread_a = threading.Thread(target=end_a)
+            thread_a.start()
+            assert a_reached_lock.wait(timeout=5), (
+                "writable home A skipped on_session_end() before acquiring the lock"
+            )
+            allow_b_finish.set()
+            thread_b.join(timeout=5)
+            thread_a.join(timeout=5)
+            assert not thread_b.is_alive()
+            assert not thread_a.is_alive()
+            assert not thread_errors, thread_errors
+
+            sleep_constructor.assert_called_once()
+            assert sleep_constructor.call_args.kwargs["db_path"] == expected_db_a
+            assert sleep_constructor.call_args.kwargs["session_id"] == expected_session_a
+            sleep_beam.sleep.assert_called_once_with()
+        finally:
+            allow_b_finish.set()
+            turn_profile.reset(tok_a_profile)
+            turn_home.reset(tok_a_home)
+    finally:
+        provider.shutdown()

@@ -473,6 +473,89 @@ def test_packaged_consolidation_worker_ignores_other_home_read_only_binding(
         provider.shutdown()
         MnemosyneConfig.reset_instance()
 
+
+def test_packaged_auto_sleep_rechecks_origin_home_after_isolation_key_change(
+    monkeypatch, tmp_path
+):
+    """Auto-sleep skips when the same home changes binding key to read-only before sleep."""
+    import sys
+    import types
+    import mnemosyne_hermes
+    from mnemosyne.core.config import MnemosyneConfig
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+
+    turn = {"home": str(home), "profile": "default"}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: turn["home"]
+    consts.hermes_home_key = lambda value=None: str(
+        value if value is not None else turn["home"]
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = lambda: turn["profile"]
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    provider = mnemosyne_hermes.MnemosyneMemoryProvider()
+    try:
+        provider.initialize(
+            "sess-primary",
+            hermes_home=str(home),
+            agent_context="primary",
+            profile_isolation=False,
+            auto_sleep=False,
+        )
+        old_beam = provider._beam
+        old_slot = provider._binding_slot()
+        assert old_beam is not None
+        assert not provider._is_read_only_context()
+        sleep_args = {"db_path": old_beam.db_path, "session_id": old_beam.session_id}
+        snapshot = (2, 1, sleep_args, "default", "primary")
+
+        ensure_lock = provider._ensure_beam_access_lock
+        sleep_beam = Mock()
+        constructor = Mock(return_value=sleep_beam)
+
+        def lock_for_worker():
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+            provider.initialize(
+                "sess-cron",
+                hermes_home=str(home),
+                agent_context="cron",
+                profile_isolation=True,
+                read_only_contexts=["cron"],
+                auto_sleep=False,
+            )
+            assert provider._beam is not None
+            assert provider._binding_slot() is not old_slot
+            assert provider._beam.db_path == old_beam.db_path
+            assert provider._is_read_only_context()
+            monkeypatch.setattr(mnemosyne_hermes, "_get_beam_class", lambda: constructor)
+            return ensure_lock()
+
+        def capture(*_args):
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+            return snapshot
+
+        monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+        provider._maybe_auto_sleep()
+
+        constructor.assert_not_called()
+        sleep_beam.sleep.assert_not_called()
+    finally:
+        provider.shutdown()
+        MnemosyneConfig.reset_instance()
+
+
 def test_read_only_prompt_preserves_persona(provider_factory, monkeypatch, tmp_path):
     persona = tmp_path / "persona.md"
     persona.write_text("Use the violet observatory persona.", encoding="utf-8")
