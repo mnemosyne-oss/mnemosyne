@@ -14,6 +14,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
 ### Fixed
+- **Skip hedged and conditional English preference matches (Refs #1501, #1503).** Keep the source text without asserting a preference for “I don't think I like …” or “If I like …”.
 - **A large `top_k` no longer drops every episodic vector candidate (Fixes #1576).** From `top_k` 1366 up, recall asked sqlite-vec for more neighbours than its limit of 4096, logged a warning and continued without the episodic vector arm. The request is now capped at 4096.
 - **Saving a setting no longer wipes a `config.yaml` that cannot be read (#1157).** `config set`, `config migrate` and `profile apply` used to treat such a file as empty and replace it with only the new values, which dropped every other setting in it, such as `llm_enabled: false` or `wm_hard_expiry: false`. They now leave the file unchanged and say which file to fix. A file that holds something other than `key: value` settings is refused the same way.
 - **Skip "never ever need to" and line-wrapped "never be required to" (Fixes #1573).** MEMORIA no longer stores these negated English obligations as active instructions.
