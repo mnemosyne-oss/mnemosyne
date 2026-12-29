@@ -47,11 +47,34 @@ import uuid
 
 # Write-approval gate: when memory.write_approval is enabled, writes are
 # staged to pending/memory/<id>.json instead of committed directly.
+_APPROVAL_ON_VALUES = frozenset({"on", "true", "yes", "1", "approve", "enabled"})
+_APPROVAL_OFF_VALUES = frozenset({"", "off", "false", "no", "0", "disabled"})
+_warned_approval_values: Set[str] = set()
+
+
 def _is_approval_on(raw) -> bool:
     if isinstance(raw, bool):
         return raw
     if isinstance(raw, str):
-        return raw.strip().lower() in {"on", "true", "yes", "1", "approve", "enabled"}
+        value = raw.strip().lower()
+        if value in _APPROVAL_ON_VALUES:
+            return True
+        if value in _APPROVAL_OFF_VALUES:
+            return False
+    elif raw is None:
+        return False
+    # A container is named by type only: a mis-indented config.yaml can nest keys.
+    if isinstance(raw, (str, int, float)):
+        shown = repr(raw[:32] if isinstance(raw, str) else raw)
+    else:
+        shown = f"of type {type(raw).__name__}"
+    # Once per value: this runs on every write.
+    if shown not in _warned_approval_values:
+        _warned_approval_values.add(shown)
+        logger.warning(
+            "Unrecognised memory.write_approval value %s; treating it as off.",
+            shown,
+        )
     return False
 
 

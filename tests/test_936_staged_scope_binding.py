@@ -35,6 +35,8 @@ STAGED_CONTENT = "belongs to session A"
 # Provider packages whose module identities _import_provider() swaps.
 PROVIDER_MODULES = ("hermes_memory_provider", "mnemosyne_hermes")
 
+pytestmark = pytest.mark.usefixtures("no_host_approval_config")
+
 
 @pytest.fixture(autouse=True)
 def _restore_provider_modules():

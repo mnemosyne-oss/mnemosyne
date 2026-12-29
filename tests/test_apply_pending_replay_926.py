@@ -57,6 +57,8 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 INTEGRATION_SRC = PROJECT_ROOT / "integrations" / "hermes" / "src"
 
+pytestmark = pytest.mark.usefixtures("no_host_approval_config")
+
 
 @pytest.fixture(autouse=True)
 def _restore_provider_modules():
