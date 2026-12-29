@@ -753,6 +753,8 @@ class Mnemosyne:
                author_id: Optional[str] = None,
                author_type: Optional[str] = None,
                channel_id: Optional[str] = None,
+               veracity: Optional[str] = None,
+               memory_type: Optional[str] = None,
                temporal_weight: float = 0.0,
                query_time: Optional[Any] = None,
                temporal_halflife: Optional[float] = None,
@@ -763,7 +765,7 @@ class Mnemosyne:
         """
         Search memories with hybrid relevance scoring.
         Uses BEAM episodic + working memory retrieval (sqlite-vec + FTS5).
-        Supports temporal filtering: from_date, to_date, source, topic.
+        Supports temporal and write-metadata filtering: from_date, to_date, source, topic, veracity, memory_type.
         Supports multi-agent identity filtering: author_id, author_type, channel_id.
         Supports temporal scoring: temporal_weight, query_time, temporal_halflife.
         Supports scoring weight overrides: vec_weight, fts_weight, importance_weight.
@@ -775,6 +777,7 @@ class Mnemosyne:
                                              source=source, topic=topic,
                                              author_id=author_id, author_type=author_type,
                                              channel_id=channel_id,
+                                             veracity=veracity, memory_type=memory_type,
                                              temporal_weight=temporal_weight,
                                              query_time=query_time,
                                              temporal_halflife=temporal_halflife,
@@ -787,6 +790,7 @@ class Mnemosyne:
                                 source=source, topic=topic,
                                 author_id=author_id, author_type=author_type,
                                 channel_id=channel_id,
+                                veracity=veracity, memory_type=memory_type,
                                 temporal_weight=temporal_weight,
                                 query_time=query_time,
                                 temporal_halflife=temporal_halflife,
@@ -1535,6 +1539,7 @@ def remember(content: str, source: str = "conversation",
 def recall(query: str, top_k: int = 5, *,
            from_date: Optional[str] = None, to_date: Optional[str] = None,
            source: Optional[str] = None, topic: Optional[str] = None,
+           veracity: Optional[str] = None, memory_type: Optional[str] = None,
            temporal_weight: float = 0.0,
            query_time: Optional[Any] = None,
            temporal_halflife: Optional[float] = None,
@@ -1547,6 +1552,7 @@ def recall(query: str, top_k: int = 5, *,
     return _get_default(bank).recall(query, top_k,
                                      from_date=from_date, to_date=to_date,
                                      source=source, topic=topic,
+                                     veracity=veracity, memory_type=memory_type,
                                      temporal_weight=temporal_weight,
                                      query_time=query_time,
                                      temporal_halflife=temporal_halflife,
