@@ -162,6 +162,7 @@ class PolyphonicRecallEngine:
                extra_voices: Sequence[Sequence[RecallResult]] = (),
                diversity_score: Optional[Callable[[PolyphonicResult], Optional[float]]] = None,
                min_results: Optional[int] = None,
+               prune_refill: Optional[Callable[[List[PolyphonicResult]], List[PolyphonicResult]]] = None,
                ) -> List[PolyphonicResult]:
         """
         Polyphonic recall: all 4 voices in parallel, then combine.
@@ -215,10 +216,11 @@ class PolyphonicRecallEngine:
                 Defaults to ``top_k``. Diversity selection that returns fewer
                 asks each voice that filled its window once more, for
                 ``REFILL_FACTOR`` times the window, and appends unseen
-                candidates (#1283). Only then, and only when this is set,
-                may more than ``top_k`` results come back: every diverse
-                candidate of that window, for the caller to cut after its
-                own filtering.
+                candidates up to ``top_k`` (#1283). This changes only the
+                refill trigger, never the selection limit.
+            prune_refill: At the refill limit, the caller may discard rows
+                lost to deduplication once, freeing slots for later candidates
+                from the same window.
 
         Returns:
             List of PolyphonicResult in diversity selection order
@@ -300,24 +302,31 @@ class PolyphonicRecallEngine:
         # The first pass stands and keeps its scores. The wider lists are
         # fused once; only candidates the first pass never saw are kept, each
         # scored at its true rank in those lists, and appended up to top_k
-        # where the diversity rule accepts them. A caller that names
-        # min_results drops results afterwards (Beam's cross-tier dedup can
-        # remove every source a refilled summary covers), so it gets every
-        # diverse candidate of the window already retrieved.
+        # where the diversity rule accepts them. Beam's top_k already
+        # includes spare candidates for filtering and cross-tier dedup.
         needed = top_k if min_results is None else min(min_results, top_k)
         widen_vector = len(vector_results) >= voice_limit
         widen_temporal = len(temporal_results) >= voice_limit
         if len(selected) >= needed or not (widen_vector or widen_temporal):
             return selected
         refill_limit = voice_limit * REFILL_FACTOR
-        if widen_vector:
-            vector_results = vector_voice(refill_limit)
-        if widen_temporal:
-            temporal_results = temporal_voice(refill_limit)
-        refill, _ = fuse(vector_results, temporal_results, seen)
-        cap = top_k if min_results is None else len(selected) + len(refill)
-        return self._diversity_rerank(
-            refill, cap, score=diversity_score, accepted=selected)
+        first_fallback = self.last_call_fallback.copy()
+        try:
+            if widen_vector:
+                vector_results = vector_voice(refill_limit)
+            if widen_temporal:
+                temporal_results = temporal_voice(refill_limit)
+            refill, _ = fuse(vector_results, temporal_results, seen)
+            return self._diversity_rerank(
+                refill, top_k, score=diversity_score, accepted=selected,
+                prune_at_limit=prune_refill)
+        except sqlite3.Error:
+            # A failed optional refill must not discard the successful pass.
+            return selected
+        finally:
+            # Each vector call resets its flags. Report fallback on either pass.
+            for tier, used in first_fallback.items():
+                self.last_call_fallback[tier] |= used
 
     def _legacy_episodic_vector_voice(
         self,
@@ -1335,6 +1344,7 @@ class PolyphonicRecallEngine:
         self, results: Dict[str, PolyphonicResult], top_k: int, *,
         score: Optional[Callable[[PolyphonicResult], Optional[float]]] = None,
         accepted: Sequence[PolyphonicResult] = (),
+        prune_at_limit: Optional[Callable[[List[PolyphonicResult]], List[PolyphonicResult]]] = None,
     ) -> List[PolyphonicResult]:
         """
         Re-rank with diversity penalty.
@@ -1359,7 +1369,16 @@ class PolyphonicRecallEngine:
         selected_words = [self._content_words(result) for result in selected]
         for result in sorted_results:
             if len(selected) >= top_k:
-                break
+                if prune_at_limit is None:
+                    break
+                # A single summary can displace more than Beam's spare slots.
+                # Compact once, then resume at the next unexamined candidate.
+                selected = prune_at_limit(selected)
+                prune_at_limit = None
+                if len(selected) >= top_k:
+                    break
+                # Keep checking diversity against the original batch too:
+                # later rows can change which side of a summary link wins.
             
             # Check diversity against selected
             words = self._content_words(result)

@@ -9,7 +9,8 @@ voice that filled its window is asked once more for a wider one, and a family
 longer than that wider window still leaves recall short.
 """
 import contextlib
-from unittest.mock import patch
+import sqlite3
+from unittest.mock import DEFAULT, patch
 
 import numpy as np
 import pytest
@@ -211,6 +212,47 @@ def test_refill_asks_each_full_voice_once_more(beam, monkeypatch):
     assert _score_weights(results) == pytest.approx([_score_weights(results)[0]] * TOP_K)
 
 
+def test_failed_temporal_refill_keeps_first_pass(beam, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_VOICE_VECTOR", "0")
+    monkeypatch.setenv("MNEMOSYNE_VOICE_TEMPORAL", "1")
+    _save(beam, "working", [f"{FAMILY} {i}" for i in range(WINDOW - 1)] + [A])
+
+    with _voice_calls(beam) as calls:
+        calls["temporal"].side_effect = [DEFAULT, sqlite3.OperationalError("refill failed")]
+        results = beam.recall("recent", top_k=TOP_K)
+
+    assert _limits(calls["temporal"]) == [WINDOW, REFILL_WINDOW]
+    assert len(results) == 2
+    assert any(row["content"] == A for row in results)
+    assert any(row["content"].startswith(FAMILY) for row in results)
+
+
+def test_refill_preserves_first_vector_fallback(beam):
+    pytest.importorskip("sqlite_vec")
+    _seed(beam, "working", DUPLICATES)
+    _save(beam, "episodic", [SUMMARY])
+    # Only the first ANN query fails. The wider query can use the fast path.
+    with patch.object(bm, "_vec_search_with_blobs", wraps=bm._vec_search_with_blobs,
+                      side_effect=[sqlite3.OperationalError("first query failed"), DEFAULT]) as search:
+        results = beam.recall("dark mode editor", top_k=TOP_K)
+
+    assert search.call_count == 2
+    assert len(results) == TOP_K
+    assert beam._last_polyphonic_fallback == {"em": True, "wm": False}
+    beam.recall("dark mode editor", top_k=TOP_K)
+    assert beam._last_polyphonic_fallback == {"em": False, "wm": False}
+
+
+def test_refill_selection_stops_at_engine_top_k(beam):
+    _seed(beam, "working", DUPLICATES)
+    engine = beam._get_polyphonic_engine()
+    results = engine.recall("dark mode editor", _vector_for(FAMILY), top_k=8, min_results=4)
+
+    assert len(results) == 8
+    assert results[0].content.startswith(FAMILY)
+    assert [row.content for row in results[1:]] == [_distinct(i) for i in range(7)]
+
+
 def test_refilled_note_keeps_its_true_rank_and_sorts_by_score(beam, monkeypatch):
     # One family fills the vector window and another the temporal window. The
     # only unseen note is ranked 21st by both voices, so its two 1/81 shares
@@ -274,6 +316,22 @@ def test_refilled_summary_that_replaces_many_notes_is_backfilled_from_the_window
     assert contents[0].startswith(FAMILY)
     assert contents[1:] == [SUMMARY, _distinct(4), _distinct(5)]
     assert _limits(calls["vector"]) == [WINDOW, REFILL_WINDOW]
+
+
+def test_late_stronger_source_keeps_earlier_sources_of_the_same_summary(beam):
+    # The summary beats its first six sources, but the next source wins
+    # after Beam applies veracity weights. All its sources remain eligible.
+    pytest.importorskip("sqlite_vec")
+    _save(beam, "working", [f"{FAMILY} {i}" for i in range(WINDOW - 2)])
+    linked = SOURCES + [_distinct(i) for i in range(4)]
+    ids = [beam.remember(text, source="user", veracity="tool", dedupe=False) for text in linked]
+    ids.append(beam.remember(_distinct(4), source="user", veracity="stated", dedupe=False))
+    beam.consolidate_to_episodic(SUMMARY, ids, source="user", veracity="unknown", tier=1)
+
+    results = beam.recall("dark mode editor", top_k=4)
+
+    assert results[0]["content"].startswith(FAMILY)
+    assert [row["content"] for row in results[1:]] == [_distinct(4), *SOURCES]
 
 
 def test_refill_stays_inside_the_callers_session(beam, tier):

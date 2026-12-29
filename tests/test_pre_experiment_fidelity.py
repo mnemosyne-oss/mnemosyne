@@ -569,7 +569,7 @@ class TestReviewHardening:
             def recall(self, *, query, query_embedding, top_k,
                        default_dense_source_filter=True, source=None, topic=None,
                        episodic_where=None, episodic_params=(),
-                       scope_where=None, scope_params=(), min_results=None):
+                       scope_where=None, scope_params=(), min_results=None, prune_refill=None):
                 return self._results
 
         engine = _FakeEngine([
