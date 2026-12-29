@@ -341,12 +341,13 @@ def _load_metadata(row: Dict[str, Any]) -> Dict[str, Any]:
     return metadata if isinstance(metadata, dict) else {}
 
 
-def _save_metadata(beam, proposal_id: str, metadata: Dict[str, Any]) -> None:
+def _save_metadata(beam, proposal_id: str, metadata: Dict[str, Any], *, commit: bool = True) -> None:
     beam.conn.execute(
         "UPDATE working_memory SET metadata_json = ? WHERE id = ?",
         (json.dumps(metadata, sort_keys=True), proposal_id),
     )
-    beam.conn.commit()
+    if commit:
+        beam.conn.commit()
 
 
 def list_model_refresh_proposals(
@@ -355,17 +356,24 @@ def list_model_refresh_proposals(
     status: str = "pending",
     limit: int = 20,
 ) -> List[Dict[str, Any]]:
-    """List sleep model-refresh proposals stored in working memory."""
+    """List sleep proposals for the active canonical owner."""
 
+    owner = str(getattr(beam, "canonical_owner_id", "") or "").strip() or "default"
+    limit = int(limit)
     rows = beam.conn.execute(
         "SELECT id, content, source, metadata_json, timestamp, consolidated_at "
-        "FROM working_memory WHERE source = ? ORDER BY timestamp DESC LIMIT ?",
-        (PROPOSAL_SOURCE, int(limit)),
-    ).fetchall()
+        "FROM working_memory WHERE source = ? ORDER BY timestamp DESC",
+        (PROPOSAL_SOURCE,),
+    )
     out: List[Dict[str, Any]] = []
     for row in rows:
+        if len(out) == limit:
+            break
         item = dict(row)
         metadata = _load_metadata(item)
+        recorded = metadata.get("canonical_owner_id") or metadata.get("applied_owner_id") or "default"
+        if recorded != owner:
+            continue
         item["metadata"] = metadata
         if status and status != "all" and metadata.get("status", "pending") != status:
             continue
@@ -373,13 +381,18 @@ def list_model_refresh_proposals(
     return out
 
 
+class _ProposalChanged(Exception):
+    """Abort the canonical write if its pending proposal changed before the lock."""
+
+
 def apply_model_refresh_proposal(
     beam,
     proposal_id: str,
     *,
-    owner_id: str = "default",
+    owner_id: Optional[str] = None,
     validator: str = "",
     auto_applied: bool = False,
+    _matched_slot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Apply one pending proposal to CanonicalStore and mark it applied."""
 
@@ -389,6 +402,8 @@ def apply_model_refresh_proposal(
     metadata = _load_metadata(row)
     if metadata.get("status", "pending") != "pending":
         return {"status": metadata.get("status"), "proposal_id": proposal_id, "metadata": metadata}
+    if metadata.get("stale_target"):
+        return {"status": "pending", "proposal_id": proposal_id, "metadata": metadata}
     if metadata.get("action", "update") != "update":
         raise ValueError("only update proposals can be applied")
     for key in ("category", "name", "body"):
@@ -398,21 +413,48 @@ def apply_model_refresh_proposal(
     from mnemosyne.core.canonical import CanonicalStore
 
     store = CanonicalStore(db_path=beam.db_path, conn=beam.conn)
-    canonical = store.remember(
-        owner_id,
-        metadata["category"],
-        metadata["name"],
-        metadata["body"],
-        source="sleep_model_refresh",
-        confidence=coerce_confidence(metadata.get("confidence"), 0.5),
-        _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
-    )
-    metadata["status"] = "applied"
-    metadata["applied_by"] = validator or "system"
-    metadata["applied_owner_id"] = owner_id
-    metadata["canonical_id"] = canonical.get("id")
-    metadata["auto_applied"] = bool(auto_applied)
-    _save_metadata(beam, proposal_id, metadata)
+    name = _matched_slot["name"] if _matched_slot is not None else metadata["name"]
+    owner_id = owner_id or metadata.get("canonical_owner_id") or "default"
+
+    def record_result(canonical_id: Optional[int]) -> None:
+        # The original read preceded CanonicalStore's write transaction.
+        # Only the same pending proposal may authorize this commit.
+        current = _proposal_row(beam, proposal_id)
+        if current is None or current["metadata_json"] != row["metadata_json"]:
+            raise _ProposalChanged
+        if canonical_id is None:
+            # Manual recovery must not replay a stale automatic decision.
+            metadata["stale_target"] = True
+            _save_metadata(beam, proposal_id, metadata, commit=False)
+            return
+        metadata["name"] = name
+        metadata["status"] = "applied"
+        metadata["applied_by"] = validator or "system"
+        metadata["applied_owner_id"] = owner_id
+        metadata["canonical_id"] = canonical_id
+        metadata["auto_applied"] = bool(auto_applied)
+        _save_metadata(beam, proposal_id, metadata, commit=False)
+
+    try:
+        canonical = store.remember(
+            owner_id,
+            metadata["category"],
+            name,
+            metadata["body"],
+            source="sleep_model_refresh",
+            confidence=coerce_confidence(metadata.get("confidence"), 0.5),
+            _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
+            _before_commit=record_result,
+            _expect_absent=auto_applied and _matched_slot is None,
+            _expected_current=(
+                (_matched_slot["id"], _matched_slot["body"]) if _matched_slot is not None else None
+            ),
+        )
+    except _ProposalChanged:
+        return {"status": "changed", "proposal_id": proposal_id}
+    if canonical is None:
+        # A concurrent replacement or retirement invalidates the decision.
+        return {"status": "pending", "proposal_id": proposal_id}
     return {"status": "applied", "proposal_id": proposal_id, "canonical": canonical, "metadata": metadata}
 
 
@@ -425,15 +467,98 @@ def reject_model_refresh_proposal(
 ) -> Dict[str, Any]:
     """Reject one pending proposal without touching canonical facts."""
 
-    row = _proposal_row(beam, proposal_id)
-    if row is None:
-        raise ValueError(f"model refresh proposal not found: {proposal_id}")
-    metadata = _load_metadata(row)
-    metadata["status"] = "rejected"
-    metadata["rejected_by"] = validator or "system"
-    metadata["rejection_reason"] = reason
-    _save_metadata(beam, proposal_id, metadata)
+    with beam.conn:
+        # Duplicate detection may already hold the write lock.
+        if not beam.conn.in_transaction:
+            beam.conn.execute("BEGIN IMMEDIATE")
+        row = _proposal_row(beam, proposal_id)
+        if row is None:
+            raise ValueError(f"model refresh proposal not found: {proposal_id}")
+        metadata = _load_metadata(row)
+        if metadata.get("status", "pending") != "pending":
+            return {"status": metadata["status"], "proposal_id": proposal_id, "metadata": metadata}
+        metadata["status"] = "rejected"
+        metadata["rejected_by"] = validator or "system"
+        metadata["rejection_reason"] = reason
+        _save_metadata(beam, proposal_id, metadata, commit=False)
     return {"status": "rejected", "proposal_id": proposal_id, "metadata": metadata}
+
+
+def _slot_key(name: str) -> str:
+    return "".join(ch for ch in name.casefold() if ch.isalnum())
+
+
+_GENERIC_ANSWERS = {
+    "yes", "no", "on", "off", "true", "false", "none", "null", "enabled", "disabled",
+}
+
+
+def _fact_tokens(body: str) -> set[str]:
+    tokens = set(re.findall(r"[^\W_]{3,}", body.casefold())) - {
+        "user", "prefers", "and", "the", "for", "with",
+    }
+    # Separate settings often share a bare answer. It cannot identify a slot.
+    return set() if tokens <= _GENERIC_ANSWERS else tokens
+
+
+def _same_slot(category: str, name: str, target: str) -> bool:
+    """A shared value alone never authorizes a write to a different key."""
+    key, other = _slot_key(name), _slot_key(target)
+    if key and key == other:
+        return True
+    # Only consider these aliases after the bodies also matched.
+    return category == "model:user" and {key, other} in (
+        {"username", "handle"}, {"language", "lang"},
+    )
+
+
+def _renamed_slots(rows: List[Dict], category: str, name: str, body: str) -> List[Dict]:
+    """Prefer normalized slot names over a more tentative restatement match."""
+    key = _slot_key(name)
+    named = [row for row in rows if key and _slot_key(row["name"]) == key]
+    if named:
+        return named
+
+    tokens = _fact_tokens(body)
+    normalized = " ".join(body.casefold().split())
+    if not tokens:
+        if normalized.rstrip(".") in _GENERIC_ANSWERS:
+            return []
+        # Short values like C++ can identify a known alias, not an unrelated setting.
+        return [
+            row for row in rows
+            if _same_slot(category, name, row["name"])
+            and normalized == " ".join(row["body"].casefold().split())
+        ]
+    matches = []
+    fragments = []
+    label, sep, value = normalized.partition(":")
+    for row in rows:
+        existing = " ".join(row["body"].casefold().split())
+        if normalized == existing:
+            matches.append(row)
+            continue
+
+        # Sharing a city, tool or colour with a longer fact is incidental.
+        # Preserve explicit restatements such as "User handle/name: necopinus."
+        # without treating every occurrence of the handle as an update.
+        if sep and value.strip().rstrip(".") == existing.rstrip(".") and any(
+            _same_slot(category, word, row["name"]) for word in re.findall(r"\w+", label)
+        ):
+            matches.append(row)
+            continue
+        other = _fact_tokens(existing)
+        if not _same_slot(category, name, row["name"]):
+            if len(tokens) >= 2 and tokens < other:
+                fragments.append(row)
+            continue
+        smaller, larger = sorted((tokens, other), key=len)
+        if smaller <= larger and (len(smaller) >= 2 or any(len(t) >= 5 for t in smaller)):
+            matches.append(row)
+    # A shortened fragment shared by several existing facts is ambiguous.
+    if not matches and len(fragments) > 1:
+        return fragments
+    return matches
 
 
 def maybe_auto_apply_model_refresh_proposal(
@@ -445,8 +570,8 @@ def maybe_auto_apply_model_refresh_proposal(
     """Validate and automatically resolve one sleep model-refresh proposal.
 
     Normal product behavior is automated: strong durable candidates are applied;
-    weak, ephemeral, unsupported, or unsafe candidates are rejected. Pending rows
-    remain only when auto-apply is explicitly disabled by deployment config.
+    weak, ephemeral, unsupported, or unsafe candidates are rejected. Uncertain
+    matches, stale targets and unavailable stores leave the proposal pending.
     """
 
     if not auto_apply_enabled():
@@ -455,7 +580,7 @@ def maybe_auto_apply_model_refresh_proposal(
     if row is None:
         return False
     metadata = _load_metadata(row)
-    if metadata.get("status", "pending") != "pending":
+    if metadata.get("status", "pending") != "pending" or metadata.get("stale_target"):
         return False
     if metadata.get("action", "update") != "update":
         reject_model_refresh_proposal(
@@ -497,17 +622,47 @@ def maybe_auto_apply_model_refresh_proposal(
         )
         return False
 
+    category = str(metadata.get("category") or "")
+    name = str(metadata.get("name") or "")
+    body = str(metadata.get("body") or "").strip()
     try:
         from mnemosyne.core.canonical import CanonicalStore
         store = CanonicalStore(db_path=beam.db_path, conn=beam.conn)
-        current = store.recall(
-            owner_id,
-            str(metadata.get("category") or ""),
-            str(metadata.get("name") or ""),
-        )
+        current = store.recall(owner_id, category, name)
+        if current is None and _env_bool("MNEMOSYNE_SLEEP_MODEL_REFRESH_FUZZY_GATE", True):
+            matches = _renamed_slots(store.list(owner_id, category), category, name, body)
+            # Never pick an arbitrary supersession target.
+            if len(matches) > 1:
+                return False
+            current = matches[0] if matches else None
     except Exception:
-        current = None
-    if current is not None and str(current.get("body") or "").strip() != str(metadata.get("body") or "").strip():
+        return False
+
+    if current is not None and current["name"] != name:
+        # A shared value alone cannot justify a terminal rejection or a write.
+        if not _same_slot(category, name, current["name"]):
+            return False
+        if _is_ephemeral_or_sensitive({**metadata, "name": current["name"]}):
+            reject_model_refresh_proposal(
+                beam, proposal_id,
+                reason="resolved canonical slot is ephemeral or sensitive",
+                validator="sleep_model_refresh_auto_validation",
+            )
+            return False
+        if current["body"].strip() == body:
+            # A duplicate decision is terminal. Check the target again
+            # under the same write lock used to record the rejection.
+            with beam.conn:
+                beam.conn.execute("BEGIN IMMEDIATE")
+                live = store.recall(owner_id, category, current["name"])
+                if live and (live["id"], live["body"]) == (current["id"], current["body"]):
+                    reject_model_refresh_proposal(
+                        beam, proposal_id,
+                        reason=f"duplicate of canonical slot {category}::{current['name']}",
+                        validator="sleep_model_refresh_auto_validation",
+                    )
+            return False
+    if current is not None and current["body"].strip() != body:
         if confidence < auto_apply_conflict_min_confidence() or len(evidence_ids) < auto_apply_conflict_min_evidence():
             reject_model_refresh_proposal(
                 beam, proposal_id,
@@ -516,11 +671,12 @@ def maybe_auto_apply_model_refresh_proposal(
             )
             return False
 
-    apply_model_refresh_proposal(
+    result = apply_model_refresh_proposal(
         beam,
         proposal_id,
         owner_id=owner_id,
         validator="sleep_model_refresh_auto_apply",
         auto_applied=True,
+        _matched_slot=current,
     )
-    return True
+    return result["status"] == "applied"
