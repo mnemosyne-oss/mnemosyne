@@ -414,6 +414,25 @@ def generate_id(content: str) -> str:
     return hashlib.sha256(f"{content}{datetime.now().isoformat()}".encode()).hexdigest()[:16]
 
 
+class _StreamRelay:
+    """BeamMemory's event emitter: forwards to the stream, if there is one.
+
+    BeamMemory holds this instead of a bound ``Mnemosyne`` method, which would
+    tie the two in a reference cycle. A dropped instance would then stay alive
+    until the cycle collector ran and keep its claim on the cached SQLite
+    handle, so every instance built meanwhile opened a new one (#1584).
+    """
+
+    __slots__ = ("stream",)
+
+    def __init__(self) -> None:
+        self.stream = None
+
+    def __call__(self, event) -> None:
+        if self.stream is not None:
+            self.stream.emit(event)
+
+
 class Mnemosyne:
     """
     Native memory interface - no HTTP, direct SQLite.
@@ -450,7 +469,7 @@ class Mnemosyne:
             self.conn = _get_connection(self.db_path)
 
             # Phase 8: Streaming + Patterns + Plugins (lazy init)
-            self._stream = None
+            self._stream_emit = _StreamRelay()
             self._compressor = None
             self._pattern_detector = None
             self._delta_sync = None
@@ -473,8 +492,13 @@ class Mnemosyne:
         """Lazy-initialized memory event stream."""
         if self._stream is None:
             from mnemosyne.core.streaming import MemoryStream
-            self._stream = MemoryStream()
+            self._stream_emit.stream = MemoryStream()
         return self._stream
+
+    @property
+    def _stream(self):
+        """The event stream, or None while nothing has asked for it."""
+        return self._stream_emit.stream
 
     def enable_streaming(self) -> "Mnemosyne":
         """Enable event streaming for this memory instance.
@@ -487,11 +511,6 @@ class Mnemosyne:
         if self.beam._event_emitter is None:
             self.beam._event_emitter = self._stream_emit
         return self
-
-    def _stream_emit(self, event) -> None:
-        """Callback passed to BeamMemory; routes events to the lazy-init stream."""
-        if self._stream is not None:
-            self._stream.emit(event)
 
     # ─── Phase 8: Compression ───────────────────────────────────────
 
