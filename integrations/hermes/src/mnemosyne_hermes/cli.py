@@ -18,19 +18,33 @@ if sys.platform in {"android", "emscripten"} or (
     )
 
 import argparse
+import hashlib
 import importlib
 import importlib.metadata
 import json
 import os
-import re
 import sqlite3
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-_ANSI_ESCAPE_RE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
-)
+_VERACITY_ALLOWED = frozenset({"stated", "inferred", "tool", "imported", "unknown"})
+_KNOWN_PAYLOAD_KEYS = frozenset({
+    "tool",
+    "action",
+    "index",
+    "content",
+    "importance",
+    "source",
+    "scope",
+    "valid_until",
+    "extract_entities",
+    "extract",
+    "metadata",
+    "veracity",
+    "memory_id",
+    "replacement_id",
+})
 
 _BANK_HELP = (
     "Mnemosyne bank to operate on. Defaults to the active Hermes profile's bank "
@@ -310,15 +324,53 @@ def _get_provider_class():
     return MnemosyneMemoryProvider
 
 
-def _sanitize_terminal_text(value: object, *, max_len: int = 120) -> str:
-    """Strip ANSI escapes and control/bidi characters from staged display text."""
-    text = _ANSI_ESCAPE_RE.sub("", str(value or ""))
-    text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    text = "".join(ch for ch in text if unicodedata.category(ch) not in {"Cc", "Cf"})
-    text = " ".join(text.split())
-    if max_len > 3 and len(text) > max_len:
-        return text[: max_len - 3] + "..."
-    return text[:max_len]
+def _needs_visible_escape(ch: str) -> bool:
+    """True for control, format, bidi, non-standard space, and tag characters."""
+    cp = ord(ch)
+    cat = unicodedata.category(ch)
+    if cat in {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}:
+        return True
+    if cat == "Zs" and ch != " ":
+        return True
+    return (0xFE00 <= cp <= 0xFE0F) or (0xE0000 <= cp <= 0xE0FFF)
+
+
+def _escape_codepoint(ch: str) -> str:
+    if ch == "\n":
+        return "\\n"
+    if ch == "\r":
+        return "\\r"
+    if ch == "\t":
+        return "\\t"
+    cp = ord(ch)
+    if cp <= 0xFF:
+        return f"\\x{cp:02x}"
+    if cp <= 0xFFFF:
+        return f"\\u{cp:04x}"
+    return f"\\U{cp:08x}"
+
+
+def _render_visible_text(value: object) -> str:
+    """Render text losslessly with control/format/tag characters visibly escaped."""
+    text = "" if value is None else str(value)
+    out: list[str] = []
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif _needs_visible_escape(ch):
+            out.append(_escape_codepoint(ch))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _render_visible_json(value: object) -> str:
+    """Render structured values as single-line JSON with invisible chars escaped."""
+    dumped = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return "".join(
+        _escape_codepoint(ch) if _needs_visible_escape(ch) else ch
+        for ch in dumped
+    )
 
 
 def _format_pending_timestamp(raw: object) -> str:
@@ -364,7 +416,9 @@ def _validate_pending_id(raw_pid: object, pending_dir: Path) -> tuple[str, Path 
 
 def _inspect_mnemosyne_pending_file(pid: str, path: Path) -> tuple[dict | None, str | None]:
     try:
-        record = json.loads(path.read_text(encoding="utf-8"))
+        raw_bytes = path.read_bytes()
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        record = json.loads(raw_bytes.decode("utf-8"))
     except Exception:
         return None, "malformed json"
     if not isinstance(record, dict):
@@ -376,24 +430,70 @@ def _inspect_mnemosyne_pending_file(pid: str, path: Path) -> tuple[dict | None, 
     payload = record.get("payload")
     if not isinstance(payload, dict):
         return None, "malformed payload"
-    raw_summary = payload.get("content")
-    if raw_summary is None:
-        raw_summary = record.get("summary")
+    raw_action = str(payload.get("action") or "remember")
+    raw_content = payload.get("content")
+    has_scope = "scope" in payload and payload.get("scope") is not None
+    raw_scope = payload.get("scope") if has_scope else None
+    raw_source = payload.get("source", "user")
+    has_importance = payload.get("importance") is not None
+    raw_importance = (
+        payload.get("importance", 0.5)
+        if raw_action == "remember"
+        else payload.get("importance")
+    )
+    raw_veracity = payload.get("veracity")
+    norm_veracity = str(raw_veracity).strip().lower() if raw_veracity is not None else ""
+    effective_veracity = norm_veracity if norm_veracity in _VERACITY_ALLOWED else "unknown"
+    raw_valid_until = payload.get("valid_until")
+    extract = bool(payload.get("extract", False))
+    extract_entities = bool(payload.get("extract_entities", False))
+    raw_metadata = payload.get("metadata")
+    raw_memory_id = str(payload.get("memory_id") or "").strip()
+    raw_replacement_id = payload.get("replacement_id") or None
     raw_bank_scope = str(record.get("bank_scope") or "").strip()
+    raw_session_scope = str(record.get("session_scope") or "").strip()
+    raw_channel_scope = str(record.get("channel_scope") or "").strip()
+    extra_payload = {
+        k: v
+        for k, v in payload.items()
+        if k not in _KNOWN_PAYLOAD_KEYS and v is not None
+    }
     created_at = record.get("created_at")
+    summary_source = raw_content if raw_content is not None else record.get("summary")
     return {
         "id": pid,
-        "tool": _sanitize_terminal_text(record.get("tool") or payload.get("tool") or "mnemosyne_remember", max_len=64),
-        "action": _sanitize_terminal_text(payload.get("action") or "remember", max_len=32),
-        "scope": _sanitize_terminal_text(payload.get("scope") or "", max_len=32),
-        "session_scope": _sanitize_terminal_text(record.get("session_scope") or "", max_len=80),
-        "channel_scope": _sanitize_terminal_text(record.get("channel_scope") or "", max_len=80),
-        "bank_scope": _sanitize_terminal_text(raw_bank_scope, max_len=64),
+        "sha256": sha256,
+        "tool": _render_visible_text(record.get("tool") or payload.get("tool") or "mnemosyne_remember"),
+        "raw_action": raw_action,
+        "action": _render_visible_text(raw_action),
+        "has_scope": has_scope,
+        "raw_scope": raw_scope,
+        "scope": _render_visible_text(raw_scope) if has_scope else "",
+        "raw_source": raw_source,
+        "source": _render_visible_text(raw_source),
+        "has_importance": has_importance,
+        "raw_importance": raw_importance,
+        "importance": raw_importance,
+        "raw_veracity": raw_veracity,
+        "veracity": effective_veracity,
+        "raw_valid_until": raw_valid_until,
+        "valid_until": _render_visible_text(raw_valid_until) if raw_valid_until is not None else None,
+        "extract": extract,
+        "extract_entities": extract_entities,
+        "raw_metadata": raw_metadata,
+        "metadata": raw_metadata,
+        "raw_content": raw_content,
+        "content": _render_visible_text(raw_content) if raw_content is not None else None,
+        "session_scope": _render_visible_text(raw_session_scope),
+        "channel_scope": _render_visible_text(raw_channel_scope),
+        "bank_scope": _render_visible_text(raw_bank_scope),
         "raw_bank_scope": raw_bank_scope,
-        "memory_id": _sanitize_terminal_text(payload.get("memory_id") or "", max_len=80),
-        "replacement_id": _sanitize_terminal_text(payload.get("replacement_id") or "", max_len=80),
+        "memory_id": _render_visible_text(raw_memory_id),
+        "replacement_id": _render_visible_text(raw_replacement_id) if raw_replacement_id is not None else "",
+        "raw_payload": payload,
+        "extra_payload": extra_payload,
         "created_at": created_at if isinstance(created_at, (int, float)) and not isinstance(created_at, bool) else None,
-        "summary": _sanitize_terminal_text(raw_summary, max_len=120),
+        "summary": _render_visible_text(summary_source if summary_source is not None else ""),
         "path": path,
     }, None
 
@@ -423,26 +523,79 @@ def _scan_pending_directory(pending_dir: Path) -> tuple[list[dict], int]:
     return items, malformed_count
 
 
-def _format_pending_line(item: dict) -> str:
-    parts = [f"[{item['id']}]"]
+def _format_pending_line(
+    item: dict,
+    *,
+    effective_bank: str | None = None,
+    default_scope: str = "session",
+) -> str:
+    if effective_bank is not None:
+        if item["bank_scope"] and item["raw_bank_scope"] != effective_bank:
+            bank_display = f"{_render_visible_text(effective_bank)} (recorded={item['bank_scope']})"
+        else:
+            bank_display = _render_visible_text(effective_bank)
+    else:
+        bank_display = item["bank_scope"] or "<unrecorded>"
+    header_parts = [f"[{item['id']}]"]
     ts = _format_pending_timestamp(item.get("created_at"))
     if ts:
-        parts.append(ts)
-    parts.append(item["action"])
-    if item["scope"]:
-        parts.append(f"scope={item['scope']}")
-    if item["memory_id"]:
-        parts.append(f"target={item['memory_id']}")
-    if item["replacement_id"]:
-        parts.append(f"replacement={item['replacement_id']}")
-    if item["bank_scope"]:
-        parts.append(f"bank={item['bank_scope']}")
-    if item["session_scope"]:
-        parts.append(f"session={item['session_scope']}")
-    line = "  " + " ".join(parts)
-    if item["summary"]:
-        line += f": {item['summary']}"
-    return line
+        header_parts.append(ts)
+    header_parts.append(item["action"])
+    header_parts.append(f"tool={item['tool']}")
+    header_parts.append(f"bank={bank_display}")
+    header_parts.append(f"session={item['session_scope'] or '<active>'}")
+    if item["channel_scope"]:
+        header_parts.append(f"channel={item['channel_scope']}")
+    lines = ["  " + " ".join(header_parts)]
+
+    raw_action = item["raw_action"]
+    if raw_action == "remember":
+        scope_display = item["scope"] if item["has_scope"] else _render_visible_text(default_scope)
+        raw_veracity = item["raw_veracity"]
+        norm_veracity = str(raw_veracity).strip().lower() if raw_veracity is not None else ""
+        if raw_veracity is None or not norm_veracity or norm_veracity in _VERACITY_ALLOWED:
+            veracity_display = item["veracity"]
+        else:
+            veracity_display = f"{item['veracity']} (raw={_render_visible_text(raw_veracity)})"
+        valid_until_display = item["valid_until"] if item["valid_until"] is not None else "none"
+        importance_display = _render_visible_text(item["raw_importance"])
+        lines.append(
+            f"    scope={scope_display} source={item['source']} "
+            f"importance={importance_display} veracity={veracity_display} "
+            f"valid_until={valid_until_display} extract={item['extract']} "
+            f"extract_entities={item['extract_entities']}"
+        )
+        metadata_display = (
+            "none"
+            if item["raw_metadata"] is None
+            else _render_visible_json(item["raw_metadata"])
+        )
+        lines.append(f"    metadata: {metadata_display}")
+        lines.append(f"    content: {_render_visible_text(item['raw_content'] or '')}")
+    elif raw_action == "update":
+        importance_display = (
+            _render_visible_text(item["raw_importance"])
+            if item["raw_importance"] is not None
+            else "<unchanged>"
+        )
+        lines.append(f"    target={item['memory_id']} importance={importance_display}")
+        content_display = (
+            "<unchanged>"
+            if item["raw_content"] is None
+            else _render_visible_text(item["raw_content"])
+        )
+        lines.append(f"    content: {content_display}")
+    elif raw_action == "forget":
+        lines.append(f"    target={item['memory_id']}")
+    elif raw_action == "invalidate":
+        replacement_display = item["replacement_id"] or "none"
+        lines.append(f"    target={item['memory_id']} replacement={replacement_display}")
+    else:
+        lines.append(f"    payload: {_render_visible_json(item['raw_payload'])}")
+
+    if item["extra_payload"]:
+        lines.append(f"    extra: {_render_visible_json(item['extra_payload'])}")
+    return "\n".join(lines)
 
 
 def _parse_pending_ids(raw_ids: object) -> list[str]:
@@ -467,32 +620,113 @@ def _parse_pending_ids(raw_ids: object) -> list[str]:
 def _pending_json_item(item: dict) -> dict:
     return {
         "id": item["id"],
+        "sha256": item["sha256"],
         "tool": item["tool"],
         "action": item["action"],
         "scope": item["scope"],
+        "source": item["source"],
+        "importance": item["importance"],
+        "veracity": item["veracity"],
+        "raw_veracity": item["raw_veracity"],
+        "valid_until": item["valid_until"],
+        "extract": item["extract"],
+        "extract_entities": item["extract_entities"],
+        "metadata": item["metadata"],
+        "content": item["content"],
+        "summary": item["summary"],
         "session_scope": item["session_scope"],
         "channel_scope": item["channel_scope"],
         "bank_scope": item["bank_scope"],
         "memory_id": item["memory_id"],
         "replacement_id": item["replacement_id"],
         "created_at": item["created_at"],
-        "summary": item["summary"],
     }
 
 
 def _pending_init_hermes_home(pending_home: Path) -> str:
-    env_home = os.environ.get("HERMES_HOME", "")
+    env_home = os.environ.get("HERMES_HOME", "").strip()
     if env_home:
-        return env_home
+        return str(Path(env_home).expanduser())
     if "hermes_constants" in sys.modules:
-        return str(pending_home)
+        return str(pending_home.expanduser())
     try:
         import hermes_constants  # noqa: F401
-        return str(pending_home)
+        return str(pending_home.expanduser())
     except ModuleNotFoundError as exc:
         if exc.name == "hermes_constants":
             return ""
         raise
+
+
+def _resolve_preview_default_scope(init_hermes_home: str) -> str:
+    try:
+        from mnemosyne.hermes_config import read_hermes_config_key
+
+        configured = read_hermes_config_key(init_hermes_home or None, "default_scope")
+        if isinstance(configured, str):
+            norm = configured.strip().lower()
+            if norm in ("session", "global"):
+                return norm
+    except Exception:
+        pass
+    return "session"
+
+
+def _legacy_bank_target_is_ambiguous(pending_home: Path) -> bool:
+    """True if a legacy pending record without ``bank_scope`` has an ambiguous bank."""
+    cfg_path = pending_home / "config.yaml"
+    if cfg_path.is_symlink() and not cfg_path.exists():
+        return True
+    if cfg_path.exists():
+        try:
+            text = cfg_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return True
+        try:
+            import yaml
+        except ImportError:
+            try:
+                from mnemosyne.hermes_config import read_config_key_without_yaml
+
+                iso = read_config_key_without_yaml(str(cfg_path), "profile_isolation")
+            except Exception:
+                return True
+            if isinstance(iso, str):
+                if iso.strip().lower() in ("true", "1", "yes", "on"):
+                    return True
+            elif bool(iso):
+                return True
+        else:
+            try:
+                cfg = yaml.safe_load(text)
+            except Exception:
+                return True
+            if cfg is not None and not isinstance(cfg, dict):
+                return True
+            memory = (cfg or {}).get("memory")
+            if memory is not None and not isinstance(memory, dict):
+                return True
+            mnemosyne_cfg = (memory or {}).get("mnemosyne")
+            if mnemosyne_cfg is not None and not isinstance(mnemosyne_cfg, dict):
+                return True
+            iso = (mnemosyne_cfg or {}).get("profile_isolation", False)
+            if isinstance(iso, str):
+                if iso.strip().lower() in ("true", "1", "yes", "on"):
+                    return True
+            elif bool(iso):
+                return True
+
+    candidate_banks_dirs = [pending_home / "mnemosyne" / "data" / "banks"]
+    env_data_dir = os.environ.get("MNEMOSYNE_DATA_DIR", "").strip()
+    if env_data_dir:
+        candidate_banks_dirs.append(Path(env_data_dir).expanduser() / "banks")
+    for banks_dir in candidate_banks_dirs:
+        try:
+            if banks_dir.is_dir() and any(entry.is_dir() for entry in banks_dir.iterdir()):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def _handle_pending_cli(args) -> int:
@@ -500,6 +734,8 @@ def _handle_pending_cli(args) -> int:
     pending_home = provider_mod._resolve_pending_hermes_home()
     pending_dir = pending_home / "pending" / "memory"
     action = getattr(args, "pending_action", None) or "list"
+    init_hermes_home = _pending_init_hermes_home(pending_home)
+    default_scope = _resolve_preview_default_scope(init_hermes_home)
 
     if action == "list":
         items, malformed_count = _scan_pending_directory(pending_dir)
@@ -515,7 +751,7 @@ def _handle_pending_cli(args) -> int:
         else:
             print(f"Pending Mnemosyne memory writes ({len(items)}):")
             for item in items:
-                print(_format_pending_line(item))
+                print(_format_pending_line(item, default_scope=default_scope))
         if malformed_count > 0:
             print(f"Note: {malformed_count} malformed pending file(s) skipped.")
         return 0
@@ -550,35 +786,76 @@ def _handle_pending_cli(args) -> int:
         print("Error: approving or discarding pending memory writes requires an interactive terminal.")
         return 1
 
-    valid_items: list[dict] = []
+    candidate_items: list[dict] = []
     preflight_failed: list[dict] = []
     if use_all:
-        valid_items, _malformed = _scan_pending_directory(pending_dir)
-        if not valid_items:
+        candidate_items, _malformed = _scan_pending_directory(pending_dir)
+        if not candidate_items:
             print(f"No pending Mnemosyne memory writes to {action}.")
             return 0
     else:
         for raw_pid in requested_ids:
             pid, resolved, err = _validate_pending_id(raw_pid, pending_dir)
             if err is not None or resolved is None:
-                preflight_failed.append({"id": _sanitize_terminal_text(pid, max_len=64), "error": err or "invalid"})
+                preflight_failed.append({"id": _render_visible_text(pid), "error": err or "invalid"})
                 continue
             item, inspect_err = _inspect_mnemosyne_pending_file(pid, resolved)
             if inspect_err is not None or item is None:
                 preflight_failed.append({"id": pid, "error": inspect_err or "invalid"})
                 continue
-            valid_items.append(item)
-        if not valid_items:
-            for failure in preflight_failed:
-                print(f"Failed: {failure['id']}: {failure['error']}")
-            return 1
+            candidate_items.append(item)
+
+    valid_items: list[dict] = []
+    if action == "apply":
+        ambiguous_legacy: bool | None = None
+        for item in candidate_items:
+            if explicit_bank_target is not None:
+                item["target_bank"] = explicit_bank_target
+                valid_items.append(item)
+            elif item["raw_bank_scope"] == "default":
+                item["target_bank"] = "default"
+                valid_items.append(item)
+            elif item["raw_bank_scope"]:
+                sanitized_recorded = sanitize(item["raw_bank_scope"])
+                if sanitized_recorded != item["raw_bank_scope"] or sanitized_recorded == "default":
+                    preflight_failed.append({
+                        "id": item["id"],
+                        "error": "invalid bank_scope in pending record; pass --bank <bank> explicitly",
+                    })
+                else:
+                    item["target_bank"] = item["raw_bank_scope"]
+                    valid_items.append(item)
+            else:
+                if ambiguous_legacy is None:
+                    ambiguous_legacy = _legacy_bank_target_is_ambiguous(pending_home)
+                if ambiguous_legacy:
+                    preflight_failed.append({
+                        "id": item["id"],
+                        "error": "ambiguous target bank for legacy pending record; pass --bank <bank> explicitly",
+                    })
+                else:
+                    item["target_bank"] = "default"
+                    valid_items.append(item)
+    else:
+        valid_items = candidate_items
+
+    if not valid_items:
+        for failure in preflight_failed:
+            print(f"Failed: {_render_visible_text(failure['id'])}: {_render_visible_text(failure['error'])}")
+        return 1
 
     for failure in preflight_failed:
-        print(f"Skipping {failure['id']}: {failure['error']}")
+        print(f"Skipping {_render_visible_text(failure['id'])}: {_render_visible_text(failure['error'])}")
     verb = "Apply" if action == "apply" else "Discard"
     print(f"{verb} the following pending Mnemosyne memory write(s):")
     for item in valid_items:
-        print(_format_pending_line(item))
+        print(
+            _format_pending_line(
+                item,
+                effective_bank=item.get("target_bank") if action == "apply" else None,
+                default_scope=default_scope,
+            )
+        )
     prompt = (
         f"Apply {len(valid_items)} pending memory write(s)? [y/N]: "
         if action == "apply"
@@ -609,7 +886,12 @@ def _handle_pending_cli(args) -> int:
                 failed.append({"id": pid, "error": "pending record already claimed"})
                 continue
             try:
-                record = json.loads(claim_path.read_text(encoding="utf-8"))
+                raw_bytes = claim_path.read_bytes()
+                if hashlib.sha256(raw_bytes).hexdigest() != item["sha256"]:
+                    failed.append({"id": pid, "error": "pending record modified after preview"})
+                    provider_mod._restore_pending_claim(claim_path, record_path)
+                    continue
+                record = json.loads(raw_bytes.decode("utf-8"))
                 if record.get("id") != pid:
                     failed.append({"id": pid, "error": "id mismatch"})
                     provider_mod._restore_pending_claim(claim_path, record_path)
@@ -620,6 +902,25 @@ def _handle_pending_cli(args) -> int:
                     continue
                 cleanup_error = provider_mod._cleanup_committed_pending_claim(claim_path)
                 if cleanup_error is not None:
+                    if claim_path.exists():
+                        try:
+                            provider_mod._restore_pending_claim(claim_path, record_path)
+                        except FileExistsError as restore_exc:
+                            cleanup_error = (
+                                f"{cleanup_error}; pending claim retained as "
+                                f"{claim_path.name}: {restore_exc}"
+                            )
+                        except Exception as restore_exc:
+                            try:
+                                if not record_path.exists():
+                                    claim_path.rename(record_path)
+                                else:
+                                    raise restore_exc
+                            except Exception as rename_exc:
+                                cleanup_error = (
+                                    f"{cleanup_error}; pending claim retained as "
+                                    f"{claim_path.name}: {rename_exc}"
+                                )
                     cleanup_failed.append({"id": pid, "error": cleanup_error})
                 else:
                     discarded += 1
@@ -632,20 +933,15 @@ def _handle_pending_cli(args) -> int:
                 failed.append({"id": pid, "error": str(exc)})
         print(f"Discarded {discarded} pending memory write(s).")
         for failure in failed:
-            print(f"Failed: {failure['id']}: {_sanitize_terminal_text(failure['error'], max_len=200)}")
+            print(f"Failed: {_render_visible_text(failure['id'])}: {_render_visible_text(failure['error'])}")
         for failure in cleanup_failed:
-            print(f"Cleanup failed: {failure['id']}: {_sanitize_terminal_text(failure['error'], max_len=200)}")
+            print(f"Cleanup failed: {_render_visible_text(failure['id'])}: {_render_visible_text(failure['error'])}")
         return 0 if not failed and not cleanup_failed else 1
 
-    init_hermes_home = _pending_init_hermes_home(pending_home)
-    groups: dict[str | None, list[str]] = {}
+    expected_digests = {item["id"]: item["sha256"] for item in valid_items}
+    groups: dict[str, list[str]] = {}
     for item in valid_items:
-        if explicit_bank_target is not None:
-            target_bank = explicit_bank_target
-        else:
-            raw_bank = item["raw_bank_scope"]
-            target_bank = raw_bank if raw_bank and sanitize(raw_bank) == raw_bank and raw_bank != "default" else None
-        groups.setdefault(target_bank, []).append(item["id"])
+        groups.setdefault(item["target_bank"], []).append(item["id"])
 
     applied: list[dict] = []
     failed = list(preflight_failed)
@@ -662,11 +958,11 @@ def _handle_pending_cli(args) -> int:
         }
         if target_bank == "default":
             init_kwargs["profile_isolation"] = False
-        elif target_bank is not None:
+        else:
             init_kwargs["profile_isolation"] = True
             init_kwargs["agent_identity"] = target_bank
-        provider.initialize("cli_pending", **init_kwargs)
         try:
+            provider.initialize("cli_pending", **init_kwargs)
             if provider._beam is None:
                 reason = provider._init_error_reason()
                 for pid in group_pids:
@@ -678,24 +974,29 @@ def _handle_pending_cli(args) -> int:
                     source_tool="hermes_cli_pending",
                     _approval_token=provider_mod._HUMAN_CLI_APPROVAL_TOKEN,
                     pending_dir=pending_dir,
+                    expected_digests=expected_digests,
                 )
             result = json.loads(raw_result)
             applied.extend(result.get("applied") or [])
             failed.extend(result.get("failed") or [])
             cleanup_failed.extend(result.get("cleanup_failed") or [])
+        except Exception as exc:
+            err_text = f"{type(exc).__name__}: {exc}"
+            for pid in group_pids:
+                failed.append({"id": pid, "error": err_text})
         finally:
             provider.shutdown()
 
     print(f"Applied {len(applied)} pending memory write(s).")
     for entry in applied:
-        entry_id = _sanitize_terminal_text(entry.get("id"), max_len=64)
-        entry_action = _sanitize_terminal_text(entry.get("action"), max_len=32)
-        entry_mid = _sanitize_terminal_text(entry.get("memory_id"), max_len=80)
+        entry_id = _render_visible_text(entry.get("id"))
+        entry_action = _render_visible_text(entry.get("action"))
+        entry_mid = _render_visible_text(entry.get("memory_id"))
         print(f"  [{entry_id}] {entry_action} -> {entry_mid}")
     for failure in failed:
-        print(f"Failed: {_sanitize_terminal_text(failure.get('id'), max_len=64)}: {_sanitize_terminal_text(failure.get('error'), max_len=200)}")
+        print(f"Failed: {_render_visible_text(failure.get('id'))}: {_render_visible_text(failure.get('error'))}")
     for failure in cleanup_failed:
-        print(f"Cleanup failed: {_sanitize_terminal_text(failure.get('id'), max_len=64)}: {_sanitize_terminal_text(failure.get('error'), max_len=200)}")
+        print(f"Cleanup failed: {_render_visible_text(failure.get('id'))}: {_render_visible_text(failure.get('error'))}")
     return 0 if not failed and not cleanup_failed else 1
 
 

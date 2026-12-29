@@ -593,9 +593,14 @@ hermes mnemosyne pending discard <id>... | --all
 `apply` and `discard` require interactive TTY `stdin` and `stdout` plus explicit
 `[y/N]` confirmation (no `--yes` flag), and refuse non-interactive invocations
 and in-process agent tool turns before touching pending files or databases.
-Display summaries strip ANSI escapes and control characters. Staged writes
-captured under `profile_isolation` record their non-default `bank_scope` so CLI
-replay targets that bank (or use `--bank <bank>` to select explicitly).
+Previews show the full untruncated content and every field written on replay,
+render control, format, bidi, and Unicode tag characters visibly escaped instead
+of dropping them, and verify each record's SHA-256 digest after claiming so
+changes during confirmation are rejected and restored. Staged proposals record
+their target `bank_scope` explicitly (including `default` when
+`profile_isolation` is off), and ambiguous legacy records without `bank_scope`
+require `--bank <bank>`. If `discard` cannot delete a claimed file, it restores
+the original pending filename so the operator can retry.
 
 Do not turn approval off as an approval step: doing so re-enables agent writes
 and compatibility replay. If the approval setting cannot be read, for example

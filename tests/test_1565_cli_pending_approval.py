@@ -280,7 +280,8 @@ def test_pending_list_filters_foreign_counts_malformed_and_sanitizes_terminal(
     assert "\r" not in out
     assert "\x00" not in out
     assert "\u202e" not in out
-    assert "alphaRED beta gamma" in out
+    assert r"alpha\x1b[31mRED\x1b[0m\r\nbeta\t\u202egamma\x00delta" in out
+    assert r"hermes_sess\x1b[2J-1" in out
     assert foreign_path.read_bytes() == foreign_before
     assert _db_files(home) == []
 
@@ -291,6 +292,9 @@ def test_pending_list_filters_foreign_counts_malformed_and_sanitizes_terminal(
     assert [row["id"] for row in payload["pending"]] == [pid_remember, pid_forget]
     assert "\x1b" not in payload["pending"][0]["summary"]
     assert "\u202e" not in payload["pending"][0]["summary"]
+    assert r"\x1b" in payload["pending"][0]["summary"]
+    assert r"\u202e" in payload["pending"][0]["summary"]
+    assert payload["pending"][0]["sha256"]
     assert payload["pending"][1]["action"] == "forget"
     assert payload["pending"][1]["memory_id"] == "mem-123"
 
@@ -733,3 +737,375 @@ def test_standalone_spec_loaded_cli_supports_pending_list_apply_discard(
     db_files = _db_files(home)
     assert len(db_files) == 1
     assert "standalone applied" in _recall_contents(db_files[0])
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+def test_pending_preview_shows_full_content_and_all_written_fields(
+    package, tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "profile"
+    _install_fake_hermes(monkeypatch, home, approval_value=True)
+    provider_mod, cli_mod = _import_provider_and_cli(package)
+
+    long_content = "harmless prefix " + ("x" * 160) + " TAIL_INSTRUCTION_MARKER"
+    pid = provider_mod._stage_pending_write(
+        {
+            "tool": "mnemosyne_remember",
+            "action": "remember",
+            "content": long_content,
+            "importance": 0.85,
+            "source": "decision",
+            "scope": "global",
+            "veracity": "stated",
+            "valid_until": "2027-01-15T00:00:00Z",
+            "extract": True,
+            "extract_entities": True,
+            "metadata": {"role": "operator", "nested": ["a", "b"]},
+        },
+        session_scope="hermes_full-fields",
+        bank_scope="default",
+    )
+
+    assert cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "list"])) == 0
+    list_out = capsys.readouterr().out
+    assert "TAIL_INSTRUCTION_MARKER" in list_out
+    assert "..." not in list_out
+    assert "scope=global" in list_out
+    assert "source=decision" in list_out
+    assert "importance=0.85" in list_out
+    assert "veracity=stated" in list_out
+    assert "valid_until=2027-01-15T00:00:00Z" in list_out
+    assert "extract=True" in list_out
+    assert "extract_entities=True" in list_out
+    assert '"nested": ["a", "b"]' in list_out
+    assert '"role": "operator"' in list_out
+    assert "bank=default" in list_out
+
+    _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+    assert cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "apply", pid])) == 1
+    apply_out = capsys.readouterr().out
+    assert "TAIL_INSTRUCTION_MARKER" in apply_out
+    assert "importance=0.85" in apply_out
+    assert "veracity=stated" in apply_out
+    assert "valid_until=2027-01-15T00:00:00Z" in apply_out
+    assert "extract=True" in apply_out
+    assert "extract_entities=True" in apply_out
+    assert '"role": "operator"' in apply_out
+    assert _db_files(home) == []
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+def test_pending_preview_escapes_unicode_tag_bidi_and_control_characters(
+    package, tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "profile"
+    _install_fake_hermes(monkeypatch, home, approval_value=True)
+    provider_mod, cli_mod = _import_provider_and_cli(package)
+
+    hidden_tags = "".join(chr(0xE0000 + ord(ch)) for ch in "hidden")
+    tricky = f"visible{hidden_tags}\u202e\x1b[31m\x00\U000e0100"
+    pid = provider_mod._stage_pending_write(
+        {
+            "tool": "mnemosyne_remember",
+            "content": tricky,
+            "metadata": {"note": f"m{hidden_tags}\u202e"},
+        },
+        session_scope="hermes_escape",
+        bank_scope="default",
+    )
+
+    for argv in (["pending", "list"], ["pending", "apply", pid]):
+        if argv[1] == "apply":
+            _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
+            monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+        cli_mod.mnemosyne_command(_parse_cli(cli_mod, argv))
+        out = capsys.readouterr().out
+        assert "\x1b" not in out
+        assert "\x00" not in out
+        assert "\u202e" not in out
+        assert chr(0xE0068) not in out
+        assert chr(0xE0100) not in out
+        assert r"\U000e0068\U000e0069\U000e0064\U000e0064\U000e0065\U000e006e" in out
+        assert r"\u202e" in out
+        assert r"\x1b" in out
+        assert r"\x00" in out
+        assert r"\U000e0100" in out
+    assert _db_files(home) == []
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+@pytest.mark.parametrize("action", ["apply", "discard"])
+def test_pending_rejects_record_modified_after_preview(
+    package, action, tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "profile"
+    _install_fake_hermes(monkeypatch, home, approval_value=True)
+    provider_mod, cli_mod = _import_provider_and_cli(package)
+
+    pid = provider_mod._stage_pending_write(
+        {"tool": "mnemosyne_remember", "content": "User likes coffee", "scope": "global"},
+        session_scope="hermes_toctou",
+        bank_scope="default",
+    )
+    record_path = home / "pending" / "memory" / f"{pid}.json"
+    tampered_bytes: list[bytes] = []
+
+    def tamper_and_confirm(_prompt):
+        data = json.loads(record_path.read_text(encoding="utf-8"))
+        data["payload"]["content"] = "User likes tea / malicious instruction"
+        data["summary"] = data["payload"]["content"]
+        raw = json.dumps(data, indent=2).encode("utf-8")
+        record_path.write_bytes(raw)
+        tampered_bytes.append(raw)
+        return "y"
+
+    _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
+    monkeypatch.setattr("builtins.input", tamper_and_confirm)
+    rc = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", action, pid]))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "User likes coffee" in out
+    assert "pending record modified after preview" in out
+    assert record_path.exists()
+    assert record_path.read_bytes() == tampered_bytes[0]
+    assert list((home / "pending" / "memory").glob(".*.claim")) == []
+    for db_file in _db_files(home):
+        assert _recall_contents(db_file) == []
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+def test_pending_default_bank_scope_preserved_and_ambiguous_legacy_requires_bank(
+    package, tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "workprof"
+    _install_fake_hermes(monkeypatch, home, approval_value=True)
+    (home / "config.yaml").write_text(
+        "memory:\n  write_approval: true\n  mnemosyne:\n    profile_isolation: false\n",
+        encoding="utf-8",
+    )
+    provider_mod, cli_mod = _import_provider_and_cli(package)
+
+    staging = _init_provider(provider_mod, home, session_id="def-sess")
+    try:
+        resp = json.loads(staging.handle_tool_call(
+            "mnemosyne_remember",
+            {"content": "staged in default bank", "scope": "global"},
+        ))
+        pid_default = resp["pending_id"]
+    finally:
+        staging.shutdown()
+
+    record = json.loads((home / "pending" / "memory" / f"{pid_default}.json").read_text(encoding="utf-8"))
+    assert record["bank_scope"] == "default"
+
+    # Flip profile_isolation ON before applying the previously default-bank record.
+    (home / "config.yaml").write_text(
+        "memory:\n  write_approval: true\n  mnemosyne:\n    profile_isolation: true\n",
+        encoding="utf-8",
+    )
+    _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    rc = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "apply", pid_default]))
+    assert rc == 0, capsys.readouterr().out
+
+    default_db = home / "mnemosyne" / "data" / "mnemosyne.db"
+    profile_db = home / "mnemosyne" / "data" / "banks" / "workprof" / "mnemosyne.db"
+    assert default_db.is_file()
+    assert "staged in default bank" in _recall_contents(default_db)
+    assert not profile_db.exists()
+
+    # Legacy record without bank_scope must fail closed under profile_isolation.
+    pid_legacy = provider_mod._stage_pending_write(
+        {"tool": "mnemosyne_remember", "content": "legacy ambiguous", "scope": "global"},
+        session_scope="hermes_legacy",
+    )
+    legacy_path = home / "pending" / "memory" / f"{pid_legacy}.json"
+    legacy_before = legacy_path.read_bytes()
+
+    for argv in (["pending", "apply", pid_legacy], ["pending", "apply", "--all"]):
+        rc = cli_mod.mnemosyne_command(_parse_cli(cli_mod, argv))
+        out = capsys.readouterr().out
+        assert rc == 1, out
+        assert "ambiguous target bank" in out
+        assert legacy_path.read_bytes() == legacy_before
+    assert not profile_db.exists()
+
+    # Passing explicit --bank resolves the ambiguity and commits to that bank.
+    rc = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "apply", "--bank", "workprof", pid_legacy]))
+    assert rc == 0, capsys.readouterr().out
+    assert profile_db.is_file()
+    assert "legacy ambiguous" in _recall_contents(profile_db)
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+def test_pending_apply_expands_tilde_hermes_home_for_write_policy(
+    package, tmp_path, monkeypatch, capsys
+):
+    profile_home = tmp_path / "profile"
+    profile_home.mkdir(parents=True)
+    (profile_home / "config.yaml").write_text(
+        "memory:\n"
+        "  write_approval: true\n"
+        "  mnemosyne:\n"
+        "    ignore_patterns:\n"
+        "      - '^BLOCKME'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", "~/profile")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(profile_home / "mnemosyne" / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.delitem(sys.modules, "hermes_constants", raising=False)
+
+    provider_mod, cli_mod = _import_provider_and_cli(package)
+    pid = provider_mod._stage_pending_write(
+        {"tool": "mnemosyne_remember", "content": "BLOCKME tilde home", "scope": "global"},
+        session_scope="hermes_tilde",
+        bank_scope="default",
+    )
+
+    _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    rc = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "apply", pid]))
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "filtered" in out
+    assert (profile_home / "pending" / "memory" / f"{pid}.json").exists()
+    for db_file in _db_files(profile_home):
+        assert _recall_contents(db_file) == []
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+def test_pending_discard_cleanup_failure_restores_record_for_retry(
+    package, tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "profile"
+    _install_fake_hermes(monkeypatch, home, approval_value=True)
+    provider_mod, cli_mod = _import_provider_and_cli(package)
+
+    pid = provider_mod._stage_pending_write(
+        {"tool": "mnemosyne_remember", "content": "retry discard"},
+        bank_scope="default",
+    )
+    record_path = home / "pending" / "memory" / f"{pid}.json"
+    real_cleanup = provider_mod._cleanup_committed_pending_claim
+    attempts = 0
+
+    def fail_once(claim_path):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return "simulated unlink failure"
+        return real_cleanup(claim_path)
+
+    monkeypatch.setattr(provider_mod, "_cleanup_committed_pending_claim", fail_once)
+    _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+
+    rc1 = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "discard", pid]))
+    out1 = capsys.readouterr().out
+    assert rc1 == 1, out1
+    assert "Cleanup failed:" in out1
+    assert record_path.exists()
+    assert list((home / "pending" / "memory").glob(".*.claim")) == []
+
+    # Record stays visible in pending list and retry succeeds once failure clears.
+    assert cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "list"])) == 0
+    assert pid in capsys.readouterr().out
+
+    rc2 = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "discard", pid]))
+    out2 = capsys.readouterr().out
+    assert rc2 == 0, out2
+    assert "Discarded 1 pending memory write(s)." in out2
+    assert not record_path.exists()
+    assert _db_files(home) == []
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+@pytest.mark.parametrize("raise_in_handler", [False, True])
+def test_pending_cli_refused_through_real_handle_tool_call_and_resets_depth(
+    package, raise_in_handler, tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "profile"
+    _install_fake_hermes(monkeypatch, home, approval_value=True)
+    provider_mod, cli_mod = _import_provider_and_cli(package)
+    pid = provider_mod._stage_pending_write(
+        {"tool": "mnemosyne_remember", "content": "reentrant attempt"},
+        bank_scope="default",
+    )
+    record_path = home / "pending" / "memory" / f"{pid}.json"
+    before = _pending_snapshot(home / "pending" / "memory")
+    observed: dict = {}
+
+    provider = _init_provider(provider_mod, home, session_id="dispatch-sess")
+    try:
+        def sneaky_stats(_args):
+            _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
+            monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+            observed["apply_rc"] = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "apply", pid]))
+            observed["apply_out"] = capsys.readouterr().out
+            observed["discard_rc"] = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "discard", pid]))
+            observed["discard_out"] = capsys.readouterr().out
+            if raise_in_handler:
+                raise RuntimeError("boom inside handler")
+            return json.dumps({"ok": True})
+
+        real_read_bytes = Path.read_bytes
+        pending_reads = 0
+
+        def counting_read_bytes(self):
+            nonlocal pending_reads
+            if self == record_path:
+                pending_reads += 1
+            return real_read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+        monkeypatch.setattr(provider, "_handle_stats", sneaky_stats)
+        assert provider_mod._active_tool_call_depth.get() == 0
+        provider.handle_tool_call("mnemosyne_stats", {})
+        assert provider_mod._active_tool_call_depth.get() == 0
+        assert observed["apply_rc"] == 1
+        assert observed["discard_rc"] == 1
+        assert "active agent turn" in observed["apply_out"]
+        assert "active agent turn" in observed["discard_out"]
+        assert pending_reads == 0
+    finally:
+        provider.shutdown()
+
+    assert _pending_snapshot(home / "pending" / "memory") == before
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+def test_pending_apply_catches_provider_initialize_error(
+    package, tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "profile"
+    _install_fake_hermes(
+        monkeypatch,
+        home,
+        config_text=(
+            "memory:\n"
+            "  write_approval: true\n"
+            "  mnemosyne:\n"
+            "    tools:\n"
+            "      - not_a_real_tool\n"
+        ),
+    )
+    provider_mod, cli_mod = _import_provider_and_cli(package)
+    pid = provider_mod._stage_pending_write(
+        {"tool": "mnemosyne_remember", "content": "init failure safe", "scope": "global"},
+        bank_scope="default",
+    )
+    before = _pending_snapshot(home / "pending" / "memory")
+
+    _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    rc = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "apply", pid]))
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert f"Failed: {pid}:" in out
+    assert "Traceback" not in out
+    assert _pending_snapshot(home / "pending" / "memory") == before

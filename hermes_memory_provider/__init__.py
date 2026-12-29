@@ -26,6 +26,7 @@ if sys.platform in {"android", "emscripten"} or (
 
 from contextlib import contextmanager
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -3584,11 +3585,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         return schemas
 
     def _staged_bank_scope(self) -> str:
-        """Return the non-default profile bank name when profile isolation is enabled."""
+        """Return the staging target bank name ('default' when non-isolated)."""
         if not getattr(self, "_profile_isolation_enabled", False):
-            return ""
+            return "default"
         bank = self._resolve_profile_bank()
-        return bank if bank and bank != "default" else ""
+        return bank if bank else "default"
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         if tool_name == "mnemosyne_apply_pending":
@@ -4807,6 +4808,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         source_tool: str = "mnemosyne_apply_pending",
         _approval_token: object = None,
         pending_dir: Optional[Path] = None,
+        expected_digests: Optional[Dict[str, str]] = None,
     ) -> str:
         """Replay staged pending mutations through the BEAM write path."""
         if _approval_token is not _HUMAN_CLI_APPROVAL_TOKEN or _in_active_tool_call():
@@ -4872,7 +4874,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 continue
 
             try:
-                record = json.loads(claim_path.read_text())
+                raw_bytes = claim_path.read_bytes()
+                if expected_digests is not None:
+                    expected_digest = expected_digests.get(pid)
+                    actual_digest = hashlib.sha256(raw_bytes).hexdigest()
+                    if not expected_digest or actual_digest != expected_digest:
+                        failed.append({
+                            "id": pid,
+                            "error": "pending record modified after preview",
+                        })
+                        _restore_pending_claim(claim_path, record_path)
+                        continue
+                record = json.loads(raw_bytes.decode("utf-8"))
                 if record.get("id") != pid:
                     failed.append({"id": pid, "error": "id mismatch"})
                     _restore_pending_claim(claim_path, record_path)

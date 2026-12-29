@@ -649,10 +649,12 @@ Only add `--apply` after reviewing the report and dry-run output. Repair require
 
 ### Pending-write approval boundary
 
-When Hermes `memory.write_approval` resolves to enabled (or cannot be read),
-remember/batch proposals stay pending. Both providers hide
+When Hermes `memory.write_approval` resolves to enabled, `mnemosyne_remember`
+and `mnemosyne_batch` stage proposals instead of writing directly. While
+`memory.write_approval` is enabled or cannot be read, both providers hide
 `mnemosyne_apply_pending` and deny even direct agent replay before pending files
-are accessed.
+are accessed (how new writes are staged when configuration cannot be read is
+unchanged).
 
 Operators can review, apply, or discard staged proposals interactively from a
 terminal:
@@ -666,13 +668,21 @@ hermes mnemosyne pending discard <id>... | --all
 `apply` and `discard` require both `stdin` and `stdout` to be interactive TTYs
 and prompt for explicit `[y/N]` confirmation with no `--yes` bypass flag. They
 refuse piped/non-interactive invocations and in-process agent tool calls before
-touching pending files or SQLite databases. Staged display text is sanitized to
-strip ANSI escape sequences and control characters. Replays run through the same
-scope-binding, claim/restore, write-policy, and audit pipeline as normal replay.
-OS-level PTY execution under the same user account is outside the in-process
-provider boundary, and other durable mutation tools retain their existing
-gating. Disabling approval restores agent writes and compatibility replay; it
-must not be presented as a human approval action. See the integration README's
+touching pending files or SQLite databases. Previews display the full
+untruncated content and every field written on replay (including `scope`,
+`source`, `importance`, `veracity`, `valid_until`, `extract`,
+`extract_entities`, and `metadata`), and render control, format, bidi, and
+Unicode tag characters visibly escaped rather than dropping them. Each record's
+SHA-256 digest is verified after claiming so edits during confirmation are
+rejected and restored instead of applied. New staged proposals record their
+target bank explicitly (including `default` when `profile_isolation` is off),
+and legacy proposals without `bank_scope` require `--bank <bank>` when the
+target bank is ambiguous. Replays run through the same scope-binding,
+claim/restore, write-policy, and audit pipeline as normal replay. OS-level PTY
+execution under the same user account is outside the in-process provider
+boundary, and other durable mutation tools retain their existing gating.
+Disabling approval restores agent writes and compatibility replay; it must not
+be presented as a human approval action. See the integration README's
 [containment limits](../integrations/hermes/README.md#pending-write-containment).
 
 Mnemosyne hooks into the Hermes agent lifecycle:
