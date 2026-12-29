@@ -180,11 +180,18 @@ embedding separately from `vec_working` index coverage. `--repair-vec-working`
 copies existing embeddings into the index; it does not create embeddings for
 vectorless rows.
 
+English MEMORIA extraction skips preference matches immediately qualified by
+`if`, `unless`, `whether`, or `don't think` (including `do not think`).
+This affects new derived preferences only; the original text is preserved.
+
 MEMORIA preference retrieval, including Hermes prefetch, uses the latest direct
 English taste statement for the same object in a session. For example, after
 “I like the blue dashboard layout” followed by “I hate the blue dashboard
 layout”, the earlier preference remains in history but is not presented as
 current. This does not reconcile paraphrases or preferences across sessions.
+If an imported preference without a source link and a preference saved by
+`remember()` refer to the same object, MEMORIA shows neither as current:
+it cannot reliably compare a message index with a timestamp.
 
 Human-readable `recall` output reads the current full content of selected
 working-memory, episodic-memory and MEMORIA hits. Ranking and scores stay the

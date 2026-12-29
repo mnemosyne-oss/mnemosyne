@@ -44,6 +44,27 @@ def _clear_extraction_cache():
     _EXTRACT_CACHE.clear()
 
 
+class _NoHermesCli:
+    """Import finder that answers like a machine without Hermes installed."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] == "hermes_cli":
+            raise ModuleNotFoundError("No module named 'hermes_cli'", name="hermes_cli")
+        return None
+
+
+@pytest.fixture
+def no_host_approval_config(monkeypatch):
+    """Hide an installed Hermes, so its config cannot switch write approval on.
+
+    Stubbing ``_write_approval_enabled`` alone is not enough: the replay gate
+    also reads the setting through ``_replay_approval_state``.
+    """
+    for name in [n for n in sys.modules if n.partition(".")[0] == "hermes_cli"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [_NoHermesCli(), *sys.meta_path])
+
+
 def _close_cached_connections():
     """Close and reset thread-local SQLite connection caches in both modules."""
     for mod_path in (
