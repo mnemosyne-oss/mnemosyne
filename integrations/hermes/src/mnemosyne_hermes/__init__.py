@@ -2058,6 +2058,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         _ambient = self._bindings[self._ambient_key]
         _ambient["beam"] = None
         _ambient["memory"] = None
+        _ambient["audit"] = None
+        _ambient["channel_id_explicit"] = False
         self._surface_bindings: Dict[str, Dict[str, Any]] = {}
         self._shared_surface_bank = "surface"
         # When true, mnemosyne_recall merges shared-surface results into the
@@ -2065,7 +2067,6 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # ("private" or "surface") so callers can distinguish provenance.
         # Default false preserves existing behavior for deployments that have
         # not opted in.
-        self._audit: Optional[Any] = None
         # C27: capture init exception so downstream methods can surface it
         # instead of silently no-op'ing. `_beam is None AND _init_error is None`
         # means a deliberate skip (subagent/cron/skill_loop context, or pre-init);
@@ -2153,7 +2154,6 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._surface_adapter_lock = threading.RLock()
         self._surface_generation = 0
         self._gateway_session_key = ""
-        self._channel_id_explicit = False
         # Default scope for remember() calls when not explicitly specified.
         # "session" (default) scopes to current session; "global" persists across sessions.
         self._default_scope = "session"
@@ -2258,13 +2258,116 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return
         self._release_host_llm_backend_ownership(keep_registered=keep_registered)
 
+    @staticmethod
+    def _collect_owned_conns(*objs: Any) -> list[Any]:
+        """Collect unique SQLite handles owned by provider-constructed objects."""
+        conns: list[Any] = []
+        for obj in objs:
+            if obj is None:
+                continue
+            obj_dict = getattr(obj, "__dict__", None)
+            if isinstance(obj_dict, dict) and "conn" in obj_dict:
+                conn = obj_dict["conn"]
+            elif isinstance(getattr(type(obj), "conn", None), property):
+                conn = getattr(obj, "conn", None)
+            else:
+                conn = None
+            if conn is not None and all(conn is not existing for existing in conns):
+                conns.append(conn)
+        return conns
+
+    @staticmethod
+    def _close_binding_resource(
+        obj: Any,
+        seen_objects: set[int],
+        seen_conns: set[int],
+        *,
+        owned_conn: Any = None,
+        label: str,
+    ) -> None:
+        """Close a wrapper/Beam if it exposes close(), plus any owned SQLite handle."""
+        if obj is not None and id(obj) not in seen_objects:
+            seen_objects.add(id(obj))
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    logger.debug("Mnemosyne: could not close %s", label, exc_info=True)
+        if owned_conn is not None and id(owned_conn) not in seen_conns:
+            seen_conns.add(id(owned_conn))
+            conn_close = getattr(owned_conn, "close", None)
+            if callable(conn_close):
+                try:
+                    conn_close()
+                except Exception:
+                    logger.debug(
+                        "Mnemosyne: could not close %s connection", label, exc_info=True
+                    )
+
+    @classmethod
+    def _close_slot_resources(
+        cls,
+        slot: dict[str, Any],
+        seen_objects: set[int],
+        seen_conns: set[int],
+        *,
+        label_prefix: str = "",
+    ) -> None:
+        """Close and clear one binding slot's wrapper, Beam, handles, and audit log."""
+        mem = slot.pop("memory", None)
+        beam = slot.get("beam")
+        slot["beam"] = None
+        owned_conns = slot.pop("owned_conns", None) or ()
+        audit = slot.pop("audit", None)
+        cls._close_binding_resource(
+            mem, seen_objects, seen_conns, label=f"{label_prefix}wrapper"
+        )
+        cls._close_binding_resource(
+            beam, seen_objects, seen_conns, label=f"{label_prefix}beam"
+        )
+        for conn in owned_conns:
+            cls._close_binding_resource(
+                None,
+                seen_objects,
+                seen_conns,
+                owned_conn=conn,
+                label=f"{label_prefix}binding",
+            )
+        if audit is not None and id(audit) not in seen_objects:
+            seen_objects.add(id(audit))
+            try:
+                audit.close()
+            except Exception:
+                logger.debug(
+                    "Mnemosyne: could not close %saudit log",
+                    label_prefix,
+                    exc_info=True,
+                )
+
     def _init_audit_log(self) -> None:
         """Initialize audit log co-located with the active provider DB."""
         try:
             from .audit import AuditLog
             db_path = getattr(self._beam, "db_path", None)
             if db_path:
-                self._audit = AuditLog(Path(db_path))
+                new_audit = AuditLog(Path(db_path))
+                prior = self._audit
+                try:
+                    self._audit = new_audit
+                except Exception:
+                    try:
+                        new_audit.close()
+                    except Exception:
+                        pass
+                    raise
+                if prior is not None and prior is not new_audit:
+                    try:
+                        prior.close()
+                    except Exception:
+                        logger.debug(
+                            "Mnemosyne: could not close prior audit log", exc_info=True
+                        )
                 logger.debug("Audit log initialized: %s", db_path)
         except Exception as exc:
             logger.debug("Audit log init skipped: %s", exc)
@@ -2310,17 +2413,35 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _invalidate_surface_locked(self) -> None:
         """Invalidate adapters and their Beam as one lifecycle transition."""
         self._clear_provider_adapters()
-        self.__dict__.setdefault("_surface_bindings", {}).clear()
+        surface_bindings = self.__dict__.setdefault("_surface_bindings", {})
+        seen_objects: set[int] = set()
+        seen_conns: set[int] = set()
+        for slot in list(surface_bindings.values()):
+            beam = slot.pop("beam", None)
+            owned_conns = slot.pop("owned_conns", None) or ()
+            self._close_binding_resource(
+                beam, seen_objects, seen_conns, label="surface beam"
+            )
+            for conn in owned_conns:
+                self._close_binding_resource(
+                    None,
+                    seen_objects,
+                    seen_conns,
+                    owned_conn=conn,
+                    label="surface beam",
+                )
+        surface_bindings.clear()
         self._surface_generation = getattr(self, "_surface_generation", 0) + 1
 
     def _audit_event(self, action: str, **kwargs) -> None:
         """Record an audit event. Never raises, never blocks."""
-        if self._audit is None:
+        audit = self._audit
+        if audit is None:
             return
         kwargs.setdefault("profile", getattr(self, "_agent_identity", None) or "")
         kwargs.setdefault("session_id", self._session_id)
         try:
-            self._audit.record(action, **kwargs)
+            audit.record(action, **kwargs)
         except Exception:
             pass
 
@@ -3350,6 +3471,22 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._write_slot()["memory"] = value
 
     @property
+    def _audit(self):
+        return self._binding_slot().get("audit")
+
+    @_audit.setter
+    def _audit(self, value):
+        self._write_slot()["audit"] = value
+
+    @property
+    def _channel_id_explicit(self) -> bool:
+        return bool(self._binding_slot().get("channel_id_explicit", False))
+
+    @_channel_id_explicit.setter
+    def _channel_id_explicit(self, value: bool) -> None:
+        self._write_slot()["channel_id_explicit"] = bool(value)
+
+    @property
     def _session_end_consolidation(self) -> bool:
         return self._binding_slot().get("session_end_consolidation", self._session_end_default)
 
@@ -3516,12 +3653,6 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # and handle_tool_call() to silently write into the wrong session.
         # _init_error reset complements this for the failure-recovery case.
         self._invalidate_surface_locked()
-        if self._audit is not None:
-            try:
-                self._audit.close()
-            except Exception:
-                logger.debug("Mnemosyne: could not close prior audit log", exc_info=True)
-        self._audit = None
         # Route every binding write below to THIS agent's home slot (kwargs are
         # per-agent correct even when construction runs outside turn scope).
         init_home = kwargs.get("hermes_home") or None
@@ -3568,12 +3699,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self.__dict__["_init_binding_key"] = init_key
         self.__dict__["_ambient_key"] = init_key
         slot = self._write_slot()
-        prior_mem = slot.pop("memory", None)
-        if prior_mem is not None:
-            try:
-                prior_mem.close()
-            except Exception:
-                logger.debug("Mnemosyne: could not close prior wrapper", exc_info=True)
+        self._close_slot_resources(slot, set(), set(), label_prefix="prior ")
         slot["hermes_home"] = self._hermes_home
         slot["profile_isolation_enabled"] = init_isolated
         slot["profile"] = init_profile
@@ -3701,6 +3827,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     )
                 self._memory = mem
                 self._beam = mem.beam
+                self._write_slot()["owned_conns"] = self._collect_owned_conns(
+                    mem, mem.beam
+                )
                 self._ambient_key = init_key
                 logger.info(
                     "Mnemosyne initialized (profile isolation ON): session=%s, bank=%s, db=%s",
@@ -3720,6 +3849,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 with _private_core_connection():
                     beam = BeamMemory(**beam_kwargs)
                 self._beam = beam
+                self._write_slot()["owned_conns"] = self._collect_owned_conns(beam)
                 self._ambient_key = init_key
                 logger.info(
                     "Mnemosyne initialized: session=%s, db=%s",
@@ -5039,7 +5169,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         with _private_core_connection():
             surface_beam = BeamMemory(session_id="hermes_shared_surface", db_path=shared_path)
         self._surface_beam = surface_beam
-        self._surface_slot()["path"] = shared_path
+        surface_slot = self._surface_slot()
+        surface_slot["path"] = shared_path
+        surface_slot["owned_conns"] = self._collect_owned_conns(surface_beam)
         logger.info("Mnemosyne shared surface initialized: db=%s", shared_path)
 
     def _require_surface_beam(self) -> Optional[str]:
@@ -6652,28 +6784,25 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         with beam_context:
             with self._ensure_surface_adapter_lock():
                 self._invalidate_surface_locked()
-            seen_memories: Set[int] = set()
-            for slot in self.__dict__.get("_bindings", {}).values():
-                mem = slot.pop("memory", None)
-                if mem is not None and id(mem) not in seen_memories:
-                    seen_memories.add(id(mem))
-                    try:
-                        mem.close()
-                    except Exception:
-                        logger.debug("Mnemosyne: could not close wrapper", exc_info=True)
-            stray_mem = self.__dict__.pop("_memory", None)
-            if stray_mem is not None and id(stray_mem) not in seen_memories:
+            seen_objects: set[int] = set()
+            seen_conns: set[int] = set()
+            for slot in list(self.__dict__.get("_bindings", {}).values()):
+                self._close_slot_resources(slot, seen_objects, seen_conns)
+            for attr_name, label in (
+                ("_memory", "wrapper"),
+                ("_beam", "beam"),
+            ):
+                stray = self.__dict__.pop(attr_name, None)
+                self._close_binding_resource(
+                    stray, seen_objects, seen_conns, label=label
+                )
+            stray_audit = self.__dict__.pop("_audit", None)
+            if stray_audit is not None and id(stray_audit) not in seen_objects:
+                seen_objects.add(id(stray_audit))
                 try:
-                    stray_mem.close()
-                except Exception:
-                    logger.debug("Mnemosyne: could not close wrapper", exc_info=True)
-            if self._audit is not None:
-                try:
-                    self._audit.close()
+                    stray_audit.close()
                 except Exception:
                     logger.debug("Mnemosyne: could not close audit log", exc_info=True)
-            self._audit = None
-            self._beam = None
 
         # C13: decrement this instance's contribution to the module-level
         # active-provider count. ``_provider_active`` stays True if other
