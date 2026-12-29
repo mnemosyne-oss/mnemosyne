@@ -15,6 +15,7 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
 ### Fixed
+- **The Hermes cron header is stripped completely (Fixes #1593).** A `[SILENT]` or `[CRON_FAILURE]` token inside the scheduler header ended it early, so the rest of the delivery instructions could be saved as a user memory when `cron` was removed from `skip_contexts`. Affects both Hermes providers.
 - **A configured fleet root that does not exist no longer lets conflict rows through unchecked (#1540).** When `MNEMOSYNE_FLEET_ROOT` cannot be listed, for example because of a typo or a path that no longer exists, the federation handshake now refuses the insert and records a `scope_error` instead of proceeding without checking any bank. Banks without a configured root are unchanged.
 - **An unrecognised Hermes `memory.write_approval` value now logs a warning (Refs #1588).** Values such as `maybe` or the integer `1` still count as off.
 - **Upgrade note: with `memory.write_approval: true`, the agent no longer applies pending proposals (#944).** They stay pending until a human approval path exists or approval is turned off.
