@@ -649,12 +649,30 @@ Only add `--apply` after reviewing the report and dry-run output. Repair require
 
 ### Pending-write approval boundary
 
-When Hermes `memory.write_approval` resolves to enabled, remember/batch proposals
-stay pending. Both providers hide `mnemosyne_apply_pending` and deny even direct
-agent replay before pending files are accessed. This temporary #944 containment
-does not implement trusted human approval or cover every durable mutation tool.
-Disabling approval restores agent writes and compatibility replay; it must not
-be presented as a human approval action. See the integration README's
+When Hermes `memory.write_approval` resolves to enabled (or cannot be read),
+remember/batch proposals stay pending. Both providers hide
+`mnemosyne_apply_pending` and deny even direct agent replay before pending files
+are accessed.
+
+Operators can review, apply, or discard staged proposals interactively from a
+terminal:
+
+```bash
+hermes mnemosyne pending list [--json]
+hermes mnemosyne pending apply <id>... | --all [--bank <bank>]
+hermes mnemosyne pending discard <id>... | --all
+```
+
+`apply` and `discard` require both `stdin` and `stdout` to be interactive TTYs
+and prompt for explicit `[y/N]` confirmation with no `--yes` bypass flag. They
+refuse piped/non-interactive invocations and in-process agent tool calls before
+touching pending files or SQLite databases. Staged display text is sanitized to
+strip ANSI escape sequences and control characters. Replays run through the same
+scope-binding, claim/restore, write-policy, and audit pipeline as normal replay.
+OS-level PTY execution under the same user account is outside the in-process
+provider boundary, and other durable mutation tools retain their existing
+gating. Disabling approval restores agent writes and compatibility replay; it
+must not be presented as a human approval action. See the integration README's
 [containment limits](../integrations/hermes/README.md#pending-write-containment).
 
 Mnemosyne hooks into the Hermes agent lifecycle:

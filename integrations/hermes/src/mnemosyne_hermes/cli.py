@@ -17,11 +17,20 @@ if sys.platform in {"android", "emscripten"} or (
         "no provider or tools were activated."
     )
 
+import argparse
+import importlib
 import importlib.metadata
 import json
 import os
+import re
 import sqlite3
+import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
 
 _BANK_HELP = (
     "Mnemosyne bank to operate on. Defaults to the active Hermes profile's bank "
@@ -231,6 +240,35 @@ def register_cli(subparser):
     import_cmd.add_argument("--db-path", type=str, help="Holographic memory store path (default: ~/.hermes/memory_store.db)")
     import_cmd.add_argument("--min-trust", type=float, default=0.0, help="Minimum trust score threshold 0.0-1.0 (holographic only)")
 
+    pending_cmd = mn_cmds.add_parser("pending", help="List, apply, or discard pending memory writes")
+    pending_cmd.add_argument(
+        "--json", dest="pending_json", action="store_true", default=False,
+        help="Output pending list as JSON",
+    )
+    pending_sub = pending_cmd.add_subparsers(dest="pending_action")
+    pending_list = pending_sub.add_parser("list", help="List staged pending memory writes")
+    pending_list.add_argument(
+        "--json", dest="pending_json", action="store_true", default=argparse.SUPPRESS,
+        help="Output pending list as JSON",
+    )
+    pending_apply = pending_sub.add_parser(
+        "apply", help="Interactively approve and commit selected pending memory writes",
+    )
+    pending_apply.add_argument("pending_ids", nargs="*", help="Pending record ID(s) to apply")
+    pending_apply.add_argument(
+        "--all", dest="apply_all", action="store_true",
+        help="Apply all staged Mnemosyne pending memory writes",
+    )
+    pending_apply.add_argument("--bank", type=str, help=_BANK_HELP)
+    pending_discard = pending_sub.add_parser(
+        "discard", help="Interactively discard selected pending memory writes",
+    )
+    pending_discard.add_argument("pending_ids", nargs="*", help="Pending record ID(s) to discard")
+    pending_discard.add_argument(
+        "--all", dest="discard_all", action="store_true",
+        help="Discard all staged Mnemosyne pending memory writes",
+    )
+
     subparser.set_defaults(func=mnemosyne_command)
 
 
@@ -248,6 +286,13 @@ def _profile_isolation_enabled(hermes_home: str) -> bool:
     return bool(val)
 
 
+def _get_provider_module():
+    """Return the mnemosyne_hermes module, tolerating standalone plugin loads."""
+    if __package__:
+        return importlib.import_module(__package__)
+    return importlib.import_module("mnemosyne_hermes")
+
+
 def _get_provider_class():
     """Return MnemosyneMemoryProvider, tolerating standalone plugin loads.
 
@@ -263,6 +308,395 @@ def _get_provider_class():
     except ImportError:
         from mnemosyne_hermes import MnemosyneMemoryProvider
     return MnemosyneMemoryProvider
+
+
+def _sanitize_terminal_text(value: object, *, max_len: int = 120) -> str:
+    """Strip ANSI escapes and control/bidi characters from staged display text."""
+    text = _ANSI_ESCAPE_RE.sub("", str(value or ""))
+    text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    text = "".join(ch for ch in text if unicodedata.category(ch) not in {"Cc", "Cf"})
+    text = " ".join(text.split())
+    if max_len > 3 and len(text) > max_len:
+        return text[: max_len - 3] + "..."
+    return text[:max_len]
+
+
+def _format_pending_timestamp(raw: object) -> str:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return ""
+    try:
+        return datetime.fromtimestamp(float(raw), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def _is_interactive_tty() -> bool:
+    """True only when both stdin and stdout are attached to interactive TTYs."""
+    return bool(
+        sys.stdin is not None
+        and sys.stdout is not None
+        and hasattr(sys.stdin, "isatty")
+        and hasattr(sys.stdout, "isatty")
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
+
+
+def _validate_pending_id(raw_pid: object, pending_dir: Path) -> tuple[str, Path | None, str | None]:
+    if not isinstance(raw_pid, str) or not raw_pid.strip():
+        return str(raw_pid), None, "invalid: empty"
+    pid = raw_pid.strip()
+    if not all(c.isalnum() and c.isascii() for c in pid):
+        return pid, None, "invalid: non-alphanumeric"
+    if len(pid) > 64:
+        return pid, None, "invalid: too long"
+    candidate = pending_dir / f"{pid}.json"
+    if candidate.is_symlink():
+        return pid, None, "invalid: symlink"
+    resolved_dir = pending_dir.resolve()
+    resolved = candidate.resolve()
+    if str(resolved.parent) != str(resolved_dir):
+        return pid, None, "invalid: path traversal"
+    if not resolved.is_file():
+        return pid, None, "not found"
+    return pid, resolved, None
+
+
+def _inspect_mnemosyne_pending_file(pid: str, path: Path) -> tuple[dict | None, str | None]:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None, "malformed json"
+    if not isinstance(record, dict):
+        return None, "malformed record"
+    if record.get("id") != pid:
+        return None, "id mismatch"
+    if record.get("subsystem") != "memory" or record.get("provider") != "mnemosyne":
+        return None, "foreign pending record"
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return None, "malformed payload"
+    raw_summary = payload.get("content")
+    if raw_summary is None:
+        raw_summary = record.get("summary")
+    raw_bank_scope = str(record.get("bank_scope") or "").strip()
+    created_at = record.get("created_at")
+    return {
+        "id": pid,
+        "tool": _sanitize_terminal_text(record.get("tool") or payload.get("tool") or "mnemosyne_remember", max_len=64),
+        "action": _sanitize_terminal_text(payload.get("action") or "remember", max_len=32),
+        "scope": _sanitize_terminal_text(payload.get("scope") or "", max_len=32),
+        "session_scope": _sanitize_terminal_text(record.get("session_scope") or "", max_len=80),
+        "channel_scope": _sanitize_terminal_text(record.get("channel_scope") or "", max_len=80),
+        "bank_scope": _sanitize_terminal_text(raw_bank_scope, max_len=64),
+        "raw_bank_scope": raw_bank_scope,
+        "memory_id": _sanitize_terminal_text(payload.get("memory_id") or "", max_len=80),
+        "replacement_id": _sanitize_terminal_text(payload.get("replacement_id") or "", max_len=80),
+        "created_at": created_at if isinstance(created_at, (int, float)) and not isinstance(created_at, bool) else None,
+        "summary": _sanitize_terminal_text(raw_summary, max_len=120),
+        "path": path,
+    }, None
+
+
+def _scan_pending_directory(pending_dir: Path) -> tuple[list[dict], int]:
+    """List valid Mnemosyne pending records without modifying files or DBs."""
+    if not pending_dir.is_dir():
+        return [], 0
+    items: list[dict] = []
+    malformed_count = 0
+    for entry in sorted(pending_dir.glob("*.json")):
+        if entry.name.startswith("."):
+            continue
+        pid = entry.stem
+        _, resolved, err = _validate_pending_id(pid, pending_dir)
+        if err is not None or resolved is None:
+            malformed_count += 1
+            continue
+        item, inspect_err = _inspect_mnemosyne_pending_file(pid, resolved)
+        if inspect_err == "foreign pending record":
+            continue
+        if inspect_err is not None or item is None:
+            malformed_count += 1
+            continue
+        items.append(item)
+    items.sort(key=lambda row: (row["created_at"] if row["created_at"] is not None else float("inf"), row["id"]))
+    return items, malformed_count
+
+
+def _format_pending_line(item: dict) -> str:
+    parts = [f"[{item['id']}]"]
+    ts = _format_pending_timestamp(item.get("created_at"))
+    if ts:
+        parts.append(ts)
+    parts.append(item["action"])
+    if item["scope"]:
+        parts.append(f"scope={item['scope']}")
+    if item["memory_id"]:
+        parts.append(f"target={item['memory_id']}")
+    if item["replacement_id"]:
+        parts.append(f"replacement={item['replacement_id']}")
+    if item["bank_scope"]:
+        parts.append(f"bank={item['bank_scope']}")
+    if item["session_scope"]:
+        parts.append(f"session={item['session_scope']}")
+    line = "  " + " ".join(parts)
+    if item["summary"]:
+        line += f": {item['summary']}"
+    return line
+
+
+def _parse_pending_ids(raw_ids: object) -> list[str]:
+    values: list[str] = []
+    if isinstance(raw_ids, str):
+        raw_list = [raw_ids]
+    elif isinstance(raw_ids, (list, tuple)):
+        raw_list = list(raw_ids)
+    else:
+        return []
+    seen: set[str] = set()
+    for entry in raw_list:
+        for part in str(entry).split(","):
+            pid = part.strip()
+            if not pid or pid in seen:
+                continue
+            seen.add(pid)
+            values.append(pid)
+    return values
+
+
+def _pending_json_item(item: dict) -> dict:
+    return {
+        "id": item["id"],
+        "tool": item["tool"],
+        "action": item["action"],
+        "scope": item["scope"],
+        "session_scope": item["session_scope"],
+        "channel_scope": item["channel_scope"],
+        "bank_scope": item["bank_scope"],
+        "memory_id": item["memory_id"],
+        "replacement_id": item["replacement_id"],
+        "created_at": item["created_at"],
+        "summary": item["summary"],
+    }
+
+
+def _pending_init_hermes_home(pending_home: Path) -> str:
+    env_home = os.environ.get("HERMES_HOME", "")
+    if env_home:
+        return env_home
+    if "hermes_constants" in sys.modules:
+        return str(pending_home)
+    try:
+        import hermes_constants  # noqa: F401
+        return str(pending_home)
+    except ModuleNotFoundError as exc:
+        if exc.name == "hermes_constants":
+            return ""
+        raise
+
+
+def _handle_pending_cli(args) -> int:
+    provider_mod = _get_provider_module()
+    pending_home = provider_mod._resolve_pending_hermes_home()
+    pending_dir = pending_home / "pending" / "memory"
+    action = getattr(args, "pending_action", None) or "list"
+
+    if action == "list":
+        items, malformed_count = _scan_pending_directory(pending_dir)
+        if bool(getattr(args, "pending_json", False)):
+            print(json.dumps({
+                "pending": [_pending_json_item(item) for item in items],
+                "count": len(items),
+                "malformed_count": malformed_count,
+            }, indent=2))
+            return 0
+        if not items:
+            print("No pending Mnemosyne memory writes.")
+        else:
+            print(f"Pending Mnemosyne memory writes ({len(items)}):")
+            for item in items:
+                print(_format_pending_line(item))
+        if malformed_count > 0:
+            print(f"Note: {malformed_count} malformed pending file(s) skipped.")
+        return 0
+
+    if action not in ("apply", "discard"):
+        print("Usage: hermes mnemosyne pending {list|apply|discard}")
+        return 1
+
+    use_all = bool(getattr(args, "apply_all" if action == "apply" else "discard_all", False))
+    requested_ids = _parse_pending_ids(getattr(args, "pending_ids", None))
+    if use_all and requested_ids:
+        print(f"Usage: hermes mnemosyne pending {action} (<id>... | --all)")
+        return 1
+    if not use_all and not requested_ids:
+        print(f"Usage: hermes mnemosyne pending {action} (<id>... | --all)")
+        return 1
+
+    explicit_bank_target: str | None = None
+    explicit_bank = getattr(args, "bank", None) if action == "apply" else None
+    sanitize = provider_mod.MnemosyneMemoryProvider._sanitize_bank_name
+    if action == "apply" and explicit_bank is not None and str(explicit_bank).strip():
+        sanitized = sanitize(explicit_bank)
+        if sanitized == "default" and str(explicit_bank).strip().lower() != "default":
+            print("Bank resolution failed")
+            return 1
+        explicit_bank_target = sanitized
+
+    if provider_mod._in_active_tool_call():
+        print("Error: pending memory writes cannot be approved or discarded from inside an active agent turn.")
+        return 1
+    if not _is_interactive_tty():
+        print("Error: approving or discarding pending memory writes requires an interactive terminal.")
+        return 1
+
+    valid_items: list[dict] = []
+    preflight_failed: list[dict] = []
+    if use_all:
+        valid_items, _malformed = _scan_pending_directory(pending_dir)
+        if not valid_items:
+            print(f"No pending Mnemosyne memory writes to {action}.")
+            return 0
+    else:
+        for raw_pid in requested_ids:
+            pid, resolved, err = _validate_pending_id(raw_pid, pending_dir)
+            if err is not None or resolved is None:
+                preflight_failed.append({"id": _sanitize_terminal_text(pid, max_len=64), "error": err or "invalid"})
+                continue
+            item, inspect_err = _inspect_mnemosyne_pending_file(pid, resolved)
+            if inspect_err is not None or item is None:
+                preflight_failed.append({"id": pid, "error": inspect_err or "invalid"})
+                continue
+            valid_items.append(item)
+        if not valid_items:
+            for failure in preflight_failed:
+                print(f"Failed: {failure['id']}: {failure['error']}")
+            return 1
+
+    for failure in preflight_failed:
+        print(f"Skipping {failure['id']}: {failure['error']}")
+    verb = "Apply" if action == "apply" else "Discard"
+    print(f"{verb} the following pending Mnemosyne memory write(s):")
+    for item in valid_items:
+        print(_format_pending_line(item))
+    prompt = (
+        f"Apply {len(valid_items)} pending memory write(s)? [y/N]: "
+        if action == "apply"
+        else f"Discard {len(valid_items)} pending memory write(s)? This cannot be undone. [y/N]: "
+    )
+    try:
+        confirm = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        print("Cancelled.")
+        return 1
+    if confirm.strip().lower() not in ("y", "yes"):
+        print("Cancelled.")
+        return 1
+
+    if action == "discard":
+        discarded = 0
+        failed = list(preflight_failed)
+        cleanup_failed: list[dict] = []
+        for item in valid_items:
+            pid = item["id"]
+            record_path = item["path"]
+            try:
+                claim_path = provider_mod._claim_pending_record(record_path)
+            except provider_mod.PendingClaimError as claim_exc:
+                failed.append({"id": pid, "error": f"pending record not claimable: {claim_exc}"})
+                continue
+            if claim_path is None:
+                failed.append({"id": pid, "error": "pending record already claimed"})
+                continue
+            try:
+                record = json.loads(claim_path.read_text(encoding="utf-8"))
+                if record.get("id") != pid:
+                    failed.append({"id": pid, "error": "id mismatch"})
+                    provider_mod._restore_pending_claim(claim_path, record_path)
+                    continue
+                if record.get("subsystem") != "memory" or record.get("provider") != "mnemosyne":
+                    failed.append({"id": pid, "error": "foreign pending record"})
+                    provider_mod._restore_pending_claim(claim_path, record_path)
+                    continue
+                cleanup_error = provider_mod._cleanup_committed_pending_claim(claim_path)
+                if cleanup_error is not None:
+                    cleanup_failed.append({"id": pid, "error": cleanup_error})
+                else:
+                    discarded += 1
+            except Exception as exc:
+                if claim_path.exists():
+                    try:
+                        provider_mod._restore_pending_claim(claim_path, record_path)
+                    except Exception as restore_exc:
+                        exc = RuntimeError(f"{exc}; pending claim retained as {claim_path.name}: {restore_exc}")
+                failed.append({"id": pid, "error": str(exc)})
+        print(f"Discarded {discarded} pending memory write(s).")
+        for failure in failed:
+            print(f"Failed: {failure['id']}: {_sanitize_terminal_text(failure['error'], max_len=200)}")
+        for failure in cleanup_failed:
+            print(f"Cleanup failed: {failure['id']}: {_sanitize_terminal_text(failure['error'], max_len=200)}")
+        return 0 if not failed and not cleanup_failed else 1
+
+    init_hermes_home = _pending_init_hermes_home(pending_home)
+    groups: dict[str | None, list[str]] = {}
+    for item in valid_items:
+        if explicit_bank_target is not None:
+            target_bank = explicit_bank_target
+        else:
+            raw_bank = item["raw_bank_scope"]
+            target_bank = raw_bank if raw_bank and sanitize(raw_bank) == raw_bank and raw_bank != "default" else None
+        groups.setdefault(target_bank, []).append(item["id"])
+
+    applied: list[dict] = []
+    failed = list(preflight_failed)
+    cleanup_failed: list[dict] = []
+    from mnemosyne.core.filters import write_policy_operation
+
+    for target_bank, group_pids in groups.items():
+        provider = provider_mod.MnemosyneMemoryProvider()
+        init_kwargs: dict = {
+            "hermes_home": init_hermes_home,
+            "agent_context": "primary",
+            "skip_contexts": [],
+            "read_only_contexts": [],
+        }
+        if target_bank == "default":
+            init_kwargs["profile_isolation"] = False
+        elif target_bank is not None:
+            init_kwargs["profile_isolation"] = True
+            init_kwargs["agent_identity"] = target_bank
+        provider.initialize("cli_pending", **init_kwargs)
+        try:
+            if provider._beam is None:
+                reason = provider._init_error_reason()
+                for pid in group_pids:
+                    failed.append({"id": pid, "error": reason})
+                continue
+            with write_policy_operation(provider._resolve_effective_write_policy()):
+                raw_result = provider._replay_pending_records(
+                    group_pids,
+                    source_tool="hermes_cli_pending",
+                    _approval_token=provider_mod._HUMAN_CLI_APPROVAL_TOKEN,
+                    pending_dir=pending_dir,
+                )
+            result = json.loads(raw_result)
+            applied.extend(result.get("applied") or [])
+            failed.extend(result.get("failed") or [])
+            cleanup_failed.extend(result.get("cleanup_failed") or [])
+        finally:
+            provider.shutdown()
+
+    print(f"Applied {len(applied)} pending memory write(s).")
+    for entry in applied:
+        entry_id = _sanitize_terminal_text(entry.get("id"), max_len=64)
+        entry_action = _sanitize_terminal_text(entry.get("action"), max_len=32)
+        entry_mid = _sanitize_terminal_text(entry.get("memory_id"), max_len=80)
+        print(f"  [{entry_id}] {entry_action} -> {entry_mid}")
+    for failure in failed:
+        print(f"Failed: {_sanitize_terminal_text(failure.get('id'), max_len=64)}: {_sanitize_terminal_text(failure.get('error'), max_len=200)}")
+    for failure in cleanup_failed:
+        print(f"Cleanup failed: {_sanitize_terminal_text(failure.get('id'), max_len=64)}: {_sanitize_terminal_text(failure.get('error'), max_len=200)}")
+    return 0 if not failed and not cleanup_failed else 1
 
 
 def _resolve_cli_bank(args, cmd):
@@ -369,13 +803,16 @@ def mnemosyne_command(args):
     """Dispatch ``hermes mnemosyne <subcommand>``."""
     cmd = getattr(args, "mnemosyne_cmd", None)
     if not cmd:
-        print("Usage: hermes mnemosyne {stats|sleep|version|inspect|clear|export|import}")
+        print("Usage: hermes mnemosyne {stats|sleep|version|inspect|clear|doctor|export|import|pending}")
         return 1
 
     if cmd == "version":
         print(f"Mnemosyne {_distribution_version('mnemosyne-memory')}")
         print(f"Mnemosyne Hermes {_distribution_version('mnemosyne-hermes')}")
         return 0
+
+    if cmd == "pending":
+        return _handle_pending_cli(args)
 
     bank = _resolve_cli_bank(args, cmd)
     if cmd == "export" and bank is _BANK_RESOLUTION_FAILED:
