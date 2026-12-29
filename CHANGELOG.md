@@ -12,6 +12,9 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Leave chosen directories out of fleet bank discovery (Refs #1393).** `MNEMOSYNE_FLEET_EXCLUDE` lists directories under the fleet root that the census and federation handshake skip, so a locked foreign database no longer has to refuse every probe. Empty by default. Entries that hold the root or shared bank are ignored, and both the census report and the probe audit row record what was skipped.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
+### Changed
+- **Wheel-dependent extras are limited to Linux, macOS, and Windows.** On other systems, including Android, FreeBSD and OpenBSD, the `llm`, `embeddings` and `sync` extras select no packages, and `all` also leaves out `mcp` and `anyio`; request `mnemosyne-memory[mcp]` explicitly where available. Sync backend errors and the sync docs now give direct-install guidance on those systems and warn that all syncing clients must use the same encryption backend, because Fernet and PyNaCl payloads are not interchangeable.
+
 ### Fixed
 - **The generated Hermes wrapper no longer fails to load when another thread imports during activation (Fixes #1495).** It now scans a snapshot of `sys.modules`. Existing installs keep the old wrapper until it is regenerated: after updating `mnemosyne-hermes`, run `mnemosyne-hermes install --mode wrapper --force --python <venv python>`.
 - **Sync and hygiene deletes remove `memory_validations` history too (follow-up to #1556).** Both now delete and redact the same rows as forget, unless a copy of the memory survives in another tier.
