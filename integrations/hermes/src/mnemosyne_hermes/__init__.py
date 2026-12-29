@@ -2080,6 +2080,20 @@ def _redact_replacement_quotes(conn, memory_id: str) -> None:
             )
 
 
+def _ambient_hermes_home() -> str:
+    """The Hermes home in effect now, for a Beam initialized without one.
+
+    Core would otherwise resolve it when a consolidation worker starts, which
+    may be after the host switched to another profile.
+    """
+    try:
+        from hermes_constants import get_hermes_home
+
+        return str(get_hermes_home())
+    except Exception:
+        return os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+
+
 class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     """Mnemosyne native memory — local SQLite with vector + FTS5 hybrid search."""
 
@@ -3828,7 +3842,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             # Initialization writes to its own slot even during another home's turn.
             initialized_beam = self._write_slot()["beam"]
             if initialized_beam is not None:
-                initialized_beam._host_llm_hermes_home = init_home
+                initialized_beam._host_llm_hermes_home = (
+                    init_home or _ambient_hermes_home()
+                )
 
         except Exception as e:
             # C27: capture the exception so system_prompt_block() can render a

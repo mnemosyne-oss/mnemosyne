@@ -1988,6 +1988,20 @@ def _parse_env_optional_int(key: str, default: Optional[int]) -> Optional[int]:
     return _coerce_optional_int(os.environ.get(key), default)
 
 
+def _ambient_hermes_home() -> str:
+    """The Hermes home in effect now, for a Beam initialized without one.
+
+    Core would otherwise resolve it when a consolidation worker starts, which
+    may be after the host switched to another profile.
+    """
+    try:
+        from hermes_constants import get_hermes_home
+
+        return str(get_hermes_home())
+    except Exception:
+        return os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+
+
 class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     """Mnemosyne native memory — local SQLite with vector + FTS5 hybrid search."""
 
@@ -2996,7 +3010,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             # contexts can suppress model-refresh mutation.
             self._beam.canonical_owner_id = self._canonical_owner()
             self._beam.agent_context = self._agent_context
-            self._beam._host_llm_hermes_home = self._hermes_home
+            self._beam._host_llm_hermes_home = (
+                self._hermes_home or _ambient_hermes_home()
+            )
             self._activate_in_module()
             if not read_only_context:
                 self._acquire_host_llm_backend_ownership()
