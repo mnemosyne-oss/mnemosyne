@@ -5,6 +5,7 @@ This file deliberately does not assert streaming behavior.  Option 3 scopes
 caller-owned transaction remains a separate contract.
 """
 
+import gc
 import sqlite3
 from pathlib import Path
 
@@ -298,10 +299,15 @@ def test_direct_wrapper_republishes_live_core_connection_after_beam_other_path(
     path_b = Path(tmp_path) / "b.db"
     first = Mnemosyne(session_id="first-a", db_path=path_a)
     BeamMemory(session_id="standalone-b", db_path=path_b)
+    # A live instance keeps its handle to itself (#1584). Retire the first
+    # wrapper so the second one takes the cached handle again.
+    first_conn = first.conn
+    del first
+    gc.collect()
 
     second = Mnemosyne(session_id="second-a", db_path=path_a)
 
-    assert second.conn is first.conn
+    assert second.conn is first_conn
     assert second.conn is second.beam.conn
     assert second.conn.execute("SELECT 1").fetchone()[0] == 1
     content = "#726 A B A cache repair recall smoke"
