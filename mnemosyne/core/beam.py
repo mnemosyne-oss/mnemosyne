@@ -13535,7 +13535,7 @@ class BeamMemory:
     # 33: Preserve relevant long notes when opt-in CJK bigram scoring is enabled.
     # 34: Apply veracity and memory_type filters across linear FTS, episodic facts, and opt-in fact recall.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 34
+    _ENHANCED_RECALL_CACHE_VERSION = 35
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.

@@ -101,13 +101,18 @@ def test_filtered_recall_finds_episodic_vector_hit_past_knn_limit(
 
     assert beam_module._classify_vec_store_regime(beam.conn, "vec_episodes") == "pure"
     seen_eligibility = []
-    real_search_with_blobs = beam_module._vec_search_with_blobs
+    if beam_module._vec_supports_rowid_in():
+        real_search = beam_module._vec_search_with_blobs
+        target_attr = "_vec_search_with_blobs"
+    else:
+        real_search = beam_module._vec_legacy_scan_with_blobs
+        target_attr = "_vec_legacy_scan_with_blobs"
 
-    def _spy_search_with_blobs(conn, embedding, k=20, **kwargs):
+    def _spy_search(conn, embedding, k=20, **kwargs):
         seen_eligibility.append(kwargs.get("eligibility_sql"))
-        return real_search_with_blobs(conn, embedding, k=k, **kwargs)
+        return real_search(conn, embedding, k=k, **kwargs)
 
-    monkeypatch.setattr(beam_module, "_vec_search_with_blobs", _spy_search_with_blobs)
+    monkeypatch.setattr(beam_module, target_attr, _spy_search)
 
     results = beam.recall(
         QUERY,
@@ -127,6 +132,10 @@ def test_filtered_recall_finds_episodic_vector_hit_past_knn_limit(
     assert none_results == []
 
 
+@pytest.mark.skipif(
+    not beam_module._vec_supports_rowid_in(),
+    reason="sqlite-vec rowid IN pre-filter requires SQLite >= 3.38.0",
+)
 def test_vec_search_with_blobs_forwards_eligibility_to_fallback(tmp_path, monkeypatch):
     """When the blob query fails, the _vec_search fallback must keep eligibility filters."""
     beam = BeamMemory(session_id="knn-fallback", db_path=tmp_path / "beam.db")
@@ -235,6 +244,10 @@ def test_vec_search_rejects_eligibility_params_without_sql(
         )
 
 
+@pytest.mark.skipif(
+    not beam_module._vec_supports_rowid_in(),
+    reason="sqlite-vec rowid IN pre-filter requires SQLite >= 3.38.0",
+)
 @pytest.mark.parametrize("search", [_vec_search, _vec_search_with_blobs])
 @pytest.mark.parametrize("vec_type", ["int8", "float32", "bit"])
 def test_vec_search_applies_eligibility_before_knn_limit(
@@ -276,6 +289,12 @@ def test_vec_search_applies_eligibility_before_knn_limit(
     )
     rows = found[0] if search is _vec_search_with_blobs else found
     assert [row["rowid"] for row in rows] == [target_rowid]
+    if search is _vec_search_with_blobs:
+        assert all(row.get("blob") is not None for row in rows)
+        if vec_type in ("int8", "bit"):
+            assert found[1] is not None
+        else:
+            assert found[1] is None
 
 
 @pytest.mark.parametrize("search", [_vec_search, _vec_search_with_blobs])
