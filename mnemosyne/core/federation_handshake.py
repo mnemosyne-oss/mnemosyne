@@ -980,7 +980,10 @@ def probe_fleet(
         # An operator named this root, so its absence is a typo or a missing
         # mount, not "no fleet": the peers it should list were never checked.
         try:
-            os.scandir(root_resolved).close()
+            # Read it to the end: opening can succeed where listing fails.
+            with os.scandir(root_resolved) as entries:
+                for _ in entries:
+                    pass
         except OSError as exc:
             failure = _failure(root_resolved, exc)
             failure["error_class"] = "scope_error"

@@ -25,6 +25,7 @@ label-keyed probe reporting 0 while it was live. So these tests pin:
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -371,6 +372,54 @@ class TestProbeScope:
 
         assert decision.failed == []
         assert decision.proceed is True
+        assert decision.probed_banks == [
+            str(_shared(fleet).resolve()),
+            str(_root_bank(fleet).resolve()),
+            str(_profile(fleet, "beta").resolve()),
+        ]
+
+    def test_configured_fleet_root_that_fails_while_listing_refuses(self, tmp_path, monkeypatch):
+        """A root that opens but cannot be listed to the end is not readable."""
+        fleet = _build_fleet(tmp_path / "fleet", profiles=[("alpha", ()), ("beta", ())])
+        monkeypatch.setenv(fleet_census.FLEET_ROOT_ENV, str(fleet))
+        real_scandir = os.scandir
+
+        class _BrokenListing:
+            def __init__(self, entries):
+                self._entries = entries
+                self._read_one = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                self.close()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self._read_one:
+                    raise OSError(errno.EIO, "listing failed")
+                self._read_one = True
+                return next(self._entries)
+
+            def close(self):
+                self._entries.close()
+
+        def scandir(path="."):
+            entries = real_scandir(path)
+            return _BrokenListing(entries) if str(path) == str(fleet.resolve()) else entries
+
+        monkeypatch.setattr(fh.os, "scandir", scandir)
+
+        decision = fh.probe_fleet(PAIR, _profile(fleet, "alpha"), sleep=_noop_sleep)
+
+        assert decision.refused is True
+        assert decision.proceed is False
+        assert decision.probes_run == 0
+        assert [f["error_class"] for f in decision.failed] == ["scope_error"]
+        assert "listing failed" in decision.failed[0]["error_message"]
 
     def test_self_referential_fleet_root_default_paths_refuses_without_writes(self, tmp_path):
         """A loop in the default scope must refuse, never escape as an exception.
