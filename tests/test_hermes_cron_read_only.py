@@ -370,12 +370,307 @@ def test_sleep_worker_rechecks_policy_after_snapshot(
         provider.on_session_end([])
     if switch_to_read_only:
         assert provider._is_read_only_context()
+    if trigger == "auto_sleep" and switch_to_read_only:
         constructor.assert_not_called()
         sleep_beam.sleep.assert_not_called()
     else:
         constructor.assert_called_once()
         assert {key: constructor.call_args.kwargs[key] for key in sleep_args} == sleep_args
         sleep_beam.sleep.assert_called_once_with()
+
+
+@pytest.mark.parametrize("trigger", ["auto_sleep", "session_end"])
+def test_packaged_consolidation_worker_ignores_other_home_read_only_binding(
+    monkeypatch, tmp_path, trigger
+):
+    """A writable session's consolidation worker runs after another home binds read-only."""
+    import sys
+    import types
+    import mnemosyne_hermes
+    from mnemosyne.core.config import MnemosyneConfig
+
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    home_a.mkdir()
+    home_b.mkdir()
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+
+    turn = {"home": str(home_a), "profile": "profile_a"}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: turn["home"]
+    consts.hermes_home_key = lambda home=None: str(
+        home if home is not None else turn["home"]
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = lambda: turn["profile"]
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    provider = mnemosyne_hermes.MnemosyneMemoryProvider()
+    try:
+        provider.initialize(
+            "sess-a", hermes_home=str(home_a), agent_context="primary", auto_sleep=False
+        )
+        beam_a = provider._beam
+        assert beam_a is not None
+        sleep_args = {"db_path": beam_a.db_path, "session_id": beam_a.session_id}
+
+        ensure_lock = provider._ensure_beam_access_lock
+        sleep_beam = Mock()
+        constructor = Mock(return_value=sleep_beam)
+
+        def lock_for_worker():
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+            # Another home initializes as read-only and becomes the active/ambient binding
+            # before the consolidation worker acquires beam_lock.
+            turn.update(home=str(home_b), profile="profile_b")
+            provider.initialize(
+                "sess-b",
+                hermes_home=str(home_b),
+                agent_context="cron",
+                read_only_contexts=["cron"],
+                auto_sleep=False,
+            )
+            assert provider._beam is not None
+            assert provider._is_read_only_context()
+            turn.update(home=None, profile=None)
+            assert provider._is_read_only_context()
+            monkeypatch.setattr(mnemosyne_hermes, "_get_beam_class", lambda: constructor)
+            return ensure_lock()
+
+        if trigger == "auto_sleep":
+            snapshot = (2, 1, sleep_args, "default", "primary")
+
+            def capture(*_args):
+                monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+                return snapshot
+
+            monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+            provider._maybe_auto_sleep()
+        else:
+            def reserve(*_args):
+                monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+                return None
+
+            monkeypatch.setattr(provider, "_reserve_reflection_budget_locked", reserve)
+            provider.on_session_end([])
+
+        constructor.assert_called_once()
+        assert {key: constructor.call_args.kwargs[key] for key in sleep_args} == sleep_args
+        sleep_beam.sleep.assert_called_once_with()
+        home_b_db = provider._beam.db_path
+        assert home_b_db != beam_a.db_path
+        with closing(sqlite3.connect(home_b_db)) as conn:
+            assert records(conn) == {"working_memory": (), "episodic_memory": ()}
+    finally:
+        provider.shutdown()
+        MnemosyneConfig.reset_instance()
+
+
+@pytest.mark.parametrize(
+    ("init_profile", "schedule_profile"),
+    [("default", "default"), ("default", None), (None, None)],
+)
+def test_packaged_auto_sleep_rechecks_origin_home_after_isolation_key_change(
+    monkeypatch, tmp_path, init_profile, schedule_profile
+):
+    """Auto-sleep skips when the same home changes binding key to read-only before sleep."""
+    import sys
+    import types
+    import mnemosyne_hermes
+    from mnemosyne.core.config import MnemosyneConfig
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+
+    turn = {"home": str(home), "profile": init_profile}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: turn["home"]
+    consts.hermes_home_key = lambda value=None: str(
+        value if value is not None else turn["home"]
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = lambda: turn["profile"]
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    provider = mnemosyne_hermes.MnemosyneMemoryProvider()
+    try:
+        provider.initialize(
+            "sess-primary",
+            hermes_home=str(home),
+            agent_context="primary",
+            profile_isolation=False,
+            auto_sleep=False,
+        )
+        old_beam = provider._beam
+        old_slot = provider._binding_slot()
+        assert old_beam is not None
+        assert not provider._is_read_only_context()
+        sleep_args = {"db_path": old_beam.db_path, "session_id": old_beam.session_id}
+        snapshot = (2, 1, sleep_args, "default", "primary")
+
+        ensure_lock = provider._ensure_beam_access_lock
+        sleep_beam = Mock()
+        constructor = Mock(return_value=sleep_beam)
+
+        def lock_for_worker():
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+            turn["home"] = str(home)
+            turn["profile"] = "default"
+            provider.initialize(
+                "sess-cron",
+                hermes_home=str(home),
+                agent_context="cron",
+                profile_isolation=True,
+                read_only_contexts=["cron"],
+                auto_sleep=False,
+            )
+            assert provider._beam is not None
+            assert provider._binding_slot() is not old_slot
+            assert provider._beam.db_path == old_beam.db_path
+            assert provider._is_read_only_context()
+            monkeypatch.setattr(mnemosyne_hermes, "_get_beam_class", lambda: constructor)
+            return ensure_lock()
+
+        def capture(*_args):
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+            return snapshot
+
+        monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+        if schedule_profile is None:
+            turn["home"] = None
+        turn["profile"] = schedule_profile
+        provider._maybe_auto_sleep()
+
+        constructor.assert_not_called()
+        sleep_beam.sleep.assert_not_called()
+    finally:
+        provider.shutdown()
+        MnemosyneConfig.reset_instance()
+
+
+@pytest.mark.parametrize(
+    ("before", "successor", "successor_fails", "consolidates"),
+    [
+        ((), "cron", False, False),
+        ((), "primary", False, True),
+        # The read-only successor's open fails; the worker could still open the file.
+        ((), "cron", True, False),
+        # An older read-only binding must not outlast a later writable init.
+        (("cron",), None, False, True),
+    ],
+)
+def test_packaged_auto_sleep_follows_latest_binding_of_unresolved_profile(
+    monkeypatch, tmp_path, before, successor, successor_fails, consolidates
+):
+    """An isolated binding built without a profile name can be replaced under one.
+
+    The newest initialization of the same home and database decides whether a
+    pending auto-sleep may still run.
+    """
+    import sys
+    import types
+    import mnemosyne_hermes
+    from mnemosyne.core.config import MnemosyneConfig
+    from mnemosyne.core.memory import Mnemosyne
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.setenv("MNEMOSYNE_HOST_LLM_ENABLED", "0")
+    monkeypatch.setenv("MNEMOSYNE_LLM_ENABLED", "false")
+    MnemosyneConfig.reset_instance()
+
+    turn = {"home": str(home), "profile": None}
+    consts = types.ModuleType("hermes_constants")
+    consts.get_hermes_home = lambda: turn["home"]
+    consts.hermes_home_key = lambda value=None: str(
+        value if value is not None else turn["home"]
+    )
+    cli = types.ModuleType("hermes_cli")
+    profiles = types.ModuleType("hermes_cli.profiles")
+    profiles.get_active_profile_name = lambda: turn["profile"]
+    cli.profiles = profiles
+    monkeypatch.setitem(sys.modules, "hermes_constants", consts)
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+
+    provider = mnemosyne_hermes.MnemosyneMemoryProvider()
+
+    def init(context, profile):
+        turn["profile"] = profile
+        provider.initialize(
+            f"sess-{context}",
+            hermes_home=str(home),
+            agent_context=context,
+            profile_isolation=True,
+            read_only_contexts=["cron"],
+            auto_sleep=False,
+        )
+
+    try:
+        init("primary", None)
+        for context in before:
+            init(context, "default")
+            init("primary", None)
+        old_beam = provider._beam
+        assert old_beam is not None
+        sleep_args = {"db_path": old_beam.db_path, "session_id": old_beam.session_id}
+        snapshot = (2, 1, sleep_args, "default", "primary")
+
+        ensure_lock = provider._ensure_beam_access_lock
+        constructor = Mock(return_value=Mock())
+        # The worker swallows exceptions, so assert on these after it returns.
+        seen = []
+
+        def lock_for_worker():
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", ensure_lock)
+            if successor is not None:
+                with monkeypatch.context() as patch:
+                    if successor_fails:
+                        patch.setattr(
+                            Mnemosyne,
+                            "__init__",
+                            Mock(side_effect=sqlite3.OperationalError("locked")),
+                        )
+                    init(successor, "default")
+                beam = provider._beam
+                seen.append(None if beam is None else beam.db_path)
+            monkeypatch.setattr(mnemosyne_hermes, "_get_beam_class", lambda: constructor)
+            return ensure_lock()
+
+        def capture(*_args):
+            monkeypatch.setattr(provider, "_ensure_beam_access_lock", lock_for_worker)
+            return snapshot
+
+        monkeypatch.setattr(provider, "_auto_sleep_snapshot_locked", capture)
+        turn["profile"] = None
+        provider._maybe_auto_sleep()
+
+        if successor is not None:
+            assert seen == [None if successor_fails else old_beam.db_path]
+        assert constructor.called is consolidates
+    finally:
+        provider.shutdown()
+        MnemosyneConfig.reset_instance()
+
 
 def test_read_only_prompt_preserves_persona(provider_factory, monkeypatch, tmp_path):
     persona = tmp_path / "persona.md"
@@ -449,3 +744,238 @@ def test_core_registers_read_only_contexts_key(monkeypatch):
     assert ENV_VAR_MAP["read_only_contexts"] == "MNEMOSYNE_READ_ONLY_CONTEXTS"
     monkeypatch.setenv("MNEMOSYNE_READ_ONLY_CONTEXTS", "cron")
     assert get_config().get("read_only_contexts") == "cron"
+
+
+def _seed_label_filter_banks(provider_factory, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    legacy = importlib.import_module("hermes_memory_provider")
+    monkeypatch.setattr(legacy, "_mnemosyne_root", tmp_path)
+    shared_path = tmp_path / "shared_labels.db"
+
+    seed = provider_factory(
+        agent_context="primary",
+        shared_surface_path=str(shared_path),
+        shared_surface_read=True,
+    )
+    seed._ensure_surface_beam()
+    assert seed._surface_beam is not None
+
+    cases = (
+        ("match", "The orchid observatory schedule is pinned on the north board.", "stated", "instruction"),
+        ("wrong_veracity", "An orchid observatory sketch was inferred from field notes.", "inferred", "instruction"),
+        ("wrong_type", "The orchid observatory ledger artifact sits in cabinet three.", "stated", "artifact"),
+    )
+    private_ids = {}
+    shared_ids = {}
+    for label, content, veracity, memory_type in cases:
+        pid = seed._beam.remember(
+            f"Private: {content}",
+            importance=0.95,
+            scope="global",
+            source="decision",
+            veracity=veracity,
+            memory_type=memory_type,
+        )
+        sid = seed._surface_beam.remember(
+            f"Shared: {content}",
+            importance=0.95,
+            scope="global",
+            source="decision",
+            veracity=veracity,
+            memory_type=memory_type,
+        )
+        assert pid and sid
+        private_ids[label] = pid
+        shared_ids[label] = sid
+
+    private_path = Path(seed._beam.db_path)
+    before_private = records(seed._beam.conn)
+    before_shared = records(seed._surface_beam.conn)
+
+    cron = provider_factory(
+        agent_context="cron",
+        read_only_contexts=["cron"],
+        shared_surface_read=True,
+        shared_surface_path=str(shared_path),
+    )
+    assert cron._beam is not None
+    assert Path(cron._beam.db_path) == private_path
+    return cron, private_path, shared_path, private_ids, shared_ids, before_private, before_shared
+
+
+@pytest.mark.parametrize(
+    ("label_filters", "expected_labels"),
+    [
+        pytest.param({"veracity": " stated "}, ("match", "wrong_type"), id="veracity-only"),
+        pytest.param({"memory_type": " instruction "}, ("match", "wrong_veracity"), id="memory-type-only"),
+        pytest.param(
+            {"veracity": " stated ", "memory_type": " instruction "},
+            ("match",),
+            id="both-labels",
+        ),
+    ],
+)
+def test_read_only_cron_label_filters_preserve_tracking_and_provenance_suppression(
+    provider_factory, monkeypatch, tmp_path, label_filters, expected_labels
+):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
+    monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+    (
+        cron,
+        private_path,
+        shared_path,
+        private_ids,
+        shared_ids,
+        before_private,
+        before_shared,
+    ) = _seed_label_filter_banks(provider_factory, monkeypatch, tmp_path)
+
+    real_recall = beam_module.BeamMemory.recall
+    seen_calls = []
+
+    def spy_recall(self, *args, **kwargs):
+        seen_calls.append((Path(self.db_path), dict(kwargs)))
+        return real_recall(self, *args, **kwargs)
+
+    monkeypatch.setattr(beam_module.BeamMemory, "recall", spy_recall)
+
+    payload = json.loads(
+        cron.handle_tool_call(
+            "mnemosyne_recall",
+            {"query": "orchid observatory", "limit": 10, **label_filters},
+        )
+    )
+    assert "error" not in payload, payload
+    expected_ids = {private_ids[k] for k in expected_labels} | {
+        shared_ids[k] for k in expected_labels
+    }
+    assert {row["id"] for row in payload["results"]} == expected_ids
+
+    assert {path for path, _ in seen_calls} == {private_path, shared_path}
+    packaged = type(cron).__module__ == "mnemosyne_hermes"
+    for _, kwargs in seen_calls:
+        assert kwargs.get("_track_recall") is False
+        if packaged:
+            assert kwargs.get("_skip_provenance") is True
+        for key, raw in label_filters.items():
+            assert kwargs.get(key) == raw.strip()
+
+    assert records(cron._beam.conn) == before_private
+    with closing(sqlite3.connect(shared_path)) as conn:
+        assert records(conn) == before_shared
+    assert not Path(str(private_path) + ".recall_provenance.jsonl").exists()
+    assert not Path(str(shared_path) + ".recall_provenance.jsonl").exists()
+
+
+@pytest.mark.parametrize("target", ["private", "shared_eager", "shared_lazy"])
+@pytest.mark.parametrize(
+    "label_filters",
+    [
+        pytest.param({"veracity": "stated"}, id="veracity-only"),
+        pytest.param({"memory_type": "instruction"}, id="memory-type-only"),
+        pytest.param(
+            {"veracity": "stated", "memory_type": "instruction"},
+            id="both-labels",
+        ),
+    ],
+)
+def test_read_only_cron_label_filters_fail_closed_on_older_core_without_writes(
+    provider_factory, monkeypatch, tmp_path, target, label_filters
+):
+    monkeypatch.setenv("MNEMOSYNE_RECALL_PROVENANCE", "1")
+    monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+    (
+        cron,
+        private_path,
+        shared_path,
+        private_ids,
+        shared_ids,
+        before_private,
+        before_shared,
+    ) = _seed_label_filter_banks(provider_factory, monkeypatch, tmp_path)
+
+    # Simulate Core 4.2.5 (has date/source on fact_recall, lacks veracity/memory_type).
+    def legacy_425_fact_recall(
+        query: str,
+        top_k: int = 30,
+        *,
+        from_date=None,
+        to_date=None,
+        source=None,
+        channel_id=None,
+        author_id=None,
+        author_type=None,
+        _cross_session=None,
+    ):
+        return []
+
+    older_recall_calls = []
+
+    def wrap_older(beam):
+        real_recall = beam.recall
+
+        def spy_older(*args, **kwargs):
+            older_recall_calls.append(dict(kwargs))
+            return real_recall(*args, **kwargs)
+
+        monkeypatch.setattr(beam, "fact_recall", legacy_425_fact_recall)
+        monkeypatch.setattr(beam, "recall", spy_older)
+
+    if target == "private":
+        wrap_older(cron._beam)
+    elif target == "shared_eager":
+        cron._ensure_surface_beam()
+        assert cron._surface_beam is not None
+        wrap_older(cron._surface_beam)
+    else:
+        assert cron._surface_beam is None
+        orig_ensure = cron._ensure_surface_beam
+
+        def ensure_legacy_surface():
+            orig_ensure()
+            if cron._surface_beam is not None and not getattr(
+                cron._surface_beam, "_legacy_wrapped", False
+            ):
+                wrap_older(cron._surface_beam)
+                cron._surface_beam._legacy_wrapped = True
+
+        monkeypatch.setattr(cron, "_ensure_surface_beam", ensure_legacy_surface)
+
+    blocked = json.loads(
+        cron.handle_tool_call(
+            "mnemosyne_recall",
+            {"query": "orchid observatory", "limit": 10, **label_filters},
+        )
+    )
+    assert "error" in blocked
+    assert "mnemosyne-memory" in blocked["error"]
+    assert "results" not in blocked
+    assert older_recall_calls == []
+    assert records(cron._beam.conn) == before_private
+    with closing(sqlite3.connect(shared_path)) as conn:
+        assert records(conn) == before_shared
+    assert not Path(str(private_path) + ".recall_provenance.jsonl").exists()
+    assert not Path(str(shared_path) + ".recall_provenance.jsonl").exists()
+
+    # Non-label filtered (source) and unfiltered read-only recalls remain supported
+    # on Core 4.2.5 and still suppress recall credit and provenance.
+    packaged = type(cron).__module__ == "mnemosyne_hermes"
+    for allowed_args in (
+        {"query": "orchid observatory", "limit": 10, "source": "decision"},
+        {"query": "orchid observatory", "limit": 10},
+    ):
+        older_recall_calls.clear()
+        ok = json.loads(cron.handle_tool_call("mnemosyne_recall", allowed_args))
+        assert "error" not in ok, ok
+        assert {row["id"] for row in ok["results"]} == (
+            set(private_ids.values()) | set(shared_ids.values())
+        )
+        assert len(older_recall_calls) == 1
+        assert older_recall_calls[0].get("_track_recall") is False
+        if packaged:
+            assert older_recall_calls[0].get("_skip_provenance") is True
+    assert records(cron._beam.conn) == before_private
+    with closing(sqlite3.connect(shared_path)) as conn:
+        assert records(conn) == before_shared
+    assert not Path(str(private_path) + ".recall_provenance.jsonl").exists()
+    assert not Path(str(shared_path) + ".recall_provenance.jsonl").exists()
