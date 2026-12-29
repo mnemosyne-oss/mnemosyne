@@ -47,6 +47,8 @@ INTEGRATION_SRC = PROJECT_ROOT / "integrations" / "hermes" / "src"
 
 PROVIDER_MODULES = ["hermes_memory_provider", "mnemosyne_hermes"]
 
+pytestmark = pytest.mark.usefixtures("no_host_approval_config")
+
 
 # ---------------------------------------------------------------------------
 # Harness (mirrors tests/test_apply_pending_replay_926.py)
