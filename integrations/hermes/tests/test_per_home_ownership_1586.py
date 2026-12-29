@@ -43,12 +43,17 @@ def fake_host(monkeypatch, tmp_path):
     )
 
     cli = types.ModuleType("hermes_cli")
+    config = types.ModuleType("hermes_cli.config")
+    config.load_config = lambda: {}
+    config.cfg_get = lambda _cfg, *_keys, default=None: default
     profiles = types.ModuleType("hermes_cli.profiles")
     profiles.get_active_profile_name = lambda: state["profile"]
+    cli.config = config
     cli.profiles = profiles
 
     monkeypatch.setitem(sys.modules, "hermes_constants", consts)
     monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", config)
     monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
     monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
@@ -592,18 +597,216 @@ def test_reinitialize_same_home_closes_prior_handles_without_debug_error(
         provider.shutdown()
 
 
-def test_shutdown_clears_external_beam_without_closing_caller_connection(tmp_path):
-    """An externally supplied Beam is detached on shutdown without closing its handle."""
+def test_shutdown_clears_external_beam_without_closing_caller_connection(
+    tmp_path, fake_host, monkeypatch
+):
+    """Externally supplied Beams are detached without calling close() or closing conn."""
     from mnemosyne.core.beam import BeamMemory
 
-    external_beam = BeamMemory(
-        session_id="external-sess", db_path=tmp_path / "external.db"
+    class _ClosableBeam(BeamMemory):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            self.conn.close()
+
+    # 1. Ambient/out-of-turn injection (fake_host home=None) AND concrete-home
+    # injection (after initializing a home, caller overrides _beam / _surface_beam).
+    ambient_beam = _ClosableBeam(
+        session_id="external-ambient", db_path=tmp_path / "external_ambient.db"
+    )
+    home_a = _make_home(tmp_path, "external-home-a")
+    injected_home_beam = _ClosableBeam(
+        session_id="external-home", db_path=tmp_path / "external_home.db"
+    )
+    injected_surface_beam = _ClosableBeam(
+        session_id="external-surface", db_path=tmp_path / "external_surface.db"
     )
     provider = MnemosyneMemoryProvider()
-    provider._beam = external_beam
+    provider._beam = ambient_beam
+
+    fake_host.update(home=str(home_a), profile="profile_a")
+    provider.initialize(
+        "SESS-A",
+        hermes_home=str(home_a),
+        agent_identity="profile_a",
+        auto_sleep=False,
+    )
+    replaced_provider_conn = provider._beam.conn
+    reinit_external_beam = _ClosableBeam(
+        session_id="external-reinit", db_path=tmp_path / "external_reinit.db"
+    )
+    provider._beam = reinit_external_beam
+
+    # Re-initializing home_a must detach reinit_external_beam without calling close(),
+    # while closing the earlier provider-owned SQLite connection.
+    provider.initialize(
+        "SESS-A2",
+        hermes_home=str(home_a),
+        agent_identity="profile_a",
+        auto_sleep=False,
+    )
+    assert reinit_external_beam.close_calls == 0
+    assert reinit_external_beam.conn.execute("SELECT 1").fetchone()[0] == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        replaced_provider_conn.execute("SELECT 1")
+
+    replaced_provider_conn_2 = provider._beam.conn
+    provider._beam = injected_home_beam
+    provider._surface_beam = injected_surface_beam
+
     try:
         provider.shutdown()
         assert provider._beam is None
-        assert external_beam.conn.execute("SELECT 1").fetchone()[0] == 1
+        assert provider._surface_beam is None
+        fake_host.update(home=None, profile=None)
+        assert provider._beam is None
+
+        # Provider's own replaced SQLite handle was closed, while caller-owned
+        # Beams never had .close() called and keep live connections.
+        with pytest.raises(sqlite3.ProgrammingError):
+            replaced_provider_conn_2.execute("SELECT 1")
+
+        for ext_beam in (
+            ambient_beam,
+            reinit_external_beam,
+            injected_home_beam,
+            injected_surface_beam,
+        ):
+            assert ext_beam.close_calls == 0
+            assert ext_beam.conn.execute("SELECT 1").fetchone()[0] == 1
     finally:
-        external_beam.conn.close()
+        for ext_beam in (
+            ambient_beam,
+            reinit_external_beam,
+            injected_home_beam,
+            injected_surface_beam,
+        ):
+            ext_beam.conn.close()
+
+    # Positive control: when the provider itself constructs a _ClosableBeam,
+    # shutdown() DOES invoke its .close() method.
+    monkeypatch.setattr(mnemosyne_hermes, "_get_beam_class", lambda: _ClosableBeam)
+    owned_provider = MnemosyneMemoryProvider()
+    fake_host.update(home=str(home_a), profile="profile_a")
+    owned_provider.initialize(
+        "SESS-OWNED",
+        hermes_home=str(home_a),
+        agent_identity="profile_a",
+        auto_sleep=False,
+    )
+    owned_beam = owned_provider._beam
+    assert isinstance(owned_beam, _ClosableBeam)
+    owned_provider.shutdown()
+    assert owned_beam.close_calls == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        owned_beam.conn.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("profile_isolation", [False, True])
+def test_legacy_persona_handler_rebuilds_after_provider_reinit_and_shutdown(
+    tmp_path, fake_host, monkeypatch, profile_isolation
+):
+    """Module-level _persona_adapter is invalidated when its provider Beam closes."""
+    home_a = _make_home(tmp_path, "persona-home-a")
+    home_b = _make_home(tmp_path, "persona-home-b")
+    home_other = _make_home(tmp_path, "persona-home-other")
+
+    provider = MnemosyneMemoryProvider()
+    other_provider = MnemosyneMemoryProvider()
+    monkeypatch.setattr(mnemosyne_hermes, "_provider", provider)
+    monkeypatch.setattr(mnemosyne_hermes, "_persona_adapter", None)
+
+    promote = mnemosyne_hermes._get_persona_handler("mnemosyne_persona_promote")
+    list_personas = mnemosyne_hermes._get_persona_handler("mnemosyne_persona_list")
+
+    try:
+        fake_host.update(home=str(home_a), profile="profile_a")
+        provider.initialize(
+            "SESS-1",
+            hermes_home=str(home_a),
+            agent_identity="profile_a",
+            profile_isolation=profile_isolation,
+            auto_sleep=False,
+        )
+        first_beam = provider._beam
+        assert first_beam is not None
+
+        remembered = json.loads(
+            provider.handle_tool_call(
+                "mnemosyne_remember",
+                {"content": "Prefers concise diffs and direct answers.", "source": "preference"},
+            )
+        )
+        assert remembered["status"] == "stored"
+
+        promoted = json.loads(
+            promote(
+                {
+                    "memory_id": remembered["memory_id"],
+                    "tier": "long_term",
+                    "reason": "consistent style preference",
+                }
+            )
+        )
+        assert promoted["status"] == "ok"
+        first_adapter = mnemosyne_hermes._persona_adapter
+        assert first_adapter is not None
+        assert first_adapter._beam is first_beam
+
+        # Shutting down an unrelated provider instance must not drop provider's adapter.
+        fake_host.update(home=str(home_other), profile="profile_other")
+        other_provider.initialize(
+            "SESS-OTHER",
+            hermes_home=str(home_other),
+            agent_identity="profile_other",
+            profile_isolation=profile_isolation,
+            auto_sleep=False,
+        )
+        other_provider.shutdown()
+        assert mnemosyne_hermes._persona_adapter is first_adapter
+
+        # Re-initializing home_a closes first_beam and must invalidate _persona_adapter
+        # so the legacy handler rebuilds against second_beam instead of failing on a
+        # closed SQLite connection.
+        fake_host.update(home=str(home_a), profile="profile_a")
+        provider.initialize(
+            "SESS-2",
+            hermes_home=str(home_a),
+            agent_identity="profile_a",
+            profile_isolation=profile_isolation,
+            auto_sleep=False,
+        )
+        second_beam = provider._beam
+        assert second_beam is not None and second_beam is not first_beam
+        assert mnemosyne_hermes._persona_adapter is None
+
+        listed = json.loads(list_personas({}))
+        assert listed["status"] == "ok", listed
+        assert listed["count"] == 1
+        assert mnemosyne_hermes._persona_adapter is not None
+        assert mnemosyne_hermes._persona_adapter._beam is second_beam
+
+        # Initialize home_b on the same provider (also invalidates prior adapters),
+        # re-populate _persona_adapter on home_a, then shut down during home_b's turn.
+        fake_host.update(home=str(home_b), profile="profile_b")
+        provider.initialize(
+            "SESS-B",
+            hermes_home=str(home_b),
+            agent_identity="profile_b",
+            profile_isolation=profile_isolation,
+            auto_sleep=False,
+        )
+        fake_host.update(home=str(home_a), profile="profile_a")
+        assert json.loads(list_personas({}))["status"] == "ok"
+        assert mnemosyne_hermes._persona_adapter is not None
+        assert mnemosyne_hermes._persona_adapter._beam is second_beam
+
+        fake_host.update(home=str(home_b), profile="profile_b")
+        provider.shutdown()
+        assert mnemosyne_hermes._persona_adapter is None
+    finally:
+        other_provider.shutdown()
+        provider.shutdown()

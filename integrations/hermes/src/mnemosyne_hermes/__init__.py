@@ -2415,14 +2415,16 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         mem = slot.pop("memory", None)
         beam = slot.get("beam")
         slot["beam"] = None
+        provider_owned_beam = bool(slot.pop("provider_owned_beam", False))
         owned_conns = slot.pop("owned_conns", None) or ()
         audit = slot.pop("audit", None)
         cls._close_binding_resource(
             mem, seen_objects, seen_conns, label=f"{label_prefix}wrapper"
         )
-        cls._close_binding_resource(
-            beam, seen_objects, seen_conns, label=f"{label_prefix}beam"
-        )
+        if provider_owned_beam:
+            cls._close_binding_resource(
+                beam, seen_objects, seen_conns, label=f"{label_prefix}beam"
+            )
         for conn in owned_conns:
             cls._close_binding_resource(
                 None,
@@ -2469,9 +2471,33 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         except Exception as exc:
             logger.debug("Audit log init skipped: %s", exc)
 
+    def _iter_tracked_beams(self) -> list[Any]:
+        """Return every Beam currently attached to this provider's slots."""
+        beams: list[Any] = []
+        for mapping_name in ("_bindings", "_surface_bindings"):
+            mapping = self.__dict__.get(mapping_name)
+            if not isinstance(mapping, dict):
+                continue
+            for slot in mapping.values():
+                if not isinstance(slot, dict):
+                    continue
+                beam = slot.get("beam")
+                if beam is not None:
+                    beams.append(beam)
+                mem_beam = getattr(slot.get("memory"), "beam", None)
+                if mem_beam is not None:
+                    beams.append(mem_beam)
+        for stray in (
+            self.__dict__.get("_beam"),
+            getattr(self.__dict__.get("_memory"), "beam", None),
+        ):
+            if stray is not None:
+                beams.append(stray)
+        return beams
+
     def _clear_provider_adapters(self) -> None:
         """Drop adapters that retain a Beam being replaced or closed."""
-        global _sync_adapter
+        global _sync_adapter, _persona_adapter
 
         adapters = [
             (name, slot.pop(name, None))
@@ -2481,6 +2507,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if globals().get("_provider") is self:
             adapters.append(("_sync_adapter", globals().get("_sync_adapter")))
             _sync_adapter = None
+
+        module_persona = globals().get("_persona_adapter")
+        if module_persona is not None:
+            try:
+                persona_beam = getattr(module_persona, "_beam", None)
+            except Exception:
+                persona_beam = None
+            if persona_beam is not None and any(
+                persona_beam is beam for beam in self._iter_tracked_beams()
+            ):
+                adapters.append(("_persona_adapter", module_persona))
+                _persona_adapter = None
 
         seen: Set[int] = set()
         for attr_name, adapter in adapters:
@@ -2515,10 +2553,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         seen_conns: set[int] = set()
         for slot in list(surface_bindings.values()):
             beam = slot.pop("beam", None)
+            provider_owned_beam = bool(slot.pop("provider_owned_beam", False))
             owned_conns = slot.pop("owned_conns", None) or ()
-            self._close_binding_resource(
-                beam, seen_objects, seen_conns, label="surface beam"
-            )
+            if provider_owned_beam:
+                self._close_binding_resource(
+                    beam, seen_objects, seen_conns, label="surface beam"
+                )
             for conn in owned_conns:
                 self._close_binding_resource(
                     None,
@@ -3557,7 +3597,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     @_beam.setter
     def _beam(self, value):
-        self._write_slot()["beam"] = value
+        slot = self._write_slot()
+        if slot.get("beam") is not value:
+            slot["beam"] = value
+            slot["provider_owned_beam"] = False
 
     @property
     def _memory(self):
@@ -3602,7 +3645,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     @_surface_beam.setter
     def _surface_beam(self, value):
-        self._surface_slot()["beam"] = value
+        slot = self._surface_slot()
+        if slot.get("beam") is not value:
+            slot["beam"] = value
+            slot["provider_owned_beam"] = False
 
     @property
     def _shared_surface_path(self):
@@ -3924,9 +3970,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     )
                 self._memory = mem
                 self._beam = mem.beam
-                self._write_slot()["owned_conns"] = self._collect_owned_conns(
-                    mem, mem.beam
-                )
+                slot = self._write_slot()
+                slot["provider_owned_beam"] = True
+                slot["owned_conns"] = self._collect_owned_conns(mem, mem.beam)
                 self._ambient_key = init_key
                 logger.info(
                     "Mnemosyne initialized (profile isolation ON): session=%s, bank=%s, db=%s",
@@ -3946,7 +3992,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 with _private_core_connection():
                     beam = BeamMemory(**beam_kwargs)
                 self._beam = beam
-                self._write_slot()["owned_conns"] = self._collect_owned_conns(beam)
+                slot = self._write_slot()
+                slot["provider_owned_beam"] = True
+                slot["owned_conns"] = self._collect_owned_conns(beam)
                 self._ambient_key = init_key
                 logger.info(
                     "Mnemosyne initialized: session=%s, db=%s",
@@ -5293,6 +5341,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._surface_beam = surface_beam
         surface_slot = self._surface_slot()
         surface_slot["path"] = shared_path
+        surface_slot["provider_owned_beam"] = True
         surface_slot["owned_conns"] = self._collect_owned_conns(surface_beam)
         logger.info("Mnemosyne shared surface initialized: db=%s", shared_path)
 
@@ -6910,14 +6959,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             seen_conns: set[int] = set()
             for slot in list(self.__dict__.get("_bindings", {}).values()):
                 self._close_slot_resources(slot, seen_objects, seen_conns)
-            for attr_name, label in (
-                ("_memory", "wrapper"),
-                ("_beam", "beam"),
-            ):
-                stray = self.__dict__.pop(attr_name, None)
-                self._close_binding_resource(
-                    stray, seen_objects, seen_conns, label=label
-                )
+            stray_mem = self.__dict__.pop("_memory", None)
+            self._close_binding_resource(
+                stray_mem, seen_objects, seen_conns, label="wrapper"
+            )
+            self.__dict__.pop("_beam", None)
             stray_audit = self.__dict__.pop("_audit", None)
             if stray_audit is not None and id(stray_audit) not in seen_objects:
                 seen_objects.add(id(stray_audit))
