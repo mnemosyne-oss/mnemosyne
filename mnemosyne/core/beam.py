@@ -6288,12 +6288,49 @@ def _query_dim_guidance(
 _VEC_KNN_MAX_K = 4096
 
 
-def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -> List[Dict]:
+def _vec_supports_rowid_in() -> bool:
+    """Return whether SQLite supports virtual-table ``IN (SELECT ...)`` (3.38+)."""
+    return sqlite3.sqlite_version_info >= (3, 38, 0)
+
+
+def _vec_eligibility_clause(
+    eligibility_sql: Optional[str],
+    eligibility_params: Sequence[Any],
+) -> Tuple[str, Tuple[Any, ...]]:
+    """Validate and build the sqlite-vec ``rowid IN`` pre-filter clause."""
+    sql = (eligibility_sql or "").strip()
+    params = tuple(eligibility_params)
+    if params and not sql:
+        raise ValueError("eligibility_params requires non-empty eligibility_sql")
+    if not sql:
+        return "", ()
+    if not _vec_supports_rowid_in():
+        raise sqlite3.OperationalError(
+            f"SQLite {sqlite3.sqlite_version} lacks virtual-table IN support "
+            "(requires >= 3.38.0)"
+        )
+    return (
+        f" AND rowid IN (SELECT rowid FROM episodic_memory WHERE {sql})",
+        params,
+    )
+
+
+def _vec_search(
+    conn: sqlite3.Connection,
+    embedding: List[float],
+    k: int = 20,
+    *,
+    eligibility_sql: Optional[str] = None,
+    eligibility_params: Sequence[Any] = (),
+) -> List[Dict]:
     """Search sqlite-vec and return rowids with distances.
 
     Normalizes the query embedding to unit length before quantization so
     distances are commensurate with the stored int8 vectors (which are also
-    unit-normalized at insert time — see _vec_insert).
+    unit-normalized at insert time — see _vec_insert). When
+    ``eligibility_sql`` is given, it restricts candidates via a
+    ``rowid IN (SELECT rowid FROM episodic_memory WHERE ...)`` pre-filter
+    before sqlite-vec applies its KNN ``k`` limit.
     """
     vec_type = _vec_table_type_strict(conn)
     # Normalize to unit length before quantization
@@ -6309,21 +6346,25 @@ def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -
     # can't resolve the parameter value. We inline k safely since it's
     # always an integer computed internally.
     k = min(int(k), _VEC_KNN_MAX_K)
+    filter_sql, filter_params = _vec_eligibility_clause(
+        eligibility_sql, eligibility_params
+    )
+    params = (emb_json, *filter_params)
     try:
         if vec_type == "bit":
             rows = conn.execute(
-                f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH vec_quantize_binary(?) AND k={k} ORDER BY distance",
-                (emb_json,)
+                f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH vec_quantize_binary(?){filter_sql} AND k={k} ORDER BY distance",
+                params,
             ).fetchall()
         elif vec_type == "int8":
             rows = conn.execute(
-                f'SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH vec_quantize_int8(?, "unit") AND k={k} ORDER BY distance',
-                (emb_json,)
+                f'SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH vec_quantize_int8(?, "unit"){filter_sql} AND k={k} ORDER BY distance',
+                params,
             ).fetchall()
         else:
             rows = conn.execute(
-                f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH ? AND k={k} ORDER BY distance",
-                (emb_json,)
+                f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH ?{filter_sql} AND k={k} ORDER BY distance",
+                params,
             ).fetchall()
     except sqlite3.Error as exc:
         # Degrade only on a confirmed sqlite-vec query dimension mismatch
@@ -6468,7 +6509,12 @@ def _vec_legacy_scan_with_blobs(
 
 
 def _vec_search_with_blobs(
-    conn: sqlite3.Connection, embedding: List[float], k: int = 20
+    conn: sqlite3.Connection,
+    embedding: List[float],
+    k: int = 20,
+    *,
+    eligibility_sql: Optional[str] = None,
+    eligibility_params: Sequence[Any] = (),
 ):
     """KNN search returning rowid, distance AND the stored blob per row,
     plus the quantized query blob, in one round trip per arm.
@@ -6476,6 +6522,9 @@ def _vec_search_with_blobs(
     The single-query form returns rows in KNN order with the embedding
     blob inline, eliminating the ordering hazard of a separate
     WHERE rowid IN (...) fetch (IN() returns rowid order, not KNN order).
+    When ``eligibility_sql`` is given, it pre-filters candidates inside the
+    KNN query via ``rowid IN (SELECT rowid FROM episodic_memory WHERE ...)``
+    so excluded nearer neighbors cannot crowd out eligible matches.
     The query blob comes from the same SQL quantizer the MATCH clause
     uses, so per-row scoring sees exactly the vectors the search compared.
     Falls back to (plain _vec_search results without blobs, None) on any
@@ -6492,6 +6541,10 @@ def _vec_search_with_blobs(
         emb_arr = emb_arr / norm
     emb_json = json.dumps(emb_arr.tolist())
     k = min(int(k), _VEC_KNN_MAX_K)
+    filter_sql, filter_params = _vec_eligibility_clause(
+        eligibility_sql, eligibility_params
+    )
+    params = (emb_json, *filter_params)
     try:
         if vec_type == "int8":
             q_blob = conn.execute(
@@ -6499,9 +6552,9 @@ def _vec_search_with_blobs(
             ).fetchone()[0]
             rows = conn.execute(
                 f'SELECT rowid, distance, embedding FROM vec_episodes '
-                f'WHERE embedding MATCH vec_quantize_int8(?, "unit") AND k={k} '
+                f'WHERE embedding MATCH vec_quantize_int8(?, "unit"){filter_sql} AND k={k} '
                 f'ORDER BY distance',
-                (emb_json,),
+                params,
             ).fetchall()
             return (
                 [{"rowid": r[0], "distance": r[1], "blob": r[2]} for r in rows],
@@ -6513,9 +6566,9 @@ def _vec_search_with_blobs(
             ).fetchone()[0]
             rows = conn.execute(
                 f"SELECT rowid, distance, embedding FROM vec_episodes "
-                f"WHERE embedding MATCH vec_quantize_binary(?) AND k={k} "
+                f"WHERE embedding MATCH vec_quantize_binary(?){filter_sql} AND k={k} "
                 f"ORDER BY distance",
-                (emb_json,),
+                params,
             ).fetchall()
             return (
                 [{"rowid": r[0], "distance": r[1], "blob": r[2]} for r in rows],
@@ -6524,8 +6577,8 @@ def _vec_search_with_blobs(
         # float32 arm: query passes through unquantized
         rows = conn.execute(
             f"SELECT rowid, distance, embedding FROM vec_episodes "
-            f"WHERE embedding MATCH ? AND k={k} ORDER BY distance",
-            (emb_json,),
+            f"WHERE embedding MATCH ?{filter_sql} AND k={k} ORDER BY distance",
+            params,
         ).fetchall()
         return (
             [{"rowid": r[0], "distance": r[1], "blob": r[2]} for r in rows],
@@ -6539,7 +6592,13 @@ def _vec_search_with_blobs(
             exc_info=True,
         )
         try:
-            return _vec_search(conn, embedding, k=k), None
+            return _vec_search(
+                conn,
+                embedding,
+                k=k,
+                eligibility_sql=eligibility_sql,
+                eligibility_params=eligibility_params,
+            ), None
         except sqlite3.Error:
             logger.warning(
                 "vec fallback search also failed; no vector candidates",
@@ -12785,14 +12844,18 @@ class BeamMemory:
                     _regime = _classify_vec_store_regime(self.conn, "vec_episodes")
                 except Exception:
                     logger.debug("vec regime classification failed", exc_info=True)
-                if _regime != "pure":
+                _used_legacy_scan = False
+                if _regime != "pure" or (
+                    _vec_available(self.conn) and not _vec_supports_rowid_in()
+                ):
                     # Only a readable normalized-format marker proves raw-L2
-                    # KNN is safe. An unreadable marker is just as uncertain
-                    # as an unmarked pre-format store, so both route through
-                    # the exact-cosine scan.
+                    # KNN is safe. On SQLite < 3.38.0 (no virtual-table IN
+                    # pre-filter), route through the same eligible-join scan
+                    # so filtered recall cannot starve past the KNN limit.
+                    _used_legacy_scan = True
                     if _regime == "legacy":
                         _warn_vec_store_legacy_once()
-                    else:
+                    elif _regime != "pure":
                         _warn_vec_store_unknown_once()
                     logger.debug(
                         "vec store regime=%s: episodic candidates via "
@@ -12818,7 +12881,11 @@ class BeamMemory:
                 elif _vec_available(self.conn):
                     try:
                         vec_rows, _q_blob = _vec_search_with_blobs(
-                            self.conn, emb_result.tolist(), k=max(top_k * 3, 20)
+                            self.conn,
+                            emb_result.tolist(),
+                            k=max(top_k * 3, 20),
+                            eligibility_sql=em_where,
+                            eligibility_params=em_params,
                         )
                         _vec_type = _vec_table_type_strict(self.conn)
                     except Exception:
@@ -12839,7 +12906,11 @@ class BeamMemory:
                             # corruption), this re-raises — degrade to no
                             # vector candidates instead of crashing recall.
                             vec_rows, _q_blob = _vec_search(
-                                self.conn, emb_result.tolist(), k=max(top_k * 3, 20)
+                                self.conn,
+                                emb_result.tolist(),
+                                k=max(top_k * 3, 20),
+                                eligibility_sql=em_where,
+                                eligibility_params=em_params,
                             ), None
                         except Exception:
                             logger.warning(
@@ -12922,7 +12993,7 @@ class BeamMemory:
                             sim = _vec_distance_sim(vr["distance"], _vec_type)
                         vec_results[vr["rowid"]] = sim
                 if explain and _explain_trace is not None:
-                    if _regime != "pure":
+                    if _used_legacy_scan:
                         _explain_trace.set_vec_mode("legacy_scan")
                     elif _vec_type == "bit":
                         _explain_trace.set_vec_mode("knn_bit")
@@ -12932,7 +13003,7 @@ class BeamMemory:
                         _explain_trace.set_vec_mode("knn_int8")
                     else:
                         _explain_trace.set_vec_mode("in_memory")
-                if _regime != "pure" and len(vec_results) > max(top_k * 3, 20):
+                if _used_legacy_scan and len(vec_results) > max(top_k * 3, 20):
                     # Conservative full-scan produced more candidates than the
                     # KNN path ever would: keep the top-k by exact cosine
                     # so downstream IN() hydration stays bounded.
@@ -13556,7 +13627,7 @@ class BeamMemory:
     # 33: Preserve relevant long notes when opt-in CJK bigram scoring is enabled.
     # 34: Apply veracity and memory_type filters across linear FTS, episodic facts, and opt-in fact recall.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 34
+    _ENHANCED_RECALL_CACHE_VERSION = 35
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.

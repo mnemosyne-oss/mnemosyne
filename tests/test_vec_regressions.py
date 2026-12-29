@@ -433,9 +433,9 @@ class TestLegacyRoutingAndFallback:
         monkeypatch.setattr(bm._embeddings, "embed", FakeEmb.embed)
         k_used = []
         real_knn = bm._vec_search_with_blobs
-        def kno_spy(conn, emb, k=20):
+        def kno_spy(conn, emb, k=20, **kwargs):
             k_used.append(k)
-            return real_knn(conn, emb, k)
+            return real_knn(conn, emb, k, **kwargs)
         monkeypatch.setattr(bm, "_vec_search_with_blobs", kno_spy)
 
         res = beam.recall("legacy collinear target zqz", top_k=5)
@@ -803,9 +803,9 @@ class TestBoundaryRoutingRegression:
         knn_calls = []
         real_knn = bm._vec_search_with_blobs
 
-        def knn_spy(conn, emb, k=20):
+        def knn_spy(conn, emb, k=20, **kwargs):
             knn_calls.append(k)
-            return real_knn(conn, emb, k)
+            return real_knn(conn, emb, k, **kwargs)
 
         monkeypatch.setattr(bm, "_vec_search_with_blobs", knn_spy)
 
