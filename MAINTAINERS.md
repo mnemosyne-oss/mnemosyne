@@ -40,6 +40,22 @@ changes a supported public API, the storage schema, or a configuration contract
 carries the `needs-decision` label and escalates to that table rather than being
 settled in review. Review continues while it is labelled; only the merge waits.
 
+### Merging without the Project Lead
+
+The Co-Maintainer may merge routine fixes, tests, docs and small features to
+`main` once CI is green and the open review points are settled, without
+requesting the Project Lead's review.
+
+The Project Lead is still brought in for:
+
+1. Release tags and anything going into a release branch.
+2. Security fixes and reports.
+3. Breaking changes, including changes to defaults or stored data.
+
+The Project Lead goes through these together once a day, so one comment listing
+what needs them works best.
+([Source](https://github.com/mnemosyne-oss/mnemosyne/issues/1157#issuecomment-8110339524))
+
 ## Governance
 
 - All contributors must sign the [CLA](CLA.md) before contributions are accepted
@@ -49,4 +65,4 @@ settled in review. Review continues while it is labelled; only the merge waits.
 
 ---
 
-*Last updated: 2026-08-24*
+*Last updated: 2026-12-27*

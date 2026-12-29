@@ -19,6 +19,8 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+import weakref
+from contextlib import contextmanager
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -51,6 +53,96 @@ def _cached_connection_caches() -> list:
         if cache is not None:
             caches.append(cache)
     return caches
+
+
+def _has_live_owner(cache: dict, path: str) -> bool:
+    """True if ``cache`` holds a handle for ``path`` that an instance still owns."""
+    if cache.get("conn") is None or cache.get("db_path") != path:
+        return False
+    owner = getattr(cache["conn"], "_mnemosyne_owner", None)
+    return owner is not None and owner() is not None
+
+
+def claim_connection(connection, instance) -> None:
+    """Record ``instance`` as the owner of ``connection``, without retaining it."""
+    try:
+        connection._mnemosyne_owner = weakref.ref(instance)
+    except AttributeError:  # a bare sqlite3.Connection takes no attributes
+        pass
+
+
+@contextmanager
+def instance_connection(db_path):
+    """Give the instance built in this block a handle no other instance uses.
+
+    The thread caches hand one handle per path to every caller. Two instances
+    holding it, later used from two threads, can deadlock the process: one
+    thread runs a Python SQL function under the connection mutex and waits for
+    the GIL while the other holds the GIL and waits for that mutex
+    (mnemosyne#1584).
+
+    While the cached handle for ``db_path`` belongs to a live instance, the
+    block sees empty caches, so schema setup and every store use one new
+    handle. The caches are restored afterwards. Otherwise nothing changes and
+    the instance takes the cached handle.
+    """
+    path = str(Path(db_path).expanduser().resolve())
+    caches = _cached_connection_caches()
+    if not any(_has_live_owner(vars(cache), path) for cache in caches):
+        yield
+        return
+
+    fields = ("conn", "db_path")
+    saved = [{f: vars(c)[f] for f in fields if f in vars(c)} for c in caches]
+    for cache in caches:
+        for field in fields:
+            vars(cache).pop(field, None)
+    failed = True
+    try:
+        yield
+        failed = False
+    finally:
+        created = {id(c.conn): c.conn for c in caches if getattr(c, "conn", None) is not None}
+        for cache, state in zip(caches, saved):
+            for field in fields:
+                vars(cache).pop(field, None)
+            vars(cache).update(state)
+        for connection in created.values():
+            if failed:
+                # No owner is left to end a transaction a traceback keeps open.
+                try:
+                    connection.close()
+                except Exception:
+                    logger.debug("failed-init connection close failed", exc_info=True)
+            else:
+                _track_private(caches[0], path, connection)
+
+
+def _track_private(cache, path: str, connection) -> None:
+    """Remember a private handle so ``close_thread_connection`` can release it."""
+    handles = vars(cache).setdefault("private_handles", [])
+    handles[:] = [(p, ref) for p, ref in handles if ref() is not None]
+    handles.append((path, weakref.ref(connection)))
+
+
+def _close_private(cache, path: str) -> bool:
+    """Close this thread's live private handles for ``path``."""
+    closed = False
+    remaining = []
+    for handle_path, ref in vars(cache).get("private_handles", []):
+        connection = ref()
+        if connection is None:
+            continue
+        if handle_path == path:
+            try:
+                connection.close()
+                closed = True
+                continue
+            except Exception:
+                logger.warning("private connection close failed; handle retained", exc_info=True)
+        remaining.append((handle_path, ref))
+    vars(cache)["private_handles"] = remaining
+    return closed
 
 
 def close_thread_connection(db_path=None, *, allow_main_thread: bool = False) -> bool:
@@ -107,6 +199,7 @@ def close_thread_connection(db_path=None, *, allow_main_thread: bool = False) ->
     # _get_connection publishes core's handle into beam's cache, so one object
     # can be reachable from both thread-locals. Close is idempotent per handle.
     for cache in _cached_connection_caches():
+        closed = _close_private(cache, wanted) or closed
         connection = getattr(cache, "conn", None)
         if connection is None or getattr(cache, "db_path", None) != wanted:
             continue
