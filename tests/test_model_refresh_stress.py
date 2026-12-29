@@ -155,7 +155,9 @@ def test_manual_recovery_keeps_the_sleep_owner(tmp_path, monkeypatch):
     ])
     beam.sleep(dry_run=False)
     pending, = model_refresh.list_model_refresh_proposals(beam)
+    beam.canonical_owner_id = "other_profile"
     model_refresh.apply_model_refresh_proposal(beam, pending["id"])
+    assert store.recall("other_profile", "model:user", "birth_city") is None
     assert store.recall("default", "model:user", "birth_city") is None
     assert store.recall("research_profile", "model:user", "birth_city")["body"] == "Tokyo"
 

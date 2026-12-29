@@ -327,3 +327,61 @@ def test_stale_proposal_cannot_overwrite_a_concurrent_write(card, tmp_path, monk
         assert store.recall("default", "model:user", "city")["body"] == "Kobe"
     finally:
         operator.conn.close()
+
+
+@pytest.mark.parametrize("initial", [None, "Tokyo", "Osaka"])
+@pytest.mark.parametrize("change", ["delete", "reject"])
+def test_proposal_changed_before_write_rolls_back(tmp_path, monkeypatch, initial, change):
+    db_path = tmp_path / "mnemo.db"
+    beam = BeamMemory(session_id="sleep", db_path=db_path)
+    operator = BeamMemory(session_id="operator", db_path=db_path)
+    store = CanonicalStore(db_path=db_path, conn=beam.conn)
+    try:
+        assert operator.conn is not beam.conn
+        if initial:
+            store.remember("default", "model:user", "city", initial)
+        before = store.export_all()
+        pid = beam.remember(
+            "Update city to Osaka", source=model_refresh.PROPOSAL_SOURCE,
+            metadata={"category": "model:user", "name": "city", "body": "Osaka", "status": "pending"},
+        )
+        remember = CanonicalStore.remember
+
+        def change_before_lock(self, *args, **kwargs):
+            if change == "delete":
+                with operator.conn:
+                    operator.conn.execute("DELETE FROM working_memory WHERE id = ?", (pid,))
+            else:
+                model_refresh.reject_model_refresh_proposal(operator, pid, reason="withdrawn")
+            return remember(self, *args, **kwargs)
+
+        monkeypatch.setattr(CanonicalStore, "remember", change_before_lock)
+        result = model_refresh.apply_model_refresh_proposal(beam, pid)
+        assert result["status"] != "applied"
+        assert not beam.conn.in_transaction
+        assert store.export_all() == before
+        row = model_refresh._proposal_row(operator, pid)
+        if change == "delete":
+            assert row is None
+        else:
+            saved = model_refresh._load_metadata(row)
+            assert saved["status"] == "rejected"
+            assert saved["rejection_reason"] == "withdrawn"
+    finally:
+        operator.conn.close()
+        beam.conn.close()
+
+
+def test_reject_cannot_reverse_a_completed_apply(tmp_path):
+    beam = BeamMemory(session_id="operator", db_path=tmp_path / "mnemo.db")
+    try:
+        pid = beam.remember(
+            "Update city to Osaka", source=model_refresh.PROPOSAL_SOURCE,
+            metadata={"category": "model:user", "name": "city", "body": "Osaka", "status": "pending"},
+        )
+        applied = model_refresh.apply_model_refresh_proposal(beam, pid)
+        result = model_refresh.reject_model_refresh_proposal(beam, pid)
+        assert result["status"] == "applied"
+        assert model_refresh._load_metadata(model_refresh._proposal_row(beam, pid)) == applied["metadata"]
+    finally:
+        beam.conn.close()

@@ -381,6 +381,10 @@ def list_model_refresh_proposals(
     return out
 
 
+class _ProposalChanged(Exception):
+    """Abort the canonical write if its pending proposal changed before the lock."""
+
+
 def apply_model_refresh_proposal(
     beam,
     proposal_id: str,
@@ -413,6 +417,11 @@ def apply_model_refresh_proposal(
     owner_id = owner_id or metadata.get("canonical_owner_id") or "default"
 
     def record_result(canonical_id: Optional[int]) -> None:
+        # The original read preceded CanonicalStore's write transaction.
+        # Only the same pending proposal may authorize this commit.
+        current = _proposal_row(beam, proposal_id)
+        if current is None or current["metadata_json"] != row["metadata_json"]:
+            raise _ProposalChanged
         if canonical_id is None:
             # Manual recovery must not replay a stale automatic decision.
             metadata["stale_target"] = True
@@ -426,20 +435,23 @@ def apply_model_refresh_proposal(
         metadata["auto_applied"] = bool(auto_applied)
         _save_metadata(beam, proposal_id, metadata, commit=False)
 
-    canonical = store.remember(
-        owner_id,
-        metadata["category"],
-        name,
-        metadata["body"],
-        source="sleep_model_refresh",
-        confidence=coerce_confidence(metadata.get("confidence"), 0.5),
-        _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
-        _before_commit=record_result,
-        _expect_absent=auto_applied and _matched_slot is None,
-        _expected_current=(
-            (_matched_slot["id"], _matched_slot["body"]) if _matched_slot is not None else None
-        ),
-    )
+    try:
+        canonical = store.remember(
+            owner_id,
+            metadata["category"],
+            name,
+            metadata["body"],
+            source="sleep_model_refresh",
+            confidence=coerce_confidence(metadata.get("confidence"), 0.5),
+            _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
+            _before_commit=record_result,
+            _expect_absent=auto_applied and _matched_slot is None,
+            _expected_current=(
+                (_matched_slot["id"], _matched_slot["body"]) if _matched_slot is not None else None
+            ),
+        )
+    except _ProposalChanged:
+        return {"status": "changed", "proposal_id": proposal_id}
     if canonical is None:
         # A concurrent replacement or retirement invalidates the decision.
         return {"status": "pending", "proposal_id": proposal_id}
@@ -455,14 +467,20 @@ def reject_model_refresh_proposal(
 ) -> Dict[str, Any]:
     """Reject one pending proposal without touching canonical facts."""
 
-    row = _proposal_row(beam, proposal_id)
-    if row is None:
-        raise ValueError(f"model refresh proposal not found: {proposal_id}")
-    metadata = _load_metadata(row)
-    metadata["status"] = "rejected"
-    metadata["rejected_by"] = validator or "system"
-    metadata["rejection_reason"] = reason
-    _save_metadata(beam, proposal_id, metadata)
+    with beam.conn:
+        # Duplicate detection may already hold the write lock.
+        if not beam.conn.in_transaction:
+            beam.conn.execute("BEGIN IMMEDIATE")
+        row = _proposal_row(beam, proposal_id)
+        if row is None:
+            raise ValueError(f"model refresh proposal not found: {proposal_id}")
+        metadata = _load_metadata(row)
+        if metadata.get("status", "pending") != "pending":
+            return {"status": metadata["status"], "proposal_id": proposal_id, "metadata": metadata}
+        metadata["status"] = "rejected"
+        metadata["rejected_by"] = validator or "system"
+        metadata["rejection_reason"] = reason
+        _save_metadata(beam, proposal_id, metadata, commit=False)
     return {"status": "rejected", "proposal_id": proposal_id, "metadata": metadata}
 
 
