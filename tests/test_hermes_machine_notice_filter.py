@@ -648,3 +648,27 @@ def test_preloaded_skill_banner_and_body_suppressed_in_storage(provider_module, 
     assert any(f"[USER] {human_msg}" in r["content"] for r in results)
     identity_mock.assert_called_once_with(human_msg)
     assert ledger.capture.call_count == 2
+
+
+_CRON_HEADER_WITH_TOKENS = (
+    "[IMPORTANT: You are running as a scheduled cron job. "
+    "DELIVERY: Your final response will be automatically delivered. "
+    'If there is nothing to report, respond with exactly "[SILENT]" (nothing else) to suppress delivery. '
+    'If the job failed, start your response with "[CRON_FAILURE]".]'
+)
+
+
+@pytest.mark.parametrize("module_name", ["hermes_memory_provider", "mnemosyne_hermes"])
+@pytest.mark.parametrize(
+    "tail",
+    ["", "Keep this [note].", "Why is [SILENT] in my log]?"],
+)
+def test_cron_header_with_bracketed_tokens_is_stripped_whole(module_name, tail):
+    """Issue #1593: a bracketed token in the header must not end the header early."""
+    provider_module = _import_provider_module(module_name)
+
+    cleaned = provider_module._sanitize_hermes_machine_envelope(
+        f"{_CRON_HEADER_WITH_TOKENS}\n\n{tail}"
+    )
+
+    assert cleaned == (tail or None)

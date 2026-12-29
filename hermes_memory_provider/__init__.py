@@ -768,8 +768,10 @@ _HERMES_AUTHENTIC_SYSTEM_NOTES: Tuple[re.Pattern, ...] = (
     re.compile(r"^\[System\s+note:\s+This\s+\w+\s+had\s+an\s+earlier\s+Hermes\s+session[^\]]*\]\s*", re.IGNORECASE),
 )
 
+# The scheduler quotes tokens such as "[SILENT]" inside the header, so one level
+# of bracket pairs is part of the header, not its end.
 _HERMES_CRON_HEADER_PATTERN: re.Pattern = re.compile(
-    r"^\[IMPORTANT:\s+You\s+are\s+running\s+as\s+a\s+scheduled\s+cron\s+job\b[^\]]*\]\s*",
+    r"^\[IMPORTANT:\s+You\s+are\s+running\s+as\s+a\s+scheduled\s+cron\s+job\b(?:[^\[\]]|\[[^\[\]]*\])*\]\s*",
     re.IGNORECASE,
 )
 _HERMES_CRON_REPLY_PATTERN: re.Pattern = re.compile(
