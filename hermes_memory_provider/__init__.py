@@ -1997,9 +1997,10 @@ def _ambient_hermes_home() -> str:
     try:
         from hermes_constants import get_hermes_home
 
-        return str(get_hermes_home())
+        home = get_hermes_home()
     except Exception:
-        return os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+        home = None
+    return str(home or os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
 
 
 class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):

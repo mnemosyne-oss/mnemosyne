@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,3 +40,15 @@ def test_omitted_hermes_home_keeps_the_home_of_initialization(tmp_path, monkeypa
         assert provider._beam._host_llm_hermes_home == str(first)
     finally:
         provider.shutdown()
+
+
+@pytest.mark.parametrize("module_name", ["hermes_memory_provider", "mnemosyne_hermes"])
+def test_host_getter_without_a_home_falls_back_to_the_environment(tmp_path, monkeypatch, module_name):
+    _provider(module_name)  # puts the module on the path
+    module = importlib.import_module(module_name)
+    monkeypatch.setitem(
+        sys.modules, "hermes_constants", SimpleNamespace(get_hermes_home=lambda: None)
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    assert module._ambient_hermes_home() == str(tmp_path)
