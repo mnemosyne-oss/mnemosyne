@@ -13777,9 +13777,10 @@ class BeamMemory:
                 "embedding_query_prefix": os.environ.get("MNEMOSYNE_EMBEDDING_QUERY_PREFIX", ""),
                 "beam_optimizations": _BEAM_MODE,
                 # Invalidate cached polyphonic entries predating gated RRF
-                # fusion and weighted diversity. Keep linear keys stable.
+                # fusion, weighted diversity and the duplicate refill (#1283).
+                # Keep linear keys stable.
                 "polyphonic_recall": (
-                    "gated_memoria_weighted_rrf"
+                    "gated_memoria_weighted_rrf_refill"
                     if os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1"
                     else False
                 ),
@@ -14483,6 +14484,9 @@ class BeamMemory:
                 query=query,
                 query_embedding=query_embedding,
                 top_k=top_k * 2,  # over-fetch for filter dropouts
+                # ...but widen a duplicate-filled voice only when the caller's
+                # own top_k would otherwise come up short (#1283).
+                min_results=top_k,
                 # Explicit source=/topic= filters must not be pre-empted by
                 # the default dense-source exclusion (dialog / honcho /
                 # consolidated rows) inside the vector voice — the caller
