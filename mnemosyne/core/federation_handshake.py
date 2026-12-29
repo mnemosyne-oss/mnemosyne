@@ -976,6 +976,25 @@ def probe_fleet(
     started = time.monotonic()
     deadline = None if budget_s is None else started + budget_s
 
+    if fleet_root is None and os.environ.get(fleet_census.FLEET_ROOT_ENV):
+        # An operator named this root, so its absence is a typo or a missing
+        # mount, not "no fleet": the peers it should list were never checked.
+        try:
+            # Read it to the end: opening can succeed where listing fails.
+            with os.scandir(root_resolved) as entries:
+                for _ in entries:
+                    pass
+        except OSError as exc:
+            failure = _failure(root_resolved, exc)
+            failure["error_class"] = "scope_error"
+            failure["error_message"] = (
+                f"{fleet_census.FLEET_ROOT_ENV} is not a readable directory: {exc}"
+            )[:500]
+            decision.failed.append(failure)
+            decision.refused = True
+            decision.elapsed_ms = (time.monotonic() - started) * 1000.0
+            return decision
+
     peers, scope_failures = _probe_scope(
         home,
         fleet_root=root_resolved,

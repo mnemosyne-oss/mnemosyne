@@ -32,6 +32,7 @@ from functools import wraps
 
 from mnemosyne.core._connection_gc import collect_connection_cycles
 from mnemosyne.core.config import get_config, resolve_beam_runtime, peek, confirms_opt_in
+from mnemosyne.core.connection_release import claim_connection, instance_connection
 from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
 from mnemosyne.core.journal import journal_mode
 from mnemosyne.core.llm_backends import beam_host_llm_config, read_host_llm_settings
@@ -739,13 +740,16 @@ def _english_quote_spans(content: str):
         starts_decade = delimiter in "'‘" and _EN_DECADE_RE.match(content, end) is not None
         if starts_decade and not introduction_at(start):
             continue
-        if closing in decade_openings and _EN_EM_ELISION_RE.match(content, end):
-            # Keep an elision inside the quote unless there is a new speech introduction.
+        if delimiter in "'‘" and _EN_EM_ELISION_RE.match(content, end):
+            # An unintroduced 'em is an elision, not the start of quoted speech.
             intro = introduction_at(start)
             introduces_speech = intro is not None and intro["speech"] is not None
             if not introduces_speech and not (
                 content.startswith("Em", end)
-                and _EN_EM_SPEECH_TAG_RE.search(content, max(0, start - 64), start)
+                and (
+                    (intro is not None and intro[0].startswith(":"))
+                    or _EN_EM_SPEECH_TAG_RE.search(content, max(0, start - 64), start)
+                )
             ):
                 continue
         starts_clause = (
@@ -819,6 +823,14 @@ def _english_quote_spans(content: str):
             last_end = end
 
 
+_EN_HEDGE = r"(?:do\s+not|don['’]t)\s+think(?:\s+that)?"
+_EN_PREFERENCE_QUALIFIER = re.compile(
+    rf"\b(?:(?P<condition>if|unless|whether)(?:\s+I(?:\s+[a-z]+ly,?)*\s+{_EN_HEDGE})?"
+    rf"|{_EN_HEDGE})\s+\Z", re.I
+)
+_EN_PREFERENCE_CONTRAST = re.compile(r"\bbut\s+(?=I\b)", re.I)
+
+
 def _english_preference_matches(pattern: re.Pattern[str], content: str):
     """Skip matches that start inside quotes, preserving quoted objects."""
     quotes = _english_quote_spans(content)
@@ -830,8 +842,16 @@ def _english_preference_matches(pattern: re.Pattern[str], content: str):
         if span is not None and span[0] <= match.start():
             pos = span[1]
             continue
-        yield match
         pos = match.end()
+        qualifier = _EN_PREFERENCE_QUALIFIER.search(content, max(0, match.start() - 64), match.start())
+        if not qualifier:
+            yield match
+        elif not qualifier['condition']:
+            # Resume the same quote-aware scan at the first direct contrast.
+            for contrast in _EN_PREFERENCE_CONTRAST.finditer(content, match.start(1), match.end()):
+                if pattern.match(content, contrast.end()):
+                    pos = contrast.end()
+                    break
 
 
 # A question states no instruction and no preference (#1527). English and
@@ -2074,6 +2094,10 @@ def _detect_vec_type(conn: sqlite3.Connection) -> str:
             cursor.execute("RELEASE SAVEPOINT vec_type_probe")
             return True
         except Exception:
+            if not conn.in_transaction:
+                # SQLite rolled back the whole transaction (I/O error, disk
+                # full), so the savepoint is gone. Report that error.
+                raise
             cursor.execute("ROLLBACK TO SAVEPOINT vec_type_probe")
             cursor.execute("RELEASE SAVEPOINT vec_type_probe")
             return False
@@ -6272,6 +6296,10 @@ def _query_dim_guidance(
     )
 
 
+# sqlite-vec rejects a KNN query whose k is above this.
+_VEC_KNN_MAX_K = 4096
+
+
 def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -> List[Dict]:
     """Search sqlite-vec and return rowids with distances.
 
@@ -6292,7 +6320,7 @@ def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -
     # Parameter binding (LIMIT ?) fails on some versions because xBestIndex
     # can't resolve the parameter value. We inline k safely since it's
     # always an integer computed internally.
-    k = int(k)
+    k = min(int(k), _VEC_KNN_MAX_K)
     try:
         if vec_type == "bit":
             rows = conn.execute(
@@ -6475,7 +6503,7 @@ def _vec_search_with_blobs(
     if norm > 0:
         emb_arr = emb_arr / norm
     emb_json = json.dumps(emb_arr.tolist())
-    k = int(k)
+    k = min(int(k), _VEC_KNN_MAX_K)
     try:
         if vec_type == "int8":
             q_blob = conn.execute(
@@ -6760,7 +6788,15 @@ def _has_cjk(text: str) -> bool:
     return any(_is_cjk_char(ch) for ch in text)
 
 
-def _cjk_like_search(conn: sqlite3.Connection, query: str, k: int = 20, working: bool = False) -> List[Dict]:
+def _cjk_like_search(
+    conn: sqlite3.Connection,
+    query: str,
+    k: int = 20,
+    working: bool = False,
+    *,
+    where_sql: Optional[str] = None,
+    where_params: Tuple[Any, ...] = (),
+) -> List[Dict]:
     """Fallback LIKE search for CJK text.
 
     The default unicode61 FTS5 tokenizer does not index CJK characters
@@ -6773,7 +6809,7 @@ def _cjk_like_search(conn: sqlite3.Connection, query: str, k: int = 20, working:
     this function can be removed.
     """
     cjk_chars = sorted(set(ch for ch in query if _is_cjk_char(ch)))
-    if not cjk_chars:
+    if not cjk_chars or k <= 0:
         return []
 
     if working:
@@ -6786,11 +6822,13 @@ def _cjk_like_search(conn: sqlite3.Connection, query: str, k: int = 20, working:
     # Build parameterized LIKE clauses for each CJK character
     conditions = " OR ".join("content LIKE ? ESCAPE '\\'" for _ in cjk_chars)
     params = [f"%{ch}%" for ch in cjk_chars]
+    eligibility = f" AND ({where_sql})" if where_sql else ""
+    elig_params = tuple(where_params) if where_sql else ()
     # Also search for mixed CJK+ASCII: any of the CJK chars must be present
     try:
         all_rows = conn.execute(
-            f"SELECT {id_col}, content FROM {table} WHERE {conditions} LIMIT ?",
-            params + [k * 5]
+            f"SELECT {id_col}, content FROM {table} WHERE ({conditions}){eligibility} LIMIT ?",
+            (*params, *elig_params, k * 5),
         ).fetchall()
     except Exception:
         return []
@@ -6912,7 +6950,13 @@ def _cyrillic_score(query: str, content: str, n: int = 3) -> float:
 
 
 def _cyrillic_like_search(
-    conn: sqlite3.Connection, query: str, k: int = 20, working: bool = False,
+    conn: sqlite3.Connection,
+    query: str,
+    k: int = 20,
+    working: bool = False,
+    *,
+    where_sql: Optional[str] = None,
+    where_params: Tuple[Any, ...] = (),
 ) -> List[Dict]:
     """LIKE-based FTS5 fallback for Russian/Cyrillic text.
 
@@ -6974,17 +7018,19 @@ def _cyrillic_like_search(
     )
     original_params = [f"%{w[:4]}%" for w in original_words]
     folded_params = [f"%{w[:4]}%" for w in q_words]
+    eligibility = f" AND ({where_sql})" if where_sql else ""
+    elig_params = tuple(where_params) if where_sql else ()
     try:
         original_rows = conn.execute(
-            f"SELECT {id_col}, content FROM {table} WHERE {original_conditions}"
+            f"SELECT {id_col}, content FROM {table} WHERE ({original_conditions}){eligibility}"
             f" ORDER BY {id_col} LIMIT ?",
-            original_params + [budget],
+            (*original_params, *elig_params, budget),
         ).fetchall()
         original_count = min(len(original_rows), budget // 2)
         variant_rows = conn.execute(
             f"SELECT {id_col}, content FROM {table} WHERE ({folded_conditions})"
-            f" AND NOT ({original_conditions}) ORDER BY {id_col} LIMIT ?",
-            folded_params + original_params + [budget - original_count],
+            f" AND NOT ({original_conditions}){eligibility} ORDER BY {id_col} LIMIT ?",
+            (*folded_params, *original_params, *elig_params, budget - original_count),
         ).fetchall()
     except Exception:
         return []
@@ -7187,14 +7233,20 @@ def _fts_search(
         # CJK text produces zero FTS terms on builds without tokenchars.
         # Fall back to LIKE-based CJK search.
         if _has_cjk(query):
-            return _cjk_like_search(conn, query, k=k, working=False)
+            return _cjk_like_search(
+                conn, query, k=k, working=False,
+                where_sql=where_sql, where_params=where_params,
+            )
         # Cyrillic text (Russian) also produces zero FTS terms because
         # the default unicode61 tokenizer has no built-in stemmer for
         # inflected Cyrillic surface forms.
         # NOTE: CJK is checked first — if a query contains both CJK and
         # Cyrillic (unlikely), the CJK fallback takes precedence.
         if _has_cyrillic(query):
-            return _cyrillic_like_search(conn, query, k=k, working=False)
+            return _cyrillic_like_search(
+                conn, query, k=k, working=False,
+                where_sql=where_sql, where_params=where_params,
+            )
         return []
     rows, only_excluded = _fts_primary_rows(
         conn, "fts_episodes", "rowid", query, k, terms,
@@ -7203,9 +7255,15 @@ def _fts_search(
     )
     if not rows and not only_excluded:
         if _has_cjk(query):
-            return _cjk_like_search(conn, query, k=k, working=False)
+            return _cjk_like_search(
+                conn, query, k=k, working=False,
+                where_sql=where_sql, where_params=where_params,
+            )
         if _has_cyrillic(query):
-            return _cyrillic_like_search(conn, query, k=k, working=False)
+            return _cyrillic_like_search(
+                conn, query, k=k, working=False,
+                where_sql=where_sql, where_params=where_params,
+            )
     rows = _supplement_kana_episodic(
         conn, query, rows, k, where_sql, where_params, vector_rowids, only_excluded=only_excluded,
     )
@@ -7421,16 +7479,22 @@ def _supplement_cjk_working(
 def _fts_search_working(
     conn: sqlite3.Connection, query: str, k: int = 20,
     *, where_sql: Optional[str] = None, where_params: Tuple[Any, ...] = (),
-    filter_before_limit: bool = False, like_overfetch: int = 0,
+    filter_before_limit: bool = False,
     scope_sql: Optional[str] = None, scope_params: Tuple[Any, ...] = (),
 ) -> List[Dict]:
     """Search FTS5 working memory and return ids with ranks."""
     terms = _fts_query_terms(query)
     if not terms:
         if _has_cjk(query):
-            return _cjk_like_search(conn, query, k=k + like_overfetch, working=True)
+            return _cjk_like_search(
+                conn, query, k=k, working=True,
+                where_sql=where_sql, where_params=where_params,
+            )
         if _has_cyrillic(query):
-            return _cyrillic_like_search(conn, query, k=k + like_overfetch, working=True)
+            return _cyrillic_like_search(
+                conn, query, k=k, working=True,
+                where_sql=where_sql, where_params=where_params,
+            )
         return []
     rows, only_excluded = _fts_primary_rows(
         conn, "fts_working", "id", query, k, terms,
@@ -7439,9 +7503,15 @@ def _fts_search_working(
     )
     if not rows and not only_excluded:
         if _has_cjk(query):
-            return _cjk_like_search(conn, query, k=k + like_overfetch, working=True)
+            return _cjk_like_search(
+                conn, query, k=k, working=True,
+                where_sql=where_sql, where_params=where_params,
+            )
         if _has_cyrillic(query):
-            return _cyrillic_like_search(conn, query, k=k + like_overfetch, working=True)
+            return _cyrillic_like_search(
+                conn, query, k=k, working=True,
+                where_sql=where_sql, where_params=where_params,
+            )
     rows = _supplement_cjk_working(
         conn, query, rows, k, terms, where_sql=where_sql, where_params=where_params, only_excluded=only_excluded,
         scope_sql=scope_sql, scope_params=scope_params,
@@ -7844,8 +7914,14 @@ class BeamMemory:
         self._extraction_buffer = []  # Buffer for batch extraction
         self._event_emitter = event_emitter  # Streaming event callback
         self.db_path = self.db_path.expanduser().resolve()
+        with instance_connection(self.db_path):
+            self._open_storage()
+
+    def _open_storage(self) -> None:
+        """Set up the schema, this instance's connection and its stores."""
         self.init_result = init_beam(self.db_path)
         self.conn = _get_connection(self.db_path)
+        claim_connection(self.conn, self)
 
         # E6: ensure schema split + auto-migrate legacy TripleStore rows
         # to AnnotationStore. Honors MNEMOSYNE_AUTO_MIGRATE=0 for operators
@@ -12197,9 +12273,11 @@ class BeamMemory:
             wm_params.append(channel_id)
         
         wm_where = " AND ".join(wm_where_clauses)
-        # Explicit date/source filters can exclude the entire global FTS
-        # window. Fill the bounded pool from eligible rows for these calls.
-        filter_fts_before_limit = bool(from_date or to_date or source)
+        # Explicit recall filters can exclude the entire global FTS window.
+        # Fill the bounded pool from eligible rows for these calls.
+        filter_fts_before_limit = bool(
+            from_date or to_date or source or veracity or memory_type
+        )
         wm_fts_budget = max(top_k * 3, 50)
         if not filter_fts_before_limit:
             wm_fts_budget += _echo_overfetch
@@ -12209,7 +12287,6 @@ class BeamMemory:
                 self.conn, query, k=wm_fts_budget,
                 where_sql=wm_where, where_params=tuple(wm_params),
                 filter_before_limit=filter_fts_before_limit,
-                like_overfetch=_echo_overfetch if filter_fts_before_limit else 0,
                 scope_sql=fts_scope_sql if filter_fts_before_limit else None,
                 scope_params=fts_scope_params if filter_fts_before_limit else (),
             )
@@ -12531,21 +12608,20 @@ class BeamMemory:
                     })
             
             # Apply recall filters to the episodic row, not its fact annotation.
-            fact_em_scope, fact_em_params = _recall_scope_where(
+            fact_em_where, fact_em_params = _episodic_recall_where(
                 session_id=self.session_id,
+                now_iso=datetime.now(timezone.utc).isoformat(),
                 cross_session=cross_session,
+                from_date=from_date,
+                to_date=to_date,
+                source=source,
+                topic=topic,
                 author_id=author_id,
                 author_type=author_type,
                 channel_id=channel_id,
+                veracity=veracity,
+                memory_type=memory_type,
             )
-            fact_em_where = " AND ".join((
-                fact_em_scope,
-                "(valid_until IS NULL OR julianday(valid_until) > julianday(?))",
-                "superseded_by IS NULL",
-                *date_source_clauses,
-            ))
-            fact_em_params.append(datetime.now(timezone.utc).isoformat())
-            fact_em_params.extend(date_source_params)
             em_fact_rows = _select_recall_rows_by_ids(
                 self.conn, f"""
                 SELECT id, content, source, timestamp, importance, recall_count, last_recalled, valid_until, superseded_by, scope, author_id, author_type, channel_id, veracity, memory_type
@@ -13329,7 +13405,8 @@ class BeamMemory:
             try:
                 fact_rows = self.fact_recall(
                     query, top_k=max(top_k, 10), from_date=from_date, to_date=to_date,
-                    source=source, channel_id=channel_id, author_id=author_id, author_type=author_type,
+                    source=source, veracity=veracity, memory_type=memory_type,
+                    channel_id=channel_id, author_id=author_id, author_type=author_type,
                     _cross_session=cross_session,
                 )
                 for fr in fact_rows:
@@ -13409,8 +13486,9 @@ class BeamMemory:
     # 31: Filter linear FTS candidates by eligibility before the pool limit.
     # 32: Preserve FTS fallback routing when every ranked match is excluded.
     # 33: Preserve relevant long notes when opt-in CJK bigram scoring is enabled.
+    # 34: Apply veracity and memory_type filters across linear FTS, episodic facts, and opt-in fact recall.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 33
+    _ENHANCED_RECALL_CACHE_VERSION = 34
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
@@ -13657,7 +13735,8 @@ class BeamMemory:
             _os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED") == "1"
             and _os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL") != "1"
             and any(kwargs.get(name) for name in (
-                "from_date", "to_date", "source", "channel_id", "author_id", "author_type",
+                "from_date", "to_date", "source", "veracity", "memory_type",
+                "channel_id", "author_id", "author_type",
             ))
         ):
             use_cache = False
@@ -14514,7 +14593,8 @@ class BeamMemory:
     def fact_recall(
         self, query: str, top_k: int = 30, *,
         from_date: Optional[str] = None, to_date: Optional[str] = None,
-        source: Optional[str] = None, channel_id: Optional[str] = None,
+        source: Optional[str] = None, veracity: Optional[str] = None,
+        memory_type: Optional[str] = None, channel_id: Optional[str] = None,
         author_id: Optional[str] = None, author_type: Optional[str] = None,
         _cross_session: Optional[bool] = None,
     ) -> List[Dict]:
@@ -14527,19 +14607,23 @@ class BeamMemory:
         the veracity consolidator is available — covers the polyphonic fact voice
         source without requiring MNEMOSYNE_POLYPHONIC_RECALL=1.
 
-        Write-date, source, channel and author filters require an active,
-        visible backing memory that satisfies them. Consolidated facts need
-        all recorded mentions to be attributed to matching sources. Stored
-        IDs refer to current memory rows and do not distinguish replacements
-        that reuse the same ID.
+        Write-date, source, veracity, memory_type, channel and author filters
+        require an active, visible backing memory that satisfies them.
+        Consolidated facts need all recorded mentions to be attributed to
+        matching sources. Stored IDs refer to current memory rows and do not
+        distinguish replacements that reuse the same ID.
         """
-        if not any((from_date, to_date, source, channel_id, author_id, author_type)):
+        if not any((
+            from_date, to_date, source, veracity, memory_type,
+            channel_id, author_id, author_type,
+        )):
             return self._search_facts(query, top_k, "", [])
 
         cross_session = _cross_session_enabled() if _cross_session is None else _cross_session
         source_where, source_params = _episodic_recall_where(
             session_id=self.session_id, now_iso=datetime.now(timezone.utc).isoformat(),
             cross_session=cross_session, from_date=from_date, to_date=to_date, source=source,
+            veracity=veracity, memory_type=memory_type,
             channel_id=channel_id, author_id=author_id, author_type=author_type,
         )
         # The candidate, hydration and provenance reads must share a snapshot.
@@ -14570,11 +14654,11 @@ class BeamMemory:
                     SELECT MIN(COALESCE(({source_where}), 0))
                     FROM (
                         SELECT timestamp, source, session_id, scope, valid_until, superseded_by,
-                               channel_id, author_id, author_type
+                               channel_id, author_id, author_type, veracity, memory_type
                         FROM working_memory WHERE id = {{source_id}}
                         UNION ALL
                         SELECT timestamp, source, session_id, scope, valid_until, superseded_by,
-                               channel_id, author_id, author_type
+                               channel_id, author_id, author_type, veracity, memory_type
                         FROM episodic_memory WHERE id = {{source_id}}
                     )
                 ) = 1

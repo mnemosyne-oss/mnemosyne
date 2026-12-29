@@ -223,11 +223,15 @@ def test_past_tense_question_stores_nothing(tmp_path, text):
     assert _extracted(tmp_path, text) == ([], [])
 
 
+def test_check_if_command_keeps_instruction_without_preference(tmp_path):
+    text = "Do check if I need to archive the draft, can you help?"
+    assert _extracted(tmp_path, text) == (["need to archive the draft"], [])
+
+
 @pytest.mark.parametrize(
     "text",
     [
         "Do note I need to archive the draft, can you help?",
-        "Do check if I need to archive the draft, can you help?",
         # "was" is a German question word, but no opener of an English statement.
         "Was told I need to archive the draft, can you help?",
     ],
