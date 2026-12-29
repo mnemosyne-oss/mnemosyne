@@ -16,6 +16,7 @@ Hybrid ranking: 50% vector + 30% FTS rank + 20% importance.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import itertools
 import logging
 import sqlite3
@@ -41,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 _EPISODIC_EMBEDDING_UNSET = object()
 from datetime import date, datetime, timedelta, timezone
-from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet, Collection
+from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet, Collection, Mapping
 from pathlib import Path
 
 
@@ -5429,18 +5430,32 @@ def _find_memories_by_fact(beam: "BeamMemory", query: str) -> List[str]:
         return []
 
 
-def _in_memory_vec_search(conn: sqlite3.Connection, query_embedding: np.ndarray, k: int = 20) -> List[Dict]:
+def _in_memory_vec_search(
+    conn: sqlite3.Connection,
+    query_embedding: np.ndarray,
+    k: int = 20,
+    *,
+    eligibility_sql: Optional[str] = None,
+    eligibility_params: Sequence[Any] = (),
+) -> List[Dict]:
     """Fallback vector search using memory_embeddings table + numpy cosine similarity."""
-    if np is None:
+    if np is None or int(k) <= 0:
         return []
     cursor = conn.cursor()
+    _vec_limit = 500000 if _BEAM_MODE else 50000
+    where_clause = f"WHERE ({eligibility_sql})" if eligibility_sql else ""
+    query_params = tuple(eligibility_params) if eligibility_sql else ()
     # Join with episodic_memory (not memories) since that's where BEAM stores consolidated data
-    cursor.execute("""
+    cursor.execute(
+        f"""
         SELECT em.rowid AS rowid, me.memory_id, me.embedding_json
         FROM memory_embeddings me
         JOIN episodic_memory em ON me.memory_id = em.id
-        LIMIT 10000
-    """)
+        {where_clause}
+        LIMIT {int(_vec_limit)}
+    """,
+        query_params,
+    )
     rows = cursor.fetchall()
     if not rows:
         return []
@@ -6287,7 +6302,112 @@ def _query_dim_guidance(
 _VEC_KNN_MAX_K = 4096
 
 
-def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -> List[Dict]:
+def _supports_eligibility_kwargs(fn: Callable[..., Any]) -> bool:
+    """Return True when ``fn`` accepts ``eligibility_sql`` and ``eligibility_params``."""
+    if not callable(fn) or isinstance(fn, type):
+        return False
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    accepted = {
+        param.name
+        for param in params
+        if param.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    if {"eligibility_sql", "eligibility_params"} <= accepted:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params)
+
+
+def _call_with_optional_eligibility(
+    fn: Callable[..., Any],
+    *args: Any,
+    eligibility_sql: Optional[str] = None,
+    eligibility_params: Sequence[Any] = (),
+    **kwargs: Any,
+) -> Any:
+    """Forward episodic eligibility predicates unless ``fn`` is a legacy 3-arg stub."""
+    if eligibility_sql and _supports_eligibility_kwargs(fn):
+        return fn(
+            *args,
+            eligibility_sql=eligibility_sql,
+            eligibility_params=tuple(eligibility_params),
+            **kwargs,
+        )
+    return fn(*args, **kwargs)
+
+
+@contextlib.contextmanager
+def _episodic_vec_snapshot(conn: sqlite3.Connection, enabled: bool):
+    """Hold one read snapshot when episodic KNN checks eligibility across queries."""
+    own_snapshot = (
+        enabled
+        and not getattr(conn, "in_transaction", True)
+        and getattr(conn, "_deferred_savepoint_depth", None) is None
+    )
+    if own_snapshot:
+        conn.execute("BEGIN")
+    try:
+        yield
+    except BaseException:
+        if own_snapshot:
+            try:
+                if getattr(conn, "in_transaction", False):
+                    conn.rollback()
+            except sqlite3.Error:
+                pass
+        raise
+    else:
+        if own_snapshot and getattr(conn, "in_transaction", False):
+            conn.rollback()
+
+
+def _filter_eligible_episodic_rowids(
+    conn: sqlite3.Connection,
+    rowids: Sequence[int],
+    eligibility_sql: str,
+    eligibility_params: Sequence[Any],
+) -> Set[int]:
+    """Return the subset of ``rowids`` in ``episodic_memory`` matching ``eligibility_sql``."""
+    params = tuple(eligibility_params)
+    eligible: Set[int] = set()
+    sql = (
+        "SELECT rowid FROM episodic_memory "
+        f"WHERE rowid IN ({{placeholders}}) AND ({eligibility_sql})"
+    )
+    for chunk in _recall_id_batches(conn, rowids, len(params)):
+        placeholders = ",".join("?" * len(chunk))
+        eligible.update(
+            r["rowid"] if isinstance(r, Mapping) else r[0]
+            for r in conn.execute(
+                sql.format(placeholders=placeholders),
+                (*chunk, *params),
+            ).fetchall()
+        )
+    return eligible
+
+
+def _vec_row_rowid(row: Any) -> int:
+    return row["rowid"] if isinstance(row, Mapping) else row[0]
+
+
+def _vec_row_distance(row: Any) -> Any:
+    return row["distance"] if isinstance(row, Mapping) else row[1]
+
+
+def _vec_search(
+    conn: sqlite3.Connection,
+    embedding: List[float],
+    k: int = 20,
+    *,
+    eligibility_sql: Optional[str] = None,
+    eligibility_params: Sequence[Any] = (),
+) -> List[Dict]:
     """Search sqlite-vec and return rowids with distances.
 
     Normalizes the query embedding to unit length before quantization so
@@ -6308,22 +6428,36 @@ def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -
     # can't resolve the parameter value. We inline k safely since it's
     # always an integer computed internally.
     k = min(int(k), _VEC_KNN_MAX_K)
+    elig_params = tuple(eligibility_params) if eligibility_sql else ()
+    if eligibility_sql and k <= 0:
+        return []
+    match_expr = {
+        "bit": "vec_quantize_binary(?)",
+        "int8": 'vec_quantize_int8(?, "unit")',
+    }.get(vec_type, "?")
     try:
-        if vec_type == "bit":
+        with _episodic_vec_snapshot(conn, bool(eligibility_sql)):
             rows = conn.execute(
-                f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH vec_quantize_binary(?) AND k={k} ORDER BY distance",
-                (emb_json,)
+                f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH {match_expr} AND k={k} ORDER BY distance",
+                (emb_json,),
             ).fetchall()
-        elif vec_type == "int8":
-            rows = conn.execute(
-                f'SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH vec_quantize_int8(?, "unit") AND k={k} ORDER BY distance',
-                (emb_json,)
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH ? AND k={k} ORDER BY distance",
-                (emb_json,)
-            ).fetchall()
+            if eligibility_sql and rows:
+                eligible = _filter_eligible_episodic_rowids(
+                    conn,
+                    [_vec_row_rowid(r) for r in rows],
+                    eligibility_sql,
+                    elig_params,
+                )
+                if len(rows) >= k and len(eligible) < k:
+                    rows = conn.execute(
+                        f"SELECT rowid, distance FROM vec_episodes "
+                        f"WHERE embedding MATCH {match_expr} AND k={k} "
+                        f"AND rowid IN (SELECT rowid FROM episodic_memory WHERE ({eligibility_sql})) "
+                        f"ORDER BY distance",
+                        (emb_json, *elig_params),
+                    ).fetchall()
+                else:
+                    rows = [r for r in rows if _vec_row_rowid(r) in eligible]
     except sqlite3.Error as exc:
         # Degrade only on a confirmed sqlite-vec query dimension mismatch
         # (see _is_query_dim_mismatch); every other sqlite3.Error (locked
@@ -6358,7 +6492,7 @@ def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -
             _query_dim_guidance(query_dim, existing_dim, _existing_vec_dims_strict(conn)),
         )
         return []
-    return [{"rowid": r["rowid"], "distance": r["distance"]} for r in rows]
+    return [{"rowid": _vec_row_rowid(r), "distance": _vec_row_distance(r)} for r in rows]
 
 
 def _vec_legacy_scan_with_blobs(
@@ -6467,7 +6601,12 @@ def _vec_legacy_scan_with_blobs(
 
 
 def _vec_search_with_blobs(
-    conn: sqlite3.Connection, embedding: List[float], k: int = 20
+    conn: sqlite3.Connection,
+    embedding: List[float],
+    k: int = 20,
+    *,
+    eligibility_sql: Optional[str] = None,
+    eligibility_params: Sequence[Any] = (),
 ):
     """KNN search returning rowid, distance AND the stored blob per row,
     plus the quantized query blob, in one round trip per arm.
@@ -6475,6 +6614,12 @@ def _vec_search_with_blobs(
     The single-query form returns rows in KNN order with the embedding
     blob inline, eliminating the ordering hazard of a separate
     WHERE rowid IN (...) fetch (IN() returns rowid order, not KNN order).
+    When ``eligibility_sql`` is supplied, an unfiltered KNN probe runs first
+    so the common unfiltered case avoids scanning ``episodic_memory``; if the
+    table has at least ``k`` vectors and any neighbor in that window is
+    ineligible, the KNN is re-run constrained by ``rowid IN (SELECT rowid
+    FROM episodic_memory WHERE ...)`` so excluded nearer rows cannot starve
+    eligible matches.
     The query blob comes from the same SQL quantizer the MATCH clause
     uses, so per-row scoring sees exactly the vectors the search compared.
     Falls back to (plain _vec_search results without blobs, None) on any
@@ -6491,45 +6636,55 @@ def _vec_search_with_blobs(
         emb_arr = emb_arr / norm
     emb_json = json.dumps(emb_arr.tolist())
     k = min(int(k), _VEC_KNN_MAX_K)
+    elig_params = tuple(eligibility_params) if eligibility_sql else ()
+    if eligibility_sql and k <= 0:
+        return [], None
+    match_expr = {
+        "int8": 'vec_quantize_int8(?, "unit")',
+        "bit": "vec_quantize_binary(?)",
+    }.get(vec_type, "?")
     try:
-        if vec_type == "int8":
-            q_blob = conn.execute(
-                'SELECT vec_quantize_int8(?, "unit")', (emb_json,)
-            ).fetchone()[0]
-            rows = conn.execute(
-                f'SELECT rowid, distance, embedding FROM vec_episodes '
-                f'WHERE embedding MATCH vec_quantize_int8(?, "unit") AND k={k} '
-                f'ORDER BY distance',
-                (emb_json,),
-            ).fetchall()
-            return (
-                [{"rowid": r[0], "distance": r[1], "blob": r[2]} for r in rows],
-                bytes(q_blob),
-            )
-        if vec_type == "bit":
-            q_blob = conn.execute(
-                "SELECT vec_quantize_binary(?)", (emb_json,)
-            ).fetchone()[0]
+        with _episodic_vec_snapshot(conn, bool(eligibility_sql)):
+            if vec_type == "int8":
+                q_blob_raw = conn.execute(
+                    'SELECT vec_quantize_int8(?, "unit")', (emb_json,)
+                ).fetchone()[0]
+                q_blob: Optional[bytes] = bytes(q_blob_raw)
+            elif vec_type == "bit":
+                q_blob_raw = conn.execute(
+                    "SELECT vec_quantize_binary(?)", (emb_json,)
+                ).fetchone()[0]
+                q_blob = bytes(q_blob_raw)
+            else:
+                q_blob = None
+
             rows = conn.execute(
                 f"SELECT rowid, distance, embedding FROM vec_episodes "
-                f"WHERE embedding MATCH vec_quantize_binary(?) AND k={k} "
+                f"WHERE embedding MATCH {match_expr} AND k={k} "
                 f"ORDER BY distance",
                 (emb_json,),
             ).fetchall()
+            if eligibility_sql and rows:
+                eligible = _filter_eligible_episodic_rowids(
+                    conn,
+                    [r[0] for r in rows],
+                    eligibility_sql,
+                    elig_params,
+                )
+                if len(rows) >= k and len(eligible) < k:
+                    rows = conn.execute(
+                        f"SELECT rowid, distance, embedding FROM vec_episodes "
+                        f"WHERE embedding MATCH {match_expr} AND k={k} "
+                        f"AND rowid IN (SELECT rowid FROM episodic_memory WHERE ({eligibility_sql})) "
+                        f"ORDER BY distance",
+                        (emb_json, *elig_params),
+                    ).fetchall()
+                else:
+                    rows = [r for r in rows if r[0] in eligible]
             return (
                 [{"rowid": r[0], "distance": r[1], "blob": r[2]} for r in rows],
-                bytes(q_blob),
+                q_blob,
             )
-        # float32 arm: query passes through unquantized
-        rows = conn.execute(
-            f"SELECT rowid, distance, embedding FROM vec_episodes "
-            f"WHERE embedding MATCH ? AND k={k} ORDER BY distance",
-            (emb_json,),
-        ).fetchall()
-        return (
-            [{"rowid": r[0], "distance": r[1], "blob": r[2]} for r in rows],
-            None,
-        )
     except sqlite3.Error:
         logger.warning(
             "blob-bearing vec search failed (%s arm); falling back to the "
@@ -6538,7 +6693,17 @@ def _vec_search_with_blobs(
             exc_info=True,
         )
         try:
-            return _vec_search(conn, embedding, k=k), None
+            return (
+                _call_with_optional_eligibility(
+                    _vec_search,
+                    conn,
+                    embedding,
+                    k=k,
+                    eligibility_sql=eligibility_sql,
+                    eligibility_params=elig_params,
+                ),
+                None,
+            )
         except sqlite3.Error:
             logger.warning(
                 "vec fallback search also failed; no vector candidates",
@@ -12724,9 +12889,15 @@ class BeamMemory:
                         )
                         vec_rows, _q_blob = [], None
                 elif _vec_available(self.conn):
+                    _ep_vec_k = max(top_k * 3, 20)
                     try:
-                        vec_rows, _q_blob = _vec_search_with_blobs(
-                            self.conn, emb_result.tolist(), k=max(top_k * 3, 20)
+                        vec_rows, _q_blob = _call_with_optional_eligibility(
+                            _vec_search_with_blobs,
+                            self.conn,
+                            emb_result.tolist(),
+                            k=_ep_vec_k,
+                            eligibility_sql=em_where,
+                            eligibility_params=em_params,
                         )
                         _vec_type = _vec_table_type_strict(self.conn)
                     except Exception:
@@ -12746,8 +12917,13 @@ class BeamMemory:
                             # original failure was persistent (lock,
                             # corruption), this re-raises — degrade to no
                             # vector candidates instead of crashing recall.
-                            vec_rows, _q_blob = _vec_search(
-                                self.conn, emb_result.tolist(), k=max(top_k * 3, 20)
+                            vec_rows, _q_blob = _call_with_optional_eligibility(
+                                _vec_search,
+                                self.conn,
+                                emb_result.tolist(),
+                                k=_ep_vec_k,
+                                eligibility_sql=em_where,
+                                eligibility_params=em_params,
                             ), None
                         except Exception:
                             logger.warning(
@@ -12758,7 +12934,14 @@ class BeamMemory:
                             vec_rows, _q_blob = [], None
                 else:
                     # Fallback: in-memory cosine similarity search
-                    vec_rows = _in_memory_vec_search(self.conn, emb_result, k=max(top_k * 3, 20))
+                    vec_rows = _call_with_optional_eligibility(
+                        _in_memory_vec_search,
+                        self.conn,
+                        emb_result,
+                        k=max(top_k * 3, 20),
+                        eligibility_sql=em_where,
+                        eligibility_params=em_params,
+                    )
                 if vec_rows:
                     # Legacy stores were routed above: regime=legacy sends
                     # candidate selection through the in-memory exact-
@@ -13463,8 +13646,9 @@ class BeamMemory:
     # 32: Preserve FTS fallback routing when every ranked match is excluded.
     # 33: Preserve relevant long notes when opt-in CJK bigram scoring is enabled.
     # 34: Apply veracity and memory_type filters across linear FTS, episodic facts, and opt-in fact recall.
+    # 35: Apply episodic recall eligibility before vector KNN and fallback limits.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 34
+    _ENHANCED_RECALL_CACHE_VERSION = 35
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.

@@ -275,7 +275,7 @@ def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     )
 
 
-@pytest.mark.parametrize("previous_version", range(6, 34))
+@pytest.mark.parametrize("previous_version", range(6, 35))
 def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     enhanced, monkeypatch, tmp_path: Path, previous_version: int
 ):
@@ -306,6 +306,7 @@ def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     Version 31 predates checking unfiltered MATCH presence when the eligible pool is empty.
     Version 32 predates the opt-in CJK bigram query-coverage floor.
     Version 33 predates veracity and memory_type filters across linear FTS, episodic facts, and opt-in fact recall.
+    Version 34 predates episodic recall eligibility before vector KNN and fallback limits.
     The ``v2:`` key prefix stays fixed for QueryCache.
     """
     memory, calls = enhanced
