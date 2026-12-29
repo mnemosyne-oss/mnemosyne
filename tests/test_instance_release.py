@@ -67,10 +67,10 @@ def test_stream_outlives_the_wrapper_when_the_beam_is_kept(tmp_path):
     mem = Mnemosyne(db_path=tmp_path / "m.db")
     seen = []
     mem.stream.on(EventType.MEMORY_ADDED, seen.append)
-    beam = mem.beam
+    beam, wrapper = mem.beam, weakref.ref(mem)
 
     del mem
-    gc.collect()
+    assert wrapper() is None  # an initialized stream must not tie a cycle
     beam.remember("pears are green")
 
     assert len(seen) == 1
