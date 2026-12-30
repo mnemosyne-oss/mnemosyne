@@ -208,7 +208,9 @@ def _resolve_pending_hermes_home() -> Path:
 def _stage_pending_write(payload: Dict[str, Any],
                          session_scope: Optional[str] = None,
                          channel_scope: Optional[str] = None,
-                         bank_scope: Optional[str] = None) -> str:
+                         bank_scope: Optional[str] = None,
+                         author: Optional[Dict[str, str]] = None,
+                         storage_path: Optional[str] = None) -> str:
     """Stage a write to the pending store and return the record ID.
 
     ``session_scope`` / ``channel_scope`` record the Hermes scope the write
@@ -243,6 +245,12 @@ def _stage_pending_write(payload: Dict[str, Any],
         record["channel_scope"] = channel_scope
     if bank_scope:
         record["bank_scope"] = bank_scope
+    if author:
+        # Identity of the writer at staging time, not of the approver (#1616).
+        record.update(author)
+    if storage_path:
+        # Database the write was meant for; replay refuses another one (#1614).
+        record["storage_path"] = storage_path
     for _ in range(10):
         pid = uuid.uuid4().hex[:8]
         record["id"] = pid
@@ -305,6 +313,10 @@ def _claim_pending_record(record_path: Path) -> Optional[Path]:
             exc,
         )
         raise PendingClaimError(str(exc)) from exc
+    except BaseException:
+        # Ctrl+C right after the rename, before the caller holds the claim.
+        _release_interrupted_claim(claim_path, record_path, False)
+        raise
     return claim_path
 
 
@@ -316,6 +328,21 @@ def _restore_pending_claim(claim_path: Path, record_path: Path) -> None:
     except Exception:
         record_path.unlink(missing_ok=True)
         raise
+
+
+def _release_interrupted_claim(
+    claim_path: Path, record_path: Path, committed: bool
+) -> None:
+    """Leave no hidden claim behind when Ctrl+C or an exit stops a replay."""
+    if not claim_path.exists():
+        return
+    try:
+        if committed:
+            claim_path.unlink()
+        else:
+            _restore_pending_claim(claim_path, record_path)
+    except Exception as exc:
+        logger.warning("Pending claim retained as %s (%s).", claim_path.name, exc)
 
 
 def _cleanup_committed_pending_claim(claim_path: Path) -> Optional[str]:
@@ -3659,6 +3686,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return [schema for schema in schemas if self._read_only_tool_allowed(schema["name"])]
         return schemas
 
+    def _staged_storage_path(self) -> Optional[str]:
+        """Return the database a staged write is meant for."""
+        db_path = getattr(getattr(self, "_beam", None), "db_path", None)
+        return str(Path(db_path).resolve()) if db_path else None
+
     def _staged_bank_scope(self) -> str:
         """Return the staging target bank name ('default' when non-isolated)."""
         if not getattr(self, "_profile_isolation_enabled", False):
@@ -3904,7 +3936,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "veracity": veracity,
             }, session_scope=self._session_id,
                channel_scope=str(getattr(self._beam, "channel_id", "") or ""),
-               bank_scope=self._staged_bank_scope())
+               bank_scope=self._staged_bank_scope(),
+               author=self._write_identity_kwargs(),
+               storage_path=self._staged_storage_path())
             return json.dumps({
                 "status": "staged",
                 "pending_id": pid,
@@ -4036,7 +4070,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                        channel_scope=str(
                            getattr(getattr(self, "_beam", None), "channel_id", "") or ""
                        ),
-                       bank_scope=self._staged_bank_scope())
+                       bank_scope=self._staged_bank_scope(),
+                       author=(
+                           self._write_identity_kwargs()
+                           if action == "remember" else None
+                       ),
+                       storage_path=self._staged_storage_path())
                 except Exception:
                     _rollback_staged_writes(staged)
                     raise
@@ -4058,6 +4097,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 **_staged_notice(approval, f"Not saved yet. {len(staged)} writes are staged. They wait for human approval and cannot be applied from inside the agent. Tell the user they are pending, not saved."),
             })
 
+        identity = self._write_identity_kwargs()
         return json.dumps(apply_beam_batch(
             self._beam,
             normalized,
@@ -4067,6 +4107,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             audit_event=self._audit_event,
             extract_defaults_global=False,
             write_policy=self._current_operation_write_policy(),
+            **identity,
         ))
 
     def _handle_recall(self, args: Dict[str, Any]) -> str:
@@ -4889,6 +4930,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         _approval_token: object = None,
         pending_dir: Optional[Path] = None,
         expected_digests: Optional[Dict[str, str]] = None,
+        allow_retarget: bool = False,
     ) -> str:
         """Replay staged pending mutations through the BEAM write path."""
         if _approval_token is not _HUMAN_CLI_APPROVAL_TOKEN or _in_active_tool_call():
@@ -4953,6 +4995,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 failed.append({"id": pid, "error": "pending record already claimed"})
                 continue
 
+            committed = False
             try:
                 raw_bytes = claim_path.read_bytes()
                 if expected_digests is not None:
@@ -5035,6 +5078,26 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         _restore_pending_claim(claim_path, record_path)
                         continue
 
+                    staged_db = str(record.get("storage_path") or "")
+                    if (
+                        staged_db
+                        and not allow_retarget
+                        and Path(staged_db).resolve()
+                        != Path(replay_beam.db_path).resolve()
+                    ):
+                        failed.append({
+                            "id": pid,
+                            "error": (
+                                f"staged for a different database: {staged_db} "
+                                f"(this replay would write to {replay_beam.db_path}). "
+                                "Nothing was written. Point HERMES_HOME or "
+                                "MNEMOSYNE_DATA_DIR at the staged database, or pass "
+                                "--bank to the pending CLI to choose a target."
+                            ),
+                        })
+                        _restore_pending_claim(claim_path, record_path)
+                        continue
+
                     if action == "remember":
                         content = payload.get("content", "")
                         if not content:
@@ -5054,7 +5117,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                                 payload.get("veracity"), context="mnemosyne_apply_pending"
                             ),
                             _write_policy=policy,
+                            **{
+                                key: str(record[key])
+                                for key in ("author_id", "author_type")
+                                if record.get(key)
+                            },
                         )
+                        committed = memory_id is not None
                         if memory_id is None:
                             failed.append({"id": pid, "error": "filtered"})
                             _restore_pending_claim(claim_path, record_path)
@@ -5110,6 +5179,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         _restore_pending_claim(claim_path, record_path)
                         continue
 
+                    committed = bool(ok)
                     if not ok:
                         failed.append({
                             "id": pid, "action": action,
@@ -5171,7 +5241,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         _entry["session_replayed_into"] = recorded_scope
                     applied.append(_entry)
 
-            except Exception as exc:
+            except BaseException as exc:
+                if not isinstance(exc, Exception):
+                    # KeyboardInterrupt / SystemExit (#1614).
+                    _release_interrupted_claim(claim_path, record_path, committed)
+                    raise
                 if claim_path.exists():
                     try:
                         _restore_pending_claim(claim_path, record_path)
