@@ -22,6 +22,11 @@ from mnemosyne.core.importers.chatgpt import (
 )
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "chatgpt_export.json"
+SAME_CONTENT_FIXTURE_PATH = (
+    Path(__file__).parent
+    / "fixtures"
+    / "chatgpt_same_content_different_messages.json"
+)
 NUMBERED_FIXTURE_DIR = Path(__file__).parent / "fixtures" / "chatgpt_numbered_export"
 
 
@@ -332,6 +337,68 @@ class TestChatGPTRunAndSafety:
 
         saved_hits = later_mem.recall("Favorite language is Python", top_k=5)
         assert any("Favorite language is Python" in h.get("content", "") for h in saved_hits)
+
+    def test_same_content_messages_keep_identity_and_reruns_dedupe(self, tmp_path):
+        from mnemosyne.core.memory import Mnemosyne
+
+        mem = Mnemosyne(
+            session_id="chatgpt_identity_import",
+            db_path=tmp_path / "test.db",
+        )
+        importer = ChatGPTImporter(file_path=str(SAME_CONTENT_FIXTURE_PATH))
+
+        first_result = importer.run(mem)
+
+        assert first_result.imported == 2
+        assert first_result.failed == 0
+        assert len(set(first_result.memory_ids)) == 2
+        stored = [mem.get(memory_id) for memory_id in first_result.memory_ids]
+        stored_metadata = [json.loads(item["metadata"]) for item in stored]
+        assert {
+            (
+                item["conversation_id"],
+                item["message_id"],
+                item["create_time"],
+            )
+            for item in stored_metadata
+        } == {
+            ("conv-identity-001", "message-identity-001", 1700001001.0),
+            ("conv-identity-002", "message-identity-002", 1700002001.0),
+        }
+
+        second_result = importer.run(mem)
+
+        assert second_result.imported == 2
+        assert second_result.failed == 0
+        assert second_result.memory_ids == first_result.memory_ids
+        assert mem.beam.get_working_stats()["total"] == 2
+
+        later_mem = Mnemosyne(session_id="later_session", db_path=mem.db_path)
+        later_result = importer.run(later_mem)
+
+        assert later_result.imported == 2
+        assert later_result.failed == 0
+        assert later_result.memory_ids == first_result.memory_ids
+
+    def test_session_scope_uses_session_specific_message_ids(self, tmp_path):
+        from mnemosyne.core.memory import Mnemosyne
+
+        db_path = tmp_path / "test.db"
+        importer = ChatGPTImporter(
+            file_path=str(SAME_CONTENT_FIXTURE_PATH),
+            scope="session",
+        )
+        first_mem = Mnemosyne(session_id="first_session", db_path=db_path)
+        second_mem = Mnemosyne(session_id="second_session", db_path=db_path)
+
+        first_result = importer.run(first_mem)
+        second_result = importer.run(second_mem)
+
+        assert first_result.imported == 2
+        assert second_result.imported == 2
+        assert set(first_result.memory_ids).isdisjoint(second_result.memory_ids)
+        assert all(first_mem.get(mid) for mid in first_result.memory_ids)
+        assert all(second_mem.get(mid) for mid in second_result.memory_ids)
 
 
 class TestChatGPTWiring:

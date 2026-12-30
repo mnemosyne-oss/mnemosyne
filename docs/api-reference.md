@@ -86,9 +86,13 @@ memory_id = mem.remember(
     valid_until: str = None,           # ISO timestamp when this memory expires
     scope: str = "session",            # "session" or "global"
     extract_entities: bool = False,    # Extract entity mentions as triples
-    extract: bool = False              # Extract structured facts via LLM
+    extract: bool = False,             # Extract structured facts via LLM
+    memory_id: str = None,             # Optional caller-supplied ID
+    dedupe: bool = True                # Deduplicate exact content by default
 )
 ```
+
+Use `memory_id` with `dedupe=False` when distinct records may have identical content.
 
 **Examples:**
 
@@ -833,7 +837,7 @@ hermes mnemosyne import --from chatgpt --file chatgpt-export.zip --dry-run
 - **Recallability (`scope` + `session`):** Uses `scope="global"` by default so imported memories are recallable from future sessions via `(session_id = ? OR scope = 'global')`, rather than locked to the import run session.
 - **Timestamps in metadata:** Preserves each message's original `create_time` in `metadata["create_time"]` and as an ISO-8601 UTC string in `metadata["imported_at_original"]` (matching the `mem0` importer convention).
 - **Large exports (10,000-row cap):** Working memory trims the oldest un-consolidated rows past `WORKING_MEMORY_MAX_ITEMS` (default `10000`, configurable via `MNEMOSYNE_WM_MAX_ITEMS`) per session. `ChatGPTImporter` pre-counts records after filtering and **aborts before writing** if the count exceeds the cap, reporting the export size, cap, and remediation steps (split into batches with `sleep()` consolidation between them, omit `--include-assistant`, or raise `MNEMOSYNE_WM_MAX_ITEMS`).
-- **Idempotency:** Because the importer is a pure `remember()` client without a public metadata-query API, re-runs rely on `remember()`'s default exact-content dedupe within the same session; re-running across different sessions may create duplicates.
+- **Idempotency:** Records with conversation/message identity use a stable memory ID and are checked through `mnemosyne.get()` before writing. This preserves distinct messages with identical text and makes re-runs idempotent. Records without source identity retain exact-content deduplication.
 
 ### HolographicImporter
 

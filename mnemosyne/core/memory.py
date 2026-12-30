@@ -624,7 +624,8 @@ class Mnemosyne:
                  trust_tier: str = None,
                  memory_type: str = None,
                  dedupe: bool = True,
-                 _write_kind: object = "public") -> Optional[str]:
+                 _write_kind: object = "public",
+                 memory_id: str = None) -> Optional[str]:
         """
         Store a memory directly to SQLite.
         Writes to both BEAM working_memory and legacy memories table.
@@ -643,16 +644,17 @@ class Mnemosyne:
                 content classifier. See BeamMemory.remember.
             dedupe: When False, always write a new row instead of folding into
                 an exact content match. See BeamMemory.remember.
+            memory_id: Optional ID for the stored memory. Pass a stable ID with
+                dedupe=False when distinct records may share the same content.
 
         Returns:
             memory_id on success, or None if the content was filtered by
             the write classifier (noise pattern or secret detection).
 
         Note for programmatic writers: this facade can return None, because
-        the write filter below may veto the content outright. It also does not
-        accept a caller-supplied memory_id. Callers that must observe every
-        write and control its id -- media ingest, importers -- should call
-        BeamMemory.remember directly rather than going through here.
+        the write filter below may veto the content outright. Callers that
+        need to control the ID can pass ``memory_id``; writes still go through
+        the legacy-compatible dual-write path.
         """
         from mnemosyne.core.filters import (
             admit_memory_metadata,
@@ -709,6 +711,7 @@ class Mnemosyne:
                 _content, source=source,
                 importance=importance, metadata=metadata,
                 valid_until=valid_until, scope=scope,
+                memory_id=memory_id,
                 extract_entities=extract_entities, extract=extract,
                 veracity=veracity,
                 trust_tier=trust_tier,
@@ -1541,13 +1544,16 @@ def remember(content: str, source: str = "conversation",
              extract_entities: bool = False,
              extract: bool = False, bank: str = None,
              trust_tier: str = None,
-             veracity: str = "unknown") -> Optional[str]:
+             veracity: str = "unknown",
+             memory_id: str = None,
+             dedupe: bool = True) -> Optional[str]:
     """Store a memory using the global instance"""
     return _get_default(bank).remember(content, source, importance, metadata,
                                        scope=scope, valid_until=valid_until,
                                        extract_entities=extract_entities,
                                        extract=extract, trust_tier=trust_tier,
-                                       veracity=veracity)
+                                       veracity=veracity, memory_id=memory_id,
+                                       dedupe=dedupe)
 
 
 def recall(query: str, top_k: int = 5, *,

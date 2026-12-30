@@ -28,15 +28,16 @@ Design choices (issue #1602):
       Assistant turns are included only when ``include_assistant=True``
       (``--include-assistant`` on the CLI). System and tool turns are
       skipped.
-    - **Idempotency:** Mnemosyne does not expose a public metadata-query API
-      to check previously imported conversation IDs without reading SQLite
-      directly. Staying a pure ``remember()`` client means re-runs rely on
-      ``remember()``'s default exact-content dedupe within the same session;
-      re-running across different sessions may create duplicates.
+    - **Idempotency:** Records with conversation/message identity receive a
+      stable memory ID and are checked through ``mnemosyne.get()`` before
+      writing. This preserves distinct messages with identical text while
+      making re-runs idempotent. Records without source identity retain
+      ``remember()``'s exact-content deduplication.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import zipfile
 from datetime import datetime, timezone
@@ -70,6 +71,44 @@ def _conversation_filename_sort_key(filename: str) -> Tuple[int, int, str]:
         return (0, 0, filename)
     number = int(filename[len("conversations-") : -len(".json")])
     return (1, number, filename)
+
+
+def _memory_id_for_record(
+    memory: Dict[str, Any], session_id: Optional[str]
+) -> Optional[str]:
+    """Create a stable ID when ChatGPT provides message-level identity."""
+    metadata = memory.get("metadata", {})
+    if not isinstance(metadata, dict):
+        return None
+
+    conversation_id = metadata.get("conversation_id")
+    message_id = metadata.get("message_id")
+    create_time = metadata.get("create_time")
+    if message_id is None and conversation_id is None and create_time is None:
+        return None
+
+    identity = {
+        "provider": "chatgpt",
+        "record_type": metadata.get("record_type"),
+        "conversation_id": conversation_id,
+        "message_id": message_id,
+        "scope": memory.get("scope", "global"),
+    }
+    if identity["scope"] == "session":
+        identity["session_id"] = session_id
+    if message_id is None:
+        identity.update(
+            {
+                "create_time": create_time,
+                "role": metadata.get("role"),
+                "content": memory["content"],
+            }
+        )
+
+    serialized_identity = json.dumps(
+        identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(serialized_identity.encode("utf-8")).hexdigest()[:16]
 
 
 def _epoch_to_iso(value: Any) -> Optional[str]:
@@ -540,6 +579,21 @@ class ChatGPTImporter(BaseImporter):
 
             for mem_dict in memories:
                 try:
+                    memory_id = _memory_id_for_record(
+                        mem_dict, getattr(mnemosyne, "session_id", None)
+                    )
+                    if memory_id is not None:
+                        existing = mnemosyne.get(memory_id)
+                        if existing is not None:
+                            if existing["content"] != mem_dict["content"]:
+                                raise ValueError(
+                                    "ChatGPT message identity already exists "
+                                    "with different content"
+                                )
+                            result.memory_ids.append(memory_id)
+                            result.imported += 1
+                            continue
+
                     mid = mnemosyne.remember(
                         content=mem_dict["content"],
                         source=mem_dict.get("source", self.provider_name),
@@ -547,6 +601,8 @@ class ChatGPTImporter(BaseImporter):
                         metadata=mem_dict.get("metadata", {}),
                         valid_until=mem_dict.get("valid_until"),
                         scope=mem_dict.get("scope", self.scope),
+                        memory_id=memory_id,
+                        dedupe=memory_id is None,
                         _write_kind=_RESTORE_WRITE_CAPABILITY,
                     )
                     if mid is None:
