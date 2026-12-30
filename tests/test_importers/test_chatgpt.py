@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from mnemosyne.core.importers import (
     PROVIDERS,
     get_provider_info,
@@ -20,6 +22,7 @@ from mnemosyne.core.importers.chatgpt import (
 )
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "chatgpt_export.json"
+NUMBERED_FIXTURE_DIR = Path(__file__).parent / "fixtures" / "chatgpt_numbered_export"
 
 
 def _make_zip_export(tmp_path: Path, saved_memories=None, nested: bool = False) -> Path:
@@ -33,6 +36,33 @@ def _make_zip_export(tmp_path: Path, saved_memories=None, nested: bool = False) 
                 json.dumps(saved_memories),
             )
     return zip_path
+
+
+def _make_numbered_export(
+    tmp_path: Path, as_zip: bool, with_saved_memories: bool
+) -> Path:
+    fixture_files = sorted(NUMBERED_FIXTURE_DIR.glob("conversations*.json"))
+    if as_zip:
+        zip_path = tmp_path / "numbered-chatgpt-export.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for fixture in fixture_files:
+                zf.write(fixture, arcname=f"export_dir/{fixture.name}")
+            if with_saved_memories:
+                memory_fixture = NUMBERED_FIXTURE_DIR / "saved_memories.json"
+                zf.write(
+                    memory_fixture,
+                    arcname=f"export_dir/{memory_fixture.name}",
+                )
+        return zip_path
+
+    export_dir = tmp_path / "numbered-chatgpt-export"
+    export_dir.mkdir()
+    for fixture in fixture_files:
+        (export_dir / fixture.name).write_bytes(fixture.read_bytes())
+    if with_saved_memories:
+        memory_fixture = NUMBERED_FIXTURE_DIR / "saved_memories.json"
+        (export_dir / memory_fixture.name).write_bytes(memory_fixture.read_bytes())
+    return export_dir
 
 
 class TestChatGPTActiveBranch:
@@ -176,6 +206,32 @@ class TestChatGPTRoleFilteringAndTransform:
 
 class TestChatGPTInputFormats:
     """Supports .zip (flat or nested), extracted directory, and JSON file."""
+
+    @pytest.mark.parametrize(
+        ("as_zip", "with_saved_memories"),
+        [(False, False), (False, True), (True, False), (True, True)],
+        ids=[
+            "directory-no-memories",
+            "directory-with-memories",
+            "zip-no-memories",
+            "zip-with-memories",
+        ],
+    )
+    def test_numbered_conversation_files(self, tmp_path, as_zip, with_saved_memories):
+        export_path = _make_numbered_export(
+            tmp_path,
+            as_zip=as_zip,
+            with_saved_memories=with_saved_memories,
+        )
+        importer = ChatGPTImporter(file_path=str(export_path))
+        memories = importer.transform(importer.extract())
+        contents = {memory["content"] for memory in memories}
+
+        assert contents == {
+            "Single-file conversation turn.",
+            "First numbered conversation turn.",
+            "Second numbered conversation turn.",
+        } | ({"Saved memory from numbered export."} if with_saved_memories else set())
 
     def test_nested_zip_with_saved_memories(self, tmp_path):
         zip_path = _make_zip_export(

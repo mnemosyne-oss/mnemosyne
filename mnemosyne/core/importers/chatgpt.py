@@ -54,6 +54,24 @@ _SAVED_MEMORY_FILENAMES = (
 )
 
 
+def _is_conversation_filename(filename: str) -> bool:
+    if filename == "conversations.json":
+        return True
+    prefix = "conversations-"
+    return (
+        filename.startswith(prefix)
+        and filename.endswith(".json")
+        and filename[len(prefix) : -len(".json")].isdigit()
+    )
+
+
+def _conversation_filename_sort_key(filename: str) -> Tuple[int, int, str]:
+    if filename == "conversations.json":
+        return (0, 0, filename)
+    number = int(filename[len("conversations-") : -len(".json")])
+    return (1, number, filename)
+
+
 def _epoch_to_iso(value: Any) -> Optional[str]:
     """Convert a ChatGPT Unix timestamp (float/int) or ISO string to ISO-8601 UTC.
 
@@ -309,11 +327,26 @@ class ChatGPTImporter(BaseImporter):
 
         with zipfile.ZipFile(path, "r") as zf:
             names = [n for n in zf.namelist() if not n.endswith("/")]
-            conv_entry = self._find_zip_entry(names, "conversations.json")
-            if conv_entry:
+            conv_entries: Dict[str, str] = {}
+            for name in names:
+                filename = Path(name).name
+                if not _is_conversation_filename(filename):
+                    continue
+                existing = conv_entries.get(filename)
+                if existing is None or (name.count("/"), len(name)) < (
+                    existing.count("/"),
+                    len(existing),
+                ):
+                    conv_entries[filename] = name
+
+            ordered_conv_entries = sorted(
+                conv_entries.values(),
+                key=lambda n: _conversation_filename_sort_key(Path(n).name),
+            )
+            for conv_entry in ordered_conv_entries:
                 with zf.open(conv_entry) as f:
                     data = json.load(f)
-                conversations = self._coerce_conversations(data)
+                conversations.extend(self._coerce_conversations(data))
 
             for mem_filename in _SAVED_MEMORY_FILENAMES:
                 mem_entry = self._find_zip_entry(names, mem_filename)
@@ -322,9 +355,9 @@ class ChatGPTImporter(BaseImporter):
                         mem_data = json.load(f)
                     saved_memories.extend(_normalize_saved_memory_items(mem_data))
 
-            if not conv_entry and not saved_memories:
+            if not ordered_conv_entries and not saved_memories:
                 raise ValueError(
-                    f"No conversations.json found inside ChatGPT zip archive: {path}"
+                    f"No conversations*.json found inside ChatGPT zip archive: {path}"
                 )
 
         return conversations, saved_memories
@@ -346,10 +379,17 @@ class ChatGPTImporter(BaseImporter):
         conversations: List[Dict[str, Any]] = []
         saved_memories: List[Dict[str, Any]] = []
 
-        conv_path = path / "conversations.json"
-        if conv_path.is_file():
+        conv_paths = sorted(
+            (
+                candidate
+                for candidate in path.iterdir()
+                if candidate.is_file() and _is_conversation_filename(candidate.name)
+            ),
+            key=lambda candidate: _conversation_filename_sort_key(candidate.name),
+        )
+        for conv_path in conv_paths:
             with conv_path.open("r", encoding="utf-8") as f:
-                conversations = self._coerce_conversations(json.load(f))
+                conversations.extend(self._coerce_conversations(json.load(f)))
 
         for mem_filename in _SAVED_MEMORY_FILENAMES:
             mem_path = path / mem_filename
@@ -359,9 +399,9 @@ class ChatGPTImporter(BaseImporter):
                         _normalize_saved_memory_items(json.load(f))
                     )
 
-        if not conv_path.is_file() and not saved_memories:
+        if not conv_paths and not saved_memories:
             raise ValueError(
-                f"No conversations.json found in directory: {path}"
+                f"No conversations*.json found in directory: {path}"
             )
 
         return conversations, saved_memories

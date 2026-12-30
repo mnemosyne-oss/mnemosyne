@@ -1,0 +1,30 @@
+[
+  {
+    "id": "numbered-conversation-000",
+    "title": "First numbered conversation",
+    "create_time": 1700000000.0,
+    "current_node": "user-000",
+    "mapping": {
+      "root-000": {
+        "id": "root-000",
+        "parent": null,
+        "children": ["user-000"],
+        "message": null
+      },
+      "user-000": {
+        "id": "user-000",
+        "parent": "root-000",
+        "children": [],
+        "message": {
+          "id": "message-000",
+          "author": {"role": "user"},
+          "create_time": 1700000001.0,
+          "content": {
+            "content_type": "text",
+            "parts": ["First numbered conversation turn."]
+          }
+        }
+      }
+    }
+  }
+]
