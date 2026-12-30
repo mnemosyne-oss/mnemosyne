@@ -1398,6 +1398,14 @@ def _assert_rollback_fsync_failure_keeps_cause(
         verify_called = True
         return False
 
+    real_flush_and_fsync = recovery._flush_and_fsync
+    rollback_handles = []
+
+    def spy_flush_and_fsync(handle) -> None:
+        if verify_called:
+            rollback_handles.append(handle)
+        return real_flush_and_fsync(handle)
+
     real_fsync = recovery.os.fsync
     rollback_fsync_failed = False
 
@@ -1409,6 +1417,7 @@ def _assert_rollback_fsync_failure_keeps_cause(
         return real_fsync(fd)
 
     monkeypatch.setattr(recovery, "verify_integrity", fail_verify)
+    monkeypatch.setattr(recovery, "_flush_and_fsync", spy_flush_and_fsync)
     monkeypatch.setattr(recovery.os, "fsync", fail_rollback_fsync)
 
     with pytest.raises(OSError, match="simulated rollback fsync failure") as excinfo:
@@ -1417,6 +1426,8 @@ def _assert_rollback_fsync_failure_keeps_cause(
         )
 
     assert rollback_fsync_failed is True
+    assert len(rollback_handles) == 1
+    assert rollback_handles[0].closed is True
     assert excinfo.value.errno == _errno.EIO
     cause = excinfo.value.__cause__
     assert isinstance(cause, recovery._RestoreRefusedError), (
