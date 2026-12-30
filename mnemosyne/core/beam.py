@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 
 from mnemosyne.core._connection_gc import collect_connection_cycles
 from mnemosyne.core.config import resolve_beam_runtime, peek
+from mnemosyne.core.connection_release import claim_connection, instance_connection
 from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
 from mnemosyne.core.journal import journal_mode
 from mnemosyne.core.recall_provenance import append_recall_provenance
@@ -6835,8 +6836,14 @@ class BeamMemory:
         self._extraction_buffer = []  # Buffer for batch extraction
         self._event_emitter = event_emitter  # Streaming event callback
         self.db_path = self.db_path.expanduser().resolve()
+        with instance_connection(self.db_path):
+            self._open_storage()
+
+    def _open_storage(self) -> None:
+        """Set up the schema, this instance's connection and its stores."""
         self.init_result = init_beam(self.db_path)
         self.conn = _get_connection(self.db_path)
+        claim_connection(self.conn, self)
 
         # E6: ensure schema split + auto-migrate legacy TripleStore rows
         # to AnnotationStore. Honors MNEMOSYNE_AUTO_MIGRATE=0 for operators
