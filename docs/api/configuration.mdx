@@ -1,7 +1,7 @@
 ---
 title: "Configuration"
 version: 4.2.5
-config_key_count: 120
+config_key_count: 121
 env_only_count: 54
 generated_at: "auto"
 ---
@@ -23,13 +23,13 @@ and `wm_max_items` are equivalent.
 Keys marked **restart** are read once at startup. Changing them at runtime warns
 and does not take effect until the process restarts.
 
-There are **120 configuration keys**. A further
+There are **121 configuration keys**. A further
 **54 environment variables** are read directly from the
 environment and are **not** settable in `config.yaml`; they are listed separately below.
 
 ---
 
-## Configuration keys (120)
+## Configuration keys (121)
 
 | Config key | Environment variable | Default | Restart | Description |
 |------------|----------------------|---------|---------|-------------|
@@ -91,6 +91,7 @@ environment and are **not** settable in `config.yaml`; they are listed separatel
 | `modality_timeout` | `MNEMOSYNE_MODALITY_TIMEOUT` | `60` | no | Timeout in seconds for a modality describe call. |
 | `modality_video_model` | `MNEMOSYNE_MODALITY_VIDEO_MODEL` | *(unset)* | **yes** | Model used to describe video. |
 | `modality_vision_model` | `MNEMOSYNE_MODALITY_VISION_MODEL` | *(unset)* | **yes** | Model used to describe images and documents. |
+| `no_capture_contexts` | `MNEMOSYNE_NO_CAPTURE_CONTEXTS` | *(unset)* | no | Comma separated host context names where Mnemosyne captures nothing automatically (turns, mirrored built-in memory writes, session-end consolidation). Recall, prefetch and explicit memory tools keep working. |
 | `no_embeddings` | `MNEMOSYNE_NO_EMBEDDINGS` | `false` | no | Disable dense retrieval entirely. Recall degrades to lexical FTS5. |
 | `persona_daily_sync_hour` | `MNEMOSYNE_PERSONA_DAILY_SYNC_HOUR` | `3` | no | Local hour at which the daily persona sync runs. |
 | `persona_enabled` | `MNEMOSYNE_PERSONA_ENABLED` | `true` | no | Inject L3 persona facts into the system prompt. |
