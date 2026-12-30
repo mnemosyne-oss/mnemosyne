@@ -221,7 +221,7 @@ def infer_model_update_proposals(
         attempted_host = False
         raw = None
 
-    if raw is None and not attempted_host:
+    if raw is None and not attempted_host and not local_llm._force_local():
         try:
             raw = local_llm._call_remote_llm(prompt, temperature=0.1)
         except Exception:

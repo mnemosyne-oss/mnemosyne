@@ -2080,6 +2080,21 @@ def _redact_replacement_quotes(conn, memory_id: str) -> None:
             )
 
 
+def _ambient_hermes_home() -> str:
+    """The Hermes home in effect now, for a Beam initialized without one.
+
+    Core would otherwise resolve it when a consolidation worker starts, which
+    may be after the host switched to another profile.
+    """
+    try:
+        from hermes_constants import get_hermes_home
+
+        home = get_hermes_home()
+    except Exception:
+        home = None
+    return str(home or os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+
+
 class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     """Mnemosyne native memory — local SQLite with vector + FTS5 hybrid search."""
 
@@ -3825,6 +3840,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     self._session_id, db_path or "default",
                 )
 
+            # Initialization writes to its own slot even during another home's turn.
+            initialized_beam = self._write_slot()["beam"]
+            if initialized_beam is not None:
+                initialized_beam._host_llm_hermes_home = (
+                    init_home or _ambient_hermes_home()
+                )
+
         except Exception as e:
             # C27: capture the exception so system_prompt_block() can render a
             # visible "UNAVAILABLE" banner every turn and handle_tool_call()
@@ -4471,6 +4493,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 origin_profile = _p1b_active_profile() or origin_slot.get("profile")
                 origin_isolated = bool(origin_slot.get("profile_isolation_enabled", False))
                 snapshot = self._auto_sleep_snapshot_locked(expected_session_id)
+                hermes_home = getattr(self._beam, "_host_llm_hermes_home", None)
             if snapshot is not None:
                 (
                     working,
@@ -4524,6 +4547,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                             )
                             sleep_beam.canonical_owner_id = canonical_owner_id
                             sleep_beam.agent_context = agent_context
+                            sleep_beam._host_llm_hermes_home = hermes_home
                             # Session-scoped only (#771): the worker beam is
                             # bound to the triggering session_id above, so
                             # sleep() consolidates just that session. Selecting
@@ -6683,6 +6707,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     "agent_context",
                     getattr(self, "_agent_context", "primary"),
                 )
+                hermes_home = getattr(beam, "_host_llm_hermes_home", None)
                 beam_lock = self._ensure_beam_access_lock()
 
             def _sleep_with_logging():
@@ -6693,6 +6718,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         sleep_beam = BeamClass(**sleep_args)
                         sleep_beam.canonical_owner_id = canonical_owner_id
                         sleep_beam.agent_context = agent_context
+                        sleep_beam._host_llm_hermes_home = hermes_home
                         result = sleep_beam.sleep()
                 except Exception as inner:
                     _log_sleep_outcome("session-end", started, error=inner)
