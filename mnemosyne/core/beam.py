@@ -28,12 +28,14 @@ import time
 import math
 import operator
 from dataclasses import dataclass, field
+from functools import wraps
 
 from mnemosyne.core._connection_gc import collect_connection_cycles
 from mnemosyne.core.config import get_config, resolve_beam_runtime, peek, confirms_opt_in
 from mnemosyne.core.connection_release import claim_connection, instance_connection
 from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
 from mnemosyne.core.journal import journal_mode
+from mnemosyne.core.llm_backends import beam_host_llm_config, read_host_llm_settings
 from mnemosyne.core.recall_provenance import append_recall_provenance
 from mnemosyne.core.sqlite_config import configure_busy_timeout
 
@@ -43,6 +45,16 @@ _EPISODIC_EMBEDDING_UNSET = object()
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet, Collection
 from pathlib import Path
+
+
+def _snapshot_beam_host_llm(operation):
+    @wraps(operation)
+    def run(beam, *args, **kwargs):
+        # A provider may bind the bank to a different home than the process.
+        with beam_host_llm_config(getattr(beam, "_host_llm_hermes_home", None)):
+            return operation(beam, *args, **kwargs)
+
+    return run
 
 
 def _recall_id_batches(conn, ids, reserved=0):
@@ -4298,6 +4310,7 @@ class _TriplesTransactionLost(sqlite3.OperationalError):
     """The KG insert aborted the transaction for the enclosing memory write."""
 
 
+@_snapshot_beam_host_llm
 def _extract_and_store_facts(
     beam: "BeamMemory", memory_id: str, content: str, source: str = "",
     write_policy=None,
@@ -7569,16 +7582,18 @@ def _fts_search_working(
 def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
                    *, where_sql: Optional[str] = None,
                    where_params: Tuple[Any, ...] = (),
-                   verify_gate_cosine: bool = False) -> List[Dict]:
+                   report_incomplete: bool = False,
+                   verify_gate_cosine: bool = False) -> Optional[List[Dict]]:
     """Vector search against working_memory.
 
     Prefer the dedicated sqlite-vec ``vec_working`` table when available.
     Fall back to the compatibility ``memory_embeddings`` JSON scan for older
     databases, unavailable sqlite-vec builds, or rows not yet backfilled.
-    Returns list of dicts with 'id' (memory_id) and 'sim' (cosine similarity).
+    Returns dicts with 'id' and 'sim'. With report_incomplete, None signals
+    that neither backend produced a completed search.
     """
     if np is None:
-        return []
+        return None if report_incomplete else []
     if where_sql is None:
         where_sql = "wm.superseded_by IS NULL AND (wm.valid_until IS NULL OR julianday(wm.valid_until) > julianday(?))"
         where_params = (datetime.now(timezone.utc).isoformat(),)
@@ -7589,9 +7604,12 @@ def _wm_vec_search(conn: sqlite3.Connection, query_embedding, k: int = 20,
                                            verify_gate_cosine=verify_gate_cosine)
     if sqlite_results:
         return sqlite_results
-    return _wm_vec_search_fallback(conn, query_embedding, k=k,
-                                   where_sql=where_sql,
-                                   where_params=where_params)
+    fallback = _wm_vec_search_fallback(conn, query_embedding, k=k,
+                                       where_sql=where_sql,
+                                       where_params=where_params)
+    if fallback is None and not report_incomplete:
+        return []
+    return fallback
 
 
 def _wm_vec_search_sqlite(conn: sqlite3.Connection, query_embedding, k: int = 20,
@@ -7763,8 +7781,8 @@ def _wm_full_embedding_cosine(embedding_json: str, query_unit) -> Optional[float
 
 def _wm_vec_search_fallback(conn: sqlite3.Connection, query_embedding, k: int = 20,
                             *, where_sql: str,
-                            where_params: Tuple[Any, ...] = ()) -> List[Dict]:
-    """Compatibility vector search using memory_embeddings + numpy cosine."""
+                            where_params: Tuple[Any, ...] = ()) -> Optional[List[Dict]]:
+    """Search JSON vectors, returning None if the compatibility scan cannot run."""
     cursor = conn.cursor()
     try:
         # BEAM mode: scan up to 500K rows for broad vector recall on large benchmark datasets
@@ -7777,7 +7795,7 @@ def _wm_vec_search_fallback(conn: sqlite3.Connection, query_embedding, k: int = 
             LIMIT ?
         """, (*where_params, _vec_limit))
     except Exception:
-        return []
+        return None
     rows = cursor.fetchall()
     if not rows:
         return []
@@ -7918,6 +7936,17 @@ class BeamMemory:
     """
     BEAM memory interface.
     """
+
+    @property
+    def _host_llm_hermes_home(self) -> Optional[str]:
+        """The Hermes home whose profile decides this Beam's host LLM opt-in."""
+        return self.__dict__.get("_host_llm_home")
+
+    @_host_llm_hermes_home.setter
+    def _host_llm_hermes_home(self, home: Optional[str]) -> None:
+        self.__dict__["_host_llm_home"] = home
+        if home:
+            read_host_llm_settings(home)
 
     def __init__(self, session_id: str = "default", db_path: Path = None,
                  author_id: str = None, author_type: str = None,
@@ -10438,6 +10467,9 @@ class BeamMemory:
         """
         Store a consolidated summary into episodic_memory with optional embedding.
 
+        New rows derive trust_tier from source using the same mapping as
+        remember(). Existing rows retain their stored provenance.
+
         ``_claim_stamp`` is private to sleep(): when set, every id in
         ``source_wm_ids`` must still carry that exact sleep claim when the
         INSERT runs, checked under the same write lock. A holder whose claim was
@@ -10619,6 +10651,7 @@ class BeamMemory:
         # Resolve + clamp the initial tier and include it in the INSERT
         # (previously omitted -> schema default 1). See #506.
         row_tier = resolve_consolidation_tier(tier)
+        row_trust_tier = _source_to_trust_tier(source)
         # The episodic row, its metadata overrides and the vector write form
         # one transaction: a failure anywhere between the INSERT and the
         # commit rolls the whole row back (no partial episodic row can
@@ -10634,11 +10667,11 @@ class BeamMemory:
             cursor.execute("""
                 INSERT INTO episodic_memory
                 (id, content, source, timestamp, session_id, importance, metadata_json, summary_of, valid_until, scope,
-                 author_id, author_type, channel_id, memory_type, veracity, tier)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 author_id, author_type, channel_id, memory_type, veracity, tier, trust_tier)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (memory_id, _sanitize_utf8(summary), source, timestamp, self.session_id, importance,
                   json.dumps(summary_metadata), summary_of, valid_until, scope,
-                  self.author_id, self.author_type, self.channel_id, ep_type, row_veracity, row_tier))
+                  self.author_id, self.author_type, self.channel_id, ep_type, row_veracity, row_tier, row_trust_tier))
             rowid = cursor.lastrowid
 
             # Apply post-insert field overrides inside the same transaction.
@@ -12450,6 +12483,7 @@ class BeamMemory:
 
         # ---- Working memory (vector search) ----
         wm_vec_sims = {}
+        wm_dense_search_completed = False
         wm_gate_sims = {}
         sem_gate = _wm_sem_gate()
         if embeddings_available:
@@ -12460,12 +12494,15 @@ class BeamMemory:
                                               k=max(top_k, 20) if _BEAM_MODE else max(top_k * 3, 50),
                                               where_sql=wm_vec_where,
                                               where_params=tuple(wm_params),
+                                              report_incomplete=True,
                                               verify_gate_cosine=sem_gate > 0.0)
-                    for vr in wm_vec:
-                        wm_vec_sims[vr["id"]] = vr["sim"]
-                        if sem_gate > 0.0:
-                            wm_gate_sims[vr["id"]] = vr.get("gate_sim", vr["sim"])
-                        wm_ids.add(vr["id"])  # Merge vector results with FTS5 results
+                    if wm_vec is not None:
+                        for vr in wm_vec:
+                            wm_vec_sims[vr["id"]] = vr["sim"]
+                            if sem_gate > 0.0:
+                                wm_gate_sims[vr["id"]] = vr.get("gate_sim", vr["sim"])
+                            wm_ids.add(vr["id"])  # Merge vector results with FTS5 results
+                        wm_dense_search_completed = True
             except Exception:
                 logger.info("Regex extraction failed, skipping", exc_info=True)
         wm_matches_excluded = isinstance(wm_fts, _FTSRowsWithExcludedMatches)
@@ -13570,13 +13607,20 @@ class BeamMemory:
             except Exception:
                 logger.debug("fact recall integration failed (non-fatal)", exc_info=True)
 
+        # Attached after ranking so that every linear episodic producer
+        # reports the stored value, including an explicit NULL.
+        self._attach_episodic_trust(final_results)
+
         if _explain_trace is not None:
             _explain_trace.set_embedding(
                 available=embeddings_available,
                 computed=query_embedding_computed,
                 refusal=_embeddings.policy_refusal_message(),
             )
-            _explain_trace.add_ranked_candidates(_ranked_results_for_explain or [], final_results)
+            _explain_trace.add_ranked_candidates(
+                _ranked_results_for_explain or [], final_results,
+                wm_dense_candidate_ids=wm_vec_sims if wm_dense_search_completed else None,
+            )
             return {
                 "query": query,
                 "top_k": top_k,
@@ -13627,7 +13671,8 @@ class BeamMemory:
     # 33: Preserve relevant long notes when opt-in CJK bigram scoring is enabled.
     # 34: Apply veracity and memory_type filters across linear FTS, episodic facts, and opt-in fact recall.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 35
+    # 36: Episodic results carry the stored trust_tier.
+    _ENHANCED_RECALL_CACHE_VERSION = 36
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
@@ -14290,6 +14335,24 @@ class BeamMemory:
         lines.append(f"\n_({total} memories retrieved)_")
         return "\n".join(lines)
 
+    def _attach_episodic_trust(self, results: List[Dict]) -> None:
+        """Copy each episodic result's stored ``trust_tier`` onto it."""
+        ids = [r["id"] for r in results if r.get("tier") == "episodic"]
+        if not ids:
+            return
+        # Large result sets exceed SQLite's bound-variable limit.
+        stored = {
+            row["id"]: row["trust_tier"]
+            for row in _select_recall_rows_by_ids(
+                self.conn,
+                "SELECT id, trust_tier FROM episodic_memory WHERE id IN ({placeholders})",
+                ids,
+            )
+        }
+        for result in results:
+            if result.get("tier") == "episodic" and result["id"] in stored:
+                result["trust_tier"] = stored[result["id"]]
+
     def _recall_polyphonic(self, query: str, top_k: int,
                            *,
                            from_date: Optional[str] = None,
@@ -14719,7 +14782,7 @@ class BeamMemory:
                        "recall_count, last_recalled, valid_until, superseded_by, "
                        "scope, author_id, author_type, channel_id, veracity, memory_type")
             if label == "episodic":
-                columns += ", tier"
+                columns += ", tier, trust_tier"
             cursor.execute(f"SELECT {columns} FROM {table} WHERE id = ?", (memory_id,))
             row = cursor.fetchone()
             if row is not None:
@@ -14755,6 +14818,7 @@ class BeamMemory:
         }
         if tier_label == "episodic":
             d["degradation_tier"] = row["tier"] if "tier" in row.keys() else 1
+            d["trust_tier"] = row["trust_tier"]
         return d
 
     def fact_recall(
@@ -15705,6 +15769,7 @@ class BeamMemory:
             "degradation": self.degrade_episodic(dry_run=dry_run),
         }
 
+    @_snapshot_beam_host_llm
     def sleep(self, dry_run: bool = False, force: bool = False,
               _fleet_census: bool = True) -> Dict:
         """
@@ -16398,6 +16463,7 @@ class BeamMemory:
         }
         return self._attach_fleet_conflict_census(result, _fleet_census)
 
+    @_snapshot_beam_host_llm
     def sleep_all_sessions(self, dry_run: bool = False, force: bool = False) -> Dict:
         """
         Consolidate eligible old working memories across all sessions.

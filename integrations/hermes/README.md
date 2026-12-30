@@ -213,6 +213,29 @@ Shared-bank reads in read-only contexts require `shared_surface_read: true`
 under `memory.mnemosyne`. This setting enables shared-result merging and
 makes the shared recall and stats tools eligible for the configured tool list.
 
+### No-capture contexts
+
+Let a scheduled run save memories on purpose without turning its transcript
+into memories.
+
+```yaml
+memory:
+  mnemosyne:
+    no_capture_contexts: cron
+```
+
+For an environment-based configuration, set
+`MNEMOSYNE_NO_CAPTURE_CONTEXTS=cron`.
+
+In a listed context the provider skips automatic turn capture, mirrored
+built-in memory writes and session-end consolidation. Recall, prefetch and
+explicit tools such as `mnemosyne_remember` work as usual, including recall
+counters. A listed context takes precedence over `skip_contexts`. A context
+that is also in `read_only_contexts` stays read-only. Unset by default.
+
+A memory saved with the default `session` scope belongs to that run's session.
+Save a checkpoint with `scope: global` when a later chat should find it.
+
 ### Machine notice filtering
 
 `sync_turn()` uses a deterministic, best-effort text filter to detect and drop
