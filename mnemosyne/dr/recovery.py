@@ -989,10 +989,16 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
         if not verify_integrity(db_path):
             # Never report success after a failed post-replace check. Restore
             # the preserved original in place, fsync, and raise.
+            integrity_error = _RestoreRefusedError(
+                f"Post-replace integrity_check failed for {db_path}."
+            )
             if preserved_existed and preserved_path.exists():
-                shutil.copy2(preserved_path, db_path)
-                _fsync_path(db_path)
-                _fsync_dir(db_path.parent)
+                try:
+                    shutil.copy2(preserved_path, db_path)
+                    _fsync_path(db_path)
+                    _fsync_dir(db_path.parent)
+                except OSError as exc:
+                    raise exc from integrity_error
             raise _RestoreRefusedError(
                 f"Post-replace integrity_check failed for {db_path}. The "
                 f"original target was restored from {preserved_path}."
