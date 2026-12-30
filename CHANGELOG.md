@@ -7,6 +7,11 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+### Fixed
+- **Two memory instances built on one thread no longer hang the process (#1584).** Core gave every `BeamMemory` and `Mnemosyne` instance built on a thread the same cached SQLite connection, so using two of them from two threads could deadlock. While an instance holding the cached connection is alive, a further instance for the same database now opens its own. A single instance per thread behaves as before, `close_thread_connection` also releases the additional connections, and a dropped `Mnemosyne` instance is freed at once so the next one reuses the cached connection.
+- **Upgrade note: a second instance on the same thread now has its own connection.** It no longer sees the first one's uncommitted writes, and while the first holds a write transaction it can wait for `busy_timeout` and raise `database is locked`.
+- **Hermes providers initialized on one thread no longer share a SQLite connection (#1582).** Two providers for the same database used one connection behind separate locks, and an annotation read in one could deadlock against a remember in the other. Both Hermes memory providers now give each private and shared-surface Beam its own connection and restore the thread's cached connection afterwards. A failed initialization rolls back and closes the connection it opened.
+
 ## [4.2.6] - 2026-12-27
 
 ### Fixed
