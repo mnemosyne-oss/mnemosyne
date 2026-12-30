@@ -10467,6 +10467,9 @@ class BeamMemory:
         """
         Store a consolidated summary into episodic_memory with optional embedding.
 
+        New rows derive trust_tier from source using the same mapping as
+        remember(). Existing rows retain their stored provenance.
+
         ``_claim_stamp`` is private to sleep(): when set, every id in
         ``source_wm_ids`` must still carry that exact sleep claim when the
         INSERT runs, checked under the same write lock. A holder whose claim was
@@ -10648,6 +10651,7 @@ class BeamMemory:
         # Resolve + clamp the initial tier and include it in the INSERT
         # (previously omitted -> schema default 1). See #506.
         row_tier = resolve_consolidation_tier(tier)
+        row_trust_tier = _source_to_trust_tier(source)
         # The episodic row, its metadata overrides and the vector write form
         # one transaction: a failure anywhere between the INSERT and the
         # commit rolls the whole row back (no partial episodic row can
@@ -10663,11 +10667,11 @@ class BeamMemory:
             cursor.execute("""
                 INSERT INTO episodic_memory
                 (id, content, source, timestamp, session_id, importance, metadata_json, summary_of, valid_until, scope,
-                 author_id, author_type, channel_id, memory_type, veracity, tier)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 author_id, author_type, channel_id, memory_type, veracity, tier, trust_tier)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (memory_id, _sanitize_utf8(summary), source, timestamp, self.session_id, importance,
                   json.dumps(summary_metadata), summary_of, valid_until, scope,
-                  self.author_id, self.author_type, self.channel_id, ep_type, row_veracity, row_tier))
+                  self.author_id, self.author_type, self.channel_id, ep_type, row_veracity, row_tier, row_trust_tier))
             rowid = cursor.lastrowid
 
             # Apply post-insert field overrides inside the same transaction.
@@ -13603,6 +13607,10 @@ class BeamMemory:
             except Exception:
                 logger.debug("fact recall integration failed (non-fatal)", exc_info=True)
 
+        # Attached after ranking so that every linear episodic producer
+        # reports the stored value, including an explicit NULL.
+        self._attach_episodic_trust(final_results)
+
         if _explain_trace is not None:
             _explain_trace.set_embedding(
                 available=embeddings_available,
@@ -13663,7 +13671,8 @@ class BeamMemory:
     # 33: Preserve relevant long notes when opt-in CJK bigram scoring is enabled.
     # 34: Apply veracity and memory_type filters across linear FTS, episodic facts, and opt-in fact recall.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 35
+    # 36: Episodic results carry the stored trust_tier.
+    _ENHANCED_RECALL_CACHE_VERSION = 36
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
@@ -14326,6 +14335,24 @@ class BeamMemory:
         lines.append(f"\n_({total} memories retrieved)_")
         return "\n".join(lines)
 
+    def _attach_episodic_trust(self, results: List[Dict]) -> None:
+        """Copy each episodic result's stored ``trust_tier`` onto it."""
+        ids = [r["id"] for r in results if r.get("tier") == "episodic"]
+        if not ids:
+            return
+        # Large result sets exceed SQLite's bound-variable limit.
+        stored = {
+            row["id"]: row["trust_tier"]
+            for row in _select_recall_rows_by_ids(
+                self.conn,
+                "SELECT id, trust_tier FROM episodic_memory WHERE id IN ({placeholders})",
+                ids,
+            )
+        }
+        for result in results:
+            if result.get("tier") == "episodic" and result["id"] in stored:
+                result["trust_tier"] = stored[result["id"]]
+
     def _recall_polyphonic(self, query: str, top_k: int,
                            *,
                            from_date: Optional[str] = None,
@@ -14755,7 +14782,7 @@ class BeamMemory:
                        "recall_count, last_recalled, valid_until, superseded_by, "
                        "scope, author_id, author_type, channel_id, veracity, memory_type")
             if label == "episodic":
-                columns += ", tier"
+                columns += ", tier, trust_tier"
             cursor.execute(f"SELECT {columns} FROM {table} WHERE id = ?", (memory_id,))
             row = cursor.fetchone()
             if row is not None:
@@ -14791,6 +14818,7 @@ class BeamMemory:
         }
         if tier_label == "episodic":
             d["degradation_tier"] = row["tier"] if "tier" in row.keys() else 1
+            d["trust_tier"] = row["trust_tier"]
         return d
 
     def fact_recall(

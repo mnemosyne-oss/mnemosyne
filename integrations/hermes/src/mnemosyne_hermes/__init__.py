@@ -4083,8 +4083,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 content = " ".join(content.split())
                 ts = r.get("timestamp", "")[:16] if r.get("timestamp") else ""
                 imp = r.get("importance", 0.0)
-                trust = r.get("trust_tier", "STATED")
-                trust_tag = f" [{trust}]" if trust != "STATED" else ""
+                trust = r.get("trust_tier")
+                trust_tag = (
+                    f" [{trust}]"
+                    if trust in ("DERIVED", "EXTERNAL_WRITE", "IMPORTED", "CANONICAL")
+                    else ""
+                )
                 source = str(r.get("source") or "").strip()
                 source_tag = f", source {source}" if source and source != "conversation" else ""
                 prov = ""
