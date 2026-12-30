@@ -604,12 +604,37 @@ providers omit `mnemosyne_apply_pending` from tool discovery and reject normal
 or direct replay calls before accessing pending files. Proposals remain pending
 and are not available through ordinary memory recall until committed.
 
-This is temporary containment for #944, not a working human approval UI. No
-authenticated human replay path is supplied here. Do not turn approval off as
-an approval step: doing so re-enables agent writes and compatibility replay.
-If the approval setting cannot be read, for example because `config.yaml` is
-damaged, replay is denied as well. How writes are staged in that state, and
-other durable mutation tools, are unchanged; this does not guarantee approval of every persistent change.
+Operators can inspect, apply, or discard staged proposals from an interactive
+terminal:
+
+```bash
+hermes mnemosyne pending list [--json]
+hermes mnemosyne pending apply <id>... | --all [--bank <bank>]
+hermes mnemosyne pending discard <id>... | --all
+```
+
+`apply` and `discard` require interactive TTY `stdin` and `stdout` plus explicit
+`[y/N]` confirmation (no `--yes` flag), and refuse non-interactive invocations
+and in-process agent tool turns before touching pending files or databases.
+Previews show the full untruncated content and every field written on replay,
+render control, format, bidi, and Unicode tag characters visibly escaped instead
+of dropping them, and verify each record's SHA-256 digest after claiming so
+changes during confirmation are rejected and restored. Staged proposals record
+their target `bank_scope` explicitly (including `default` when
+`profile_isolation` is off), and ambiguous legacy records without `bank_scope`
+require `--bank <bank>`. If `discard` cannot delete a claimed file, it restores
+the original pending filename so the operator can retry.
+
+Do not turn approval off as an approval step: doing so re-enables agent writes
+and compatibility replay. If the approval setting cannot be read, for example
+because `config.yaml` is damaged, agent-side replay is denied as well while
+interactive operator review via `hermes mnemosyne pending` remains available.
+This is a confirmation step, not a security boundary: it stops the agent from
+approving its own writes through the memory tools, but not an agent that can
+run shell commands or code as the same user. How writes are staged in an
+unreadable-config state, and other durable
+mutation tools, are unchanged; this does not guarantee approval of every
+persistent change.
 
 
 No required config. Everything defaults to `~/.mnemosyne/`. Optional overrides:
