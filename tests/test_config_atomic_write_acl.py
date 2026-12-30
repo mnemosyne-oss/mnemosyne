@@ -5,6 +5,7 @@ import os
 import struct
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,6 +24,8 @@ class FakeXattrs:
         self.get_error = get_error
         for name in ("getxattr", "setxattr", "removexattr"):
             monkeypatch.setattr(os, name, getattr(self, name), raising=False)
+        # Take the Linux path on a developer's Mac or Windows machine too.
+        monkeypatch.setattr(config_module, "sys", SimpleNamespace(platform="linux"))
 
     def getxattr(self, path, name):
         if self.get_error:
