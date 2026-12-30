@@ -193,3 +193,46 @@ def test_derived_source_name_cannot_bypass_public_write_admission(memory):
     assert (
         memory.conn.execute("SELECT COUNT(*) FROM episodic_memory").fetchone()[0] == 0
     )
+
+
+_SUMMARY = "Zanzibar rollout summary: the deploy window moved to Thursday."
+
+
+def _episodic_hit(results, mid):
+    hits = [r for r in results if r.get("id") == mid]
+    assert hits and hits[0]["tier"] == "episodic"
+    return hits[0]
+
+
+@pytest.mark.parametrize("polyphonic", [False, True], ids=["linear", "polyphonic"])
+@pytest.mark.parametrize("stored", ["DERIVED", "IMPORTED", None])
+def test_recall_returns_stored_episodic_trust(memory, monkeypatch, polyphonic, stored):
+    """Recall reports the stored value, including an explicit NULL."""
+    if polyphonic:
+        monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1")
+    mid = memory.consolidate_to_episodic(_SUMMARY, [])
+    memory.conn.execute(
+        "UPDATE episodic_memory SET trust_tier = ? WHERE id = ?", (stored, mid)
+    )
+    memory.conn.commit()
+
+    hit = _episodic_hit(memory.recall("Zanzibar rollout deploy window"), mid)
+
+    assert "trust_tier" in hit
+    assert hit["trust_tier"] == stored
+
+
+def test_mcp_recall_returns_stored_episodic_trust(tmp_path, monkeypatch):
+    from mnemosyne import mcp_tools
+
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(beam_module._embeddings, "available", lambda: False)
+    memory = mcp_tools._create_instance(bank="default")
+    mid = memory.beam.consolidate_to_episodic(_SUMMARY, [])
+    monkeypatch.setattr(mcp_tools, "_create_instance", lambda **kwargs: memory)
+
+    response = mcp_tools.handle_tool_call(
+        "mnemosyne_recall", {"query": "Zanzibar rollout deploy window"}
+    )
+
+    assert _episodic_hit(response["results"], mid)["trust_tier"] == "DERIVED"
