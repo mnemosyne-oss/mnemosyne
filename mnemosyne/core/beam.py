@@ -5574,7 +5574,12 @@ def _vec_table_insert(conn: sqlite3.Connection, table: str, rowid: int, embeddin
     """
     if table not in {"vec_episodes", "vec_working", "vec_facts"}:
         raise ValueError(f"unsupported sqlite-vec table: {table}")
-    vec_type = _effective_vec_type(conn, table)
+    # Insert type comes from the table DDL (strict): a transient failure of the
+    # vec_episodes availability probe must not degrade the insert to float32 —
+    # that ships a raw float32 row into an int8 vec0 table (OperationalError:
+    # "expected to be of type int8, but a float32 vector was provided").
+    # Same contract the episodic KNN path already uses (see _vec_table_type_strict).
+    vec_type = _vec_table_type_strict(conn, table)
     # Normalize to unit length before quantization
     # (sqlite-vec 0.1.9 'unit' param fails at 1024-dim)
     import numpy as _np
