@@ -11,8 +11,9 @@ Design choices (issue #1602):
     - **No silent row loss (10k cap):** Working memory trims the oldest
       un-consolidated rows past ``WORKING_MEMORY_MAX_ITEMS`` (default
       ``10000``, configurable via ``MNEMOSYNE_WM_MAX_ITEMS``) per session.
-      This importer pre-counts the records to import and **aborts before
-      writing** if the count exceeds the cap, returning an actionable error.
+      This importer counts the target session's unpinned, un-consolidated
+      rows and **aborts before writing** if existing plus incoming records
+      exceed that storage cap.
     - **Recallability (scope + session):** Writes with ``scope="global"``
       by default so imported memories are recallable from future sessions
       via ``(session_id = ? OR scope = 'global')`` rather than being locked
@@ -530,9 +531,8 @@ class ChatGPTImporter(BaseImporter):
     ) -> ImporterResult:
         """Run extract -> validate -> transform -> cap check -> remember().
 
-        Pre-counts transformed records and aborts without writing if the
-        count exceeds ``max_items`` (defaults to ``WORKING_MEMORY_MAX_ITEMS``,
-        10,000 un-consolidated rows per session) to avoid silent row loss.
+        Pre-counts transformed records and the target session's remaining
+        working-memory capacity before writing, to avoid trimming earlier rows.
         """
         result = ImporterResult(
             provider=self.provider_name,
@@ -554,16 +554,29 @@ class ChatGPTImporter(BaseImporter):
                 return result
 
             memories = self.transform(raw_data)
-            cap = (
-                self.max_items
+            storage_limit = WORKING_MEMORY_MAX_ITEMS
+            import_limit = (
+                min(self.max_items, storage_limit)
                 if self.max_items is not None
-                else WORKING_MEMORY_MAX_ITEMS
+                else storage_limit
+            )
+            working_stats = mnemosyne.beam.get_working_stats(
+                session_id=mnemosyne.session_id
+            )
+            existing_unconsolidated = (
+                working_stats["unconsolidated"]
+                - working_stats["pinned_unconsolidated"]
             )
 
-            if len(memories) > cap:
+            if (
+                len(memories) > import_limit
+                or existing_unconsolidated + len(memories) > storage_limit
+            ):
                 result.errors.append(
-                    f"Export contains {len(memories)} records to import, which exceeds "
-                    f"the per-session working-memory cap of {cap} un-consolidated rows. "
+                    f"Export contains {len(memories)} records to import; the import "
+                    f"limit is {import_limit}, and the target session has "
+                    f"{existing_unconsolidated} unpinned, unconsolidated rows. "
+                    f"Working memory retains at most {storage_limit} such rows per session. "
                     "Aborting to prevent silent row loss. Proceed by splitting the "
                     "export into smaller batches (and running sleep() consolidation "
                     "between batches), omitting --include-assistant if enabled, or "

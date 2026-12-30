@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 import pytest
 
+import mnemosyne.core.beam as beam_module
+import mnemosyne.core.importers.chatgpt as chatgpt_module
 from mnemosyne.core.importers import (
     PROVIDERS,
     get_provider_info,
@@ -68,6 +70,11 @@ def _make_numbered_export(
         memory_fixture = NUMBERED_FIXTURE_DIR / "saved_memories.json"
         (export_dir / memory_fixture.name).write_bytes(memory_fixture.read_bytes())
     return export_dir
+
+
+def _set_working_memory_limit(monkeypatch, limit: int) -> None:
+    monkeypatch.setattr(beam_module, "WORKING_MEMORY_MAX_ITEMS", limit)
+    monkeypatch.setattr(chatgpt_module, "WORKING_MEMORY_MAX_ITEMS", limit)
 
 
 class TestChatGPTActiveBranch:
@@ -289,6 +296,76 @@ class TestChatGPTRunAndSafety:
         assert "2" in err
         assert "silent row loss" in err.lower()
         assert mem.beam.get_working_stats()["total"] == 0
+
+    def test_capacity_check_reserves_existing_target_session_rows(
+        self, tmp_path, monkeypatch
+    ):
+        from mnemosyne.core.memory import Mnemosyne
+
+        _set_working_memory_limit(monkeypatch, 10)
+        mem = Mnemosyne(
+            session_id="chatgpt_import",
+            db_path=tmp_path / "test.db",
+        )
+        existing_ids = [
+            mem.remember(f"Existing memory {index}", scope="global")
+            for index in range(9)
+        ]
+        importer = ChatGPTImporter(
+            file_path=str(SAME_CONTENT_FIXTURE_PATH),
+        )
+
+        result = importer.run(mem)
+
+        assert result.imported == 0
+        assert result.errors
+        assert "9 unpinned, unconsolidated rows" in result.errors[0]
+        assert "at most 10" in result.errors[0]
+        assert mem.beam.get_working_stats(session_id=mem.session_id)["total"] == 9
+        assert all(mem.get(memory_id) for memory_id in existing_ids)
+
+    def test_capacity_check_is_limited_to_the_target_session(
+        self, tmp_path, monkeypatch
+    ):
+        from mnemosyne.core.memory import Mnemosyne
+
+        _set_working_memory_limit(monkeypatch, 10)
+        db_path = tmp_path / "test.db"
+        other_session = Mnemosyne(session_id="other_session", db_path=db_path)
+        target_session = Mnemosyne(session_id="import_session", db_path=db_path)
+        for index in range(9):
+            other_session.remember(f"Other session memory {index}")
+
+        result = ChatGPTImporter(
+            file_path=str(SAME_CONTENT_FIXTURE_PATH),
+        ).run(target_session)
+
+        assert result.imported == 2
+        assert result.failed == 0
+        assert other_session.beam.get_working_stats(
+            session_id=other_session.session_id
+        )["total"] == 9
+        assert target_session.beam.get_working_stats(
+            session_id=target_session.session_id
+        )["total"] == 2
+
+    def test_max_items_cannot_exceed_storage_limit(self, tmp_path, monkeypatch):
+        from mnemosyne.core.memory import Mnemosyne
+
+        _set_working_memory_limit(monkeypatch, 3)
+        mem = Mnemosyne(session_id="chatgpt_import", db_path=tmp_path / "test.db")
+        importer = ChatGPTImporter(
+            file_path=str(FIXTURE_PATH),
+            max_items=100,
+        )
+
+        result = importer.run(mem)
+
+        assert result.imported == 0
+        assert result.errors
+        assert "import limit is 3" in result.errors[0]
+        assert "at most 3" in result.errors[0]
+        assert mem.beam.get_working_stats(session_id=mem.session_id)["total"] == 0
 
     def test_dry_run_writes_nothing(self, tmp_path):
         from mnemosyne.core.memory import Mnemosyne

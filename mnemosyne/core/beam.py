@@ -9750,11 +9750,13 @@ class BeamMemory:
         return conflicts
 
     def get_working_stats(self, author_id: str = None, author_type: str = None,
-                          channel_id: str = None) -> Dict:
+                          channel_id: str = None,
+                          session_id: str = None) -> Dict:
         """Read filtered working totals and stored embedding/ANN presence.
 
         Presence is not model validity, recall eligibility, or embedder health.
         Only existing working parents count, independently in each store.
+        Pass ``session_id`` to restrict totals to one session.
         """
         cursor = self.conn.cursor()
         where_clauses = []
@@ -9768,6 +9770,9 @@ class BeamMemory:
         if channel_id:
             where_clauses.append("channel_id = ?")
             params.append(channel_id)
+        if session_id is not None:
+            where_clauses.append("session_id = ?")
+            params.append(session_id)
         where_str = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
         cursor.execute(f"SELECT COUNT(*) FROM working_memory{where_str}", params)
