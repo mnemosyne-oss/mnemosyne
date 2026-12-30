@@ -40,6 +40,11 @@ from mnemosyne_hermes import register_memory_provider
 _TURN = {"home": None, "profile": "profile_a"}
 
 
+def _approval_off(monkeypatch):
+    """These tests are not about write approval, and this host has no config to ask."""
+    monkeypatch.setitem(register_memory_provider.__globals__, "_write_approval_state", lambda: "off")
+
+
 @pytest.fixture()
 def fake_host(monkeypatch):
     consts = types.ModuleType("hermes_constants")
@@ -52,6 +57,7 @@ def fake_host(monkeypatch):
     monkeypatch.setitem(sys.modules, "hermes_constants", consts)
     monkeypatch.setitem(sys.modules, "hermes_cli", cli)
     monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+    _approval_off(monkeypatch)
     _TURN["home"] = None
     _TURN["profile"] = "profile_a"
     yield _TURN
@@ -885,6 +891,7 @@ def test_concurrent_read_only_init_does_not_hijack_other_threads_turn_binding(
     monkeypatch.setitem(sys.modules, "hermes_constants", consts)
     monkeypatch.setitem(sys.modules, "hermes_cli", cli)
     monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+    _approval_off(monkeypatch)
 
     provider = register_memory_provider(_RegisteringCtx())
     b_in_init = threading.Event()
