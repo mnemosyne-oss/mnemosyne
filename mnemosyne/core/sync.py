@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import ipaddress
 import logging
+import platform
 import sys
 import uuid
 import os
@@ -150,6 +151,16 @@ class SyncEvent:
 # SyncEncryption — optional encryption layer
 # ---------------------------------------------------------------------------
 
+def _sync_install_hint() -> str:
+    if platform.system() in ("Linux", "Darwin", "Windows"):
+        return "Install with: pip install mnemosyne-memory[sync]"
+    return (
+        "Install the required package directly with pip or your system "
+        "package manager; the [sync] extra only selects it on Linux, "
+        "macOS, and Windows."
+    )
+
+
 class SyncEncryption:
     """Encryption for sync payloads.
 
@@ -200,8 +211,7 @@ class SyncEncryption:
         except ImportError:
             raise ImportError(
                 "SyncEncryption requires either 'cryptography>=41.0' or "
-                "'argon2-cffi' for key derivation. "
-                "Install with: pip install mnemosyne-memory[sync]"
+                f"'argon2-cffi' for key derivation. {_sync_install_hint()}"
             )
 
     @staticmethod
@@ -229,7 +239,7 @@ class SyncEncryption:
         except ImportError:
             raise ImportError(
                 "SyncEncryption.encrypt_payload requires 'cryptography>=41.0' "
-                "or 'PyNaCl>=1.5'. Install with: pip install mnemosyne-memory[sync]"
+                f"or 'PyNaCl>=1.5'. {_sync_install_hint()}"
             )
 
     @staticmethod
@@ -252,7 +262,7 @@ class SyncEncryption:
         except ImportError:
             raise ImportError(
                 "SyncEncryption.decrypt_payload requires 'cryptography>=41.0' "
-                "or 'PyNaCl>=1.5'. Install with: pip install mnemosyne-memory[sync]"
+                f"or 'PyNaCl>=1.5'. {_sync_install_hint()}"
             )
 
     @classmethod

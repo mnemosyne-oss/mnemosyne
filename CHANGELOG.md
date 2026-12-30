@@ -14,6 +14,9 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 - **Leave chosen directories out of fleet bank discovery (Refs #1393).** `MNEMOSYNE_FLEET_EXCLUDE` lists directories under the fleet root that the census and federation handshake skip, so a locked foreign database no longer has to refuse every probe. Empty by default. Entries that hold the root or shared bank are ignored, and both the census report and the probe audit row record what was skipped.
 - **Opt out of all MEMORIA regex extraction (Refs #1452).** Set `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION=1` to skip new MEMORIA regex rows, including opted-in legacy regex KG. Original memories and existing derived rows are kept. `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` continues to disable only instructions and preferences.
 
+### Changed
+- **Wheel-dependent extras are limited to Linux, macOS, and Windows.** On other systems, including Android, FreeBSD and OpenBSD, the `llm`, `embeddings` and `sync` extras select no packages, and `all` also leaves out `mcp` and `anyio`; request `mnemosyne-memory[mcp]` explicitly where available. Sync backend errors give direct-install guidance on those systems, and the sync docs warn that all syncing clients must use the same encryption backend, because Fernet and PyNaCl payloads are not interchangeable.
+
 ### Fixed
 - **Importing `mnemosyne.core.memory` no longer creates or migrates the default bank.** Schema initialization now happens on explicit bank initialization or first use instead of at module import, so a diagnostic dry run against a separate bank (or any read-only import) leaves an absent default bank absent and an existing default bank byte-for-byte identical.
 - **The MCP server reuses its SQLite connection again (follow-up to #1584).** A dropped `Mnemosyne` instance stayed alive in a reference cycle until the next collection, so each tool call opened a new connection and every eighth one ran a full garbage collection.

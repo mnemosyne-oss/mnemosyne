@@ -92,12 +92,17 @@ mnemosyne sync --db-path /path/to/surface.db --remote https://192.168.1.50:8765
 ImportError: SyncEncryption requires 'cryptography>=41.0'
 ```
 
-**Cause:** The `[sync]` extras weren't installed.
+**Cause:** No encryption backend is installed. On Linux, macOS, and Windows, the `[sync]` extra selects `cryptography>=41.0`. On other systems (including Android, FreeBSD, and OpenBSD), the extra selects nothing because `cryptography` does not publish wheels there.
 
 **Fix:**
 
 ```bash
+# Linux, macOS, Windows
 pip install "mnemosyne-memory[sync]"
+
+# Other systems: install cryptography directly
+pip install "cryptography>=41.0"
+# or install the cryptography package with your system package manager
 ```
 
 ### Encrypted payload errors on the server
@@ -117,8 +122,9 @@ Failed to apply event abc123: Expecting value: line 1 column 1 (char 0)
 **Fix:**
 
 1. Verify both devices use the same `MNEMOSYNE_SYNC_KEY`
-2. If using passphrases, verify the passphrase is identical
-3. Keys are not recoverable — if you lose the key, previously encrypted data is unreadable
+2. Verify both devices use the same encryption backend (`cryptography` or `PyNaCl`); a Fernet payload cannot be decrypted by a PyNaCl-only client, and changing backends can make existing ciphertext unreadable
+3. If using passphrases, verify the passphrase is identical
+4. Keys are not recoverable — if you lose the key, previously encrypted data is unreadable
 
 ---
 
