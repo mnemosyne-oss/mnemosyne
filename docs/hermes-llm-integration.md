@@ -17,12 +17,31 @@ running inside Hermes — without dragging Hermes' auth into Mnemosyne core.
 
 ## Behavior
 
-The host backend is **disabled by default** to preserve existing standalone
-behavior after upgrading. To opt in:
+The host backend is **disabled by default**. To enable it in the active
+Hermes profile's `config.yaml`:
 
-```bash
-export MNEMOSYNE_HOST_LLM_ENABLED=true
+```yaml
+memory:
+  mnemosyne:
+    host_llm_enabled: true
 ```
+
+Mnemosyne checks the Hermes profile, then Core's `config.yaml`, then
+`MNEMOSYNE_HOST_LLM_ENABLED`, and defaults to `false`. A consolidation run
+uses the value resolved at the start of that run for all sessions. Settings
+changed on disk take effect on the next run without restarting Hermes.
+
+An opt-in in the Hermes profile covers the Hermes adapter only. An adapter
+registered by another host needs the setting in Core's `config.yaml` or the
+environment. An opt-out in the profile applies to every adapter.
+
+If one of the two `config.yaml` files is damaged while Mnemosyne is running, the
+setting last read from it stays in effect and a warning is logged. A file that
+never could be read counts as not setting anything.
+
+This needs a `mnemosyne-memory` release newer than 4.2.5. Version 4.2.5 and
+earlier ignore the profile setting and read Core's `config.yaml` or
+`MNEMOSYNE_HOST_LLM_ENABLED` once at startup.
 
 When enabled and a host backend is registered (which happens automatically
 when Mnemosyne is loaded as a Hermes memory provider):
@@ -33,8 +52,8 @@ when Mnemosyne is loaded as a Hermes memory provider):
    - On failure (errors, empty response, no extractable content):
      skip MNEMOSYNE_LLM_BASE_URL entirely. Fall to the local GGUF path,
      then return None / [].
-1. Remote OpenAI-compatible API (only if MNEMOSYNE_LLM_BASE_URL is set
-   AND MNEMOSYNE_HOST_LLM_ENABLED is unset/false).
+1. Remote OpenAI-compatible API, if MNEMOSYNE_LLM_BASE_URL is set and
+   no host call was attempted.
 2. Local llama-cpp-python / ctransformers GGUF (MiniCPM5-1B by default).
 3. Return None (consolidation) or [] (extraction) — caller falls back to
    the existing non-LLM path.
@@ -50,27 +69,31 @@ and proceeds with the existing remote/local fallback chain.
 
 ## Configuration
 
+Mnemosyne replaces its own `mnemosyne/config.yaml` as a whole when it writes
+it, so the folder that holds that file must be writable too, not only the file.
+The Hermes profile's `config.yaml` is not affected.
+
 ```bash
-# Required: opt in to the host backend.
-MNEMOSYNE_HOST_LLM_ENABLED=true
+# One way to opt in. The Hermes profile or Core's config.yaml also work.
+export MNEMOSYNE_HOST_LLM_ENABLED=true
 
 # Optional: override the host default compression provider/model for
 # Mnemosyne calls. Leave unset to inherit Hermes' auxiliary.compression
 # resolution. These are NOT credentials — Hermes still owns auth, OAuth
 # refresh, and transport.
-MNEMOSYNE_HOST_LLM_PROVIDER=openai-codex
-MNEMOSYNE_HOST_LLM_MODEL=gpt-5.1-mini
+export MNEMOSYNE_HOST_LLM_PROVIDER=openai-codex
+export MNEMOSYNE_HOST_LLM_MODEL=gpt-5.1-mini
 
 # Optional: prompt context budget when the host is the chosen path.
 # Default 32000. The existing MNEMOSYNE_LLM_N_CTX (default 2048) is
 # calibrated for the local GGUF model and is far too small for typical Codex/GPT
 # context windows — using it as the host budget produces wastefully many
 # small chunks and lossy multi-chunk summaries.
-MNEMOSYNE_HOST_LLM_N_CTX=32000
+export MNEMOSYNE_HOST_LLM_N_CTX=32000
 
 # Existing global gate. When false, ALL LLM-backed memory operations
 # are disabled, including the host path.
-MNEMOSYNE_LLM_ENABLED=true
+export MNEMOSYNE_LLM_ENABLED=true
 ```
 
 To control the default host model without Mnemosyne-specific overrides,
@@ -120,13 +143,28 @@ This protects Hermes from getting stuck on a slow LLM provider during
 session shutdown without losing the chance for consolidation to complete on
 faster paths.
 
-## Standalone (non-Hermes) use
+## Scheduled consolidation from the standalone CLI
 
-Standalone Mnemosyne is unaffected. The host backend is opt-in, never imports
-Hermes at module load, and the existing
-`MNEMOSYNE_LLM_BASE_URL`/`MNEMOSYNE_LLM_API_KEY`/`MNEMOSYNE_LLM_MODEL` and
-local GGUF paths continue to work exactly as before when
-`MNEMOSYNE_HOST_LLM_ENABLED` is unset or false.
+A standalone `mnemosyne sleep` process can use a configured OpenAI-compatible
+endpoint or a local GGUF model. The Hermes auxiliary backend requires a
+registered provider in the same process. For a scheduled CLI job, give the job
+the target bank's environment and configure its own endpoint. For example:
+
+```bash
+export MNEMOSYNE_LLM_ENABLED=true
+export MNEMOSYNE_LLM_BASE_URL=http://localhost:8080/v1
+export MNEMOSYNE_LLM_MODEL=my-model
+mnemosyne sleep --all-sessions
+```
+
+Set `MNEMOSYNE_LLM_API_KEY` in the job's environment if the endpoint requires
+one. The command processes rows eligible under the normal age cutoff. Use
+`--force` when you intend to include newer eligible rows as well. Check the
+completed run's `llm_used` count and per-session `method` to see how many
+summaries used an LLM. With no usable LLM the command can still succeed using
+AAAK and logs a fallback warning. A `--dry-run` previews eligible work
+without invoking an LLM. Its method and usage counts do not predict the actual
+backend.
 
 ## For other agents
 

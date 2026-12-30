@@ -44,6 +44,27 @@ def _clear_extraction_cache():
     _EXTRACT_CACHE.clear()
 
 
+class _NoHermesCli:
+    """Import finder that answers like a machine without Hermes installed."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] == "hermes_cli":
+            raise ModuleNotFoundError("No module named 'hermes_cli'", name="hermes_cli")
+        return None
+
+
+@pytest.fixture
+def no_host_approval_config(monkeypatch):
+    """Hide an installed Hermes, so its config cannot switch write approval on.
+
+    Stubbing ``_write_approval_enabled`` alone is not enough: the replay gate
+    also reads the setting through ``_replay_approval_state``.
+    """
+    for name in [n for n in sys.modules if n.partition(".")[0] == "hermes_cli"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [_NoHermesCli(), *sys.meta_path])
+
+
 def _close_cached_connections():
     """Close and reset thread-local SQLite connection caches in both modules."""
     for mod_path in (
@@ -262,3 +283,40 @@ def local_llm_enabled(monkeypatch):
     monkeypatch.setattr(local_llm, "_llm_available", True, raising=False)
     monkeypatch.setattr(local_llm, "_llm_backend", "llamacpp", raising=False)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _register_cjk_bigram_for_test_connections(monkeypatch):
+    """Register cjk_bigram UDF on raw sqlite3 connections opened during tests.
+
+    BEAM triggers invoke cjk_bigram on episodic and working memory writes.
+    Tests frequently create direct sqlite3 connections to seed or manipulate
+    test databases; registering the UDF ensures those writes succeed without
+    modifying every upstream test file.
+    """
+    import sqlite3
+    from mnemosyne.core.beam import _register_cjk_bigram
+
+    orig_connect = sqlite3.connect
+
+    def _test_connect(*args, **kwargs):
+        conn = orig_connect(*args, **kwargs)
+        try:
+            _register_cjk_bigram(conn)
+        except Exception:
+            pass
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", _test_connect)
+
+
+@pytest.fixture(autouse=True)
+def _reset_embedding_init_failure(monkeypatch):
+    """Reset the embedding init-failure record around every test.
+
+    _MODEL_INIT_FAILURE is module state: a rate-limit test that records a
+    failed load would otherwise make the next tests raise from the 30 s
+    cooldown instead of exercising their own paths.
+    """
+    from mnemosyne.core import embeddings
+    monkeypatch.setattr(embeddings, "_MODEL_INIT_FAILURE", None, raising=False)

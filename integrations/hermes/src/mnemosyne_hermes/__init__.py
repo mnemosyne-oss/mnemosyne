@@ -29,12 +29,14 @@ if sys.platform in {"android", "emscripten"} or (
     )
 
 from contextlib import contextmanager, nullcontext
+import importlib
 import json
 import logging
 import math
 import os
 import re
 import threading
+import weakref
 import contextvars
 import time
 from pathlib import Path
@@ -45,18 +47,117 @@ import uuid
 
 # Write-approval gate: when memory.write_approval is enabled, writes are
 # staged to pending/memory/<id>.json instead of committed directly.
+_APPROVAL_ON_VALUES = frozenset({"on", "true", "yes", "1", "approve", "enabled"})
+_APPROVAL_OFF_VALUES = frozenset({"", "off", "false", "no", "0", "disabled"})
+_warned_approval_values: Set[str] = set()
+
+
+def _is_approval_on(raw) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        value = raw.strip().lower()
+        if value in _APPROVAL_ON_VALUES:
+            return True
+        if value in _APPROVAL_OFF_VALUES:
+            return False
+    elif raw is None:
+        return False
+    # A container is named by type only: a mis-indented config.yaml can nest keys.
+    if isinstance(raw, (str, int, float)):
+        shown = repr(raw[:32] if isinstance(raw, str) else raw)
+    else:
+        shown = f"of type {type(raw).__name__}"
+    # Once per value: this runs on every write.
+    if shown not in _warned_approval_values:
+        _warned_approval_values.add(shown)
+        logger.warning(
+            "Unrecognised memory.write_approval value %s; treating it as off.",
+            shown,
+        )
+    return False
+
+
 def _write_approval_enabled() -> bool:
     try:
         from hermes_cli.config import load_config, cfg_get
         cfg = load_config()
         raw = cfg_get(cfg, "memory", "write_approval", default=False)
-        if isinstance(raw, bool):
-            return raw
-        if isinstance(raw, str):
-            return raw.strip().lower() in {"on", "true", "yes", "1", "approve", "enabled"}
-        return False
+        return _is_approval_on(raw)
     except Exception:
         return False
+
+
+def _replay_approval_state() -> str:
+    """Read the host's approval setting once: "off", "on" or "unknown".
+
+    A host without ``hermes_cli`` has no approval setting at all. Anything else
+    that stops the setting from being read, including a damaged config.yaml the
+    host would silently replace with defaults, counts as unknown.
+    """
+    try:
+        try:
+            from hermes_cli.config import load_config, cfg_get
+        except ModuleNotFoundError as exc:
+            if exc.name == "hermes_cli":
+                return "off"
+            raise
+        # The value decided on comes from this read, so a failure elsewhere
+        # cannot leave an enabled setting looking readable and unused.
+        raw = cfg_get(load_config(), "memory", "write_approval", default=False)
+        if _is_approval_on(raw):
+            return "on"
+        from hermes_constants import get_hermes_home
+        path = Path(get_hermes_home()) / "config.yaml"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return "unknown" if path.is_symlink() else "off"
+        import yaml
+        data = yaml.safe_load(text)
+        if data is None:
+            return "off"
+        if not isinstance(data, dict):
+            return "unknown"
+        # The host may have answered with defaults while the file was unreadable.
+        memory = data.get("memory")
+        if memory is None:
+            return "off"
+        if not isinstance(memory, dict):
+            return "unknown"
+        return "on" if _is_approval_on(memory.get("write_approval")) else "off"
+    except Exception as exc:
+        # The type only: parser messages quote the file, which can hold keys.
+        logger.warning(
+            "Cannot read memory.write_approval (%s); agent replay is denied.",
+            type(exc).__name__,
+        )
+        return "unknown"
+
+
+def _agent_pending_replay_error() -> Optional[str]:
+    """Deny agent replay before touching pending records (#944).
+
+    No host-authenticated human replay capability exists on this tool path.
+    Approval-OFF replay retains its existing compatibility behavior. A setting
+    that cannot be read denies replay, since it may have been enabled.
+    """
+    state = "on" if _write_approval_enabled() else _replay_approval_state()
+    if state == "off":
+        return None
+    reason = (
+        "while memory.write_approval is enabled"
+        if state == "on"
+        else "because memory.write_approval cannot be read"
+    )
+    return json.dumps({
+        "status": "approval_required",
+        "error": "agent_pending_replay_disabled",
+        "message": (
+            "Pending writes require trusted human approval. Agent-side replay "
+            f"is disabled {reason}; pending records are unchanged."
+        ),
+    })
 
 
 def _stage_pending_write(payload: Dict[str, Any],
@@ -189,20 +290,17 @@ except Exception as _tool_schema_import_exc:  # pragma: no cover - broken instal
     )
     ALL_TOOL_SCHEMAS = []
 
-try:
-    from mnemosyne.batch_tool import (
-        BatchValidationError,
-        apply_beam_batch,
-        batch_validation_error_payload,
-        dry_run_batch,
-        validate_batch_operations,
-    )
-except Exception as _batch_tool_import_exc:  # pragma: no cover - broken install diagnostic path
-    logging.getLogger(__name__).warning(
-        "mnemosyne_batch helpers unavailable (%s); batch tool calls will return an error until mnemosyne-memory is upgraded.",
-        _batch_tool_import_exc,
-    )
+_batch_tool = None
+_BATCH_EXPORTS = (
+    "BatchValidationError",
+    "validate_batch_operations",
+    "batch_validation_error_payload",
+    "dry_run_batch",
+    "apply_beam_batch",
+)
 
+
+def _fallback_batch_tool():
     class BatchValidationError(ValueError):
         """Fallback validation error used when mnemosyne.batch_tool is unavailable."""
 
@@ -227,6 +325,73 @@ except Exception as _batch_tool_import_exc:  # pragma: no cover - broken install
             "failed_index": None,
             "action": None,
         }
+
+    return (
+        BatchValidationError,
+        validate_batch_operations,
+        batch_validation_error_payload,
+        dry_run_batch,
+        apply_beam_batch,
+    )
+
+
+def _bind_batch_tool(values):
+    global _batch_tool
+    _batch_tool = values
+    globals().update(zip(_BATCH_EXPORTS, values))
+    return values
+
+
+def _disable_batch_tools(exc: BaseException):
+    logging.getLogger(__name__).warning(
+        "mnemosyne_batch helpers unavailable (%s); batch tool calls will return an error until mnemosyne-memory is upgraded.",
+        exc,
+    )
+    return _bind_batch_tool(_fallback_batch_tool())
+
+
+def _load_batch_tool():
+    """Import batch helpers on first use, not when the plugin module loads.
+
+    ``mnemosyne.batch_tool`` imports the beam. Doing that at module scope makes
+    every Hermes process that loads this plugin pay for that stack before any
+    batch tool is called. Callers that read the names as module attributes go
+    through ``__getattr__``.
+    """
+    if _batch_tool is not None:
+        return _batch_tool
+    try:
+        from mnemosyne.batch_tool import (
+            BatchValidationError,
+            apply_beam_batch,
+            batch_validation_error_payload,
+            dry_run_batch,
+            validate_batch_operations,
+        )
+    except Exception as exc:  # pragma: no cover - broken install diagnostic path
+        return _disable_batch_tools(exc)
+    return _bind_batch_tool((
+        BatchValidationError,
+        validate_batch_operations,
+        batch_validation_error_payload,
+        dry_run_batch,
+        apply_beam_batch,
+    ))
+
+
+def __getattr__(name):
+    if name in _BATCH_EXPORTS:
+        return dict(zip(_BATCH_EXPORTS, _load_batch_tool()))[name]
+    # A package __getattr__ runs before implicit submodule import. Delegate
+    # so mnemosyne_hermes.cli still loads; only a missing submodule is an
+    # attribute error.
+    fullname = f"{__name__}.{name}"
+    try:
+        return importlib.import_module(fullname)
+    except ModuleNotFoundError as exc:
+        if exc.name != fullname:
+            raise
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
 
 try:
     from mnemosyne.hermes_config import read_hermes_config_key
@@ -255,6 +420,9 @@ except Exception as _persona_import_exc:  # pragma: no cover - graceful import f
         PERSONA_FILE = Path.home() / ".hermes" / "memory" / "persona.md"
         PERSONA_TOKEN_CAP = 1500
 
+        def _persona_hermes_home(self) -> Optional[Path]:
+            return None
+
         def _persona_block(self) -> str:
             return ""
 
@@ -264,6 +432,116 @@ except Exception as _persona_import_exc:  # pragma: no cover - graceful import f
 __version__ = "0.7.8"
 
 logger = logging.getLogger(__name__)
+
+_LABEL_RECALL_FILTERS: tuple[str, ...] = ("veracity", "memory_type")
+
+
+def _callable_accepts_keyword_params(fn: Any, required_params: tuple[str, ...]) -> bool:
+    """Return True if *fn* accepts every named keyword parameter (or **kwargs)."""
+    if not callable(fn):
+        return False
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    accepted = {
+        name
+        for name, p in params.items()
+        if p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    return all(name in accepted for name in required_params)
+
+
+def _beam_supports_label_recall_filters(beam: Any, label_filters: Any) -> bool:
+    """Return True when *beam* enforces veracity/memory_type across all recall paths.
+
+    Core 4.0.0..4.2.5 accepted ``veracity`` and ``memory_type`` on ``recall()``
+    but bypassed them on episodic fact-annotation matches, linear FTS pre-limit
+    pools, and opt-in ``fact_recall()``. Those Core fixes shipped alongside
+    ``BeamMemory.fact_recall(..., veracity=..., memory_type=...)``, so checking
+    both ``recall`` and ``fact_recall`` signatures lets standalone Hermes fail
+    closed against older Core releases while keeping the ``>=4.0.0`` floor.
+    """
+    required = tuple(label_filters)
+    if not required:
+        return True
+    if beam is None or isinstance(beam, type):
+        return False
+    try:
+        recall_fn = getattr(beam, "recall", None)
+    except Exception:
+        return False
+    if not _callable_accepts_keyword_params(recall_fn, required):
+        return False
+    try:
+        fact_recall = getattr(beam, "fact_recall", None)
+    except Exception:
+        return False
+    if fact_recall is not None:
+        return _callable_accepts_keyword_params(fact_recall, required)
+    beam_module = getattr(type(beam), "__module__", "")
+    if isinstance(beam_module, str) and (
+        beam_module == "mnemosyne" or beam_module.startswith("mnemosyne.")
+    ):
+        return False
+    return True
+
+
+def _label_recall_filter_upgrade_error(label_filters: tuple[str, ...]) -> str:
+    if len(label_filters) == 1:
+        subject = f"filter '{label_filters[0]}' requires"
+        pronoun = "it"
+    else:
+        names = ", ".join(f"'{name}'" for name in label_filters)
+        subject = f"filters {names} require"
+        pronoun = "them"
+    return (
+        f"mnemosyne_recall {subject} a newer mnemosyne-memory Core release "
+        f"that enforces {pronoun} across episodic fact matches; upgrade mnemosyne-memory."
+    )
+
+
+def _log_sleep_outcome(
+    hook: str, started: float, result: Any = None, *, error: Optional[Exception] = None
+) -> None:
+    """Report a background sleep outcome without logging result or exception text."""
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    if error is not None:
+        logger.warning(
+            "Mnemosyne %s worker finished: outcome=failed elapsed_ms=%.0f error_type=%s",
+            hook, elapsed_ms, type(error).__name__,
+        )
+        return
+
+    if not isinstance(result, dict):
+        result = {}
+    outcome = result.get("status")
+    # Core's no-op response can omit both counts.
+    default_count = 0 if outcome == "no_op" else None
+    items = result.get("items_consolidated", default_count)
+    summaries = result.get("summaries_created", default_count)
+    if (
+        outcome not in ("consolidated", "no_op")
+        or type(items) is not int
+        or type(summaries) is not int
+        or min(items, summaries) < 0
+    ):
+        logger.info("Mnemosyne %s worker finished: outcome=unknown elapsed_ms=%.0f", hook, elapsed_ms)
+        return
+
+    logger.info(
+        "Mnemosyne %s worker finished: outcome=%s elapsed_ms=%.0f "
+        "items_consolidated=%d summaries_created=%d",
+        hook, outcome, elapsed_ms, items, summaries,
+    )
+
 
 # Fail-loud contract for the silent-degradation defect measured in production
 # (2026-10-13): when fastembed is missing, every embedding write is skipped by
@@ -394,11 +672,81 @@ def _release_thread_connection(db_path=None) -> None:
         logger.debug("thread connection release failed", exc_info=True)
 
 
+_CORE_CONNECTION_FIELDS = ("conn", "db_path")
+
+
+def _core_connection_states() -> list:
+    """This thread's connection-cache dicts of the core modules already imported.
+
+    Read from ``sys.modules`` so the lookup never imports
+    ``mnemosyne.core.memory``, whose import-time ``init_db()`` opens a handle.
+    """
+    states = []
+    for name in ("mnemosyne.core.beam", "mnemosyne.core.memory"):
+        cache = getattr(sys.modules.get(name), "_thread_local", None)
+        if cache is not None and all(vars(cache) is not seen for seen in states):
+            states.append(vars(cache))
+    return states
+
+
+@contextmanager
+def _private_core_connection():
+    """Build a live provider's core objects on a SQLite handle of their own (#1582).
+
+    Core caches one handle per thread and path and gives it to every instance
+    built there, so two providers initialized on one thread for one database
+    shared a connection behind separate provider locks: one provider's
+    annotation read or commit could run inside the other's open remember
+    transaction. Only ``conn`` and ``db_path`` are detached for the block, so
+    the wrapper, its Beam and their stores open one fresh handle together, and
+    are then restored exactly, present or absent. Saved handles and their
+    transactions are never touched.
+
+    On failure, a handle left in a detached cache was created by the block and
+    has no owner: it is rolled back and closed, even when a retained traceback
+    still references the half-built instance. A handle held by a cache that
+    appeared during the block (a first import of ``mnemosyne.core.memory``) is
+    that module's own and is left alone.
+    """
+    states = _core_connection_states()
+    saved = [
+        (state, {field: state[field] for field in _CORE_CONNECTION_FIELDS if field in state})
+        for state in states
+    ]
+    try:
+        for state in states:
+            for field in _CORE_CONNECTION_FIELDS:
+                state.pop(field, None)
+        yield
+    except BaseException:
+        kept = [fields.get("conn") for _, fields in saved]
+        kept += [s.get("conn") for s in _core_connection_states() if all(s is not d for d in states)]
+        created = []
+        for state in states:
+            conn = state.get("conn")
+            if conn is not None and all(conn is not other for other in kept + created):
+                created.append(conn)
+        for conn in created:
+            for release in (conn.rollback, conn.close):
+                try:
+                    release()
+                except Exception:  # close() still ends the transaction
+                    logger.debug("failed-init connection release failed", exc_info=True)
+        raise
+    finally:
+        for state, fields in saved:
+            for field in _CORE_CONNECTION_FIELDS:
+                state.pop(field, None)
+            state.update(fields)
+
+
 # Host-backend ownership is deliberately separate from _provider_active: only
 # a primary provider whose Beam initialization succeeded owns a contribution.
 # Skip contexts still register the backend for mnemosyne_sleep, but neither
 # acquire nor release this ownership lease.
 _host_llm_owner_count: int = 0
+_host_llm_skipped_users = weakref.WeakSet()
+_host_llm_cleanup_pending = False
 
 # ---------------------------------------------------------------------------
 # Lazy imports — fail gracefully if mnemosyne core is missing
@@ -577,6 +925,29 @@ _PREFETCH_CANONICAL_GENERIC_TOKEN_DEFAULTS = _PREFETCH_LEXICAL_GENERIC_TOKENS | 
     "mich", "muss", "müssen", "nach", "neue", "neuem", "neuen", "neuer",
     "neues", "nicht", "noch", "nur", "oder", "sich", "sind", "soll", "und",
     "vom", "von", "vor", "was", "wenn", "werden", "wie", "wird", "zum", "zur",
+} | {
+    # English closed-class words (#1263 follow-up, #1137 short-checkpoint
+    # control). Tokens of two characters or fewer and the shared prefetch
+    # stopwords (``the``, ``and``, ``from``, ``would`` ...) never reach this
+    # set because tokenization drops them. Words that are also common nouns,
+    # names or dates in personal banks (``will``, ``may``, ``well``,
+    # ``done``, ``mine``, ``don``) and spatial prepositions that carry topic
+    # (``over``, ``off``, ``out``) are deliberately absent. Contraction stems
+    # are the left-hand side that tokenization leaves behind for ``isn't``,
+    # ``didn't`` and similar forms.
+    "all", "also", "any", "been", "being", "both", "can", "cannot", "did",
+    "does", "doing", "each", "either", "else", "even", "ever", "every",
+    "few", "had", "has", "having", "her", "here", "hers", "herself", "him",
+    "himself", "his", "its", "itself", "just", "let", "many", "might",
+    "most", "much", "must", "myself", "neither", "nor", "not", "now",
+    "only", "other", "others", "our", "ours", "ourselves", "own", "quite",
+    "rather", "really", "same", "she", "should", "some", "such", "that",
+    "their", "theirs", "themselves", "then", "there", "these", "this",
+    "those", "though", "too", "very", "was", "were", "whether", "who",
+    "whom", "whose", "with", "within", "without", "yet", "your", "yours",
+    "yourselves", "yeah", "okay", "maybe", "please",
+    "doesn", "didn", "isn", "aren", "wasn", "weren", "hasn", "haven",
+    "hadn", "couldn", "shouldn", "wouldn",
 }
 
 # Explicit recall keeps the pre-hardening default generic-token contract while
@@ -870,6 +1241,41 @@ def _canonical_whole_body_unit(
     return normalized in query_tokens
 
 
+def _canonical_rank_key(
+    row: Dict[str, Any],
+    *,
+    prefetch: bool = False,
+) -> tuple[Any, ...]:
+    """Deterministic ranking key for canonical recall and prefetch candidates.
+
+    Orders by lexical/provider relevance signals first (descending). On exact
+    score ties, applies a deliberate compactness tie-break (shorter body first;
+    this prefers compact facts over multi-KB cards on equal evidence without
+    claiming length establishes semantic relevance), followed by a deterministic
+    content-based final key for equal-length ties so results do not depend on
+    store iteration order or ``(category, name)`` ordering.
+    """
+    score = float(row.get("score") or 0.0)
+    keyword_score = float(row.get("keyword_score") or 0.0)
+    content = str(row.get("content") or "")
+    compactness = len(content)
+    if prefetch:
+        return (
+            not bool(row.get("_prefetch_canonical_priority")),
+            -_prefetch_adjusted_score(row),
+            -score,
+            -keyword_score,
+            compactness,
+            content,
+        )
+    return (
+        -score,
+        -keyword_score,
+        compactness,
+        content,
+    )
+
+
 def _canonical_recall_rows(store: Any, owner_id: str, query: str, *, limit: int = 3) -> List[Dict[str, Any]]:
     """Return canonical facts using the established explicit-recall contract."""
     cjk_ngram_size = _canonical_cjk_ngram_size(query)
@@ -915,10 +1321,7 @@ def _canonical_recall_rows(store: Any, owner_id: str, query: str, *, limit: int 
             "canonical_name": row.get("name"),
             "canonical_owner": row.get("owner_id"),
         })
-    candidates.sort(
-        key=lambda r: (float(r.get("score") or 0.0), float(r.get("keyword_score") or 0.0)),
-        reverse=True,
-    )
+    candidates.sort(key=_canonical_rank_key)
     return candidates[:limit]
 
 
@@ -1092,10 +1495,7 @@ def _canonical_prefetch_rows(store: Any, owner_id: str, query: str, *, limit: in
         ]
     # Apply the same priority boundary before limiting as the provider does
     # before merging; otherwise stronger-priority rows can never reach it.
-    candidates.sort(
-        key=lambda r: (r["_prefetch_canonical_priority"], _prefetch_adjusted_score(r)),
-        reverse=True,
-    )
+    candidates.sort(key=lambda r: _canonical_rank_key(r, prefetch=True))
     for candidate in candidates:
         candidate.pop("_prefetch_overlap_count", None)
     # Near duplicates must not consume the candidate budget before provider
@@ -1317,8 +1717,10 @@ _HERMES_AUTHENTIC_SYSTEM_NOTES: Tuple[re.Pattern, ...] = (
     re.compile(r"^\[System\s+note:\s+This\s+\w+\s+had\s+an\s+earlier\s+Hermes\s+session[^\]]*\]\s*", re.IGNORECASE),
 )
 
+# The scheduler quotes tokens such as "[SILENT]" inside the header, so one level
+# of bracket pairs is part of the header, not its end.
 _HERMES_CRON_HEADER_PATTERN: re.Pattern = re.compile(
-    r"^\[IMPORTANT:\s+You\s+are\s+running\s+as\s+a\s+scheduled\s+cron\s+job\b[^\]]*\]\s*",
+    r"^\[IMPORTANT:\s+You\s+are\s+running\s+as\s+a\s+scheduled\s+cron\s+job\b[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]\s*",
     re.IGNORECASE,
 )
 _HERMES_CRON_REPLY_PATTERN: re.Pattern = re.compile(
@@ -1337,6 +1739,10 @@ _HERMES_MULTI_PROCESS_PATTERN: re.Pattern = re.compile(
     r"^\[IMPORTANT:\s+\d+\s+background\s+processes?\s+completed\b.*?\]\s*$",
     re.IGNORECASE | re.DOTALL,
 )
+_HERMES_SKILL_PRELOADED_PATTERN: re.Pattern = re.compile(
+    r'^\[IMPORTANT:\s+The\s+user\s+launched\s+this\s+(?:CLI\s+)?session\s+with\s+the\s+(?:"[^"\r\n\]]+"|\'[^\'\r\n\]]+\')\s+skill\s+preloaded(?:\.[^\]?\r\n]*|\s*)\]\s*',
+    re.IGNORECASE,
+)
 
 _HERMES_AUTHENTIC_MACHINE_PATTERNS: Tuple[re.Pattern, ...] = (
     *_HERMES_AUTHENTIC_SYSTEM_NOTES,
@@ -1345,6 +1751,7 @@ _HERMES_AUTHENTIC_MACHINE_PATTERNS: Tuple[re.Pattern, ...] = (
     _HERMES_MCP_RELOAD_PATTERN,
     _HERMES_WATCH_STATUS_PATTERN,
     _HERMES_MULTI_PROCESS_PATTERN,
+    _HERMES_SKILL_PRELOADED_PATTERN,
 )
 
 
@@ -1373,7 +1780,8 @@ def _sanitize_hermes_machine_envelope_core(user_content: str) -> Optional[str]:
     """Best-effort text-only sanitization of Hermes machine-generated envelopes.
 
     Filters synthetic execution notices (background processes, cron preambles,
-    delegation completions, compaction handoffs) from autosave in sync_turn().
+    delegation completions, compaction handoffs, preloaded CLI skills) from
+    autosave in sync_turn().
     Filtering is explicitly best-effort rather than an origin guarantee;
     ambiguous input and genuine human questions quoting notice terms are
     preserved conservatively.
@@ -1541,6 +1949,10 @@ def _sanitize_hermes_machine_envelope_core(user_content: str) -> Optional[str]:
     if _HERMES_MULTI_PROCESS_PATTERN.match(text):
         return None
 
+    # 5. Preloaded CLI skill envelope (banner + full skill body without an explicit end delimiter)
+    if _HERMES_SKILL_PRELOADED_PATTERN.match(text):
+        return None
+
     return text
 
 
@@ -1561,6 +1973,8 @@ def _is_human_inquiry_envelope(text: str) -> bool:
     if any(pat.match(text) for pat in _HERMES_AUTHENTIC_MACHINE_PATTERNS):
         return False
     header, rest = m.group(1), m.group(2).strip()
+    if rest and any(pat.match(rest) for pat in _HERMES_AUTHENTIC_MACHINE_PATTERNS):
+        return False
     return _is_conversational_inquiry(header) or (bool(rest) and _is_conversational_inquiry(rest))
 
 
@@ -1641,6 +2055,46 @@ class ToolConfigValidationError(ValueError):
     """
 
 
+def _redact_replacement_quotes(conn, memory_id: str) -> None:
+    """Clear conflict rows under other memories that quote ``memory_id``.
+
+    Mirrors Core's cleanup for a Core that lacks it. Notes are parsed here
+    because one malformed note would make SQL ``json_extract`` abort the delete.
+    """
+    rows = conn.execute(
+        "SELECT validation_id, note FROM memory_validations "
+        "WHERE validator = 'llm_conflict' "
+        "AND new_content IS NOT NULL AND new_content <> '' "
+        "AND note LIKE '%\"replacement_id\"%'"
+    ).fetchall()
+    for validation_id, raw_note in rows:
+        try:
+            note = json.loads(raw_note)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if isinstance(note, dict) and note.get("replacement_id") == memory_id:
+            conn.execute(
+                "UPDATE memory_validations SET new_content = NULL "
+                "WHERE validation_id = ?",
+                (validation_id,),
+            )
+
+
+def _ambient_hermes_home() -> str:
+    """The Hermes home in effect now, for a Beam initialized without one.
+
+    Core would otherwise resolve it when a consolidation worker starts, which
+    may be after the host switched to another profile.
+    """
+    try:
+        from hermes_constants import get_hermes_home
+
+        home = get_hermes_home()
+    except Exception:
+        home = None
+    return str(home or os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+
+
 class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     """Mnemosyne native memory — local SQLite with vector + FTS5 hybrid search."""
 
@@ -1697,24 +2151,34 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             "default": {"beam": None, "agent_identity": "", "session_id": "hermes_default"},
         }
         self._ambient_key = "default"
+        # Per-home profile_isolation flags so mixed-isolation homes sharing one
+        # provider compute consistent binding keys across interleaved turns.
+        self._home_profile_isolation: Dict[str, bool] = {}
         # Raw home string of the home currently being initialized, or None.
         # Routes binding writes to the home under construction even when no
-        # turn scope exists; cleared in the finally of _initialize_locked so
+        # turn scope exists; cleared in the finally of initialize so
         # it can never outlive the init that set it.
-        self.__dict__["_init_home"]: Optional[str] = None
+        self.__dict__["_init_home"] = None
+        self.__dict__["_init_home_key"] = None
+        self.__dict__["_init_profile"] = None
+        self.__dict__["_init_binding_key"] = None
+        self.__dict__["_init_profile_isolation"] = None
+        self.__dict__["_init_state_var"] = contextvars.ContextVar(
+            "_mnemosyne_hermes_init_state", default=None
+        )
+        self.__dict__["_profile_isolation_enabled_default"] = False
         # Seed property-backed slots on the ambient binding without resolving
         # turn-scoped HERMES_HOME — __init__ runs before initialize() exists.
         _ambient = self._bindings[self._ambient_key]
         _ambient["beam"] = None
-        self._surface_beam: Optional[Any] = None
+        _ambient["memory"] = None
+        self._surface_bindings: Dict[str, Dict[str, Any]] = {}
         self._shared_surface_bank = "surface"
-        self._shared_surface_path: Optional[Path] = None
         # When true, mnemosyne_recall merges shared-surface results into the
         # private bank's recall response. Each result is tagged with `bank`
         # ("private" or "surface") so callers can distinguish provenance.
         # Default false preserves existing behavior for deployments that have
         # not opted in.
-        self._shared_surface_read = False
         self._audit: Optional[Any] = None
         # C27: capture init exception so downstream methods can surface it
         # instead of silently no-op'ing. `_beam is None AND _init_error is None`
@@ -1732,7 +2196,6 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._retry_init_at: float = 0.0
         self._hermes_home = ""
         self._platform = "cli"
-        self._agent_context = "primary"
         self._turn_count = 0
         self._sync_turn_lock = threading.Lock()
         # Optional compression-boundary suppression; default off, fail open
@@ -1770,6 +2233,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._reflect_disabled_for_cron = _parse_env_bool("MNEMOSYNE_REFLECT_DISABLED_FOR_CRON", True)
         self._reflect_max_calls_per_session = _parse_env_optional_int("MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION", 3)
         self._reflect_calls_this_session = 0
+        # Separate off switch for the sleep() run in on_session_end (#1571).
+        # The call budget above would also stop auto-sleep and mnemosyne_sleep.
+        # initialize() stores each home's value in its own binding.
+        self._session_end_default = _parse_env_bool("MNEMOSYNE_SESSION_END_CONSOLIDATION", True)
+        self._session_end_source = (
+            "environment MNEMOSYNE_SESSION_END_CONSOLIDATION"
+            if os.environ.get("MNEMOSYNE_SESSION_END_CONSOLIDATION") else "default"
+        )
+        self._reflect_max_calls_source = (
+            "environment MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION"
+            if os.environ.get("MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION") else "default"
+        )
         self._ignore_patterns: List[str] = []  # Regex patterns to filter from memory
         # Explicit initialize() policy kwargs remain sticky across runtime
         # config reloads and provider re-initialization. Empty values are real
@@ -1786,10 +2261,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._skip_contexts = _parsed if _parsed else set()
         # Profile memory isolation: when enabled, each Hermes profile gets its own
         # Mnemosyne bank (separate SQLite DB). Default OFF for backward compatibility.
-        self._profile_isolation_enabled = False
-        self._memory: Optional[Any] = None
-        self._provider_sync_adapter: Optional[Any] = None
-        self._provider_persona_adapter: Optional[Any] = None
+        self.__dict__["_profile_isolation_enabled_default"] = False
         # Coordinates only the shared-surface Beam and adapters that retain it.
         # Construction is optimistic; publication validates this generation.
         self._surface_adapter_lock = threading.RLock()
@@ -1839,36 +2311,66 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 _active_provider_count = max(0, _active_provider_count - 1)
                 _provider_active = (_active_provider_count > 0)
 
-    def _acquire_host_llm_backend_ownership(self) -> None:
-        """Register and record this initialized primary provider's lease once."""
+    def _acquire_host_llm_backend_ownership(
+        self, *, take_lease: bool = True, keep_existing: bool = False
+    ) -> None:
+        """Register the backend and track the provider's use of the route."""
         global _host_llm_owner_count
         with _provider_lock:
             if self._owns_host_llm_backend:
                 return
             try:
+                from mnemosyne.core.llm_backends import get_host_llm_backend
                 from .hermes_llm_adapter import register_hermes_host_llm
-                if not register_hermes_host_llm():
-                    return
+
+                if not (keep_existing and get_host_llm_backend() is not None):
+                    if not register_hermes_host_llm():
+                        return
             except Exception as exc:
                 logger.debug("Mnemosyne could not register Hermes auxiliary LLM backend: %s", exc)
                 return
-            self._owns_host_llm_backend = True
-            _host_llm_owner_count += 1
+            if take_lease:
+                _host_llm_skipped_users.discard(self)
+                self._owns_host_llm_backend = True
+                _host_llm_owner_count += 1
+            else:
+                _host_llm_skipped_users.add(self)
 
-    def _release_host_llm_backend_ownership(self) -> None:
-        """Release this provider's lease and clear only after the final owner."""
-        global _host_llm_owner_count
+    def _release_host_llm_backend_ownership(self, *, keep_registered: bool = False) -> None:
+        """Release one lifecycle and finish deferred cleanup after its last user."""
+        global _host_llm_owner_count, _host_llm_cleanup_pending
         with _provider_lock:
-            if not self._owns_host_llm_backend:
-                return
-            self._owns_host_llm_backend = False
-            _host_llm_owner_count = max(0, _host_llm_owner_count - 1)
-            if _host_llm_owner_count == 0:
+            _host_llm_skipped_users.discard(self)
+            if self._owns_host_llm_backend:
+                self._owns_host_llm_backend = False
+                _host_llm_owner_count -= 1
+                if _host_llm_owner_count == 0 and not keep_registered:
+                    _host_llm_cleanup_pending = True
+            if (
+                not keep_registered
+                and _host_llm_cleanup_pending
+                and not _host_llm_owner_count
+                and not _host_llm_skipped_users
+            ):
+                _host_llm_cleanup_pending = False
                 try:
                     from .hermes_llm_adapter import unregister_hermes_host_llm
                     unregister_hermes_host_llm()
                 except Exception as exc:
                     logger.debug("Mnemosyne could not unregister Hermes auxiliary LLM backend: %s", exc)
+
+    def _release_host_llm_lease_if_idle(self, *, keep_registered: bool = False) -> None:
+        """A reinitialization can leave other bindings that still use the route.
+
+        A read-only binding keeps it even when its database open failed.
+        """
+        if any(
+            slot.get("beam") is not None
+            or self._slot_is_read_only(slot)
+            for slot in self._bindings.values()
+        ):
+            return
+        self._release_host_llm_backend_ownership(keep_registered=keep_registered)
 
     def _init_audit_log(self) -> None:
         """Initialize audit log co-located with the active provider DB."""
@@ -1886,11 +2388,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         global _sync_adapter
 
         adapters = [
-            (attr_name, getattr(self, attr_name, None))
-            for attr_name in ("_provider_sync_adapter", "_provider_persona_adapter")
+            (name, slot.pop(name, None))
+            for slot in getattr(self, "_surface_bindings", {}).values()
+            for name in ("sync_adapter", "persona_adapter")
         ]
-        self._provider_sync_adapter = None
-        self._provider_persona_adapter = None
         if globals().get("_provider") is self:
             adapters.append(("_sync_adapter", globals().get("_sync_adapter")))
             _sync_adapter = None
@@ -1923,7 +2424,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _invalidate_surface_locked(self) -> None:
         """Invalidate adapters and their Beam as one lifecycle transition."""
         self._clear_provider_adapters()
-        self._surface_beam = None
+        self.__dict__.setdefault("_surface_bindings", {}).clear()
         self._surface_generation = getattr(self, "_surface_generation", 0) + 1
 
     def _audit_event(self, action: str, **kwargs) -> None:
@@ -2023,7 +2524,20 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         """
         if self._beam is not None:
             return
-        if (self._agent_context or "").strip() in self._skip_contexts:
+        if (self._agent_context or "").strip() in self._skip_contexts and not self._is_read_only_context():
+            if (
+                self._init_error is None
+                and self._unavailable_reason_code == "never_initialized"
+            ):
+                self._unavailable_reason_code = "skipped_context"
+                self._unavailable_reason = (
+                    f"skipped for non-primary context={self._agent_context}"
+                    "; set memory.mnemosyne.skip_contexts: [] "
+                    "(or a list without this context) to enable it for new sessions"
+                )
+                logger.debug(
+                    "Mnemosyne skipped: non-primary context=%s", self._agent_context
+                )
             return
         if self._init_error is not None:
             return
@@ -2122,12 +2636,36 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._reflect_disabled_for_cron = _coerce_bool(disabled_for_cron, self._reflect_disabled_for_cron)
 
         max_calls = kwargs.get("max_calls_per_session", kwargs.get("reflect_max_calls_per_session"))
+        max_calls_source = "initialize() argument"
         if max_calls is None:
             max_calls = reflect_cfg.get("max_calls_per_session")
+            if kwargs.get("reflect") is None and max_calls is not None:
+                max_calls_source = self._config_source("reflect")
         if max_calls is None:
             max_calls = self._read_config_key("reflect_max_calls_per_session")
+            if max_calls is not None:
+                max_calls_source = self._config_source("reflect_max_calls_per_session")
         if max_calls is not None:
             self._reflect_max_calls_per_session = _coerce_optional_int(max_calls, self._reflect_max_calls_per_session)
+            self._reflect_max_calls_source = max_calls_source
+
+        session_end = kwargs.get("session_end_consolidation")
+        session_end_source = "initialize() argument"
+        if session_end is None:
+            session_end = self._read_config_key("session_end_consolidation")
+            if session_end is not None:
+                session_end_source = self._config_source("session_end_consolidation")
+        if session_end is not None:
+            self._session_end_consolidation = _coerce_bool(session_end, True)
+            self._session_end_source = session_end_source
+        else:
+            # An older Core does not map the env var, so read it directly.
+            raw = os.environ.get("MNEMOSYNE_SESSION_END_CONSOLIDATION")
+            self._session_end_consolidation = _coerce_bool(raw, True)
+            self._session_end_source = (
+                "environment MNEMOSYNE_SESSION_END_CONSOLIDATION" if raw else "default"
+            )
+        self._log_consolidation_settings()
 
         # vector_type: pass through to BeamMemory if supported, log if not yet wired
         vector_type = kwargs.get("vector_type") or self._read_config_key("vector_type")
@@ -2149,8 +2687,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         shared_surface_path = kwargs.get("shared_surface_path")
         if shared_surface_path is None:
             shared_surface_path = self._read_config_key("shared_surface_path")
-        if shared_surface_path:
-            self._shared_surface_path = Path(str(shared_surface_path)).expanduser()
+        self._shared_surface_path = (
+            Path(str(shared_surface_path)).expanduser() if shared_surface_path else None
+        )
 
         # sync_roles: controls which turn roles are autosaved. User-only
         # autosave configurations avoid assistant transcript noise in automatic
@@ -2178,11 +2717,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         shared_surface_read = kwargs.get("shared_surface_read")
         if shared_surface_read is None:
             shared_surface_read = self._read_config_key("shared_surface_read")
-        if shared_surface_read is not None:
-            if isinstance(shared_surface_read, str):
-                self._shared_surface_read = shared_surface_read.lower() in ("true", "1", "yes", "on")
-            else:
-                self._shared_surface_read = bool(shared_surface_read)
+        self._shared_surface_read = (
+            shared_surface_read.lower() in ("true", "1", "yes", "on")
+            if isinstance(shared_surface_read, str) else bool(shared_surface_read)
+        )
 
         # default_scope: overrides the scope argument for remember() calls when
         # scope is not explicitly set by the caller. "session" (default) limits
@@ -2255,7 +2793,83 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             or current_write_policy()
         )
 
-    def _read_config_key(self, key: str) -> Any:
+    # Keep scheduler parsing local so the published Core floor still works.
+    _CRON_ENVELOPE = re.compile(
+        r"\A\[IMPORTANT: You are running as a scheduled cron job\.[^\r\n]*\]\r?\n\r?\n"
+        r"(?:\[CURRENT RUN TIME:[^\r\n]*\]\r?\n\r?\n)?"
+    )
+
+    _READ_ONLY_TOOLS = frozenset({
+        "mnemosyne_recall", "mnemosyne_recall_canonical", "mnemosyne_get",
+        "mnemosyne_stats", "mnemosyne_triple_query", "mnemosyne_graph_query",
+        "mnemosyne_scratchpad_read",
+    })
+
+    def _resolve_read_only_contexts(self, configured=None, *, hermes_home=None) -> frozenset[str]:
+        if configured is None:
+            configured = self._read_config_key("read_only_contexts", hermes_home=hermes_home)
+        if configured is None:
+            configured = os.environ.get("MNEMOSYNE_READ_ONLY_CONTEXTS", "")
+        if isinstance(configured, str):
+            configured = configured.split(",")
+        if not isinstance(configured, (list, tuple, set)):
+            return frozenset()
+        return frozenset(
+            context.strip().lower() for context in configured
+            if isinstance(context, str) and context.strip()
+        )
+
+    def _read_only_tool_allowed(self, tool_name: str) -> bool:
+        return tool_name in self._READ_ONLY_TOOLS or (
+            tool_name in ("mnemosyne_shared_recall", "mnemosyne_shared_stats")
+            and self._shared_surface_read
+        )
+
+    @staticmethod
+    def _slot_is_read_only(slot: Dict[str, Any], contexts=None) -> bool:
+        if contexts is None:
+            contexts = slot.get("read_only_contexts", ())
+        return str(slot.get("agent_context", "primary") or "").strip().lower() in contexts
+
+    def _is_read_only_context(self) -> bool:
+        return self._slot_is_read_only(self._binding_slot())
+
+    def _record_binding_target(self, db_path: Optional[Path]) -> None:
+        """Note which database the initializing binding targets, and when.
+
+        Recorded before the open, so a binding whose open fails still counts.
+        """
+        if db_path is None:
+            return
+        self._binding_generation = getattr(self, "_binding_generation", 0) + 1
+        slot = self._write_slot()
+        slot["db_path"] = Path(db_path).expanduser().resolve()
+        slot["generation"] = self._binding_generation
+
+    def _latest_binding(self, home_key: str, db_path: Any) -> Optional[Dict[str, Any]]:
+        """The most recently initialized binding of *home_key* on *db_path*."""
+        if db_path is None:
+            return None
+        target = Path(db_path).expanduser().resolve()
+        matches = [
+            slot
+            for slot in list(self.__dict__.get("_bindings", {}).values())
+            if slot.get("db_path") == target
+            and slot.get("hermes_home")
+            and _p1b_home_key(slot["hermes_home"]) == home_key
+        ]
+        return max(matches, key=lambda slot: slot["generation"], default=None)
+
+    def _read_only_recall_kwargs(self) -> Dict[str, bool]:
+        """Keep read-only recall from writing recall credit or query provenance.
+
+        Released Core 4.x still logs an untracked recall, so opt out of both.
+        """
+        if self._is_read_only_context():
+            return {"_track_recall": False, "_skip_provenance": True}
+        return {}
+
+    def _read_config_key(self, key: str, *, hermes_home: Optional[str] = None) -> Any:
         """Read a single key, checking Hermes config first, then Mnemosyne config.
 
         Precedence: Hermes config.yaml (memory.mnemosyne.<key>) > Mnemosyne
@@ -2268,7 +2882,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         from mnemosyne.core.config import get_config
 
         # 1. Hermes config (memory.mnemosyne.<key>)
-        val = read_hermes_config_key(getattr(self, "_hermes_home", None), key)
+        val = read_hermes_config_key(hermes_home or getattr(self, "_hermes_home", None), key)
         if val is not None:
             return val
 
@@ -2280,7 +2894,37 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         return None
 
 
-    def _configured_tool_schemas(self) -> List[Dict[str, Any]]:
+    def _config_source(self, key: str) -> str:
+        """Name where _read_config_key() found ``key``, for the startup log."""
+        from mnemosyne.core.config import get_config
+
+        if read_hermes_config_key(getattr(self, "_hermes_home", None), key) is not None:
+            return "Hermes config.yaml"
+        config = get_config()
+        if key in getattr(config, "_yaml_cache", {}):
+            return str(config.config_path)
+        return f"environment MNEMOSYNE_{key.upper()}"
+
+    def _log_consolidation_settings(self) -> None:
+        """Log the effective consolidation guardrails and flag an ignored env var."""
+        settings = (
+            ("session_end_consolidation", "MNEMOSYNE_SESSION_END_CONSOLIDATION",
+             # The initializing home's value, not the current turn's.
+             self._write_slot().get("session_end_consolidation", self._session_end_default),
+             self._session_end_source, lambda raw: _coerce_bool(raw, True)),
+            ("reflect max_calls_per_session", "MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION",
+             self._reflect_max_calls_per_session, self._reflect_max_calls_source, lambda raw: _coerce_optional_int(raw, 3)),
+        )
+        for name, env, value, source, parse in settings:
+            logger.info("Mnemosyne: %s=%s (source: %s)", name, value, source)
+            raw = os.environ.get(env)
+            if raw and source != "default" and not source.startswith("environment") and parse(raw) != value:
+                logger.warning(
+                    "Mnemosyne: %s is set but ignored because %s takes precedence (%s=%s)",
+                    env, source, name, value,
+                )
+
+    def _configured_tool_schemas(self, *, hermes_home: Optional[str] = None) -> List[Dict[str, Any]]:
         """Return schemas filtered by memory.mnemosyne.tools, if configured.
 
         ``tools`` omitted/None preserves the historical behavior and exposes all
@@ -2292,11 +2936,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         config/UI layer can round-trip a real ``None`` into one of those
         strings instead of YAML ``null``.
         """
-        configured = self._read_config_key("tools")
-        if configured is None:
-            return list(ALL_TOOL_SCHEMAS)
-        if isinstance(configured, str) and configured.strip().lower() in ("", "none", "null"):
-            return list(ALL_TOOL_SCHEMAS)
+        active_home = hermes_home or self._binding_slot().get("hermes_home") or _p1b_current_key()
+        configured = self._read_config_key("tools", hermes_home=active_home)
+        if configured is None or (
+            isinstance(configured, str) and configured.strip().lower() in ("", "none", "null")
+        ):
+            configured = [schema["name"] for schema in ALL_TOOL_SCHEMAS]
         if isinstance(configured, str):
             configured = [name.strip() for name in configured.replace(",", "\n").split("\n") if name.strip()]
         if not isinstance(configured, list):
@@ -2308,14 +2953,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             known = ", ".join(sorted(available))
             bad = ", ".join(str(name) for name in unknown)
             raise ToolConfigValidationError(f"Unknown Mnemosyne tool(s) in memory.mnemosyne.tools: {bad}. Known tools: {known}")
-        return [available[name] for name in configured]
-
-    def _configured_tool_names(self) -> Set[str]:
-        return {schema["name"] for schema in self._configured_tool_schemas()}
+        replay_blocked = _agent_pending_replay_error() is not None
+        return [
+            available[name] for name in configured
+            if not (replay_blocked and name == "mnemosyne_apply_pending")
+        ]
 
     def has_tool(self, tool_name: str) -> bool:
         """Return whether a tool is currently exposed by this provider."""
-        return tool_name in self._configured_tool_names()
+        return any(schema["name"] == tool_name for schema in self.get_tool_schemas())
 
     def _reflection_skip_response(self, reason: str, trigger: str) -> Dict[str, Any]:
         """Structured skip payload for reflection/sleep guardrails."""
@@ -2353,6 +2999,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             {"key": "auto_sleep", "description": "Auto-run sleep() when working memory exceeds threshold. Set false to disable. Backward-compatible with MNEMOSYNE_AUTO_SLEEP_ENABLED env var.", "default": True},
             {"key": "sleep_threshold", "description": "Working memory count before auto-sleep triggers", "default": 50},
             {"key": "reflect", "description": "Reflection/sleep guardrails. Supports disabled_for_cron (default true) and max_calls_per_session (default 3; negative disables cap). Env: MNEMOSYNE_REFLECT_DISABLED_FOR_CRON, MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION.", "default": {"disabled_for_cron": True, "max_calls_per_session": 3}},
+            {"key": "session_end_consolidation", "description": "Run sleep() when a session ends. Set false to leave consolidation to auto-sleep, mnemosyne_sleep or your scheduler. Env: MNEMOSYNE_SESSION_END_CONSOLIDATION.", "default": True},
             {"key": "vector_type", "description": "Vector storage type (note: not yet wired to BeamMemory at runtime; reserved for future use)", "choices": ["float32", "int8", "bit"], "default": "int8"},
             {"key": "ignore_patterns", "description": "Regex patterns to filter from memory storage (one per line in config, or comma-separated). Memories matching any pattern are skipped.", "default": []},
             {"key": "write_classifier", "description": "Write admission mode. 'off' applies only ignore_patterns; 'warn' runs noise and secret classification but allows classified writes; 'strict' rejects classified writes. An initialize() kwarg overrides memory.mnemosyne.write_classifier in Hermes config.", "choices": ["off", "warn", "strict"], "default": "off"},
@@ -2360,6 +3007,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             {"key": "shared_surface_path", "description": "SQLite path for shared surface memories. Default is <mnemosyne>/data/shared/mnemosyne.db.", "default": "data/shared/mnemosyne.db"},
             {"key": "shared_surface_read", "description": "When true, mnemosyne_recall merges shared-surface results into private bank recall, tagging each result with its bank ('private' or 'surface'). Default false.", "default": False},
             {"key": "skip_contexts", "description": "Agent contexts where Mnemosyne should skip initialization. Comma-separated list. Defaults to 'cron,flush,subagent,background,skill_loop'. Set to empty string to enable all contexts. Also configurable via MNEMOSYNE_SKIP_CONTEXTS env var.", "default": "cron,flush,subagent,background,skill_loop"},
+            {"key": "read_only_contexts", "description": "Comma-separated agent contexts with read-only memory access. Also configurable via MNEMOSYNE_READ_ONLY_CONTEXTS.", "default": ""},
             {"key": "sync_roles", "description": "Conversation roles autosaved by sync_turn(). Accepts a comma-separated string or a list, tuple, or set containing 'user' and/or 'assistant'; stringified YAML/JSON lists are not parsed. Default ['user'] saves user turns only. Empty strings/containers silently disable conversation autosave; non-empty values with no valid roles disable it and log one warning. Unknown roles are dropped silently when at least one valid role remains. Precedence: initialize() kwarg > Hermes memory.mnemosyne config > Mnemosyne config > MNEMOSYNE_SYNC_ROLES env var > default. Does not affect explicit mnemosyne_remember calls. Excluding 'user' also disables identity extraction.", "default": ["user"]},
             {"key": "default_scope", "description": "Default scope for remember() calls when not explicitly specified. 'session' (default) limits memories to the current session. 'global' persists memories across sessions.", "choices": ["session", "global"], "default": "session"},
             {"key": "tools", "description": "Optional list of Mnemosyne tool names to expose to Hermes. Omit or set null to expose all tools. Set [] to expose no tools while keeping memory context/prefetch enabled. Unknown names raise a clear startup/config error.", "default": None},
@@ -2567,7 +3215,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 return bank
 
         # Fall back to hermes_home basename
-        hermes_home = getattr(self, "_hermes_home", "") or ""
+        hermes_home = (
+            self._get_init_field("home")
+            or self._binding_slot().get("hermes_home")
+            or getattr(self, "_hermes_home", "")
+            or ""
+        )
         if hermes_home:
             from pathlib import Path
             basename = Path(hermes_home).name
@@ -2619,13 +3272,100 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         Kept in strict parity with hermes_memory_provider.
         """
         return self._resolve_author_identity()
-    def _resolve_profile_isolation(self, kwargs: Dict[str, Any]) -> bool:
-        """Resolve the isolation flag from kwargs, config, or the last value."""
+    def _get_init_state(self) -> Optional[Dict[str, Any]]:
+        var = self.__dict__.get("_init_state_var")
+        return var.get() if var is not None else None
+
+    def _get_init_field(self, field: str) -> Any:
+        state = self._get_init_state()
+        if state is not None and field in state:
+            return state[field]
+        return self.__dict__.get(f"_init_{field}")
+
+    def _is_home_profile_isolated(self, home_key: str) -> bool:
+        """Return the recorded profile_isolation setting for *home_key*."""
+        home_map = self.__dict__.get("_home_profile_isolation")
+        if isinstance(home_map, dict) and home_key in home_map:
+            return bool(home_map[home_key])
+        return bool(self.__dict__.get("_profile_isolation_enabled_default", False))
+
+    @property
+    def _profile_isolation_enabled(self) -> bool:
+        init_iso = self._get_init_field("profile_isolation")
+        if init_iso is not None:
+            return bool(init_iso)
+        slot = self._binding_slot()
+        if "profile_isolation_enabled" in slot:
+            return bool(slot["profile_isolation_enabled"])
+        home_key = _p1b_current_key()
+        if home_key is not None:
+            return self._is_home_profile_isolated(home_key)
+        return bool(self.__dict__.get("_profile_isolation_enabled_default", False))
+
+    @_profile_isolation_enabled.setter
+    def _profile_isolation_enabled(self, value: bool) -> None:
+        flag = bool(value)
+        self.__dict__["_profile_isolation_enabled_default"] = flag
+        init_home_key = self._get_init_field("home_key")
+        if init_home_key is not None:
+            init_state = self._get_init_state()
+            if init_state is not None:
+                init_state["profile_isolation"] = flag
+            else:
+                self.__dict__["_init_profile_isolation"] = flag
+            self.__dict__.setdefault("_home_profile_isolation", {})[init_home_key] = flag
+            init_key = self._get_init_field("binding_key")
+            bindings = self.__dict__.get("_bindings")
+            if isinstance(bindings, dict) and init_key is not None and init_key in bindings:
+                bindings[init_key]["profile_isolation_enabled"] = flag
+            return
+        bindings = self.__dict__.setdefault("_bindings", {})
+        home_key = _p1b_current_key()
+        if home_key is None:
+            ambient = self.__dict__.setdefault("_ambient_key", "default")
+            bindings.setdefault(
+                ambient,
+                {"beam": None, "agent_identity": "", "session_id": "hermes_default"},
+            )["profile_isolation_enabled"] = flag
+        else:
+            home_map = self.__dict__.get("_home_profile_isolation")
+            if isinstance(home_map, dict) and home_key in home_map:
+                home_map[home_key] = flag
+            turn_key = self._current_binding_key()
+            if turn_key is not None and turn_key in bindings:
+                bindings[turn_key]["profile_isolation_enabled"] = flag
+
+    def _resolve_profile_isolation(
+        self,
+        kwargs: Dict[str, Any],
+        *,
+        hermes_home: Optional[str] = None,
+        home_key: Optional[str] = None,
+    ) -> bool:
+        """Resolve the isolation flag from kwargs, config, or the home/default value."""
         value = kwargs.get("profile_isolation")
         if value is None:
-            value = self._read_config_key("profile_isolation")
+            active_home = (
+                hermes_home
+                if hermes_home is not None
+                else (
+                    self._get_init_field("home")
+                    or self._binding_slot().get("hermes_home")
+                    or getattr(self, "_hermes_home", None)
+                )
+            )
+            value = self._read_config_key("profile_isolation", hermes_home=active_home or None)
         if value is None:
-            return bool(getattr(self, "_profile_isolation_enabled", False))
+            if home_key is None:
+                init_home_key = self._get_init_field("home_key")
+                if init_home_key is not None:
+                    home_key = init_home_key
+                else:
+                    slot_home = self._binding_slot().get("hermes_home")
+                    home_key = _p1b_home_key(slot_home) if slot_home else _p1b_current_key()
+            if home_key is not None:
+                return self._is_home_profile_isolated(home_key)
+            return bool(self.__dict__.get("_profile_isolation_enabled_default", False))
         if isinstance(value, str):
             return value.lower() in ("true", "1", "yes", "on")
         return bool(value)
@@ -2639,11 +3379,17 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         return _p1b_binding_key(
             home_key,
             _p1b_active_profile(),
-            bool(getattr(self, "_profile_isolation_enabled", False)),
+            self._is_home_profile_isolated(home_key),
         )
 
     def _resolve_read_slot(self) -> Dict[str, Any]:
         bindings = self.__dict__.setdefault("_bindings", {})
+        init_key = self._get_init_field("binding_key")
+        if init_key is not None:
+            return bindings.setdefault(
+                init_key,
+                {"beam": None, "agent_identity": "", "session_id": "hermes_default"},
+            )
         ambient = self.__dict__.setdefault("_ambient_key", "default")
         turn_key = self._current_binding_key()
         if turn_key is None:
@@ -2666,33 +3412,39 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def _write_slot(self) -> Dict[str, Any]:
         bindings = self.__dict__.setdefault("_bindings", {})
-        init_home = self.__dict__.get("_init_home")
-        if init_home is not None:
-            # An active initialize() is authoritative for its own home, turn
-            # scope or not; ambient mirroring in _initialize_locked keeps the
-            # paired reads on this same slot (review on #1050, point 2).
-            key = _p1b_binding_key(
-                _p1b_home_key(init_home),
-                self.__dict__.get("_init_profile"),
-                bool(getattr(self, "_profile_isolation_enabled", False)),
-            )
+        init_key = self._get_init_field("binding_key")
+        if init_key is not None:
+            key = init_key
         else:
-            ambient = self.__dict__.setdefault("_ambient_key", "default")
-            turn_key = self._current_binding_key()
-            if turn_key is None:
-                key = ambient
-            elif turn_key in bindings:
-                key = turn_key
-            else:
-                # Fail closed: a write from an uninitialized in-turn home
-                # must never land in another home's store (#1050 review,
-                # point 1). Raise instead — handle_tool_call converts this
-                # to a loud structured error.
-                raise RuntimeError(
-                    f"Mnemosyne: no binding for the current home {turn_key!r}; "
-                    "refusing to write through another home's binding. This "
-                    "session's provider was never initialized for this home."
+            init_home_key = self._get_init_field("home_key")
+            init_home = self._get_init_field("home")
+            if init_home_key is not None or init_home is not None:
+                # An active initialize() is authoritative for its own home, turn
+                # scope or not; ambient mirroring in _initialize_locked keeps the
+                # paired reads on this same slot (review on #1050, point 2).
+                home_key = init_home_key if init_home_key is not None else _p1b_home_key(init_home)
+                key = _p1b_binding_key(
+                    home_key,
+                    self._get_init_field("profile"),
+                    self._is_home_profile_isolated(home_key),
                 )
+            else:
+                ambient = self.__dict__.setdefault("_ambient_key", "default")
+                turn_key = self._current_binding_key()
+                if turn_key is None:
+                    key = ambient
+                elif turn_key in bindings:
+                    key = turn_key
+                else:
+                    # Fail closed: a write from an uninitialized in-turn home
+                    # must never land in another home's store (#1050 review,
+                    # point 1). Raise instead — handle_tool_call converts this
+                    # to a loud structured error.
+                    raise RuntimeError(
+                        f"Mnemosyne: no binding for the current home {turn_key!r}; "
+                        "refusing to write through another home's binding. This "
+                        "session's provider was never initialized for this home."
+                    )
         return bindings.setdefault(key, {"beam": None, "agent_identity": "", "session_id": "hermes_default"})
 
     @property
@@ -2702,6 +3454,75 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     @_beam.setter
     def _beam(self, value):
         self._write_slot()["beam"] = value
+
+    @property
+    def _memory(self):
+        return self._binding_slot().get("memory")
+
+    @_memory.setter
+    def _memory(self, value):
+        self._write_slot()["memory"] = value
+
+    @property
+    def _session_end_consolidation(self) -> bool:
+        return self._binding_slot().get("session_end_consolidation", self._session_end_default)
+
+    @_session_end_consolidation.setter
+    def _session_end_consolidation(self, value):
+        self._write_slot()["session_end_consolidation"] = value
+
+    def _surface_slot(self) -> Dict[str, Any]:
+        # Standalone tools may use these resources before a private binding exists.
+        key = self._current_binding_key() or self.__dict__.get("_ambient_key", "default")
+        return self.__dict__.setdefault("_surface_bindings", {}).setdefault(key, {})
+
+    @property
+    def _surface_beam(self):
+        return self._surface_slot().get("beam")
+
+    @_surface_beam.setter
+    def _surface_beam(self, value):
+        self._surface_slot()["beam"] = value
+
+    @property
+    def _shared_surface_path(self):
+        return self._binding_slot().get("shared_surface_path") or self._surface_slot().get("path")
+
+    @_shared_surface_path.setter
+    def _shared_surface_path(self, value):
+        self._write_slot()["shared_surface_path"] = value
+
+    @property
+    def _shared_surface_read(self):
+        return self._binding_slot().get("shared_surface_read", False)
+
+    @_shared_surface_read.setter
+    def _shared_surface_read(self, value):
+        self._write_slot()["shared_surface_read"] = value
+
+    @property
+    def _provider_sync_adapter(self):
+        return self._surface_slot().get("sync_adapter")
+
+    @_provider_sync_adapter.setter
+    def _provider_sync_adapter(self, adapter):
+        self._surface_slot()["sync_adapter"] = adapter
+
+    @property
+    def _provider_persona_adapter(self):
+        return self._surface_slot().get("persona_adapter")
+
+    @_provider_persona_adapter.setter
+    def _provider_persona_adapter(self, adapter):
+        self._surface_slot()["persona_adapter"] = adapter
+
+    @property
+    def _agent_context(self):
+        return self._binding_slot().get("agent_context", "primary")
+
+    @_agent_context.setter
+    def _agent_context(self, value):
+        self._write_slot()["agent_context"] = value
 
     @property
     def _agent_identity(self):
@@ -2719,12 +3540,25 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _session_id(self, value):
         self._write_slot()["session_id"] = value
 
+    def _persona_hermes_home(self):
+        slot = self._binding_slot()
+        if "hermes_home" in slot:
+            return slot["hermes_home"] or None
+        parent = getattr(super(), "_persona_hermes_home", None)
+        return parent() if callable(parent) else (getattr(self, "_hermes_home", None) or None)
+
     def initialize(self, session_id: str, **kwargs) -> None:
         """Initialize Mnemosyne beam for this session."""
         _announce_embedding_engine_unavailable()
         with self._ensure_beam_access_lock():
             with self._ensure_surface_adapter_lock():
                 previous_ambient = self.__dict__.get("_ambient_key", "default")
+                init_var = self.__dict__.setdefault(
+                    "_init_state_var",
+                    contextvars.ContextVar("_mnemosyne_hermes_init_state", default=None),
+                )
+                init_state: Dict[str, Any] = {}
+                init_token = init_var.set(init_state)
                 try:
                     self._initialize_locked(session_id, **kwargs)
                 except BaseException:
@@ -2750,8 +3584,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     # A→B→A session switch must never keep steering writes
                     # into B's slot after B finished initializing
                     # (#1050 review point 2, `_init_key` residue probe).
+                    init_state.clear()
+                    init_var.reset(init_token)
                     self.__dict__["_init_home"] = None
+                    self.__dict__["_init_home_key"] = None
                     self.__dict__["_init_profile"] = None
+                    self.__dict__["_init_binding_key"] = None
+                    self.__dict__["_init_profile_isolation"] = None
 
     def _restore_ambient_if_dead(self, previous_ambient: str) -> None:
         """Give the out-of-turn reads back to the previous ambient home.
@@ -2770,7 +3609,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if key == previous_ambient:
             return
         slot = self.__dict__.get("_bindings", {}).get(key)
-        if slot is not None and slot.get("beam") is not None:
+        if slot is not None and (
+            slot.get("beam") is not None
+            or self._slot_is_read_only(slot)
+        ):
+            # A failed read-only init must not enable an ambient adapter fallback.
             return
         self.__dict__["_ambient_key"] = previous_ambient
 
@@ -2787,34 +3630,45 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # and handle_tool_call() to silently write into the wrong session.
         # _init_error reset complements this for the failure-recovery case.
         self._invalidate_surface_locked()
-        if self._memory is not None:
-            try:
-                self._memory.close()
-            except Exception:
-                logger.debug("Mnemosyne: could not close prior wrapper", exc_info=True)
         if self._audit is not None:
             try:
                 self._audit.close()
             except Exception:
                 logger.debug("Mnemosyne: could not close prior audit log", exc_info=True)
-        self._memory = None
         self._audit = None
         # Route every binding write below to THIS agent's home slot (kwargs are
         # per-agent correct even when construction runs outside turn scope).
         init_home = kwargs.get("hermes_home") or None
-        self.__dict__["_init_home"] = init_home
-        self._hermes_home = kwargs.get("hermes_home", "")
-        # Resolve isolation before the first slot write: the active profile is
-        # part of the binding key for same-home multiplexing (#1188).
-        self._profile_isolation_enabled = self._resolve_profile_isolation(kwargs)
+        init_home_key = _p1b_home_key(init_home)
         # Only the host's own profile getter can key both init and call time;
         # an agent_identity hint without that getter would make the keys diverge.
         init_profile = _p1b_active_profile()
-        self.__dict__["_init_profile"] = init_profile
+        init_state = self._get_init_state()
+        if init_state is not None:
+            init_state["home"] = init_home
+            init_state["home_key"] = init_home_key
+            init_state["profile"] = init_profile
+        else:
+            self.__dict__["_init_home"] = init_home
+            self.__dict__["_init_home_key"] = init_home_key
+            self.__dict__["_init_profile"] = init_profile
+        self._hermes_home = kwargs.get("hermes_home", "")
+        # Resolve isolation before the first slot write: the active profile is
+        # part of the binding key for same-home multiplexing (#1188). Record
+        # per-home isolation so another home's init never invalidates this
+        # home's binding key on subsequent turns.
+        init_isolated = self._resolve_profile_isolation(
+            kwargs, hermes_home=self._hermes_home, home_key=init_home_key
+        )
+        if init_state is not None:
+            init_state["profile_isolation"] = init_isolated
+        else:
+            self.__dict__["_init_profile_isolation"] = init_isolated
+        self.__dict__.setdefault("_home_profile_isolation", {})[init_home_key] = init_isolated
         init_key = _p1b_binding_key(
-            _p1b_home_key(init_home),
+            init_home_key,
             init_profile,
-            self._profile_isolation_enabled,
+            init_isolated,
         )
         # Align reads with these writes from the first line: mirror the home
         # under construction into the ambient key so paired getters resolve to
@@ -2822,7 +3676,22 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # home's identity mid-init, #1050 review point 2). On failure the
         # half-built slot reads as beam=None, which every entry point already
         # handles — no silent reroute either way.
+        if init_state is not None:
+            init_state["binding_key"] = init_key
+        else:
+            self.__dict__["_init_binding_key"] = init_key
         self.__dict__["_ambient_key"] = init_key
+        slot = self._write_slot()
+        prior_mem = slot.pop("memory", None)
+        if prior_mem is not None:
+            try:
+                prior_mem.close()
+            except Exception:
+                logger.debug("Mnemosyne: could not close prior wrapper", exc_info=True)
+        slot["hermes_home"] = self._hermes_home
+        slot["profile_isolation_enabled"] = init_isolated
+        slot["profile"] = init_profile
+        slot.pop("db_path", None)
         self._beam = None
         self._init_error = None
         self._unavailable_reason_code = "never_initialized"
@@ -2831,7 +3700,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # the except path below re-stashes if THIS attempt also fails.
         self._retry_init_args = None
 
-        self._agent_context = kwargs.get("agent_context", "primary")
+        agent_context = kwargs.get("agent_context", "primary")
+        self._agent_context = agent_context
+        read_only_contexts = self._resolve_read_only_contexts(kwargs.get("read_only_contexts"))
+        self._write_slot()["read_only_contexts"] = read_only_contexts
+        # The active turn may belong to another home, so decide from these values.
+        read_only_context = agent_context.strip().lower() in read_only_contexts
 
         # Re-init rebinds the verbatim ledger: entries recorded under a
         # previous session must never leak their exclusion into the new one.
@@ -2844,9 +3718,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # failure, release the active registration and backend lease the
         # same way shutdown() does, then re-raise the original error.
         try:
-            self._configured_tool_schemas()
+            self._configured_tool_schemas(hermes_home=self._hermes_home or None)
         except Exception:
-            self._release_host_llm_backend_ownership()
+            if not read_only_context:
+                self._release_host_llm_lease_if_idle()
             self._deactivate_in_module()
             raise
         self._agent_identity = (
@@ -2858,40 +3733,36 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # Apply provider-specific config from kwargs (Hermes-passed) or config.yaml fallback
         self._apply_provider_config(kwargs)
 
-        # Release a former primary lease before the skip context registers its
-        # backend. Releasing the final lease afterwards would clear that backend.
-        if self._agent_context in self._skip_contexts:
-            self._release_host_llm_backend_ownership()
+        skip_context = agent_context in self._skip_contexts and not read_only_context
+        if skip_context:
+            self._release_host_llm_lease_if_idle(keep_registered=True)
 
-        if self._agent_context in self._skip_contexts:
-            # Skip contexts retain their existing process-global registration.
-            # A primary registers only when its successful init acquires a lease,
-            # so a failed new primary cannot replace or clear this backend.
-            with _provider_lock:
-                try:
-                    from .hermes_llm_adapter import register_hermes_host_llm
-                    if register_hermes_host_llm():
-                        logger.info("Mnemosyne registered Hermes auxiliary LLM backend for memory operations")
-                except Exception as exc:
-                    logger.debug("Mnemosyne could not register Hermes auxiliary LLM backend: %s", exc)
+        if read_only_context:
+            # Like skipped contexts, publish Hermes routing before DB work.
+            self._acquire_host_llm_backend_ownership(keep_existing=True)
+
+        if skip_context:
+            self._acquire_host_llm_backend_ownership(take_lease=False)
             if had_beam:
                 self._unavailable_reason_code = "reset_by_reinit"
                 self._unavailable_reason = (
-                    f"reset by re-init under context={self._agent_context}"
+                    f"reset by re-init under context={agent_context}"
                 )
                 logger.warning(
                     "Mnemosyne: re-init under context=%s dropped a live beam "
                     "(previous session=%s)",
-                    self._agent_context,
+                    agent_context,
                     _prev_active or "unknown",
                 )
             else:
                 self._unavailable_reason_code = "skipped_context"
                 self._unavailable_reason = (
-                    f"skipped for non-primary context={self._agent_context}"
+                    f"skipped for non-primary context={agent_context}"
+                    "; set memory.mnemosyne.skip_contexts: [] "
+                    "(or a list without this context) to enable it for new sessions"
                 )
                 logger.debug(
-                    "Mnemosyne skipped: non-primary context=%s", self._agent_context
+                    "Mnemosyne skipped: non-primary context=%s", agent_context
                 )
             # C13: a skip-context re-init must DEACTIVATE the instance if
             # it was previously active in this process. Without this, a
@@ -2931,13 +3802,17 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         if bank_name == "default"
                         else private_data_dir / "banks" / bank_name / "mnemosyne.db"
                     )
+                self._record_binding_target(private_db_path)
                 from mnemosyne.core.memory import Mnemosyne
-                mem = Mnemosyne(
-                    session_id=self._session_id,
-                    db_path=private_db_path,
-                    bank=bank_name,
-                    channel_id=kwargs.get("channel_id", ""),
-                )
+                # Import first: the module's import-time init_db() must run
+                # outside the private-handle scope (#1582).
+                with _private_core_connection():
+                    mem = Mnemosyne(
+                        session_id=self._session_id,
+                        db_path=private_db_path,
+                        bank=bank_name,
+                        channel_id=kwargs.get("channel_id", ""),
+                    )
                 self._memory = mem
                 self._beam = mem.beam
                 self._ambient_key = init_key
@@ -2952,14 +3827,24 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     if self._hermes_home
                     else None
                 )
+                self._record_binding_target(db_path)
                 beam_kwargs = {"session_id": self._session_id, "db_path": db_path}
                 if kwargs.get("channel_id"):
                     beam_kwargs["channel_id"] = kwargs["channel_id"]
-                self._beam = BeamMemory(**beam_kwargs)
+                with _private_core_connection():
+                    beam = BeamMemory(**beam_kwargs)
+                self._beam = beam
                 self._ambient_key = init_key
                 logger.info(
                     "Mnemosyne initialized: session=%s, db=%s",
                     self._session_id, db_path or "default",
+                )
+
+            # Initialization writes to its own slot even during another home's turn.
+            initialized_beam = self._write_slot()["beam"]
+            if initialized_beam is not None:
+                initialized_beam._host_llm_hermes_home = (
+                    init_home or _ambient_hermes_home()
                 )
 
         except Exception as e:
@@ -2974,10 +3859,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._init_error = e
             self._unavailable_reason_code = "init_failed"
             self._unavailable_reason = ""
-            # A failed re-init releases only its own former primary lease.
-            # New failed primaries never registered a backend, so they must not
-            # clear an existing skip-context or peer registration.
-            self._release_host_llm_backend_ownership()
+            # Read-only initialization publishes routing before opening the
+            # database, so its lease survives the failure until shutdown.
+            if not read_only_context:
+                self._release_host_llm_lease_if_idle()
             # A transient SQLite failure (writer holding the lock at the exact
             # moment this session initialized) must not disable memory for the
             # session's whole lifetime. Stash the init args so the per-turn
@@ -3006,13 +3891,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             # same owner namespace as explicit canonical tools, and so cron
             # contexts can suppress model-refresh mutation.
             self._beam.canonical_owner_id = self._canonical_owner()
-            self._beam.agent_context = self._agent_context
+            self._beam.agent_context = agent_context
             self._activate_in_module()
-            self._acquire_host_llm_backend_ownership()
+            if not read_only_context:
+                self._acquire_host_llm_backend_ownership()
             self._init_audit_log()
 
     def system_prompt_block(self) -> str:
         self._maybe_retry_init()
+        if self._beam and self._is_read_only_context():
+            return self._with_persona_block(
+                "# Mnemosyne Memory\nRead-only in this context. Use mnemosyne_recall to search."
+            )
         if self._beam:
             # Merge resolution (PR #106 + C27): keep PR #106's description
             # update that adds "identity" to the recognized memory kinds
@@ -3085,9 +3975,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         string when no eligible context exists or the lifecycle read fails.
         """
         self._maybe_retry_init()
-        if not self._beam or self._agent_context in self._skip_contexts:
+        if not self._beam or (self._agent_context in self._skip_contexts and not self._is_read_only_context()):
             return ""
         try:
+            if self._is_read_only_context() and self._agent_context.strip().lower() == "cron":
+                query = self._CRON_ENVELOPE.sub("", query, count=1)
             query = _sanitize_prefetch_query(query)
             if not query.strip():
                 return ""
@@ -3117,6 +4009,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     _echo_snapshot = self._verbatim_ledger.snapshot_for(_ledger_key)
                     if _echo_snapshot:
                         recall_kwargs["exclude_captures"] = _echo_snapshot
+                recall_kwargs.update(self._read_only_recall_kwargs())
                 results = beam.recall(**recall_kwargs)
                 snapshot = recall_kwargs.get("exclude_captures")
                 if snapshot is not None and not snapshot.generation.valid:
@@ -3381,7 +4274,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "", messages=None) -> None:
         """Persist the turn to Mnemosyne episodic memory."""
         self._maybe_retry_init()
-        if not self._beam or self._agent_context in self._skip_contexts:
+        if self._is_read_only_context() or not self._beam or self._agent_context in self._skip_contexts:
             return
         ledger_session_id = str(session_id or "").strip()
         ledger = getattr(self, "_verbatim_ledger", None)
@@ -3409,7 +4302,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._beam_session_scope(session_id) as beam:
-                if beam is None:
+                if beam is None or self._is_read_only_context():
                     return
                 beam_session_id = getattr(beam, "session_id", None)
                 durable_session_id = getattr(
@@ -3512,26 +4405,38 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     ]
 
     def _capture_identity_signals(self, user_content: str) -> None:
+        if os.environ.get("MNEMOSYNE_DISABLE_IDENTITY_CAPTURE", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        ):
+            return
         content_lower = user_content.lower()
         for signal in self._IDENTITY_SIGNALS:
             if re.search(r'\b' + re.escape(signal) + r'\b', content_lower):
-                # Save identity memory with high importance for durable recall
-                from mnemosyne.core.filters import _SYSTEM_DERIVED_WRITE_CAPABILITY
+                # Save identity memory through normal write admission using the
+                # active operation's policy snapshot so ignore_patterns and
+                # write_classifier still govern raw user turns (#1452).
+                from mnemosyne.core.filters import admit_memory_write
 
+                policy = self._current_operation_write_policy()
+                stored_identity = f"[IDENTITY] {user_content[:400]}"
+                if not admit_memory_write(stored_identity, policy=policy)[0]:
+                    return
                 self._beam.remember(
-                    content=f"[IDENTITY] {user_content[:400]}",
+                    content=stored_identity,
                     source="identity",
                     importance=0.85,
                     scope="global",
                     veracity="stated",
                     **self._write_identity_kwargs(),
-                    _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
-                    _write_policy=self._current_operation_write_policy(),
+                    _write_policy=policy,
+                    _write_policy_content=user_content,
                 )
                 break  # One identity memory per turn
 
     def _auto_sleep_snapshot_locked(self, expected_session_id: str = ""):
         """Return one immutable auto-sleep snapshot while Beam is locked."""
+        if self._is_read_only_context():
+            return None
         beam_ref = self._beam
         if beam_ref is None:
             return None
@@ -3580,7 +4485,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _maybe_auto_sleep(self, *, expected_session_id: str = "") -> None:
         try:
             with self._ensure_beam_access_lock():
+                origin_slot = self._binding_slot()
+                origin_home = origin_slot.get("hermes_home")
+                origin_home_key = (
+                    _p1b_home_key(origin_home) if origin_home else _p1b_current_key()
+                )
+                origin_profile = _p1b_active_profile() or origin_slot.get("profile")
+                origin_isolated = bool(origin_slot.get("profile_isolation_enabled", False))
                 snapshot = self._auto_sleep_snapshot_locked(expected_session_id)
+                hermes_home = getattr(self._beam, "_host_llm_hermes_home", None)
             if snapshot is not None:
                 (
                     working,
@@ -3597,14 +4510,44 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 beam_lock = self._ensure_beam_access_lock()
 
                 def _sleep_isolated():
+                    started = time.perf_counter()
                     try:
-                        BeamClass = _get_beam_class()
                         with beam_lock:
+                            if self._slot_is_read_only(origin_slot):
+                                return
+                            if origin_home_key is not None:
+                                current_isolated = self._is_home_profile_isolated(origin_home_key)
+                                if current_isolated and not origin_profile and not origin_isolated:
+                                    return
+                                current_origin_key = _p1b_binding_key(
+                                    origin_home_key,
+                                    origin_profile,
+                                    current_isolated,
+                                )
+                                current_origin_slot = self.__dict__.get("_bindings", {}).get(
+                                    current_origin_key
+                                )
+                                if current_origin_slot is not None and self._slot_is_read_only(
+                                    current_origin_slot
+                                ):
+                                    return
+                                # An isolated binding built without a profile name
+                                # is not overwritten when the same home comes back
+                                # under one, so look for that successor as well.
+                                # The newest init of that database decides.
+                                if not origin_profile:
+                                    latest = self._latest_binding(
+                                        origin_home_key, sleep_args.get("db_path")
+                                    )
+                                    if latest is not None and self._slot_is_read_only(latest):
+                                        return
+                            BeamClass = _get_beam_class()
                             sleep_beam = BeamClass(
                                 **sleep_args,
                             )
                             sleep_beam.canonical_owner_id = canonical_owner_id
                             sleep_beam.agent_context = agent_context
+                            sleep_beam._host_llm_hermes_home = hermes_home
                             # Session-scoped only (#771): the worker beam is
                             # bound to the triggering session_id above, so
                             # sleep() consolidates just that session. Selecting
@@ -3612,9 +4555,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                             # would sweep every session in a shared-surface DB,
                             # collapsing a replica's entire mcp_{bank} backlog
                             # into a gist on one write (issue #771).
-                            sleep_beam.sleep()
+                            result = sleep_beam.sleep()
                     except Exception as inner:
-                        logger.debug("Mnemosyne auto-sleep worker failed: %s", inner)
+                        _log_sleep_outcome("auto-sleep", started, error=inner)
+                    else:
+                        _log_sleep_outcome("auto-sleep", started, result)
                     finally:
                         _release_thread_connection(sleep_args.get("db_path"))
 
@@ -3637,9 +4582,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         """Return configured tool schemas; independent of Beam initialization state."""
-        return self._configured_tool_schemas()
+        schemas = self._configured_tool_schemas()
+        if self._is_read_only_context():
+            return [schema for schema in schemas if self._read_only_tool_allowed(schema["name"])]
+        return schemas
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
+        if tool_name == "mnemosyne_apply_pending":
+            denial = _agent_pending_replay_error()
+            if denial is not None:
+                return denial
+        if self._is_read_only_context() and not self._read_only_tool_allowed(tool_name):
+            return json.dumps({"error": "Mnemosyne is read-only in this context."})
         try:
             if not self.has_tool(tool_name):
                 return json.dumps({"error": f"Unknown Mnemosyne tool: {tool_name}"})
@@ -3648,6 +4602,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if tool_name == "mnemosyne_batch" and bool(args.get("dry_run", False)):
             # A preview may inspect an active Beam, never initialize or retry one.
             with self._ensure_beam_access_lock():
+                if self._is_read_only_context():
+                    return json.dumps({"error": "Mnemosyne is read-only in this context."})
+                if not self.has_tool(tool_name):
+                    return json.dumps({"error": f"Unknown Mnemosyne tool: {tool_name}"})
                 return self._handle_batch(args)
         if tool_name == "mnemosyne_sleep" and self._reflect_disabled_for_cron and (self._agent_context or "").strip().lower() == "cron":
             return json.dumps(self._reflection_skip_response("reflect_disabled_for_cron", "tool"))
@@ -3662,6 +4620,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 with self._ensure_surface_adapter_lock():
                     self._maybe_retry_init()
                     self._ensure_initialized_for_tools()
+                    if self._is_read_only_context() and not self._read_only_tool_allowed(tool_name):
+                        return json.dumps({"error": "Mnemosyne is read-only in this context."})
+                    if not self.has_tool(tool_name):
+                        return json.dumps({"error": f"Unknown Mnemosyne tool: {tool_name}"})
                     policy_context = (
                         write_policy_operation(self._resolve_effective_write_policy())
                         if tool_name in self._WRITE_POLICY_TOOL_NAMES
@@ -3789,12 +4751,22 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         else:
             return json.dumps({"error": f"Unknown Mnemosyne tool: {tool_name}"})
 
+    def _adapter_context_is_read_only(self) -> bool:
+        slot = self._binding_slot()
+        contexts = slot.get("read_only_contexts")
+        if contexts is None:
+            # Standalone adapters can run before private Beam initialization.
+            contexts = self._resolve_read_only_contexts(hermes_home=_p1b_current_key())
+        return self._slot_is_read_only(slot, contexts)
+
     def _handle_sync_tool(self, tool_name: str, args: Dict[str, Any]) -> str:
         try:
             from mnemosyne_hermes.sync_adapter import SyncAdapter
 
             while True:
                 with self._ensure_surface_adapter_lock():
+                    if self._adapter_context_is_read_only():
+                        return json.dumps({"error": "Mnemosyne is read-only in this context."})
                     adapter = getattr(self, "_provider_sync_adapter", None)
                     if adapter is not None:
                         return adapter.handle_tool_call(tool_name, args)
@@ -3810,6 +4782,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     ):
                         candidate.shutdown()
                         continue
+                    if self._adapter_context_is_read_only():
+                        candidate.shutdown()
+                        return json.dumps({"error": "Mnemosyne is read-only in this context."})
                     adapter = getattr(self, "_provider_sync_adapter", None)
                     if adapter is None:
                         adapter = candidate
@@ -3820,9 +4795,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         except Exception as exc:
             return json.dumps({"status": "error", "error": f"Sync adapter unavailable: {exc}"})
 
+    def _handle_standalone_persona_tool(self, tool_name: str, args: Dict[str, Any]) -> str:
+        with self._ensure_beam_access_lock():
+            if self._adapter_context_is_read_only():
+                return json.dumps({"error": "Mnemosyne is read-only in this context."})
+            return self._handle_persona_tool(tool_name, args)
+
     def _handle_persona_tool(self, tool_name: str, args: Dict[str, Any]) -> str:
         try:
-            adapter = getattr(self, "_provider_persona_adapter", None)
+            adapter = self._provider_persona_adapter
             if adapter is None:
                 from mnemosyne_hermes.persona_adapter import PersonaAdapter
                 adapter = PersonaAdapter(self._beam, {})
@@ -3877,7 +4858,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return json.dumps({
                 "status": "staged", "pending_id": pid,
                 "content_preview": content[:100],
-                "message": "Write staged for approval. Use mnemosyne_apply_pending to commit.",
+                "message": "Not saved yet. This write is staged. It waits for human approval and cannot be applied from inside the agent. Tell the user it is pending, not saved.",
             })
 
         memory_id = self._beam.remember(
@@ -3910,6 +4891,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         })
 
     def _handle_batch(self, args: Dict[str, Any]) -> str:
+        (
+            BatchValidationError,
+            validate_batch_operations,
+            batch_validation_error_payload,
+            dry_run_batch,
+            apply_beam_batch,
+        ) = _load_batch_tool()
         try:
             normalized = validate_batch_operations(args.get("operations"))
         except BatchValidationError as exc:
@@ -3968,7 +4956,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     "count": 0,
                     "filtered_count": len(results),
                     "results": results,
-                    "message": "0 writes staged for approval. Use mnemosyne_apply_pending to commit.",
+                    "message": "0 writes staged and nothing saved. All writes were filtered.",
                 })
             staged = []
             staged_actions = []
@@ -4021,7 +5009,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "count": len(staged),
                 "filtered_count": len(results) - len(staged),
                 "results": results,
-                "message": f"{len(staged)} writes staged for approval. Use mnemosyne_apply_pending to commit.",
+                "message": f"Not saved yet. {len(staged)} writes are staged. They wait for human approval and cannot be applied from inside the agent. Tell the user they are pending, not saved.",
             })
 
         return json.dumps(apply_beam_batch(
@@ -4064,8 +5052,35 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         for weight_key in ("vec_weight", "fts_weight", "importance_weight"):
             if weight_key in args:
                 recall_kwargs[weight_key] = args[weight_key]
+        # Apply the same non-blank filters to both banks before ranking.
+        filter_kwargs = {}
+        for filter_key in ("from_date", "to_date", "source", "veracity", "memory_type"):
+            value = args.get(filter_key)
+            if isinstance(value, str) and value.strip():
+                filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
 
-        recall_payload = self._beam.recall(query, **recall_kwargs)
+        label_filters = tuple(
+            key for key in _LABEL_RECALL_FILTERS if key in filter_kwargs
+        )
+        if label_filters:
+            if not _beam_supports_label_recall_filters(self._beam, label_filters):
+                return json.dumps({
+                    "error": _label_recall_filter_upgrade_error(label_filters),
+                })
+            if (
+                self._shared_surface_read
+                and self._surface_beam is not None
+                and not _beam_supports_label_recall_filters(
+                    self._surface_beam, label_filters
+                )
+            ):
+                return json.dumps({
+                    "error": _label_recall_filter_upgrade_error(label_filters),
+                })
+
+        tracking = self._read_only_recall_kwargs()
+        recall_kwargs.update(tracking)
+        recall_payload = self._beam.recall(query, **recall_kwargs, **filter_kwargs)
         explain_payload = None
         if explain:
             explain_payload = recall_payload.get("explain", {})
@@ -4073,18 +5088,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         else:
             results = recall_payload
 
-        # Merge owner-scoped canonical facts into normal recall. Canonical rows
-        # are the adapter's compact profile/directive surface, so callers should
-        # not need to know a separate tool exists for ordinary profile/fact queries.
-        try:
-            store = getattr(self._beam, "canonical", None)
-            if store is None:
-                from mnemosyne.core.canonical import CanonicalStore
-                store = CanonicalStore(db_path=self._beam.db_path, conn=self._beam.conn)
-                self._beam.canonical = store
-            canonical_rows = _canonical_recall_rows(store, self._canonical_owner(), query, limit=max(2, min(top_k, 5)))
-        except Exception:
-            canonical_rows = []
+        # Canonical enrichment has category labels and validity dates. A
+        # filtered recall uses write-time tags and timestamps from Beam.
+        canonical_rows = []
+        if not filter_kwargs:
+            try:
+                store = getattr(self._beam, "canonical", None)
+                if store is None:
+                    from mnemosyne.core.canonical import CanonicalStore
+                    store = CanonicalStore(db_path=self._beam.db_path, conn=self._beam.conn)
+                    self._beam.canonical = store
+                canonical_rows = _canonical_recall_rows(store, self._canonical_owner(), query, limit=max(2, min(top_k, 5)))
+            except Exception:
+                canonical_rows = []
         if canonical_rows:
             results = list(results) + canonical_rows
             results.sort(key=lambda x: x.get("score") or 0.0, reverse=True)
@@ -4107,8 +5123,16 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             except Exception as exc:
                 logger.warning("Mnemosyne shared surface read failed: %s", exc)
             if self._surface_beam is not None:
+                if label_filters and not _beam_supports_label_recall_filters(
+                    self._surface_beam, label_filters
+                ):
+                    return json.dumps({
+                        "error": _label_recall_filter_upgrade_error(label_filters),
+                    })
                 try:
-                    surface_results = self._surface_beam.recall(query, top_k=top_k)
+                    surface_results = self._surface_beam.recall(
+                        query, top_k=top_k, **filter_kwargs, **tracking
+                    )
                     for r in surface_results:
                         r["shared_surface"] = True
                         r["bank"] = self._shared_surface_bank
@@ -4160,8 +5184,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         BeamMemory = _get_beam_class()
         shared_path = self._shared_surface_path or (Path.home() / ".mnemosyne" / "data" / "shared" / "mnemosyne.db")
         shared_path.parent.mkdir(parents=True, exist_ok=True)
-        self._shared_surface_path = shared_path
-        self._surface_beam = BeamMemory(session_id="hermes_shared_surface", db_path=shared_path)
+        with _private_core_connection():
+            surface_beam = BeamMemory(session_id="hermes_shared_surface", db_path=shared_path)
+        self._surface_beam = surface_beam
+        self._surface_slot()["path"] = shared_path
         logger.info("Mnemosyne shared surface initialized: db=%s", shared_path)
 
     def _require_surface_beam(self) -> Optional[str]:
@@ -4241,7 +5267,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return json.dumps({"error": "query is required"})
         top_k = int(args.get("limit", 5))
         results = []
-        for r in self._surface_beam.recall(query, top_k=top_k):
+        tracking = self._read_only_recall_kwargs()
+        for r in self._surface_beam.recall(query, top_k=top_k, **tracking):
             r = dict(r)
             r["shared_surface"] = True
             r["bank"] = self._shared_surface_bank
@@ -4560,6 +5587,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     if gists_table is not None:
                         conn.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
                     conn.execute("DELETE FROM working_memory WHERE id = ?", (memory_id,))
+                    if not target_beam._memory_has_surviving_parent(conn, memory_id):
+                        # The plugin releases on its own, and Core before #1556
+                        # has no purge helper: do the same cleanup here.
+                        purge = getattr(target_beam, "_delete_memory_validation_history", None)
+                        if purge is not None:
+                            purge(conn, memory_id)
+                        else:
+                            conn.execute(
+                                "DELETE FROM memory_validations WHERE memory_id = ?",
+                                (memory_id,),
+                            )
+                            _redact_replacement_quotes(conn, memory_id)
                 elif action == "update":
                     conn.execute(
                         "UPDATE working_memory SET content = ?, validator = ?, "
@@ -4850,6 +5889,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                            "category": category, "name": name})
 
     def _handle_apply_pending(self, args: Dict[str, Any]) -> str:
+        denial = _agent_pending_replay_error()
+        if denial is not None:
+            return denial
         from hermes_constants import get_hermes_home
         from mnemosyne.core.veracity_consolidation import clamp_veracity
         policy = self._current_operation_write_policy()
@@ -5624,6 +6666,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         )
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
+        if self._is_read_only_context():
+            return
         # Bound the consolidation call so a slow LLM (e.g., a Hermes-routed
         # network call) cannot block Hermes shutdown indefinitely. Mirrors
         # the daemon-thread pattern already used by _maybe_auto_sleep above:
@@ -5635,6 +6679,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.info("Mnemosyne session end — running consolidation")
             timeout = self.SESSION_END_SLEEP_TIMEOUT_SECONDS
             with self._ensure_beam_access_lock():
+                if self._is_read_only_context():
+                    return
+                if not self._session_end_consolidation:
+                    logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(
+                        self._reflection_skip_response("session_end_consolidation_disabled", "session_end")))
+                    return
                 skip = self._reserve_reflection_budget_locked("session_end")
                 if skip is not None:
                     logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(skip))
@@ -5657,21 +6707,23 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     "agent_context",
                     getattr(self, "_agent_context", "primary"),
                 )
+                hermes_home = getattr(beam, "_host_llm_hermes_home", None)
                 beam_lock = self._ensure_beam_access_lock()
 
             def _sleep_with_logging():
-                # Wrap the target so exceptions get logged at the same
-                # severity the previous synchronous version used, instead
-                # of bubbling out as an uncaught daemon-thread traceback.
+                started = time.perf_counter()
                 try:
                     with beam_lock:
                         BeamClass = _get_beam_class()
                         sleep_beam = BeamClass(**sleep_args)
                         sleep_beam.canonical_owner_id = canonical_owner_id
                         sleep_beam.agent_context = agent_context
-                        sleep_beam.sleep()
+                        sleep_beam._host_llm_hermes_home = hermes_home
+                        result = sleep_beam.sleep()
                 except Exception as inner:
-                    logger.debug("Mnemosyne session-end sleep failed: %s", inner)
+                    _log_sleep_outcome("session-end", started, error=inner)
+                else:
+                    _log_sleep_outcome("session-end", started, result)
                 finally:
                     _release_thread_connection(sleep_args.get("db_path"))
 
@@ -5689,6 +6741,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.debug("Mnemosyne session-end sleep failed: %s", e)
 
     def on_memory_write(self, action: str, target: str, content: str) -> None:
+        if self._is_read_only_context():
+            return
         if action not in ("add", "replace"):
             return
         try:
@@ -5698,7 +6752,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._beam_session_scope("") as beam:
-                if beam is None:
+                if beam is None or self._is_read_only_context():
                     return
                 scope = "global" if target == "user" else "session"
                 beam.remember(
@@ -5738,9 +6792,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         drain_timed_out = thread is not None and thread.is_alive()
         self._session_end_thread = None
 
-        # Only a successfully initialized primary provider owns a backend lease.
-        # Releasing a non-owner (skip context or failed initialization) is a no-op;
-        # the final owner clears the global backend.
+        # The last lease schedules cleanup. A live skipped peer may still
+        # need the route, in which case its shutdown completes cleanup.
         self._release_host_llm_backend_ownership()
         # Do not reacquire the lock held by an over-time consolidation worker;
         # that would defeat the bounded drain above. The worker owns a separate
@@ -5749,12 +6802,21 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         with beam_context:
             with self._ensure_surface_adapter_lock():
                 self._invalidate_surface_locked()
-            if self._memory is not None:
+            seen_memories: Set[int] = set()
+            for slot in self.__dict__.get("_bindings", {}).values():
+                mem = slot.pop("memory", None)
+                if mem is not None and id(mem) not in seen_memories:
+                    seen_memories.add(id(mem))
+                    try:
+                        mem.close()
+                    except Exception:
+                        logger.debug("Mnemosyne: could not close wrapper", exc_info=True)
+            stray_mem = self.__dict__.pop("_memory", None)
+            if stray_mem is not None and id(stray_mem) not in seen_memories:
                 try:
-                    self._memory.close()
+                    stray_mem.close()
                 except Exception:
                     logger.debug("Mnemosyne: could not close wrapper", exc_info=True)
-            self._memory = None
             if self._audit is not None:
                 try:
                     self._audit.close()
@@ -5873,19 +6935,17 @@ def register(ctx):
 
     for _schema in provider.get_tool_schemas():
         _name = _schema["name"]
-        # Sync tools route through SyncAdapter, persona tools through PersonaAdapter,
-        # memory tools through main provider.
         if _name.startswith("mnemosyne_sync_"):
-            _handler = _get_sync_handler(_name, provider=provider)
+            handler = _get_sync_handler(_name, provider=provider)
         elif _name.startswith("mnemosyne_persona_"):
-            _handler = _get_persona_handler(_name, provider=provider)
+            handler = _get_persona_handler(_name, provider=provider)
         else:
-            _handler = partial(provider.handle_tool_call, _name)
+            handler = partial(provider.handle_tool_call, _name)
         ctx.register_tool(
             name=_name,
             toolset="memory",
             schema=_schema,
-            handler=_handler,
+            handler=handler,
             description=_schema.get("description", ""),
         )
 
@@ -5949,7 +7009,7 @@ def _get_persona_handler(tool_name: str, provider=None):
     """Return a provider-bound handler, or the legacy module-level binding."""
     if provider is not None:
         from functools import partial
-        return partial(provider._handle_persona_tool, tool_name)
+        return partial(provider._handle_standalone_persona_tool, tool_name)
 
     def _handler(args: dict) -> str:
         global _persona_adapter

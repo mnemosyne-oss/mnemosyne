@@ -58,6 +58,63 @@ def test_owned_row_excluded_explicit_recall_unchanged(beam):
     assert recall(beam, snapshot(proof)) == []
 
 
+@pytest.mark.parametrize("beam", [False], indirect=True)
+@pytest.mark.parametrize("filtered,expected_pool", [(False, 70), (True, 50)])
+def test_capture_overfetch_only_expands_the_unfiltered_fts_pool(beam, monkeypatch, filtered, expected_pool):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    proofs = [owned(beam, f"capture-{i}", f"orchard orchard orchard captured {i}") for i in range(20)]
+    for i in range(70):
+        row(beam, f"ordinary-{i}", f"The orchard inventory has unique item {i}.")
+
+    filters = {"source": "conversation"} if filtered else {}
+    payload = beam.recall(
+        "orchard", top_k=5, exclude_captures=snapshot(*proofs), explain=True, _track_recall=False, **filters,
+    )
+    primary = next(stage for stage in payload["explain"]["stages"] if stage["name"] == "wm_primary")
+    assert primary["raw_count"] == expected_pool
+    assert len(payload["results"]) == 5
+    assert all(row["id"].startswith("ordinary-") for row in payload["results"])
+
+
+@pytest.mark.parametrize("beam", [False], indirect=True)
+def test_filtered_kana_like_pool_filters_before_limit(beam, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    proof = owned(beam, content="カメラアプリ")
+    for i in range(60):
+        row(beam, f"archive-{i}", f"カメラアプリ {i}", source="archive")
+    row(beam, "wanted", "カメラライト")
+
+    payload = beam.recall(
+        "カメラ", top_k=5, source="conversation",
+        exclude_captures=snapshot(proof), explain=True, _track_recall=False,
+    )
+    primary = next(stage for stage in payload["explain"]["stages"] if stage["name"] == "wm_primary")
+    assert primary["raw_count"] == 1
+    assert [result["id"] for result in payload["results"]] == ["wanted"]
+
+
+@pytest.mark.parametrize("beam", [False], indirect=True)
+@pytest.mark.parametrize("filtered,expected_pool", [(False, 70), (True, 50)])
+def test_filtered_kana_like_pool_does_not_overfetch_excluded_captures(
+    beam, monkeypatch, filtered, expected_pool,
+):
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    proofs = [owned(beam, f"capture-{i}", f"カメラアプリ {i}") for i in range(20)]
+    for i in range(60):
+        row(beam, f"archive-{i}", f"カメラアプリ {i}", source="archive")
+    for i in range(70):
+        row(beam, f"ordinary-{i}", f"カメラライト {i}")
+
+    filters = {"source": "conversation"} if filtered else {}
+    payload = beam.recall(
+        "カメラ", top_k=5, exclude_captures=snapshot(*proofs), explain=True, _track_recall=False, **filters,
+    )
+    primary = next(stage for stage in payload["explain"]["stages"] if stage["name"] == "wm_primary")
+    assert primary["raw_count"] == expected_pool
+    assert len(payload["results"]) == 5
+    assert all(r["id"].startswith("ordinary-") for r in payload["results"])
+
+
 @pytest.mark.parametrize("mid,session,source", [
     ("null-row", None, "conversation"),
     ("import-row", "actual-beam-session", "import"),

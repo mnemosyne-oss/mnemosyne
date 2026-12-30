@@ -31,7 +31,7 @@ import math
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,6 +46,12 @@ from mnemosyne.core.veracity_consolidation import (
     VeracityConsolidator,
     compute_fact_id,
 )
+
+# How much wider a voice's candidate window gets, once per recall, when
+# near-duplicates leave diversity selection short (#1283). The bound is
+# deliberate: distinct candidates ranked behind it stay out of reach.
+REFILL_FACTOR = 8
+
 
 def _env_disabled(name: str) -> bool:
     """A/B toggle helper: return True iff env var is set to a falsy
@@ -105,6 +111,7 @@ class PolyphonicRecallEngine:
         """
         self.db_path = db_path or Path.home() / ".hermes" / "mnemosyne" / "data" / "mnemosyne.db"
         self.conn = conn  # may be None -- voices fall back to per-call open
+        self._schema_pending_commit = conn is not None and conn.in_transaction
 
         # Initialize subsystems. Each accepts an optional conn= since
         # 9f96ded; pass through so they share our handle.
@@ -133,6 +140,14 @@ class PolyphonicRecallEngine:
             "fact": 0.25,
             "temporal": 0.15,
         }
+
+    def _ensure_borrowed_schema(self) -> None:
+        """Repair schema setup rolled back by the owner of the connection."""
+        if not self._schema_pending_commit or self.conn is None:
+            return
+        self.graph._init_tables()
+        self.consolidator._init_tables()
+        self._schema_pending_commit = self.conn.in_transaction
     
     def recall(self, query: str, query_embedding: np.ndarray = None,
                top_k: int = 10, context_budget: int = 4000,
@@ -143,7 +158,12 @@ class PolyphonicRecallEngine:
                episodic_params: Sequence[Any] = (),
                scope_where: Optional[str] = None,
                scope_params: Sequence[Any] = (),
-               exclude_captures: Optional[ExclusionSnapshot] = None) -> List[PolyphonicResult]:
+               exclude_captures: Optional[ExclusionSnapshot] = None,
+               extra_voices: Sequence[Sequence[RecallResult]] = (),
+               diversity_score: Optional[Callable[[PolyphonicResult], Optional[float]]] = None,
+               min_results: Optional[int] = None,
+               prune_refill: Optional[Callable[[List[PolyphonicResult]], List[PolyphonicResult]]] = None,
+               ) -> List[PolyphonicResult]:
         """
         Polyphonic recall: all 4 voices in parallel, then combine.
 
@@ -181,10 +201,31 @@ class PolyphonicRecallEngine:
                 Exclude working contributions before ranking/dedup/fusion.
                 Untyped graph/fact hits with dual-tier IDs abstain rather than
                 borrowing a working score for an episodic representation.
+            extra_voices: Optional additional ranked voice lists (e.g., gated
+                MEMORIA structured-fact candidates) fused through the same
+                RRF ``_combine_voices`` formula alongside the four built-in
+                voices. Pre-scoped synthetic supplements marked with
+                ``metadata["_memoria_supplement"]`` are retained across
+                ``_drop_out_of_scope`` and carry their content directly for
+                diversity reranking.
+            diversity_score: Optional caller-provided ordering score for
+                diversity selection. Returning None omits an ineligible
+                candidate. Raw RRF scores stay on the returned results.
+            min_results: How many results the caller needs, when it asks for
+                more than that in ``top_k`` to allow for its own filtering.
+                Defaults to ``top_k``. Diversity selection that returns fewer
+                asks each voice that filled its window once more, for
+                ``REFILL_FACTOR`` times the window, and appends unseen
+                candidates up to ``top_k`` (#1283). This changes only the
+                refill trigger, never the selection limit.
+            prune_refill: At the refill limit, the caller may discard rows
+                lost to deduplication once, freeing slots for later candidates
+                from the same window.
 
         Returns:
-            List of PolyphonicResult, sorted by combined score
+            List of PolyphonicResult in diversity selection order
         """
+        self._ensure_borrowed_schema()
         excluded = set()
         if exclude_captures is not None:
             if self.conn is not None:
@@ -208,39 +249,85 @@ class PolyphonicRecallEngine:
             # dual-tier hit must fail open, not rescue a WM score as episodic.
             ambiguous = {r.memory_id for r in graph_results + fact_results} & excluded
             excluded -= ambiguous
-        vector_results = self._vector_voice(
-            query_embedding,
-            default_dense_source_filter=default_dense_source_filter,
-            source=source,
-            topic=topic,
-            episodic_where=episodic_where,
-            episodic_params=episodic_params,
-            limit=voice_limit,
-            scope_where=scope_where,
-            scope_params=scope_params,
-            **({"excluded_wm_ids": excluded} if excluded else {}),
-        )
-        # Preserve the producing tier of surviving episodic vector hits when
-        # their WM twin was excluded BEFORE vector dedup. This is provenance,
-        # not post-fusion twin rescue. Ordinary explicit recall is unchanged.
-        for result in vector_results:
-            if (result.memory_id in excluded
-                    and result.metadata.get("embedding_tier") == "episodic"):
-                result.metadata["_self_echo_tier"] = "episodic"
-        temporal_results = self._temporal_voice(
-            query, scope_where=scope_where, scope_params=scope_params, limit=voice_limit,
-            **({"excluded_wm_ids": excluded} if excluded else {})
-        )
-        combined = self._combine_voices(
-            vector_results, graph_results, fact_results, temporal_results
-        )
-        if scope_where is not None:
-            self._drop_out_of_scope(combined, scope_where, scope_params)
+        def vector_voice(limit):
+            results = self._vector_voice(
+                query_embedding,
+                default_dense_source_filter=default_dense_source_filter,
+                source=source,
+                topic=topic,
+                episodic_where=episodic_where,
+                episodic_params=episodic_params,
+                limit=limit,
+                scope_where=scope_where,
+                scope_params=scope_params,
+                **({"excluded_wm_ids": excluded} if excluded else {}),
+            )
+            # Preserve the producing tier of surviving episodic vector hits when
+            # their WM twin was excluded BEFORE vector dedup. This is provenance,
+            # not post-fusion twin rescue. Ordinary explicit recall is unchanged.
+            for result in results:
+                if (result.memory_id in excluded
+                        and result.metadata.get("embedding_tier") == "episodic"):
+                    result.metadata["_self_echo_tier"] = "episodic"
+            return results
 
+        def temporal_voice(limit):
+            return self._temporal_voice(
+                query, scope_where=scope_where, scope_params=scope_params, limit=limit,
+                **({"excluded_wm_ids": excluded} if excluded else {})
+            )
+
+        def fuse(vector_results, temporal_results, seen=()):
+            combined = self._combine_voices(
+                vector_results, graph_results, fact_results, temporal_results, *extra_voices
+            )
+            for memory_id in seen:
+                combined.pop(memory_id, None)
+            candidates = set(combined)
+            if scope_where is not None:
+                self._drop_out_of_scope(combined, scope_where, scope_params)
+            return combined, candidates
+
+        vector_results = vector_voice(voice_limit)
+        temporal_results = temporal_voice(voice_limit)
+        combined, seen = fuse(vector_results, temporal_results)
         self._hydrate_result_content(combined)
 
         # Diversity re-rank
-        return self._diversity_rerank(combined, top_k)
+        selected = self._diversity_rerank(combined, top_k, score=diversity_score)
+
+        # Near-duplicates can fill a voice's window and leave selection short
+        # of distinct candidates ranked just behind them (#1283). Each voice
+        # that filled its window is asked once more, for a bounded wider one.
+        # The first pass stands and keeps its scores. The wider lists are
+        # fused once; only candidates the first pass never saw are kept, each
+        # scored at its true rank in those lists, and appended up to top_k
+        # where the diversity rule accepts them. Beam's top_k already
+        # includes spare candidates for filtering and cross-tier dedup.
+        needed = top_k if min_results is None else min(min_results, top_k)
+        widen_vector = len(vector_results) >= voice_limit
+        widen_temporal = len(temporal_results) >= voice_limit
+        if len(selected) >= needed or not (widen_vector or widen_temporal):
+            return selected
+        refill_limit = voice_limit * REFILL_FACTOR
+        first_fallback = self.last_call_fallback.copy()
+        try:
+            if widen_vector:
+                vector_results = vector_voice(refill_limit)
+            if widen_temporal:
+                temporal_results = temporal_voice(refill_limit)
+            refill, _ = fuse(vector_results, temporal_results, seen)
+            self._hydrate_result_content(refill, strict=True)
+            return self._diversity_rerank(
+                refill, top_k, score=diversity_score, accepted=selected,
+                prune_at_limit=prune_refill)
+        except sqlite3.Error:
+            # A failed optional refill must not discard the successful pass.
+            return selected
+        finally:
+            # Each vector call resets its flags. Report fallback on either pass.
+            for tier, used in first_fallback.items():
+                self.last_call_fallback[tier] |= used
 
     def _legacy_episodic_vector_voice(
         self,
@@ -1112,6 +1199,17 @@ class PolyphonicRecallEngine:
         if not results:
             return
 
+        # Pre-scoped synthetic supplements (e.g., gated MEMORIA facts) do not
+        # live in working_memory or episodic_memory and have already enforced
+        # session/liveness scoping.
+        prescoped_ids = {
+            mid for mid, res in results.items()
+            if res.metadata.get("_memoria_supplement")
+        }
+        memory_ids = tuple(mid for mid in results if mid not in prescoped_ids)
+        if not memory_ids:
+            return
+
         if self.conn is not None:
             conn = self.conn
             own_conn = False
@@ -1121,7 +1219,6 @@ class PolyphonicRecallEngine:
             own_conn = True
 
         try:
-            memory_ids = tuple(results)
             in_scope, out_of_scope = set(), set()
             now_iso = datetime.now(timezone.utc).isoformat()
             for table in ("working_memory", "episodic_memory"):
@@ -1152,15 +1249,24 @@ class PolyphonicRecallEngine:
                     ).fetchall()
                     for row in rows:
                         (in_scope if row["visible"] else out_of_scope).add(row["id"])
-            for memory_id in set(results) - in_scope:
+            for memory_id in set(memory_ids) - in_scope:
                 del results[memory_id]
         finally:
             if own_conn:
                 conn.close()
 
-    def _hydrate_result_content(self, results: Dict[str, PolyphonicResult]) -> None:
+    def _hydrate_result_content(
+        self, results: Dict[str, PolyphonicResult], *, strict: bool = False
+    ) -> None:
         """Attach source content before applying content-based diversity ranking."""
         if not results:
+            return
+
+        memory_ids = tuple(
+            mid for mid, res in results.items()
+            if not res.metadata.get("_memoria_supplement")
+        )
+        if not memory_ids:
             return
 
         if self.conn is not None:
@@ -1172,7 +1278,6 @@ class PolyphonicRecallEngine:
             own_conn = True
 
         try:
-            memory_ids = tuple(results)
             for table in ("working_memory", "episodic_memory"):
                 tier = "working" if table == "working_memory" else "episodic"
                 # Chunked under SQLite's bound-variable limit, as the vec scans do.
@@ -1185,6 +1290,12 @@ class PolyphonicRecallEngine:
                             chunk,
                         ).fetchall()
                     except sqlite3.OperationalError:
+                        # Standalone stores may lack a tier. A failed read of an
+                        # existing tier must abort refill before diversity ranking.
+                        if strict and conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                        ).fetchone() is not None:
+                            raise
                         break
                     for row in rows:
                         result = results.get(row["id"])
@@ -1238,27 +1349,45 @@ class PolyphonicRecallEngine:
 
         return combined
     
-    def _diversity_rerank(self, results: Dict[str, PolyphonicResult],
-                         top_k: int) -> List[PolyphonicResult]:
+    def _diversity_rerank(
+        self, results: Dict[str, PolyphonicResult], top_k: int, *,
+        score: Optional[Callable[[PolyphonicResult], Optional[float]]] = None,
+        accepted: Sequence[PolyphonicResult] = (),
+        prune_at_limit: Optional[Callable[[List[PolyphonicResult]], List[PolyphonicResult]]] = None,
+    ) -> List[PolyphonicResult]:
         """
         Re-rank with diversity penalty.
         
         Penalize results that are too similar to already-selected ones.
+        ``accepted`` results are kept first and count toward ``top_k``.
         """
-        # Sort by combined score
-        sorted_results = sorted(
-            results.values(),
-            key=lambda x: x.combined_score,
-            reverse=True
-        )
+        if score is None:
+            sorted_results = sorted(results.values(), key=lambda row: row.combined_score, reverse=True)
+        else:
+            scored = []
+            for result in results.values():
+                weighted_score = score(result)
+                if weighted_score is not None:
+                    scored.append((weighted_score, result))
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            sorted_results = [result for _, result in scored]
         
-        selected = []
+        selected = list(accepted)
         # Word sets are built once per selected result: rebuilding them for
         # every pair made this loop dominate recall at large top_k.
-        selected_words = []
+        selected_words = [self._content_words(result) for result in selected]
         for result in sorted_results:
             if len(selected) >= top_k:
-                break
+                if prune_at_limit is None:
+                    break
+                # A single summary can displace more than Beam's spare slots.
+                # Compact once, then resume at the next unexamined candidate.
+                selected = prune_at_limit(selected)
+                prune_at_limit = None
+                if len(selected) >= top_k:
+                    break
+                # Keep checking diversity against the original batch too:
+                # later rows can change which side of a summary link wins.
             
             # Check diversity against selected
             words = self._content_words(result)
@@ -1302,6 +1431,7 @@ class PolyphonicRecallEngine:
     
     def get_stats(self) -> Dict:
         """Get engine statistics."""
+        self._ensure_borrowed_schema()
         # vector voice now queries memory_embeddings directly; surface
         # the count of embedded rows as the vector-voice signal-of-life.
         # /review caught the pre-fix behavior of returning 0 whenever

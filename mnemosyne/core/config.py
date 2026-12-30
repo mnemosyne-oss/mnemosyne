@@ -18,9 +18,15 @@ Usage:
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
+import stat
+import sys
 import threading
+import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -34,6 +40,7 @@ logger = logging.getLogger(__name__)
 # Keys that require a process restart to take effect.
 # Changing them via config.yaml at runtime will warn but not apply.
 REQUIRES_RESTART: Set[str] = {
+    "session_end_consolidation",
     "data_dir",
     "db_path",
     "home",
@@ -101,6 +108,7 @@ ENV_VAR_MAP: Dict[str, str] = {
     # Tiers
     "wm_max_items": "MNEMOSYNE_WM_MAX_ITEMS",
     "wm_ttl_hours": "MNEMOSYNE_WM_TTL_HOURS",
+    "wm_hard_expiry": "MNEMOSYNE_WM_HARD_EXPIRY",
     "wm_bump_cap_hours": "MNEMOSYNE_WM_BUMP_CAP_HOURS",
     "wm_pinned_ids": "MNEMOSYNE_WM_PINNED_IDS",
     "ep_limit": "MNEMOSYNE_EP_LIMIT",
@@ -165,7 +173,9 @@ ENV_VAR_MAP: Dict[str, str] = {
     "auto_sleep_enabled": "MNEMOSYNE_AUTO_SLEEP_ENABLED",
     "reflect_disabled_for_cron": "MNEMOSYNE_REFLECT_DISABLED_FOR_CRON",
     "reflect_max_calls_per_session": "MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION",
+    "session_end_consolidation": "MNEMOSYNE_SESSION_END_CONSOLIDATION",
     "skip_contexts": "MNEMOSYNE_SKIP_CONTEXTS",
+    "read_only_contexts": "MNEMOSYNE_READ_ONLY_CONTEXTS",
     "prefetch_content_chars": "MNEMOSYNE_PREFETCH_CONTENT_CHARS",
     "sync_turn_user_limit": "MNEMOSYNE_SYNC_TURN_USER_LIMIT",
     "sync_turn_assistant_limit": "MNEMOSYNE_SYNC_TURN_ASSISTANT_LIMIT",
@@ -247,6 +257,7 @@ DEFAULTS: Dict[str, Any] = {
     # Tiers
     "wm_max_items": 10000,
     "wm_ttl_hours": 168,
+    "wm_hard_expiry": False,
     "wm_bump_cap_hours": 24,
     "wm_pinned_ids": "",
     "ep_limit": 50000,
@@ -313,7 +324,9 @@ DEFAULTS: Dict[str, Any] = {
     "auto_sleep_enabled": True,
     "reflect_disabled_for_cron": True,
     "reflect_max_calls_per_session": 3,
+    "session_end_consolidation": True,
     "skip_contexts": "cron,flush,subagent,background,skill_loop",
+    "read_only_contexts": "",
     "prefetch_content_chars": 2000,
     "sync_turn_user_limit": 10,
     "sync_turn_assistant_limit": 10,
@@ -354,12 +367,382 @@ DEFAULTS: Dict[str, Any] = {
 }
 
 
-def _default_config_path() -> Path:
+# Opt-ins that delete data. Neither seeding nor "config migrate" may copy one
+# process's environment into the file, where it would apply to every writer.
+NEVER_SEEDED = frozenset({"wm_hard_expiry"})
+
+# Never written by _seed(): a seeded value outranks the env var for good, which
+# would silently disarm an off switch set in .env (#1571).
+UNSEEDED_KEYS = frozenset({"session_end_consolidation"})
+
+
+class ConfigReadError(OSError):
+    """config.yaml was not written because its current content is unreadable."""
+
+
+def _read_for_update(path: Path) -> Dict[str, Any]:
+    """Return the settings a write has to keep.
+
+    A missing or empty file has none. Anything that cannot be read as a mapping
+    raises: writing over it would drop every setting in it, including
+    opt-outs such as ``llm_enabled: false``.
+    """
+    import yaml
+
+    if not path.exists():
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(text)
+        # Empty and comment-only files have no value. A written-out ``null``
+        # or ``~`` is one, and is refused like any other non-mapping.
+        node = yaml.compose(text, Loader=yaml.SafeLoader) if data is None else None
+    except Exception as exc:
+        # The parser message quotes the file, which may hold keys. Leave it out.
+        mark = getattr(exc, "problem_mark", None)
+        where = f" (line {mark.line + 1})" if mark is not None else ""
+        raise ConfigReadError(
+            f"Not writing {path}: it cannot be read{where}. Fix the file and try again."
+        ) from exc
+    if data is None and (node is None or node.value == ""):
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigReadError(
+            f"Not writing {path}: it does not hold 'key: value' settings. "
+            "Fix the file and try again."
+        )
+    return data
+
+
+_ACCESS_ACL = "system.posix_acl_access"
+_NO_ATTRIBUTE = getattr(errno, "ENODATA", None)
+
+
+def _read_acl(target: Path) -> Optional[bytes]:
+    """The access list of ``target``, or None where there is none.
+
+    A Linux POSIX access ACL, a macOS ACL or a Windows DACL.
+    """
+    if sys.platform == "win32":
+        return _windows_dacl(target)
+    if sys.platform == "darwin":
+        return _mac_acl(target)
+    if not hasattr(os, "getxattr"):
+        return None
+    try:
+        return os.getxattr(target, _ACCESS_ACL)
+    except OSError as exc:
+        if exc.errno not in (_NO_ATTRIBUTE, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        return None
+
+
+_MAC_ACL_EXTENDED = 0x00000100
+
+
+def _mac_acl(target: Path) -> Optional[bytes]:
+    """The ACL of ``target`` as text, or None where there is none (macOS)."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.acl_get_file.restype = ctypes.c_void_p
+    libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    libc.acl_to_text.restype = ctypes.c_void_p
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+
+    acl = libc.acl_get_file(os.fsencode(target), _MAC_ACL_EXTENDED)
+    if not acl:
+        code = ctypes.get_errno()
+        if code in (errno.ENOENT, errno.ENOTSUP):
+            return None
+        raise OSError(code, os.strerror(code))
+    try:
+        text = libc.acl_to_text(acl, None)
+        if not text:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        try:
+            return ctypes.string_at(text)
+        finally:
+            libc.acl_free(text)
+    finally:
+        libc.acl_free(acl)
+
+
+def _copy_mac_acl(source: Optional[Path], target: Path) -> None:
+    """Give ``target`` the access list of ``source`` (macOS).
+
+    Without a source, or when the source has none, ``target`` ends up with
+    none, which drops entries its folder passed on to it.
+    """
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.acl_get_file.restype = ctypes.c_void_p
+    libc.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+    libc.acl_init.argtypes = [ctypes.c_int]
+    libc.acl_init.restype = ctypes.c_void_p
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+
+    def failed() -> OSError:
+        code = ctypes.get_errno()
+        return OSError(code, os.strerror(code))
+
+    acl = None
+    if source is not None:
+        acl = libc.acl_get_file(os.fsencode(source), _MAC_ACL_EXTENDED)
+        # ENOENT: the file has no list. ENOTSUP: its volume keeps none.
+        if not acl and ctypes.get_errno() not in (errno.ENOENT, errno.ENOTSUP):
+            raise failed()
+    wanted = bool(acl)
+    if not acl:
+        acl = libc.acl_init(0)
+        if not acl:
+            raise failed()
+    try:
+        if libc.acl_set_file(os.fsencode(target), _MAC_ACL_EXTENDED, acl) != 0:
+            if wanted or ctypes.get_errno() != errno.ENOTSUP:
+                raise failed()
+    finally:
+        libc.acl_free(acl)
+
+
+def _windows_dacl(source: Path) -> bytes:
+    """The security descriptor holding the DACL of ``source`` (Windows)."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    get_security = advapi32.GetFileSecurityW
+    get_security.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    get_security.restype = wintypes.BOOL
+
+    dacl_information = 0x00000004
+    needed = wintypes.DWORD()
+    get_security(str(source), dacl_information, None, 0, ctypes.byref(needed))
+    descriptor = ctypes.create_string_buffer(needed.value or 1)
+    if not get_security(
+        str(source), dacl_information, descriptor, needed.value, ctypes.byref(needed)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return descriptor.raw[: needed.value]
+
+
+def _create_with_windows_dacl(dacl: bytes, name: str, flags: int) -> int:
+    """Create ``name`` with ``dacl`` already on it (Windows).
+
+    Setting it at creation leaves no moment in which the draft has the
+    folder's permissions instead.
+    """
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", ctypes.c_void_p),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+
+    descriptor = ctypes.create_string_buffer(dacl, len(dacl))
+    attributes = SecurityAttributes(
+        ctypes.sizeof(SecurityAttributes), ctypes.cast(descriptor, ctypes.c_void_p), False
+    )
+    handle = create_file(
+        name,
+        0x40000000,  # GENERIC_WRITE
+        0x00000007,  # share read, write and delete
+        ctypes.byref(attributes),
+        1,  # CREATE_NEW
+        0x00000080,  # FILE_ATTRIBUTE_NORMAL
+        None,
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(handle, flags)
+
+
+def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[bytes]:
+    """Give ``temporary`` the permissions of ``target``, ACL included (Linux).
+    Returns the ACL that was copied.
+
+    With an ACL, the group bits of the mode are its mask, so a mode copied
+    without it could grant the owning group access it did not have.
+    """
+    unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP)
+    cannot_keep = f"Not writing {target}: the replacement cannot keep its access ACL."
+    try:
+        acl = _read_acl(target)
+    except OSError as exc:
+        raise OSError(exc.errno, cannot_keep) from exc
+    # The mode and the ACL have to belong together before either is applied.
+    if target.stat().st_mode != mode:
+        raise OSError(f"Not writing {target}: its permissions changed while writing.")
+    if not hasattr(os, "getxattr"):
+        os.chmod(temporary, stat.S_IMODE(mode))
+        if sys.platform == "darwin":
+            try:
+                _copy_mac_acl(target, temporary)
+            except OSError as exc:
+                raise OSError(exc.errno, cannot_keep) from exc
+        return acl
+    try:
+        if acl is not None:
+            # The ACL sets the permission bits itself. A chmod with the mode
+            # read earlier could mix two versions of the permissions.
+            os.setxattr(temporary, _ACCESS_ACL, acl)
+            special = mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
+            if special:
+                # Added to the bits the ACL just set, not to those read earlier.
+                current = stat.S_IMODE(os.stat(temporary).st_mode)
+                os.chmod(temporary, current | special)
+        else:
+            # A default ACL on the folder must not add access the file lacked.
+            try:
+                os.removexattr(temporary, _ACCESS_ACL)
+            except OSError as remove_exc:
+                if remove_exc.errno not in (_NO_ATTRIBUTE, *unsupported):
+                    raise
+            os.chmod(temporary, stat.S_IMODE(mode))
+    except OSError as exc:
+        raise OSError(exc.errno, cannot_keep) from exc
+    return acl
+
+
+def _check_unchanged(target: Path, previous: os.stat_result, acl: Optional[bytes]) -> None:
+    """Refuse to publish permissions that ``target`` no longer has."""
+    current = target.stat()
+    if current.st_nlink > 1:
+        raise OSError(f"Not writing {target}: it has gained another hard link.")
+    if (current.st_mode, current.st_uid, current.st_gid, _read_acl(target)) != (
+        previous.st_mode,
+        previous.st_uid,
+        previous.st_gid,
+        acl,
+    ):
+        raise OSError(f"Not writing {target}: its permissions changed while writing.")
+
+
+@contextmanager
+def _atomic_config_write(path: Path):
+    """Replace config.yaml in one step so readers never see a partial file.
+
+    Keeps the mode, owner, group and access list (Linux POSIX ACL, macOS ACL,
+    Windows DACL), and refuses to write when it cannot keep them or when the
+    file has other hard links. Windows has no owner check. A permission change
+    made in the instant between the last check and the swap goes unnoticed: no
+    call compares and replaces in one step.
+    """
+    target = Path(os.path.realpath(path))  # keep a symlinked config a symlink
+    staging = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        previous = target.stat()
+    except FileNotFoundError:
+        previous = None
+    if previous is not None and previous.st_nlink > 1:
+        raise OSError(
+            f"Not writing {target}: it has another hard link, which would keep "
+            "the old settings. Use a symlink to share one config."
+        )
+    # A replacement starts closed to everyone else: a reader that opened it
+    # before the permissions were copied would keep its handle.
+    create_mode = 0o666 if previous is None else 0o600
+    # An existing config is rewritten inside a folder only the owner can enter,
+    # so a grant on the draft, even a just revoked one, cannot be used before
+    # the file is published. Windows would keep the folder's ACL on the file.
+    private = previous is not None and os.name != "nt"
+    temporary = staging / target.name if private else staging
+    try:
+        if private:
+            os.mkdir(staging, 0o700)
+            if sys.platform == "darwin":
+                _copy_mac_acl(None, staging)
+
+        dacl = None
+        if previous is not None and sys.platform == "win32":
+            dacl = _windows_dacl(target)
+
+        def opener(name: str, flags: int) -> int:
+            if dacl is not None:
+                return _create_with_windows_dacl(dacl, name, flags)
+            return os.open(name, flags, create_mode)
+
+        with open(temporary, "x", encoding="utf-8", opener=opener) as handle:
+            if previous is not None:
+                if hasattr(os, "chown"):
+                    for what, uid, gid in (
+                        ("group", -1, previous.st_gid),
+                        ("owner", previous.st_uid, -1),
+                    ):
+                        try:
+                            os.chown(temporary, uid, gid)
+                        except PermissionError as exc:
+                            raise PermissionError(
+                                f"Not writing {target}: the replacement cannot keep its {what}. "
+                                "Run as the file's owner."
+                            ) from exc
+            yield handle
+        # Permissions come last: the file stays private while it is written.
+        if previous is not None:
+            acl = _copy_mode_and_acl(target, temporary, previous.st_mode)
+            if dacl is not None:
+                acl = dacl  # the draft has the list read before it was written
+        for attempt in range(5):
+            # Checked right before the swap. No call compares and replaces in
+            # one step, so a change in that instant still goes unnoticed.
+            if previous is not None:
+                _check_unchanged(target, previous, acl)
+            try:
+                os.replace(temporary, target)
+                break
+            except PermissionError:
+                # Windows refuses the swap while a reader holds the file open.
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+    finally:
+        try:
+            try:
+                temporary.unlink(missing_ok=True)
+            except PermissionError:
+                # Windows does not delete a read-only file.
+                os.chmod(temporary, stat.S_IREAD | stat.S_IWRITE)
+                temporary.unlink(missing_ok=True)
+            if private and staging.is_dir():
+                staging.rmdir()
+        except OSError:
+            # Never replace the write error with a cleanup error.
+            logger.warning("Could not remove temporary config file %s", staging, exc_info=True)
+
+
+def _default_config_path(hermes_home: Optional[str] = None) -> Path:
     """Resolve the config.yaml path."""
     data_dir = os.environ.get("MNEMOSYNE_DATA_DIR")
     if data_dir:
         return Path(data_dir) / "config.yaml"
-    hermes_home = os.environ.get("HERMES_HOME")
+    hermes_home = hermes_home or os.environ.get("HERMES_HOME")
     if hermes_home:
         return Path(hermes_home) / "mnemosyne" / "config.yaml"
     return Path.home() / ".hermes" / "mnemosyne" / "config.yaml"
@@ -460,6 +843,8 @@ class MnemosyneConfig:
             # Build the seed data: env var value if set, otherwise default
             seed_data: Dict[str, Any] = {}
             for key, default_val in DEFAULTS.items():
+                if key in UNSEEDED_KEYS | NEVER_SEEDED:
+                    continue
                 env_var = ENV_VAR_MAP.get(key)
                 if env_var and env_var in os.environ:
                     env_val = os.environ[env_var]
@@ -482,7 +867,7 @@ class MnemosyneConfig:
                     seed_data[key] = default_val
 
             self._config_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._config_path, "w") as f:
+            with _atomic_config_write(self._config_path) as f:
                 f.write("# Mnemosyne config — edit freely, hot-reload with `mnemosyne config reload`\n")
                 f.write("# Precedence: config.yaml > env vars > hardcoded defaults\n")
                 f.write("# Values below reflect your current env vars where set, otherwise defaults.\n")
@@ -718,15 +1103,8 @@ class MnemosyneConfig:
         """
         self._load_yaml()
 
-        # Read existing YAML
         import yaml
-        existing: Dict[str, Any] = {}
-        if self._config_path.exists():
-            try:
-                with open(self._config_path, "r") as f:
-                    existing = yaml.safe_load(f) or {}
-            except Exception:
-                existing = {}
+        existing = _read_for_update(self._config_path)
 
         # Set the key (flat structure for now)
         existing[key] = value
@@ -735,7 +1113,7 @@ class MnemosyneConfig:
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Write back
-        with open(self._config_path, "w") as f:
+        with _atomic_config_write(self._config_path) as f:
             yaml.dump(existing, f, default_flow_style=False, sort_keys=True)
 
         # Refresh cache
@@ -756,18 +1134,11 @@ class MnemosyneConfig:
         self._load_yaml()
 
         import yaml
-        existing: Dict[str, Any] = {}
-        if self._config_path.exists():
-            try:
-                with open(self._config_path, "r") as f:
-                    existing = yaml.safe_load(f) or {}
-            except Exception:
-                existing = {}
-
+        existing = _read_for_update(self._config_path)
         existing.update(items)
 
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._config_path, "w") as f:
+        with _atomic_config_write(self._config_path) as f:
             yaml.dump(existing, f, default_flow_style=False, sort_keys=True)
 
         self._yaml_mtime = 0.0
@@ -789,6 +1160,8 @@ class MnemosyneConfig:
         """
         migrated = []
         for config_key, env_var in ENV_VAR_MAP.items():
+            if config_key in NEVER_SEEDED:
+                continue
             val = os.environ.get(env_var)
             if val is not None and val != "":
                 self.set(config_key, val)
@@ -835,14 +1208,14 @@ def get(key: str, default: Any = None) -> Any:
     return get_config().get(key, default)
 
 
-def peek(key: str, default: Any = None) -> Any:
+def peek(key: str, default: Any = None, *, config_path: Optional[Path] = None) -> Any:
     """Read one config value without creating or seeding config.yaml.
 
     Uses the same YAML key resolution and ``config.yaml > env > default``
     precedence as :func:`get`. Suitable for import-time lookups because it
     reads the file directly without initializing the shared config instance.
     """
-    path = _default_config_path()
+    path = config_path or _default_config_path()
     try:
         # Path.exists() still propagates EACCES for an unreadable parent;
         # read-only callers must not fail on a config they cannot reach.
@@ -867,14 +1240,51 @@ def peek(key: str, default: Any = None) -> Any:
     return default
 
 
-def peek_bool(key: str, default: bool = False) -> bool:
+def peek_bool(key: str, default: bool = False, *, config_path: Optional[Path] = None) -> bool:
     """Boolean variant of :func:`peek`; never seeds config.yaml."""
-    val = peek(key)
+    val = peek(key, config_path=config_path)
     if val is None:
         return default
     if isinstance(val, bool):
         return val
     return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def confirms_opt_in(key: str) -> bool:
+    """Whether an opt-in that deletes data is still granted right now.
+
+    Like :func:`peek_bool`, but a ``config.yaml`` that exists and cannot be
+    used (unreadable, invalid, blank, not a mapping) grants nothing. A rewrite
+    truncates the file first, and falling back to the environment then could
+    override a ``false`` in it.
+    """
+    path = _default_config_path()
+    values: Dict[str, Any] = {}
+    try:
+        if path.exists():
+            import yaml
+
+            text = path.read_text(encoding="utf-8")
+            data = yaml.safe_load(text)
+            # Comments alone set no key. An explicit "null" or "~" does not count.
+            comment_only = all(
+                not line.strip() or line.lstrip().startswith("#")
+                for line in text.splitlines()
+            )
+            if not text.strip() or not (
+                isinstance(data, dict) or (data is None and comment_only)
+            ):
+                return False
+            values = _flatten_yaml(data or {})
+    except Exception:
+        return False
+    val = values[key] if key in values else os.environ.get(ENV_VAR_MAP.get(key, ""))
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def resolve_llm_enabled() -> bool:
+    """Read the global LLM switch without loading or configuring a backend."""
+    return os.environ.get("MNEMOSYNE_LLM_ENABLED", "true").lower() in ("1", "true", "yes")
 
 
 def get_int(key: str, default: int = 0) -> int:

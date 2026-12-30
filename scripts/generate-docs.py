@@ -267,7 +267,8 @@ CONFIG_DESCRIPTIONS = {
 
     # Working memory
     "wm_max_items": "Maximum rows retained in `working_memory` before eviction.",
-    "wm_ttl_hours": "Age at which a working memory row becomes eligible for consolidation or trim.",
+    "wm_ttl_hours": "TTL for working memory. Rows older than half of it are eligible for consolidation.",
+    "wm_hard_expiry": "Delete working memory older than the TTL even if it was never summarised.",
     "wm_bump_cap_hours": "Maximum window in which a recall can refresh a row's recency.",
     "wm_pinned_ids": "Comma separated memory IDs that are never evicted.",
 
@@ -302,7 +303,7 @@ CONFIG_DESCRIPTIONS = {
     "llm_fallback_api_key": "API key for the fallback chat endpoint.",
     "force_local": "Skip the remote chain and use the local GGUF model directly.",
     "sleep_prompt": "Override the consolidation summarization prompt.",
-    "host_llm_enabled": "Route LLM work through a host-registered backend. See `core/llm_backends.py`.",
+    "host_llm_enabled": "Opt in to a host-registered backend. Resolved at the start of each consolidation run.",
     "host_llm_provider": "Provider override passed to the host backend.",
     "host_llm_model": "Model override passed to the host backend.",
     "host_llm_n_ctx": "Context budget assumed for the host backend.",
@@ -337,7 +338,9 @@ CONFIG_DESCRIPTIONS = {
     "auto_sleep_enabled": "Run consolidation automatically on a background daemon.",
     "reflect_disabled_for_cron": "Skip reflection when running in a cron context.",
     "reflect_max_calls_per_session": "Maximum reflection passes per session.",
+    "session_end_consolidation": "Run consolidation when a Hermes session ends. Not written to a newly seeded `config.yaml`, so the environment variable stays effective.",
     "skip_contexts": "Comma separated host context names that should not write memories.",
+    "read_only_contexts": "Comma separated host context names where Mnemosyne allows recall and prefetch but blocks writes and consolidation.",
 
     # Prefetch and turn limits
     "prefetch_content_chars": "Truncate prefetched memory content to this many characters. `0` disables truncation.",
@@ -395,7 +398,7 @@ EFFECTIVE_DEFAULT_PROSE = {
     "vec_weight": "Recall weights resolve as `config.yaml > MNEMOSYNE_*_WEIGHT > defaults` at request time.",
     "fts_weight": "Recall weights resolve as `config.yaml > MNEMOSYNE_*_WEIGHT > defaults` at request time.",
     "importance_weight": "Recall weights resolve as `config.yaml > MNEMOSYNE_*_WEIGHT > defaults` at request time.",
-    "llm_enabled": "Note the direction: `config.py` declares this off while the module defaults it on.",
+    "llm_enabled": "The YAML default is off. The runtime environment resolver defaults to on.",
     "prefetch_content_chars": "Zero disables truncation, but a zero can still fall back to a profile limit downstream -- `0` is not always unlimited.",
     "sync_turn_user_limit": "Per-message characters, not turns: caps user content per sync turn (500 chars).",
     "sync_turn_assistant_limit": "Per-message characters, not turns: caps assistant content per sync turn (800 chars).",
@@ -705,7 +708,7 @@ def _render_config(env_map, defaults, restart, version: str, effective=None,
         "> Regenerate with `python3 scripts/generate-docs.py`.",
         "",
         "Mnemosyne reads configuration from a YAML file and from environment variables.",
-        "Precedence is **`config.yaml` > environment variable > built-in default**.",
+        "Precedence is **`config.yaml` > environment variable > built-in default**. For `host_llm_enabled`, a `false` in the active Hermes profile's `memory.mnemosyne` entry always applies, while a `true` there covers the Hermes adapter only. Otherwise Core's `config.yaml` applies.",
         "",
         "`config.yaml` lives at `$MNEMOSYNE_DATA_DIR/config.yaml`, falling back to",
         "`$HERMES_HOME/mnemosyne/config.yaml` and then `~/.hermes/mnemosyne/config.yaml`.",

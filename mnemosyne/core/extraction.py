@@ -7,7 +7,7 @@ Facts are stored as TripleStore triples, not replacements for raw text.
 
 Uses the same LLM fallback chain as local_llm.py:
 
-0. Host-provided LLM backend (when MNEMOSYNE_HOST_LLM_ENABLED=true and a
+0. Host-provided LLM backend (when host_llm_enabled resolves to true and a
    backend is registered). On host attempt with no usable output, skips
    the remote URL and goes straight to local GGUF.
 1. Remote OpenAI-compatible API (if MNEMOSYNE_LLM_BASE_URL set
@@ -612,7 +612,7 @@ def _extract_facts_impl(text: str) -> Tuple[List[str], List[Tuple[str, str, str]
     # 1. Remote LLM. Pass temperature=0.0 so the C2 determinism contract
     # holds even on the standalone remote path (where extract_facts shares
     # _call_remote_llm with summarize_memories' default of 0.3).
-    if local_llm.LLM_ENABLED and local_llm.LLM_BASE_URL:
+    if local_llm.LLM_ENABLED and local_llm.LLM_BASE_URL and not local_llm._force_local():
         diag.record_attempt("remote")
         try:
             raw_output = local_llm._call_remote_llm(prompt, temperature=0.0)
