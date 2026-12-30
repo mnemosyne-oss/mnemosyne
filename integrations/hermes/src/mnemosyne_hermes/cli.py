@@ -458,6 +458,9 @@ def _inspect_mnemosyne_pending_file(pid: str, path: Path) -> tuple[dict | None, 
         for k, v in payload.items()
         if k not in _KNOWN_PAYLOAD_KEYS and v is not None
     }
+    raw_author_id = str(record.get("author_id") or "")
+    raw_author_type = str(record.get("author_type") or "")
+    raw_storage_path = str(record.get("storage_path") or "")
     created_at = record.get("created_at")
     summary_source = raw_content if raw_content is not None else record.get("summary")
     return {
@@ -488,6 +491,10 @@ def _inspect_mnemosyne_pending_file(pid: str, path: Path) -> tuple[dict | None, 
         "channel_scope": _render_visible_text(raw_channel_scope),
         "bank_scope": _render_visible_text(raw_bank_scope),
         "raw_bank_scope": raw_bank_scope,
+        "author_id": _render_visible_text(raw_author_id),
+        "author_type": _render_visible_text(raw_author_type),
+        "storage_path": _render_visible_text(raw_storage_path),
+        "raw_session_scope": raw_session_scope,
         "memory_id": _render_visible_text(raw_memory_id),
         "replacement_id": _render_visible_text(raw_replacement_id) if raw_replacement_id is not None else "",
         "raw_payload": payload,
@@ -546,7 +553,12 @@ def _format_pending_line(
     header_parts.append(f"session={item['session_scope'] or '<active>'}")
     if item["channel_scope"]:
         header_parts.append(f"channel={item['channel_scope']}")
+    if item["author_id"] or item["author_type"]:
+        kind = f" ({item['author_type']})" if item["author_type"] else ""
+        header_parts.append(f"author={item['author_id'] or '<none>'}{kind}")
     lines = ["  " + " ".join(header_parts)]
+    if item["storage_path"]:
+        lines.append(f"    database={item['storage_path']}")
 
     raw_action = item["raw_action"]
     if raw_action == "remember":
@@ -598,6 +610,18 @@ def _format_pending_line(
     return "\n".join(lines)
 
 
+def _needs_stored_session(item: dict, default_scope: str) -> bool:
+    """True when replaying without the staging session would do the wrong thing."""
+    if item["raw_session_scope"]:
+        return False
+    if item["raw_action"] in ("forget", "invalidate"):
+        return True
+    if item["raw_action"] != "remember":
+        return False
+    scope = item["raw_scope"] if item["has_scope"] else default_scope
+    return scope != "global"
+
+
 def _parse_pending_ids(raw_ids: object) -> list[str]:
     values: list[str] = []
     if isinstance(raw_ids, str):
@@ -637,6 +661,9 @@ def _pending_json_item(item: dict) -> dict:
         "session_scope": item["session_scope"],
         "channel_scope": item["channel_scope"],
         "bank_scope": item["bank_scope"],
+        "author_id": item["author_id"],
+        "author_type": item["author_type"],
+        "storage_path": item["storage_path"],
         "memory_id": item["memory_id"],
         "replacement_id": item["replacement_id"],
         "created_at": item["created_at"],
@@ -824,6 +851,16 @@ def _handle_pending_cli(args) -> int:
     if action == "apply":
         ambiguous_legacy: bool | None = None
         for item in candidate_items:
+            if _needs_stored_session(item, default_scope):
+                preflight_failed.append({
+                    "id": item["id"],
+                    "error": (
+                        "no stored session, so it cannot be applied from the CLI. "
+                        "It stays pending: check it, discard it, and repeat the "
+                        "write in the intended session"
+                    ),
+                })
+                continue
             if explicit_bank_target is not None:
                 item["target_bank"] = explicit_bank_target
                 valid_items.append(item)
@@ -941,7 +978,12 @@ def _handle_pending_cli(args) -> int:
                     cleanup_failed.append({"id": pid, "error": cleanup_error})
                 else:
                     discarded += 1
-            except Exception as exc:
+            except BaseException as exc:
+                if not isinstance(exc, Exception):
+                    provider_mod._release_interrupted_claim(
+                        claim_path, record_path, False
+                    )
+                    raise
                 if claim_path.exists():
                     try:
                         provider_mod._restore_pending_claim(claim_path, record_path)
@@ -992,6 +1034,7 @@ def _handle_pending_cli(args) -> int:
                     _approval_token=provider_mod._HUMAN_CLI_APPROVAL_TOKEN,
                     pending_dir=pending_dir,
                     expected_digests=expected_digests,
+                    allow_retarget=explicit_bank_target is not None,
                 )
             result = json.loads(raw_result)
             applied.extend(result.get("applied") or [])

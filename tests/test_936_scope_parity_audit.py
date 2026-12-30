@@ -1009,6 +1009,14 @@ def test_replay_keeps_the_live_beam_identity(
                 {"action": "remember", "content": "authored from A", "scope": "session"},
             ])
 
+        # A record without a stored author (staged before #1616) takes the
+        # identity of the Beam that replays it.
+        for pid in pids:
+            path = tmp_path / "pending" / "memory" / f"{pid}.json"
+            record = json.loads(path.read_text())
+            record.pop("author_id", None)
+            path.write_text(json.dumps(record))
+
         with _provider(module, tmp_path, "sess-b") as prov_b:
             prov_b._beam.author_id = "bob"
             prov_b._beam.author_type = "human"
