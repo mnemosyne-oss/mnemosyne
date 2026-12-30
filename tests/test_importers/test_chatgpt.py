@@ -191,6 +191,32 @@ class TestChatGPTRoleFilteringAndTransform:
             1700000101.0, tz=timezone.utc
         ).isoformat()
 
+    def test_string_timestamps_are_normalized_and_invalid_values_omitted(self):
+        importer = ChatGPTImporter(file_path=str(FIXTURE_PATH))
+        memories = importer.transform(
+            [
+                {
+                    "record_type": "saved_memory",
+                    "role": "memory",
+                    "content": "Timestamp with offset.",
+                    "create_time": "2024-01-01T12:00:00+05:00",
+                },
+                {
+                    "record_type": "saved_memory",
+                    "role": "memory",
+                    "content": "Invalid timestamp.",
+                    "create_time": "not-a-date",
+                },
+            ]
+        )
+
+        assert memories[0]["metadata"]["create_time"] == "2024-01-01T12:00:00+05:00"
+        assert memories[0]["metadata"]["imported_at_original"] == (
+            "2024-01-01T07:00:00+00:00"
+        )
+        assert memories[1]["metadata"]["create_time"] == "not-a-date"
+        assert "imported_at_original" not in memories[1]["metadata"]
+
     def test_parsing_tolerance_nulls_multimodal_and_out_of_order(self):
         importer = ChatGPTImporter(file_path=str(FIXTURE_PATH))
         memories = importer.transform(importer.extract())

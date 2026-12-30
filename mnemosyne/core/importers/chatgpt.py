@@ -126,7 +126,17 @@ def _epoch_to_iso(value: Any) -> Optional[str]:
             return None
     if isinstance(value, str):
         text = value.strip()
-        return text or None
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = f"{text[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).isoformat()
     return None
 
 

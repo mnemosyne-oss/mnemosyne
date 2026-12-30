@@ -806,6 +806,8 @@ result = import_from_provider("hindsight", mnemosyne, file_path="export.json")
 
 Imports ChatGPT data exports (`.zip` archive, extracted directory, or `conversations.json`) through `mnemosyne.remember()` only — no direct database writes.
 
+ChatGPT export parsing runs locally and does not require a ChatGPT API key. This describes parsing only: configured API-served embeddings can send imported text to their endpoint, and a configured sync can send it to a remote peer.
+
 ```python
 from mnemosyne.core.importers import ChatGPTImporter, import_from_chatgpt
 
