@@ -145,3 +145,12 @@ def test_readable_off_setting_still_commits(tmp_path, package, how):
     assert result["statuses"] == ["stored", "ok"], result
     assert result["pending"] == 0, result
     assert result["contents"] == ["nebula bronze write", "quasar cobalt write"], result
+
+
+@pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
+def test_writes_staged_while_unreadable_apply_after_repair(tmp_path, package):
+    """Staging on "unknown" delays a write; it must not lose it."""
+    result = run_worker(tmp_path, package, "write", how="malformed", repair=True)
+    assert result["statuses"] == ["staged", "staged"], result
+    assert result["pending"] == 0, result
+    assert result["contents"] == ["nebula bronze write", "quasar cobalt write"], result

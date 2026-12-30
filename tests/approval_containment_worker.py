@@ -266,6 +266,11 @@ elif mode == "write":
             {"action": "remember", "content": "nebula bronze write"},
         ]})),
     ]
+    if options.get("repair"):
+        (root / "a/config.yaml").write_text("memory:\n  write_approval: false\n")
+        ids = [results[0]["pending_id"], *results[1]["pending_ids"]]
+        applied = json.loads(a.handle_tool_call("mnemosyne_apply_pending", {"pending_ids": ids}))
+        assert applied["failed"] == [], applied
     output = {"statuses": [r["status"] for r in results],
               "reasons": [r.get("reason") for r in results],
               "messages": [r.get("message") for r in results],
