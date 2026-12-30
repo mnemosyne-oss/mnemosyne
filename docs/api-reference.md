@@ -828,6 +828,8 @@ result = import_from_chatgpt("chatgpt-export.zip", mnemosyne)
 
 **CLI usage:**
 ```bash
+mnemosyne import --from chatgpt --file chatgpt-export.zip
+mnemosyne import --from chatgpt --input chatgpt-export.zip --include-assistant
 hermes mnemosyne import --from chatgpt --file chatgpt-export.zip
 hermes mnemosyne import --from chatgpt --file chatgpt-export.zip --include-assistant
 hermes mnemosyne import --from chatgpt --file chatgpt-export.zip --dry-run

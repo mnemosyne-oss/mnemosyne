@@ -502,7 +502,7 @@ class ChatGPTImporter(BaseImporter):
             iso_ts = _epoch_to_iso(raw_ts)
 
             metadata: Dict[str, Any] = {
-                "source": "chatgpt",
+                "source": "chatgpt-import",
                 "role": "memory" if record_type == "saved_memory" else role,
                 "record_type": record_type,
             }
@@ -522,7 +522,7 @@ class ChatGPTImporter(BaseImporter):
             memories.append(
                 {
                     "content": content,
-                    "source": "chatgpt",
+                    "source": "chatgpt-import",
                     "importance": importance,
                     "metadata": metadata,
                     "valid_until": None,

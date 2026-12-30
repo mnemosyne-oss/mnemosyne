@@ -4,7 +4,8 @@ import json
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -75,6 +76,19 @@ def _make_numbered_export(
 def _set_working_memory_limit(monkeypatch, limit: int) -> None:
     monkeypatch.setattr(beam_module, "WORKING_MEMORY_MAX_ITEMS", limit)
     monkeypatch.setattr(chatgpt_module, "WORKING_MEMORY_MAX_ITEMS", limit)
+
+
+def _fake_import_target(remember_results):
+    return SimpleNamespace(
+        session_id="chatgpt_import",
+        beam=SimpleNamespace(
+            get_working_stats=Mock(
+                return_value={"unconsolidated": 0, "pinned_unconsolidated": 0}
+            )
+        ),
+        get=Mock(return_value=None),
+        remember=Mock(side_effect=remember_results),
+    )
 
 
 class TestChatGPTActiveBranch:
@@ -179,10 +193,10 @@ class TestChatGPTRoleFilteringAndTransform:
         memories = importer.transform(importer.extract())
 
         first = memories[0]
-        assert first["source"] == "chatgpt"
+        assert first["source"] == "chatgpt-import"
         assert first["scope"] == "global"
         meta = first["metadata"]
-        assert meta["source"] == "chatgpt"
+        assert meta["source"] == "chatgpt-import"
         assert meta["conversation_id"] == "conv-branches-001"
         assert meta["conversation_title"] == "Python Tips (with edit and regenerate branches)"
         assert meta["role"] == "user"
@@ -405,6 +419,43 @@ class TestChatGPTRunAndSafety:
         assert result.failed == 0
         assert mem.beam.get_working_stats()["total"] == 0
 
+    def test_remember_none_counts_as_skipped(self):
+        mem = _fake_import_target([None, "memory-2", "memory-3", "memory-4"])
+
+        result = ChatGPTImporter(file_path=str(FIXTURE_PATH)).run(mem)
+
+        assert result.imported == 3
+        assert result.skipped == 1
+        assert result.failed == 0
+        assert mem.remember.call_count == 4
+
+    def test_record_exception_is_reported_and_processing_continues(self):
+        mem = _fake_import_target(
+            [ValueError("write rejected"), "memory-2", "memory-3", "memory-4"]
+        )
+
+        result = ChatGPTImporter(file_path=str(FIXTURE_PATH)).run(mem)
+
+        assert result.imported == 3
+        assert result.failed == 1
+        assert result.skipped == 0
+        assert "write rejected" in result.errors[0]
+        assert mem.remember.call_count == 4
+
+    def test_mixed_write_results_are_counted_and_later_records_are_attempted(self):
+        mem = _fake_import_target(
+            ["memory-1", None, RuntimeError("temporary failure"), "memory-4"]
+        )
+
+        result = ChatGPTImporter(file_path=str(FIXTURE_PATH)).run(mem)
+
+        assert result.imported == 2
+        assert result.skipped == 1
+        assert result.failed == 1
+        assert "temporary failure" in result.errors[0]
+        assert result.memory_ids == ["memory-1", "memory-4"]
+        assert mem.remember.call_count == 4
+
     def test_writes_through_remember_only_and_recallable_from_later_session(
         self, tmp_path
     ):
@@ -428,10 +479,14 @@ class TestChatGPTRunAndSafety:
         assert result.failed == 0
         assert remember_spy.call_count == 5
 
-        # Every call used scope='global' and source='chatgpt'
+        # Every call used scope='global' and source='chatgpt-import'
         for call in remember_spy.call_args_list:
-            assert call.kwargs["source"] == "chatgpt"
+            assert call.kwargs["source"] == "chatgpt-import"
             assert call.kwargs["scope"] == "global"
+
+        imported_record = import_mem.get(result.memory_ids[0])
+        assert imported_record["source"] == "chatgpt-import"
+        assert imported_record["trust_tier"] == "IMPORTED"
 
         # Recallable from a completely different future session
         later_mem = Mnemosyne(session_id="future_session_42", db_path=db_path)

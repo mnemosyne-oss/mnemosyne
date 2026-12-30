@@ -792,8 +792,47 @@ def _format_partial_omitted_field(field):
     return name
 
 
+def _cmd_import_chatgpt(args):
+    """Import a ChatGPT data export from the core CLI."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="mnemosyne import",
+        description="Import a ChatGPT data export.",
+    )
+    parser.add_argument("--from", dest="provider", required=True, choices=("chatgpt",))
+    parser.add_argument("--file", "--input", dest="file_path", required=True)
+    parser.add_argument("--include-assistant", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parsed = parser.parse_args(args)
+
+    mem = _get_memory()
+    from mnemosyne.core.importers import import_from_provider
+
+    result = import_from_provider(
+        parsed.provider,
+        mem,
+        file_path=parsed.file_path,
+        include_assistant=parsed.include_assistant,
+        dry_run=parsed.dry_run,
+    )
+    print(
+        f"ChatGPT import: {result.imported} imported, "
+        f"{result.skipped} skipped, {result.failed} failed."
+    )
+    for error in result.errors[:10]:
+        print(f"Error: {error}", file=sys.stderr)
+    if len(result.errors) > 10:
+        print(f"... and {len(result.errors) - 10} more errors", file=sys.stderr)
+    if result.failed or result.errors:
+        raise SystemExit(1)
+
+
 def cmd_import(args):
-    """Import memories from JSON."""
+    """Import memories from JSON or a supported provider."""
+    if any(arg == "--from" or arg.startswith("--from=") for arg in args):
+        _cmd_import_chatgpt(args)
+        return
     if not args:
         _usage("Usage: mnemosyne import <file.json>")
     mem = _get_memory()
@@ -2321,6 +2360,7 @@ def run_cli():
         print("  repair --report REPORT.json --select working_memory:ID [--apply]  Narrow doctor-gated repair")
         print("  export [--include-sync-events] [file.json]    Export memories")
         print("  import <file.json>                     Import memories")
+        print("  import --from chatgpt --file <export>  Import a ChatGPT export")
         print("  import-hindsight <file|url> [bank]     Import Hindsight memories")
         print("  bank list|create|delete [name]         Manage memory banks")
         print("  reindex [--db PATH|--bank NAME] [--model NAME] [--batch-size N] [--vec-type int8|float32] [--dry-run] [--yes] [--no-backup]")
