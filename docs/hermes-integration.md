@@ -649,12 +649,12 @@ Only add `--apply` after reviewing the report and dry-run output. Repair require
 
 ### Pending-write approval boundary
 
-When Hermes `memory.write_approval` resolves to enabled, `mnemosyne_remember`
-and `mnemosyne_batch` stage proposals instead of writing directly. While
-`memory.write_approval` is enabled or cannot be read, both providers hide
+When Hermes `memory.write_approval` resolves to enabled, or cannot be read,
+`mnemosyne_remember` and `mnemosyne_batch` stage proposals instead of writing
+directly. In the unreadable case the result carries
+`"reason": "write_approval_unreadable"`. In both cases the providers hide
 `mnemosyne_apply_pending` and deny even direct agent replay before pending files
-are accessed (how new writes are staged when configuration cannot be read is
-unchanged).
+are accessed.
 
 Operators can review, apply, or discard staged proposals interactively from a
 terminal:
