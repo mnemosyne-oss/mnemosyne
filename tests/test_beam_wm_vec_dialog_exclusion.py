@@ -543,7 +543,7 @@ def test_polyphonic_topic_filter_exact_equality(temp_db, monkeypatch):
         def recall(self, *, query, query_embedding, top_k,
                    default_dense_source_filter=True, source=None, topic=None,
                    episodic_where=None, episodic_params=(),
-                   scope_where=None, scope_params=()):
+                   scope_where=None, scope_params=(), min_results=None, prune_refill=None):
             self.calls += 1
             return [
                 PolyphonicResult(memory_id="topic-1", combined_score=1.0,
