@@ -7,6 +7,10 @@ and this project adheres to [SemVer](https://semver.org/) starting from v3.1.2.
 
 ## [Unreleased]
 
+### Fixed
+- **Two edge cases in the config-file permission handling (follow-up to #1569).** On macOS, a config write is now refused when an access rule was added and removed again while the list was being copied to the replacement, instead of publishing that rule. On Windows, the native file handle is closed when it cannot be turned into a file descriptor.
+- **A config rewrite keeps the file's access list on macOS and Windows.** `config set`, `config migrate` and `profile apply` replace `config.yaml`, and only the Linux ACL was carried over, so a macOS ACL or a Windows DACL was lost. A rewrite that cannot keep it is now refused. Backport of the fix from #1569.
+
 ## [4.2.6] - 2026-12-27
 
 ### Fixed

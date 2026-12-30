@@ -5,6 +5,7 @@ import os
 import struct
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,6 +24,8 @@ class FakeXattrs:
         self.get_error = get_error
         for name in ("getxattr", "setxattr", "removexattr"):
             monkeypatch.setattr(os, name, getattr(self, name), raising=False)
+        # Take the Linux path on a developer's Mac or Windows machine too.
+        monkeypatch.setattr(config_module, "sys", SimpleNamespace(platform="linux"))
 
     def getxattr(self, path, name):
         if self.get_error:
@@ -398,3 +401,24 @@ def test_special_mode_bits_survive_next_to_an_acl(config_file, monkeypatch):
 
     # The fake ACL sets no permission bits, so the draft's own 0o600 remain.
     assert os.stat(config_file).st_mode & 0o7777 == 0o4600
+
+
+def test_macos_grant_revoked_after_it_was_copied_is_refused(config_file, monkeypatch):
+    # The list on the draft, not the one read before the copy, is what gets
+    # published, so it is the one the last check has to compare.
+    monkeypatch.setattr(config_module, "sys", SimpleNamespace(platform="darwin"))
+    for name in ("getxattr", "setxattr", "removexattr"):
+        monkeypatch.delattr(os, name, raising=False)
+    monkeypatch.setattr(config_module, "_read_acl", lambda target: None)
+    monkeypatch.setattr(
+        config_module,
+        "_copy_mac_acl",
+        lambda source, target: None if source is None else b"short-lived grant",
+    )
+
+    with pytest.raises(OSError, match="permissions changed"):
+        with _atomic_config_write(Path(config_file)) as handle:
+            handle.write("a: 2\n")
+
+    with open(config_file, encoding="utf-8") as handle:
+        assert handle.read() == "a: 1\n"
