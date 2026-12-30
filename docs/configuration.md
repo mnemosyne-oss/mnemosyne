@@ -145,6 +145,13 @@ dropped:
 
 `after_filter_count` ≫ `kept_count` means the gate culled, **not** that the data is missing.
 
+For linear recall, `explain.candidates[].dense_candidate` reports whether a working-memory
+row was in the scored dense pool before fusion. A row can have `dense_candidate: true` and
+`scores.dense: 0.0` if its similarity is zero or rounds to zero. The field is omitted when
+the working-memory dense search does not complete and for candidates from other tiers.
+`explain` is a diagnostic view of one recall, not a stable contract: its fields can change
+between releases.
+
 ### Fixing it
 
 | Variable | Default | Effect |
@@ -382,6 +389,41 @@ Use a remote model instead of the local MiniCPM5-1B GGUF:
 With `MNEMOSYNE_LLM_ENABLED` enabled, Mnemosyne uses the remote endpoint when no host call was attempted, an explicit or provider-preset-resolved remote base URL is available, and `MNEMOSYNE_FORCE_LOCAL` is not enabled. A retryable failure from the primary model tries each model in `MNEMOSYNE_LLM_FALLBACK_MODELS` in order first; once every remote candidate has failed it falls back to the local GGUF backend, then AAAK encoding. An empty answer (a 2xx with no answer text) is not retried; it ends the remote stage and `last_llm_failure()` keeps the reason for the AAAK WARNING.
 
 Works with: llama.cpp server, vLLM, Ollama, LM Studio, or any OpenAI-compatible API.
+
+#### Conflict-check request options
+
+When LLM conflict detection is enabled, its prompt contains both memory texts.
+A remote configured conflict endpoint receives those texts over the network;
+SQLite storage and lexical retrieval remain local.
+
+The optional LLM conflict detector keeps its historical **512 output token** default.
+An explicitly set `MNEMOSYNE_LLM_MAX_TOKENS` also applies to conflict checks;
+unset, blank, invalid or non-positive values retain 512 **in the conflict request**.
+The consolidation module retains its separate import-time parsing and 2048
+default. A non-integer value (including whitespace-only input) set before
+`local_llm` is first imported raises `ValueError` there; this can prevent
+`sleep()` from reaching the conflict check. The conflict request's fallback
+does not repair that separate configuration error.
+
+Conflict checks also merge `MNEMOSYNE_LLM_EXTRA_BODY` last into the request,
+including provider-specific options such as `{"thinking":{"type":"disabled"}}`.
+Set the environment-only `MNEMOSYNE_CONFLICT_LLM_EXTRA_BODY` when the conflict
+endpoint needs different provider options. If unset, it inherits the shared
+`MNEMOSYNE_LLM_EXTRA_BODY`. If set, its object **replaces** the shared body;
+`{}` (or a blank value) suppresses the shared body entirely. Invalid overrides
+are ignored without falling back to shared options. This allows a separate
+conflict endpoint to avoid unsupported provider fields while consolidation
+keeps its own settings. The override does not change the token-budget fallback.
+
+As for consolidation, `messages`, `model` and `stream` are reserved and ignored;
+other fields, including `max_tokens`, can override the base request. Blank,
+malformed or non-object JSON is ignored. Nonfinite numbers (`NaN`, `Infinity`,
+`-Infinity`, or an overflowing exponent such as `1e400`) anywhere in the JSON
+cause the entire extra body to be ignored. Rejected options produce a warning
+without logging the supplied values. All three variables are read for each
+conflict request, unlike the consolidation module's import-time settings.
+This does not enable conflict detection, change endpoint selection, or extend
+its existing request deadline.
 
 #### Provider presets
 
