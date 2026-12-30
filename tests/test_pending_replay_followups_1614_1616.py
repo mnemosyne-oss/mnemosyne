@@ -119,13 +119,23 @@ def test_direct_batch_remember_stores_author(package, tmp_path, monkeypatch):
         {"action": "invalidate", "memory_id": "abc123"},
         {"action": "remember", "content": "session only", "scope": "session"},
         {"action": "remember", "content": "default scope"},
+        {"action": "remember", "content": "null scope", "scope": None},
     ],
-    ids=["forget", "invalidate", "session-remember", "default-scope-remember"],
+    ids=[
+        "forget", "invalidate", "session-remember", "default-scope-remember",
+        "null-scope-remember",
+    ],
 )
 def test_cli_refuses_session_bound_record_without_session(
     package, payload, tmp_path, monkeypatch, capsys
 ):
-    _, pending_dir, provider_mod, cli_mod = _setup(package, tmp_path, monkeypatch)
+    home, pending_dir, provider_mod, cli_mod = _setup(package, tmp_path, monkeypatch)
+    # A global default must not make an explicit null scope look global.
+    (home / "config.yaml").write_text(
+        "memory:\n  write_approval: true\n  mnemosyne:\n    default_scope: "
+        + ("global" if "scope" in payload else "session") + "\n",
+        encoding="utf-8",
+    )
     pid = provider_mod._stage_pending_write(dict(payload))
 
     assert _apply(cli_mod, monkeypatch, pid) == 1
@@ -179,6 +189,7 @@ def test_interrupt_after_write_does_not_leave_record_to_replay(
     with pytest.raises(KeyboardInterrupt):
         _apply(cli_mod, monkeypatch, pid)
     assert list(pending_dir.iterdir()) == []
+    assert "committed" in _authors(_db_files(tmp_path)[0])
 
 
 @pytest.mark.parametrize("package", PACKAGES)
@@ -194,6 +205,28 @@ def test_interrupt_during_discard_keeps_record_pending(package, tmp_path, monkey
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     with pytest.raises(KeyboardInterrupt):
         cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "discard", pid]))
+    assert (pending_dir / f"{pid}.json").exists()
+    assert list(pending_dir.glob(".*.claim")) == []
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+def test_interrupt_right_after_claim_keeps_record_pending(
+    package, tmp_path, monkeypatch
+):
+    _, pending_dir, provider_mod, cli_mod = _setup(package, tmp_path, monkeypatch)
+    pid = provider_mod._stage_pending_write(
+        {"content": "claimed", "scope": "global"}, session_scope="s1"
+    )
+    rename = Path.rename
+
+    def rename_then_interrupt(self, target):
+        rename(self, target)
+        if str(target).endswith(".claim"):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "rename", rename_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _apply(cli_mod, monkeypatch, pid)
     assert (pending_dir / f"{pid}.json").exists()
     assert list(pending_dir.glob(".*.claim")) == []
 
@@ -233,6 +266,10 @@ def test_apply_refuses_another_database(package, tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize("package", PACKAGES)
 def test_explicit_bank_retargets_another_database(package, tmp_path, monkeypatch):
     home, _, provider_mod, cli_mod = _setup(package, tmp_path, monkeypatch)
-    pid, _ = _stage_in_data_dir(provider_mod, tmp_path, monkeypatch)
+    pid, staged_db = _stage_in_data_dir(provider_mod, tmp_path, monkeypatch)
     monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(home / "mnemosyne" / "data"))
     assert _apply(cli_mod, monkeypatch, pid, "--bank", "default") == 0
+    stored_in = [
+        db for db in _db_files(tmp_path) if "embedded fact" in _authors(db)
+    ]
+    assert stored_in and staged_db not in stored_in

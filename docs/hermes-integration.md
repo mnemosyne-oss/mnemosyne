@@ -683,12 +683,14 @@ confirmation step, not a security boundary: it stops the agent from approving
 its own writes through the memory tools, but not an agent that can run shell
 commands or code as the same user. Other durable mutation tools retain their
 existing gating.
-A record keeps the author identity of the session that staged it, and applying
-it stores that author. It also records the database it was staged for: replay
+A `remember` record keeps the author identity of the session that staged it, if
+the provider could resolve one, and applying it stores that author. A record also records the database it was staged for: replay
 into another database is refused unless `apply` names a target with `--bank`.
 Records staged by 4.0.0b2 or older have no session. The CLI leaves their
 `forget`, `invalidate` and session-scoped `remember` operations pending. Ctrl+C
-during `apply` or `discard` leaves an unfinished record pending.
+during `apply` or `discard` leaves the record pending unless its write had
+already returned. An operation interrupted during the write can therefore still
+be listed although it took effect.
 
 Disabling approval restores agent writes and compatibility replay; it must not
 be presented as a human approval action. See the integration README's

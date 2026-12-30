@@ -313,6 +313,10 @@ def _claim_pending_record(record_path: Path) -> Optional[Path]:
             exc,
         )
         raise PendingClaimError(str(exc)) from exc
+    except BaseException:
+        # Ctrl+C right after the rename, before the caller holds the claim.
+        _release_interrupted_claim(claim_path, record_path, False)
+        raise
     return claim_path
 
 

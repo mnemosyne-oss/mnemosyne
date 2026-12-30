@@ -426,7 +426,7 @@ def _format_pending_line(
         header_parts.append(f"author={item['author_id'] or '<none>'}{kind}")
     lines = ["  " + " ".join(header_parts)]
     if item["storage_path"]:
-        lines.append(f"    database={item['storage_path']}")
+        lines.append(f"    staged_database={item['storage_path']}")
 
     raw_action = item["raw_action"]
     if raw_action == "remember":
@@ -486,8 +486,8 @@ def _needs_stored_session(item: dict, default_scope: str) -> bool:
         return True
     if item["raw_action"] != "remember":
         return False
-    scope = item["raw_scope"] if item["has_scope"] else default_scope
-    return scope != "global"
+    # Mirror replay, which keeps an explicit null instead of the default.
+    return item["raw_payload"].get("scope", default_scope) != "global"
 
 
 def _parse_pending_ids(raw_ids: object) -> list[str]:
