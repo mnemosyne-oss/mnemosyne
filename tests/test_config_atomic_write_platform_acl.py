@@ -64,6 +64,30 @@ def test_windows_dacl_is_on_the_draft_and_the_new_file(config_file, protected):
     assert config_file.read_text(encoding="utf-8") == "a: 2\n"
 
 
+@windows_only
+def test_windows_draft_handle_is_closed_when_it_cannot_be_wrapped(config_file, monkeypatch):
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    handles = []
+
+    def refuse(handle, flags):
+        handles.append(handle)
+        raise OSError("no free file descriptor")
+
+    monkeypatch.setattr(msvcrt, "open_osfhandle", refuse)
+
+    with pytest.raises(OSError, match="no free file descriptor"):
+        with _atomic_config_write(config_file):
+            pass
+
+    query = ctypes.WinDLL("kernel32", use_last_error=True).GetHandleInformation
+    query.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    assert not query(handles[0], ctypes.byref(wintypes.DWORD()))
+    assert config_file.read_text(encoding="utf-8") == "a: 1\n"
+
+
 @macos_only
 def test_macos_acl_is_carried_to_the_new_file(config_file):
     _run("chmod", "+a", "user:nobody deny read", str(config_file))
