@@ -13777,9 +13777,10 @@ class BeamMemory:
                 "embedding_query_prefix": os.environ.get("MNEMOSYNE_EMBEDDING_QUERY_PREFIX", ""),
                 "beam_optimizations": _BEAM_MODE,
                 # Invalidate cached polyphonic entries predating gated RRF
-                # fusion and weighted diversity. Keep linear keys stable.
+                # fusion, weighted diversity and the duplicate refill (#1283).
+                # Keep linear keys stable.
                 "polyphonic_recall": (
-                    "gated_memoria_weighted_rrf"
+                    "gated_memoria_weighted_rrf_refill"
                     if os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1"
                     else False
                 ),
@@ -14478,11 +14479,43 @@ class BeamMemory:
             result.content = _cap_recall_content(row["content"])
             return row["score"]
 
+        selected_rows = {}
+
+        def collect_rows(results):
+            rows = {}
+            for result in results:
+                mid = result.memory_id
+                if mid in selected_rows:
+                    continue
+                row = ranked_rows.get(mid)
+                if row is None:
+                    row = make_recall_row(result)
+                if row is not None:
+                    rows[mid] = row
+            return rows
+
+        def prune_refill(results):
+            # Only reuse slots if summary dedup exhausts the 2x reserve.
+            batch = collect_rows(results)
+            kept = self._dedup_cross_tier_summary_links(list(batch.values()))
+            # Retain the full batch for final scoring. A later, stronger
+            # source can defeat a summary and restore its earlier sources.
+            selected_rows.update(batch)
+            if len(kept) >= top_k:
+                return results
+            kept_ids = {(row["tier"], row["id"]) for row in kept}
+            return [r for r in results if (row := batch.get(r.memory_id)) is not None
+                    and (row["tier"], row["id"]) in kept_ids]
+
         try:
             polyphonic_results = engine.recall(
                 query=query,
                 query_embedding=query_embedding,
                 top_k=top_k * 2,  # over-fetch for filter dropouts
+                # ...but widen a duplicate-filled voice only when the caller's
+                # own top_k would otherwise come up short (#1283).
+                min_results=top_k,
+                prune_refill=prune_refill,
                 # Explicit source=/topic= filters must not be pre-empted by
                 # the default dense-source exclusion (dialog / honcho /
                 # consolidated rows) inside the vector voice — the caller
@@ -14526,13 +14559,8 @@ class BeamMemory:
             getattr(engine, "last_call_fallback", {"em": False, "wm": False})
         )
 
-        final = []
-        for result in polyphonic_results:
-            row = ranked_rows.get(result.memory_id)
-            if row is None:
-                row = make_recall_row(result)
-            if row is not None:
-                final.append(row)
+        selected_rows.update(collect_rows(polyphonic_results))
+        final = list(selected_rows.values())
 
         # Re-sort post-multiplier composition so the final order reflects
         # both RRF and the veracity/tier weights.
