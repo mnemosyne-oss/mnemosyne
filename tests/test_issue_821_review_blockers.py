@@ -710,10 +710,24 @@ unsupported_pending = module._stage_pending_write({
     "tool": "mnemosyne_batch", "action": "unsupported",
     "content": "allowed but unsupported",
 })
-approved_update_apply = json.loads(provider.handle_tool_call(
-    "mnemosyne_apply_pending",
-    {"pending_ids": approved_pending_ids + [unsupported_pending]},
-))
+# Explicit approval-OFF compatibility replay for write-policy validation.
+config_file = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+previous_config = config_file.read_text() if config_file.exists() else None
+config_file.write_text("memory:\\n  write_approval: false\\n")
+previous_load = hc.load_config
+hc.load_config = lambda: {"memory": {"write_approval": False}}
+try:
+    approved_update_apply = json.loads(provider.handle_tool_call(
+        "mnemosyne_apply_pending",
+        {"pending_ids": approved_pending_ids + [unsupported_pending]},
+    ))
+finally:
+    hc.load_config = previous_load
+    if previous_config is None:
+        config_file.unlink()
+    else:
+        config_file.write_text(previous_config)
+
 non_content = json.loads(provider.handle_tool_call("mnemosyne_batch", {"operations": [
     {"action": "update", "memory_id": allowed_id, "importance": 0.9},
     {"action": "forget", "memory_id": allowed_id},
@@ -729,9 +743,23 @@ rejected_pending = module._stage_pending_write({
 allowed_pending = module._stage_pending_write({
     "tool": "mnemosyne_remember", "content": "allowed pending content"
 })
-apply_response = provider.handle_tool_call(
-    "mnemosyne_apply_pending", {"pending_ids": [rejected_pending, allowed_pending]}
-)
+# Explicit approval-OFF compatibility replay for write-policy validation.
+config_file = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+previous_config = config_file.read_text() if config_file.exists() else None
+config_file.write_text("memory:\\n  write_approval: false\\n")
+previous_load = hc.load_config
+hc.load_config = lambda: {"memory": {"write_approval": False}}
+try:
+    apply_response = provider.handle_tool_call(
+        "mnemosyne_apply_pending", {"pending_ids": [rejected_pending, allowed_pending]}
+    )
+finally:
+    hc.load_config = previous_load
+    if previous_config is None:
+        config_file.unlink()
+    else:
+        config_file.write_text(previous_config)
+
 print(json.dumps({
     "remember": json.loads(remember),
     "batch": json.loads(batch),
@@ -822,7 +850,7 @@ def test_write_approval_rejects_before_pending_persistence(
     )
     assert payload["approved_update_batch"]["staged_count"] == 3
     assert payload["approved_update_batch"]["message"] == (
-        "3 writes staged for approval. Use mnemosyne_apply_pending to commit."
+        "Not saved yet. 3 writes are staged. They wait for human approval and cannot be applied from inside the agent. Tell the user they are pending, not saved."
     )
     assert payload["approved_update_batch"]["pending_ids"] == [
         result["pending_id"] for result in payload["approved_update_batch"]["results"]
@@ -918,9 +946,22 @@ def stage(action, memory_id, **payload):
 
 
 def apply(pending_id):
-    return json.loads(provider.handle_tool_call(
-        "mnemosyne_apply_pending", {"pending_ids": [pending_id]}
-    ))
+    # This tests retry/cleanup under explicitly disabled approval, not authorization.
+    config_file = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+    previous_config = config_file.read_text() if config_file.exists() else None
+    config_file.write_text("memory:\\n  write_approval: false\\n")
+    previous_load = hc.load_config
+    hc.load_config = lambda: {"memory": {"write_approval": False}}
+    try:
+        return json.loads(provider.handle_tool_call(
+            "mnemosyne_apply_pending", {"pending_ids": [pending_id]}
+        ))
+    finally:
+        hc.load_config = previous_load
+        if previous_config is None:
+            config_file.unlink()
+        else:
+            config_file.write_text(previous_config)
 
 
 def exists(pending_id):

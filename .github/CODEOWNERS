@@ -2,19 +2,19 @@
 # These owners will be the default owners for everything in the repo.
 # The Project Lead has final say on core architecture (see MAINTAINERS.md).
 
-# Default: both maintainers review
-*                           @AxDSan @dplush
+# Default: the co-maintainer reviews
+*                           @dplush
 
 # Core architecture (Project Lead retains final authority)
-mnemosyne/core/beam.py      @AxDSan
-mnemosyne/core/banks.py     @AxDSan
-mnemosyne/core/profiles.py  @AxDSan
+mnemosyne/core/beam.py      @dplush
+mnemosyne/core/banks.py     @dplush
+mnemosyne/core/profiles.py  @dplush
 
 # Integrations and tooling (Co-Maintainer can drive)
-hermes_memory_provider/     @dplush @AxDSan
-integrations/               @dplush @AxDSan
-scripts/                    @dplush @AxDSan
+hermes_memory_provider/     @dplush
+integrations/               @dplush
+scripts/                    @dplush
 
-# Docs and tests (either can approve)
-docs/                       @AxDSan @dplush
-tests/                      @AxDSan @dplush
+# Docs and tests
+docs/                       @dplush
+tests/                      @dplush

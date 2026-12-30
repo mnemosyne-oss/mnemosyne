@@ -137,13 +137,19 @@ This is how Hermes builds memory from what it says *and* what it does.
 
 Explicit `mnemosyne_recall` is intentional — agents decide when to recall, what scope, and how many results. In addition, the provider performs **automatic pre-turn prefetch**: before an LLM call it injects relevant memories into the prompt as a `## Mnemosyne Context` block. Prefetch is deliberately conservative and is not "automatic retrieval dumping context into every prompt." For ordinary working/episodic memories, it applies a lexical gate — a memory must share multiple distinctive non-generic terms with the query and meet a minimum query-coverage fraction — before silent injection. Linear recall results must additionally clear per-signal signal and score floors, which favors distilled facts and preferences over raw transcripts. Under `MNEMOSYNE_POLYPHONIC_RECALL=1`, results ranked by the polyphonic engine (RRF over vector/graph/fact/temporal voices) pass the lexical gate without the linear score floors, so raw `[USER]` conversation transcripts surface in prefetch too.
 
-For explicit `mnemosyne_recall`, nonblank `from_date`, `to_date` and `source`
-filter ordinary memories in the private bank and in the shared bank when
-shared reads are enabled. Dates refer to when the memory was written.
-`to_date` includes the whole final day, and a nonblank `source` matches the
-stored tag verbatim. Structured MEMORIA supplements can still appear in
-filtered results. Standalone Hermes omits canonical enrichment on filtered
-calls. Use `mnemosyne_recall_canonical` to query canonical facts directly.
+For explicit `mnemosyne_recall`, nonblank `from_date`, `to_date`, `source`,
+`veracity` and `memory_type` filter ordinary memories in the private bank and
+in the shared bank when shared reads are enabled. Dates refer to when the
+memory was written. `to_date` includes the whole final day, a nonblank `source`
+matches the stored tag verbatim, and `veracity` / `memory_type` match the
+recorded confidence label and content classification. Filtering by `veracity`
+or `memory_type` requires a Core release that enforces both labels across
+episodic fact matches, linear FTS pools and opt-in fact recall; against an
+older Core (`4.0.0`–`4.2.5`), the provider fails closed with an upgrade error
+instead of returning unfiltered matches. Structured MEMORIA supplements can
+still appear in filtered results. Standalone Hermes omits canonical enrichment
+on filtered calls. Use `mnemosyne_recall_canonical` to query canonical facts
+directly.
 
 Automatic **canonical prefetch** has a separate admission and ranking path. Its default generic-token set excludes a bounded German function-word vocabulary, including `für`, `muss`, and the forms `neue`, `neuen`, `neuer`, `neuem`, and `neues`, and a bounded English closed-class vocabulary such as `with`, `that`, `can`, `too`, `not` and contraction stems like `isn` (from `isn't`). These matches do not count as distinctive evidence. English words that double as names, nouns or dates in personal banks (`will`, `may`, `well`, `done`, `mine`, `don`) stay eligible. This is not universal language detection or compound matching: names made entirely of excluded words, such as `Oder` or `Die Neue`, can be omitted from automatic context. Explicit canonical recall/search remains available for those names under its existing defaults.
 
@@ -174,14 +180,38 @@ individual operation; empty values preserve the active session. A configured
 session changes, so a branch or compression switch does not adopt the child
 session ID.
 
-A configured skip context (`subagent`, `cron`, `flush`, `background`, or
-`skill_loop` by default) intentionally receives no private Beam. If an existing
+Unless explicitly enabled as read-only, a configured skip context (`subagent`,
+`cron`, `flush`, `background`, or `skill_loop` by default) receives no private Beam.
+If an existing
 primary provider instance is re-initialized under one of those contexts, it must
 clear the live Beam to prevent writes into the wrong session. That transition
 emits a warning, returns `reason_code="reset_by_reinit"` from memory tools, and
 shows an `UNAVAILABLE` prompt notice. Re-initialize the provider in a primary
 context to recover. A provider that starts directly in a skip context remains
 silent and returns `reason_code="skipped_context"`.
+
+### Read-only contexts
+
+Enable memory recall and prefetch for scheduled runs in Hermes `config.yaml`.
+
+```yaml
+memory:
+  mnemosyne:
+    read_only_contexts: cron
+```
+
+The scalar `cron` works with or without PyYAML. For an environment-based
+configuration, set `MNEMOSYNE_READ_ONLY_CONTEXTS=cron`.
+
+An explicitly read-only context takes precedence over `skip_contexts` and
+opens a private Beam. Recall does not update recall counters. The provider
+blocks write tools (including sync and persona changes), automatic turn
+capture, mirrored writes, and session-end consolidation in that context.
+Opening the database can still create or migrate its schema.
+
+Shared-bank reads in read-only contexts require `shared_surface_read: true`
+under `memory.mnemosyne`. This setting enables shared-result merging and
+makes the shared recall and stats tools eligible for the configured tool list.
 
 ### Machine notice filtering
 
@@ -212,6 +242,27 @@ the lifecycle, and a handle whose `close()` raised stays cached so a later call
 can retry. The module first shipped in Core `4.0.0b6`; the standalone `0.7.7` package
 requires Core `4.0.0` final. Legacy pairs retained through explicit
 adoption can predate that module; their cleanup keeps the fail-soft fallback.
+
+To stop the pass that runs when a session ends, for example when only a
+scheduler should consolidate, turn it off:
+
+```yaml
+memory:
+  mnemosyne:
+    session_end_consolidation: false
+```
+
+`MNEMOSYNE_SESSION_END_CONSOLIDATION=false` does the same if it is set before
+the provider initializes. Auto-sleep has its own switch (`auto_sleep`).
+
+A value in either `config.yaml` (Hermes, or Mnemosyne's own
+`mnemosyne/config.yaml` under the Hermes home, or
+`$MNEMOSYNE_DATA_DIR/config.yaml` when that variable is set) takes precedence
+over the environment variable. Older
+Core releases created the Mnemosyne file automatically with
+`reflect_max_calls_per_session: 3`, which hides
+`MNEMOSYNE_REFLECT_MAX_CALLS_PER_SESSION`. At startup the provider logs both
+settings with their source and warns about an ignored environment variable.
 
 Hermes logs the consolidation outcome, elapsed time, and available counts in
 a `worker finished` message. Non-error outcomes require `INFO` logging.
@@ -522,6 +573,22 @@ cd mnemosyne
 
 ## Configuration
 
+### Pending-write containment
+
+With Hermes `memory.write_approval: true`, `mnemosyne_remember` and
+`mnemosyne_batch` stage proposals. The model cannot apply them: both Hermes
+providers omit `mnemosyne_apply_pending` from tool discovery and reject normal
+or direct replay calls before accessing pending files. Proposals remain pending
+and are not available through ordinary memory recall until committed.
+
+This is temporary containment for #944, not a working human approval UI. No
+authenticated human replay path is supplied here. Do not turn approval off as
+an approval step: doing so re-enables agent writes and compatibility replay.
+If the approval setting cannot be read, for example because `config.yaml` is
+damaged, replay is denied as well. How writes are staged in that state, and
+other durable mutation tools, are unchanged; this does not guarantee approval of every persistent change.
+
+
 No required config. Everything defaults to `~/.mnemosyne/`. Optional overrides:
 
 | Variable | Default | Description |
@@ -562,7 +629,9 @@ and provider 0.7.7; no fallback retry against an incompatible core signature is 
 
 An explicit LLM preview overrides `MNEMOSYNE_LLM_CONFLICT_DETECTION` for that
 preview only, never the default-off cross-session gate. Apply still honors the
-LLM detection flag and retains the existing heuristic behavior when it is off.
+LLM detection flag: when it is off, candidate pairs are only counted and no
+memory is superseded. Every supersession is recorded in `memory_validations` in
+the same transaction.
 Apply and evaluated preview reserve **one reflection invocation**, not one slot
 per pair or a dollar budget. Exhausted quota or a cron-disabled reflection
 context returns `skipped` before core execution. This corrects the standalone

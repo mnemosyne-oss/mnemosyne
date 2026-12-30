@@ -89,6 +89,45 @@ def _config_schema(module):
 
 
 @pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
+def test_cjk_bigram_prefetch_keeps_only_the_relevant_long_note(
+    provider_modules, provider_name, tmp_path, monkeypatch,
+):
+    from mnemosyne.core.beam import BeamMemory
+
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    query = "定時実行のバッチが前回の処理と重なって二重に動かないようにするには、どんな方法がありますか？"
+    relevant = (
+        "cronジョブの重複実行対策として、ジョブ開始時にファイルロックを使い排他制御を行う。"
+        "ロック取得に失敗した場合は前回の実行が残っているとみなし、そのまま終了してログに警告を出力する。"
+        "実行時間が長引くケースに備え、タイムアウトは三十分に設定する。"
+        "定義は毎日二時に起動し、同一ホストで複数台が動く場合は対象ホストを限定すること。"
+    )
+    unrelated = (
+        "蘭の栽培では日照と通風を確保し、鉢土の表面が乾いてから水を与える。"
+        "春になると植え替えを行い、鉢底の石を入れ替える。温室では新芽が傷つかないように棚の位置や照明を調整する。",
+        "博物館の展示室には陶器や木彫の資料が多数並べられ、入口では来場者に案内図を配布する。"
+        "展示替えの前には保存状態を確認し、照明の明るさと湿度を記録する。解説文の翻訳は学芸員が確認する。",
+    )
+    provider = provider_modules[provider_name].MnemosyneMemoryProvider()
+    memory = BeamMemory(session_id="cjk-prefetch", db_path=tmp_path / "prefetch.db")
+    provider._beam = memory
+    try:
+        target = memory.remember(relevant, source="fact", scope="session", importance=0.9)
+        assert target
+        for note in unrelated:
+            assert memory.remember(note, source="fact", scope="session", importance=0.9)
+
+        block = provider.prefetch(query)
+        assert "ファイルロック" in block
+        assert "蘭の栽培" not in block
+        assert "博物館の展示室" not in block
+        assert provider.prefetch("月面の養蜂場で使う耐火レンガの選定") == ""
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
 def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, tmp_path):
     from mnemosyne.core.beam import BeamMemory
 
@@ -103,28 +142,55 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
         "An orchid from Borneo was recorded under a newly revised genus.",
         source=" decision ",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
     )
     matching_shared = shared.remember(
         "The orchid exhibition opens downtown on Tuesday with a brass quartet.",
         source=" decision ",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
     )
     wrong_source = shared.remember(
         "The carpenter carved an orchid into the cedar headboard as a wedding gift.",
         source="decision",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
+    )
+    wrong_veracity = shared.remember(
+        "A botanical orchid sketchbook sits behind the conservatory bench.",
+        source=" decision ",
+        scope="global",
+        veracity="inferred",
+        memory_type="artifact",
+    )
+    wrong_type = shared.remember(
+        "The orchid catalog error note was appended to the archival binder.",
+        source=" decision ",
+        scope="global",
+        veracity="stated",
+        memory_type="error",
     )
     too_late = shared.remember(
         "Dried orchid roots form the base of a traditional summer drink.",
         source=" decision ",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
     )
     too_early = shared.remember(
         "Our orchid label shows the location of the inventory binder.",
         source=" decision ",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
     )
-    assert all((matching_private, matching_shared, wrong_source, too_late, too_early))
+    assert all((
+        matching_private, matching_shared, wrong_source, wrong_veracity,
+        wrong_type, too_late, too_early,
+    ))
     private.conn.execute(
         "UPDATE working_memory SET timestamp = ? WHERE id = ?",
         ("2026-09-10T12:00:00+00:00", matching_private),
@@ -134,6 +200,8 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
         [
             ("2026-09-10T12:00:00+00:00", matching_shared),
             ("2026-09-10T12:00:00+00:00", wrong_source),
+            ("2026-09-10T12:00:00+00:00", wrong_veracity),
+            ("2026-09-10T12:00:00+00:00", wrong_type),
             ("2026-09-12T12:00:00+00:00", too_late),
             ("2026-09-09T12:00:00+00:00", too_early),
         ],
@@ -144,17 +212,34 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
     args = {"query": "orchid", "limit": 10}
     try:
         unfiltered = json.loads(provider.handle_tool_call(
-            "mnemosyne_recall", {**args, "from_date": "", "source": " "}
+            "mnemosyne_recall", {**args, "from_date": "", "source": " ", "veracity": "", "memory_type": " "}
         ))
         assert {row["id"] for row in unfiltered["results"]} == {
-            matching_private, matching_shared, wrong_source, too_late, too_early,
+            matching_private, matching_shared, wrong_source, wrong_veracity,
+            wrong_type, too_late, too_early,
         }
+
+        common_matches = {matching_private, matching_shared, wrong_source, too_late, too_early}
+        for label_filter, expected in (
+            ({"veracity": " stated "}, common_matches | {wrong_type}),
+            ({"memory_type": " artifact "}, common_matches | {wrong_veracity}),
+        ):
+            single_filter = json.loads(provider.handle_tool_call(
+                "mnemosyne_recall", {**args, **label_filter, "explain": True},
+            ))
+            assert "error" not in single_filter, single_filter
+            assert {row["id"]: row["bank"] for row in single_filter["results"]} == {
+                row_id: "private" if row_id == matching_private else "surface"
+                for row_id in expected
+            }, label_filter
 
         filtered = json.loads(provider.handle_tool_call("mnemosyne_recall", {
             **args,
             "from_date": "2026-09-10",
             "to_date": "2026-09-11",
             "source": " decision ",
+            "veracity": " stated ",
+            "memory_type": " artifact ",
             "explain": True,
         }))
         assert {row["id"] for row in filtered["results"]} == {
@@ -169,6 +254,8 @@ def test_recall_applies_filters_to_shared_bank(provider_modules, provider_name, 
     {"source": "decision"},
     {"from_date": "2026-09-10"},
     {"to_date": "2026-09-11"},
+    {"veracity": "stated"},
+    {"memory_type": "artifact"},
 ])
 def test_filtered_standalone_recall_skips_canonical_enrichment(
     provider_modules, tmp_path, effective_filter,
@@ -188,6 +275,8 @@ def test_filtered_standalone_recall_skips_canonical_enrichment(
         "The orchid exhibition announced an evening tour with a brass quartet.",
         source="decision",
         scope="global",
+        veracity="stated",
+        memory_type="artifact",
     )
     assert private_id
     memory.conn.execute(
@@ -205,11 +294,82 @@ def test_filtered_standalone_recall_skips_canonical_enrichment(
     try:
         assert any(row["tier"] == "canonical" for row in recall({}))
         assert any(row["tier"] == "canonical" for row in recall(
-            {"source": " ", "from_date": "", "to_date": "\t"}
+            {"source": " ", "from_date": "", "to_date": "\t", "veracity": " ", "memory_type": ""}
         ))
         filtered = recall(effective_filter)
         assert any(row.get("id") == private_id for row in filtered)
         assert all(row["tier"] != "canonical" for row in filtered)
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("provider_name", ("hermes_memory_provider", "mnemosyne_hermes"))
+@pytest.mark.parametrize(("label_filters", "expected_labels"), [
+    pytest.param({"veracity": "stated"}, ("eligible", "wrong_type"), id="veracity-only"),
+    pytest.param({"memory_type": "instruction"}, ("eligible", "wrong_veracity"), id="memory-type-only"),
+    pytest.param({"veracity": "stated", "memory_type": "instruction"}, ("eligible",), id="both-labels"),
+])
+def test_recall_label_filters_enforce_episodic_facts_and_guard_older_core(
+    provider_modules, provider_name, tmp_path, monkeypatch, label_filters, expected_labels,
+):
+    from mnemosyne.core.beam import BeamMemory
+
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    provider = provider_modules[provider_name].MnemosyneMemoryProvider()
+    memory = BeamMemory(session_id="test", db_path=tmp_path / "episodic_facts.db")
+    provider._beam = memory
+    cases = (
+        ("eligible", "The guide stored the paper ledger in the north cabinet.", "stated", "instruction"),
+        ("wrong_veracity", "The assistant placed the blue envelope on the desk.", "inferred", "instruction"),
+        ("wrong_type", "The supervisor checked the backup copy before breakfast.", "stated", "artifact"),
+    )
+    ids = {}
+    for label, content, veracity, memory_type in cases:
+        mid = memory.consolidate_to_episodic(content, [], source="decision", scope="global")
+        assert mid
+        memory.conn.execute(
+            "UPDATE episodic_memory SET veracity = ?, memory_type = ? WHERE id = ?",
+            (veracity, memory_type, mid),
+        )
+        assert memory.annotations.add(
+            memory_id=mid, kind="fact", value="The orchid collection was catalogued.",
+        )
+        ids[label] = mid
+    memory.conn.commit()
+
+    try:
+        filtered = json.loads(provider.handle_tool_call("mnemosyne_recall", {
+            "query": "orchid",
+            "limit": 10,
+            **label_filters,
+        }))
+        assert "error" not in filtered
+        assert {row["id"] for row in filtered["results"]} == {ids[label] for label in expected_labels}
+        assert all(row["tier"] == "episodic" and row.get("fact_match") for row in filtered["results"])
+
+        # Simulate Core 4.0.0 (ee74fb1), where fact_recall lacked veracity/memory_type
+        # and episodic fact matches bypassed both label predicates.
+        def legacy_fact_recall(query: str, top_k: int = 30):
+            return []
+
+        monkeypatch.setattr(memory, "fact_recall", legacy_fact_recall)
+        blocked = json.loads(provider.handle_tool_call("mnemosyne_recall", {
+            "query": "orchid",
+            "limit": 10,
+            **label_filters,
+        }))
+        assert "error" in blocked
+        assert "mnemosyne-memory" in blocked["error"]
+        assert "results" not in blocked
+
+        # Unfiltered calls continue working against the older Core signature.
+        unfiltered = json.loads(provider.handle_tool_call("mnemosyne_recall", {
+            "query": "orchid",
+            "limit": 10,
+        }))
+        assert "error" not in unfiltered
+        assert {row["id"] for row in unfiltered["results"]} == set(ids.values())
     finally:
         provider.shutdown()
 
