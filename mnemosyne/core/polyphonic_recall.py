@@ -286,12 +286,12 @@ class PolyphonicRecallEngine:
             candidates = set(combined)
             if scope_where is not None:
                 self._drop_out_of_scope(combined, scope_where, scope_params)
-            self._hydrate_result_content(combined)
             return combined, candidates
 
         vector_results = vector_voice(voice_limit)
         temporal_results = temporal_voice(voice_limit)
         combined, seen = fuse(vector_results, temporal_results)
+        self._hydrate_result_content(combined)
 
         # Diversity re-rank
         selected = self._diversity_rerank(combined, top_k, score=diversity_score)
@@ -317,6 +317,7 @@ class PolyphonicRecallEngine:
             if widen_temporal:
                 temporal_results = temporal_voice(refill_limit)
             refill, _ = fuse(vector_results, temporal_results, seen)
+            self._hydrate_result_content(refill, strict=True)
             return self._diversity_rerank(
                 refill, top_k, score=diversity_score, accepted=selected,
                 prune_at_limit=prune_refill)
@@ -1254,7 +1255,9 @@ class PolyphonicRecallEngine:
             if own_conn:
                 conn.close()
 
-    def _hydrate_result_content(self, results: Dict[str, PolyphonicResult]) -> None:
+    def _hydrate_result_content(
+        self, results: Dict[str, PolyphonicResult], *, strict: bool = False
+    ) -> None:
         """Attach source content before applying content-based diversity ranking."""
         if not results:
             return
@@ -1287,6 +1290,12 @@ class PolyphonicRecallEngine:
                             chunk,
                         ).fetchall()
                     except sqlite3.OperationalError:
+                        # Standalone stores may lack a tier. A failed read of an
+                        # existing tier must abort refill before diversity ranking.
+                        if strict and conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                        ).fetchone() is not None:
+                            raise
                         break
                     for row in rows:
                         result = results.get(row["id"])

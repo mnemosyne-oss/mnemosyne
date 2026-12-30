@@ -227,6 +227,41 @@ def test_failed_temporal_refill_keeps_first_pass(beam, monkeypatch):
     assert any(row["content"].startswith(FAMILY) for row in results)
 
 
+def test_failed_refill_hydration_keeps_first_pass(beam, tier):
+    _seed(beam, tier, DUPLICATES, distinct=3)
+    engine = beam._get_polyphonic_engine()
+    healthy = beam.recall("dark mode editor", top_k=3)
+    assert [row["content"] for row in healthy[1:]] == [_distinct(0), _distinct(1)]
+
+    reads = 0
+
+    def fail_refill_read(sql, *args, **kwargs):
+        nonlocal reads
+        if sql.startswith(f"SELECT id, content FROM {tier}_memory WHERE id IN"):
+            reads += 1
+            if reads == 2:
+                raise sqlite3.OperationalError("refill content read failed")
+        return DEFAULT
+
+    with patch.object(engine, "conn", wraps=beam.conn) as conn:
+        conn.execute.side_effect = fail_refill_read
+        results = beam.recall("dark mode editor", top_k=3)
+
+    assert reads == 2
+    assert [row["id"] for row in results] == [healthy[0]["id"]]
+
+
+def test_refill_allows_an_absent_optional_tier(beam):
+    _seed(beam, "working", DUPLICATES, distinct=3)
+    engine = beam._get_polyphonic_engine()
+    # Simulate a standalone store with only working memory in the temporary DB.
+    beam.conn.execute("DROP TABLE episodic_memory")
+
+    results = engine.recall("dark mode editor", _vector_for(FAMILY), top_k=3)
+
+    assert [row.content for row in results[1:]] == [_distinct(0), _distinct(1)]
+
+
 def test_refill_preserves_first_vector_fallback(beam):
     pytest.importorskip("sqlite_vec")
     _seed(beam, "working", DUPLICATES)
