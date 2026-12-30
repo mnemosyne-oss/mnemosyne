@@ -236,3 +236,34 @@ def test_mcp_recall_returns_stored_episodic_trust(tmp_path, monkeypatch):
     )
 
     assert _episodic_hit(response["results"], mid)["trust_tier"] == "DERIVED"
+
+
+@pytest.mark.parametrize(
+    ("stored", "label"),
+    [
+        ("DERIVED", "[DERIVED]"),
+        ("EXTERNAL_WRITE", "[EXTERNAL_WRITE]"),
+        ("IMPORTED", "[IMPORTED]"),
+        ("CANONICAL", "[CANONICAL]"),
+        ("STATED", None),
+        (None, None),
+    ],
+)
+def test_repo_path_prefetch_never_labels_a_null_trust_tier(stored, label):
+    """``hermes_memory_provider`` renders through ``render_bank_source``."""
+    from mnemosyne.core.prefetch import PrefetchProfile, render_bank_source
+
+    class _Beam:
+        def recall(self, **_kwargs):
+            return [{
+                "content": "Zanzibar rollout deploy window moved to Thursday.",
+                "trust_tier": stored, "importance": 0.95, "score": 0.9,
+                "keyword_score": 1.0, "dense_score": 1.0,
+            }]
+
+    query = "Zanzibar rollout deploy window"
+    block = render_bank_source(_Beam(), query, "s", PrefetchProfile(name="general"))
+
+    line = next(line for line in block.splitlines() if "Zanzibar" in line)
+    tags = line.split(") ", 1)[1].split("Zanzibar")[0].strip()
+    assert tags == (label or "")
