@@ -126,6 +126,26 @@ def test_listed_cron_prefetch_drops_the_scheduler_header(make_provider, monkeypa
     assert all("scheduled cron job" not in query for query in seen)
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"agent_context": "primary", "no_capture_contexts": ["primary"]},
+        {"agent_context": "cron", "no_capture_contexts": ["cron"], "skip_contexts": []},
+    ],
+    ids=["listed-primary", "cron-not-skipped"],
+)
+def test_no_capture_holds_without_the_default_cron_skip(make_provider, monkeypatch, options):
+    """Only the no-capture policy may be what stops these writes."""
+    provider = make_provider(reflect_disabled_for_cron=False, **options)
+
+    capture_everything(provider)
+    assert contents(provider) == []
+
+    remember(provider)
+    assert contents(provider) == [CHECKPOINT]
+    assert not session_end_sleeps(provider, monkeypatch)
+
+
 @pytest.mark.parametrize("read_only", [False, True])
 def test_primary_cron_primary_in_one_gateway(make_provider, read_only):
     """Only the explicit checkpoint crosses into the next chat; read-only wins."""
