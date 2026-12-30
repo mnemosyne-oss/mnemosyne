@@ -627,14 +627,15 @@ the original pending filename so the operator can retry.
 
 Do not turn approval off as an approval step: doing so re-enables agent writes
 and compatibility replay. If the approval setting cannot be read, for example
-because `config.yaml` is damaged, agent-side replay is denied as well while
-interactive operator review via `hermes mnemosyne pending` remains available.
-This is a confirmation step, not a security boundary: it stops the agent from
-approving its own writes through the memory tools, but not an agent that can
-run shell commands or code as the same user. How writes are staged in an
-unreadable-config state, and other durable
-mutation tools, are unchanged; this does not guarantee approval of every
-persistent change.
+because `config.yaml` is damaged, `mnemosyne_remember` and `mnemosyne_batch`
+stage their writes too and agent-side replay is denied, while interactive
+operator review via `hermes mnemosyne pending` remains available. The staged
+result then carries `"reason": "write_approval_unreadable"`. This also applies to
+hosts that never enabled approval. This is a confirmation step, not a security
+boundary: it stops the agent from approving its own writes through the memory
+tools, but not an agent that can run shell commands or code as the same user.
+Other durable mutation tools are unchanged; this does not guarantee approval of
+every persistent change.
 
 
 No required config. Everything defaults to `~/.mnemosyne/`. Optional overrides:

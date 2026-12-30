@@ -74,6 +74,66 @@ def found(p, term):
     return any(term in row.get("content", "") for row in result["results"])
 
 
+def set_up_setting(how):
+    """Put the host and its config.yaml into the state named by ``how``."""
+    path = root / "a/config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if how == "raises":
+        def broken():
+            raise OSError("config cannot be read")
+        config.load_config = broken
+    elif how == "recovers":
+        calls = []
+
+        def flaky():
+            calls.append(None)
+            if len(calls) % 2:
+                raise OSError("config cannot be read")
+            return {"memory": {"write_approval": True}}
+        config.load_config = flaky
+    elif how == "submodule_missing":
+        del sys.modules["hermes_cli.config"]
+    elif how == "no_host":
+        # Fail the import as a machine without Hermes does, even if it is installed.
+        class Absent:
+            def find_spec(self, name, path=None, target=None):
+                if name == "hermes_cli":
+                    raise ModuleNotFoundError("No module named 'hermes_cli'", name=name)
+
+        sys.meta_path.insert(0, Absent())
+        del sys.modules["hermes_cli.config"], sys.modules["hermes_cli"]
+    elif how == "file_recovers":
+        # Defaults from the host, then a file that reads fine and says "on".
+        approval["value"] = False
+        path.write_text("memory:\n  write_approval: true\n")
+    elif how == "cfg_get_missing":
+        del config.cfg_get
+    elif how == "cfg_get_raises":
+        def broken_get(*args, **kwargs):
+            raise TypeError("unexpected configuration shape")
+        config.cfg_get = broken_get
+    else:
+        # The host may answer with defaults when its file is damaged.
+        approval["value"] = "maybe" if how == "unrecognised_value" else False
+        text = {
+            "malformed": b"memory: [unclosed\n",
+            "invalid_utf8": b"memory:\n  write_approval: true\n# \xff\xfe\n",
+            "not_mapping": b"- just\n- a list\n",
+            "bad_section": b"memory:\n  - write_approval\n",
+            "scalar_section": b"memory: oops\n",
+            "no_file": None,
+            "empty_file": b"",
+            "comments_only": b"# nothing set\n",
+            "no_section": b"model: {}\n",
+            "empty_section": b"memory:\n",
+            "off": b"memory:\n  write_approval: false\n",
+            "off_with_bom": b"\xef\xbb\xbfmemory:\n  write_approval: false\n",
+            "unrecognised_value": b"memory:\n  write_approval: maybe\n",
+        }[how]
+        if text is not None:
+            path.write_bytes(text)
+
+
 if mode == "staged_message":
     a = provider("a")
     single = json.loads(a.handle_tool_call("mnemosyne_remember", {"content": "quasar cobalt proposal only"}))
@@ -111,37 +171,7 @@ elif mode == "unreadable":
     a = provider("a")
     pid = stage(a, "quasar cobalt proposal only")
     snapshot = pending_snapshot()
-    how = options["how"]
-    if how == "raises":
-        def broken():
-            raise OSError("config cannot be read")
-        config.load_config = broken
-    elif how == "recovers":
-        calls = []
-        def flaky():
-            calls.append(None)
-            if len(calls) % 2:
-                raise OSError("config cannot be read")
-            return {"memory": {"write_approval": True}}
-        config.load_config = flaky
-    elif how == "submodule_missing":
-        del sys.modules["hermes_cli.config"]
-    elif how == "file_recovers":
-        # Defaults from the host, then a file that reads fine and says "on".
-        approval["value"] = False
-        (root / "a/config.yaml").write_text("memory:\n  write_approval: true\n")
-    elif how == "cfg_get_missing":
-        del config.cfg_get
-    elif how == "cfg_get_raises":
-        def broken_get(*args, **kwargs):
-            raise TypeError("unexpected configuration shape")
-        config.cfg_get = broken_get
-    else:
-        # The host may answer with defaults when its file is damaged.
-        approval["value"] = False
-        text = {"malformed": "memory: [unclosed\n", "not_mapping": "- just\n- a list\n",
-                "bad_section": "memory:\n  - write_approval\n"}[how]
-        (root / "a/config.yaml").write_text(text)
+    set_up_setting(options["how"])
     response = json.loads(a.handle_tool_call("mnemosyne_apply_pending", {"pending_ids": [pid]}))
     direct = json.loads(a._handle_apply_pending({"pending_ids": [pid]}))
     output = {"status": response.get("status"), "direct": direct.get("status"),
@@ -227,6 +257,24 @@ elif mode == "messages":
     remember = json.loads(p.handle_tool_call("mnemosyne_remember", {"content": "quasar cobalt staging"}))
     batch = json.loads(p.handle_tool_call("mnemosyne_batch", {"operations": [{"action": "remember", "content": "nebula bronze staging"}]}))
     output = {"staged": [remember["status"], batch["status"]], "messages": [remember["message"], batch["message"]]}
+elif mode == "write":
+    a = provider("a")
+    set_up_setting(options["how"])
+    results = [
+        json.loads(a.handle_tool_call("mnemosyne_remember", {"content": "quasar cobalt write"})),
+        json.loads(a.handle_tool_call("mnemosyne_batch", {"operations": [
+            {"action": "remember", "content": "nebula bronze write"},
+        ]})),
+    ]
+    if options.get("repair"):
+        (root / "a/config.yaml").write_text("memory:\n  write_approval: false\n")
+        ids = [results[0]["pending_id"], *results[1]["pending_ids"]]
+        applied = json.loads(a.handle_tool_call("mnemosyne_apply_pending", {"pending_ids": ids}))
+        assert applied["failed"] == [], applied
+    output = {"statuses": [r["status"] for r in results],
+              "reasons": [r.get("reason") for r in results],
+              "messages": [r.get("message") for r in results],
+              "pending": len(pending_snapshot()), "contents": contents(a, "a")}
 else:
     raise AssertionError(mode)
 print("RESULT " + json.dumps(output))
