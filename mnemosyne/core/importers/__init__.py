@@ -12,6 +12,7 @@ Supported providers:
     supermemory — SuperMemory cloud API
     hindsight   — Hindsight/Hermes memory provider
     holographic — Hermes Holographic Memory (SQLite + FTS5 + HRR)
+    chatgpt     — ChatGPT data export (.zip / directory / conversations.json)
 
 CLI usage:
     hermes mnemosyne import --from mem0 --api-key sk-xxx
@@ -24,8 +25,10 @@ Agentic migration:
 """
 
 __all__ = [
+    "PROVIDERS",
     "AgenticImporter",
     "BaseImporter",
+    "ChatGPTImporter",
     "CogneeImporter",
     "HindsightImporter",
     "HolographicImporter",
@@ -33,7 +36,6 @@ __all__ = [
     "ImporterResult",
     "LettaImporter",
     "Mem0Importer",
-    "PROVIDERS",
     "SuperMemoryImporter",
     "ZepImporter",
     "generate_agent_instructions",
@@ -41,6 +43,7 @@ __all__ = [
     "generate_migration_script",
     "generate_script",
     "get_provider_info",
+    "import_from_chatgpt",
     "import_from_file",
     "import_from_hindsight",
     "import_from_holographic",
@@ -58,6 +61,7 @@ from .honcho import HonchoImporter
 from .supermemory import SuperMemoryImporter
 from .hindsight import HindsightImporter, import_from_hindsight
 from .holographic import HolographicImporter, import_from_holographic
+from .chatgpt import ChatGPTImporter, import_from_chatgpt
 from .agentic import (
     AgenticImporter,
     generate_migration_script,
@@ -139,6 +143,15 @@ PROVIDERS = {
         "env_key": None,
         "pypi_package": None,
         "description": "Hermes SQLite memory plugin with FTS5 + HRR vectors, entity linking, trust scoring, and category banks. Imports from ~/.hermes/memory_store.db.",
+    },
+    "chatgpt": {
+        "name": "ChatGPT",
+        "class": ChatGPTImporter,
+        "module": "chatgpt",
+        "docs": "https://help.openai.com/en/articles/7260999-how-do-i-export-my-chatgpt-history-and-data",
+        "env_key": None,
+        "pypi_package": None,
+        "description": "ChatGPT data export (.zip, extracted directory, or conversations.json). Active branch only; imports user turns + saved memories by default.",
     },
 }
 

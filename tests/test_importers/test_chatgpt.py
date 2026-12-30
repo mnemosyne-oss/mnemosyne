@@ -1,0 +1,304 @@
+"""Tests for the ChatGPT data export importer (issue #1602)."""
+
+import json
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from mnemosyne.core.importers import (
+    PROVIDERS,
+    get_provider_info,
+    import_from_provider,
+    list_providers,
+)
+from mnemosyne.core.importers.base import ImporterResult
+from mnemosyne.core.importers.chatgpt import (
+    ChatGPTImporter,
+    _reconstruct_active_branch,
+    import_from_chatgpt,
+)
+
+FIXTURE_PATH = Path(__file__).parent / "fixtures" / "chatgpt_export.json"
+
+
+def _make_zip_export(tmp_path: Path, saved_memories=None, nested: bool = False) -> Path:
+    zip_path = tmp_path / "chatgpt-export.zip"
+    prefix = "export_dir/" if nested else ""
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.write(FIXTURE_PATH, arcname=f"{prefix}conversations.json")
+        if saved_memories is not None:
+            zf.writestr(
+                f"{prefix}memories.json",
+                json.dumps(saved_memories),
+            )
+    return zip_path
+
+
+class TestChatGPTActiveBranch:
+    """Active-branch reconstruction ignores edit and regenerate branches."""
+
+    def test_edit_and_regenerate_branches_excluded(self):
+        importer = ChatGPTImporter(
+            file_path=str(FIXTURE_PATH),
+            include_assistant=True,
+        )
+        memories = importer.transform(importer.extract())
+        contents = [m["content"] for m in memories]
+
+        # Active branch turns are present in tree order
+        assert "Remember that I prefer pytest over unittest." in contents
+        assert "Got it, I will suggest pytest examples." in contents
+        assert "Show me a minimal pytest fixture for tmp_path." in contents
+        assert "ACTIVE REGEN: Use the built-in tmp_path fixture directly." in contents
+
+        # Abandoned edit and regenerate branches are excluded
+        assert not any("ABANDONED EDIT" in c for c in contents)
+        assert not any("ABANDONED REGEN" in c for c in contents)
+
+        # Verify chronological tree order within conv-branches-001
+        conv1_contents = [
+            m["content"]
+            for m in memories
+            if m["metadata"].get("conversation_id") == "conv-branches-001"
+        ]
+        assert conv1_contents == [
+            "Remember that I prefer pytest over unittest.",
+            "Got it, I will suggest pytest examples.",
+            "Show me a minimal pytest fixture for tmp_path.",
+            "ACTIVE REGEN: Use the built-in tmp_path fixture directly.",
+        ]
+
+    def test_cycle_and_missing_current_node_handled(self):
+        cyclic_conv = {
+            "id": "conv-cycle",
+            "current_node": "a",
+            "mapping": {
+                "a": {"id": "a", "parent": "b", "message": None},
+                "b": {"id": "b", "parent": "a", "message": None},
+            },
+        }
+        nodes = _reconstruct_active_branch(cyclic_conv)
+        assert len(nodes) == 2
+
+        missing_conv = {
+            "id": "conv-missing",
+            "current_node": None,
+            "mapping": {},
+        }
+        assert _reconstruct_active_branch(missing_conv) == []
+
+
+class TestChatGPTRoleFilteringAndTransform:
+    """Default filter imports user turns + saved memories; assistant behind flag."""
+
+    def test_default_filter_excludes_assistant_system_tool(self, tmp_path):
+        zip_path = _make_zip_export(
+            tmp_path,
+            saved_memories=[
+                {
+                    "id": "saved-1",
+                    "content": "User lives in Berlin.",
+                    "create_time": 1700002000.0,
+                }
+            ],
+        )
+        importer = ChatGPTImporter(file_path=str(zip_path))
+        memories = importer.transform(importer.extract())
+
+        roles = {m["metadata"]["role"] for m in memories}
+        assert roles == {"user", "memory"}
+
+        contents = [m["content"] for m in memories]
+        assert "Remember that I prefer pytest over unittest." in contents
+        assert "Show me a minimal pytest fixture for tmp_path." in contents
+        assert "User lives in Berlin." in contents
+        assert not any("ACTIVE REGEN" in c for c in contents)
+        assert not any("System prompt" in c for c in contents)
+        assert not any("Tool output" in c for c in contents)
+
+    def test_include_assistant_flag_keeps_assistant_skips_system_tool(self):
+        importer = ChatGPTImporter(
+            file_path=str(FIXTURE_PATH),
+            include_assistant=True,
+        )
+        memories = importer.transform(importer.extract())
+
+        roles = {m["metadata"]["role"] for m in memories}
+        assert roles == {"user", "assistant"}
+
+        contents = [m["content"] for m in memories]
+        assert "ACTIVE REGEN: Use the built-in tmp_path fixture directly." in contents
+        assert not any("System prompt" in c for c in contents)
+        assert not any("Tool output" in c for c in contents)
+
+    def test_metadata_and_timestamp_convention(self):
+        importer = ChatGPTImporter(file_path=str(FIXTURE_PATH))
+        memories = importer.transform(importer.extract())
+
+        first = memories[0]
+        assert first["source"] == "chatgpt"
+        assert first["scope"] == "global"
+        meta = first["metadata"]
+        assert meta["source"] == "chatgpt"
+        assert meta["conversation_id"] == "conv-branches-001"
+        assert meta["conversation_title"] == "Python Tips (with edit and regenerate branches)"
+        assert meta["role"] == "user"
+        assert meta["create_time"] == 1700000101.0
+        assert meta["imported_at_original"] == datetime.fromtimestamp(
+            1700000101.0, tz=timezone.utc
+        ).isoformat()
+
+    def test_parsing_tolerance_nulls_multimodal_and_out_of_order(self):
+        importer = ChatGPTImporter(file_path=str(FIXTURE_PATH))
+        memories = importer.transform(importer.extract())
+
+        conv2 = [
+            m
+            for m in memories
+            if m["metadata"].get("conversation_id") == "conv-tolerant-002"
+        ]
+        # Multimodal user turn + out-of-order text-field user turn
+        assert len(conv2) == 2
+
+        mm_msg = conv2[0]
+        assert "dark mode terminal theme" in mm_msg["content"]
+        assert "high-contrast syntax colors" in mm_msg["content"]
+        assert "file-service://" not in mm_msg["content"]
+        # Null create_time tolerated (no crash, key omitted)
+        assert "imported_at_original" not in mm_msg["metadata"]
+
+        # Out-of-order timestamp stays in tree order after multimodal message
+        ooo_msg = conv2[1]
+        assert ooo_msg["content"] == "My workspace uses Linux with Python 3.11."
+        assert ooo_msg["metadata"]["create_time"] == 1700000500.0
+
+
+class TestChatGPTInputFormats:
+    """Supports .zip (flat or nested), extracted directory, and JSON file."""
+
+    def test_nested_zip_with_saved_memories(self, tmp_path):
+        zip_path = _make_zip_export(
+            tmp_path,
+            saved_memories=["Prefers concise answers."],
+            nested=True,
+        )
+        importer = ChatGPTImporter(file_path=str(zip_path))
+        memories = importer.transform(importer.extract())
+        contents = [m["content"] for m in memories]
+        assert "Prefers concise answers." in contents
+        assert "Remember that I prefer pytest over unittest." in contents
+
+    def test_extracted_directory_export(self, tmp_path):
+        export_dir = tmp_path / "extracted"
+        export_dir.mkdir()
+        (export_dir / "conversations.json").write_text(
+            FIXTURE_PATH.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (export_dir / "saved_memories.json").write_text(
+            json.dumps({"memories": [{"text": "Works on mnemosyne."}]}),
+            encoding="utf-8",
+        )
+        importer = ChatGPTImporter(file_path=str(export_dir))
+        memories = importer.transform(importer.extract())
+        contents = [m["content"] for m in memories]
+        assert "Works on mnemosyne." in contents
+        assert "Remember that I prefer pytest over unittest." in contents
+
+
+class TestChatGPTRunAndSafety:
+    """End-to-end run(), cap guard, remember()-only writes, and recallability."""
+
+    def test_no_silent_loss_aborts_when_exceeding_cap(self, tmp_path):
+        from mnemosyne.core.memory import Mnemosyne
+
+        mem = Mnemosyne(session_id="chatgpt_import", db_path=tmp_path / "test.db")
+        importer = ChatGPTImporter(
+            file_path=str(FIXTURE_PATH),
+            max_items=2,  # fixture has 4 default user turns
+        )
+        result = importer.run(mem)
+
+        assert result.imported == 0
+        assert result.failed == 0
+        assert result.errors
+        err = result.errors[0]
+        assert "4" in err
+        assert "2" in err
+        assert "silent row loss" in err.lower()
+        assert mem.beam.get_working_stats()["total"] == 0
+
+    def test_dry_run_writes_nothing(self, tmp_path):
+        from mnemosyne.core.memory import Mnemosyne
+
+        mem = Mnemosyne(session_id="chatgpt_import", db_path=tmp_path / "test.db")
+        importer = ChatGPTImporter(file_path=str(FIXTURE_PATH))
+        result = importer.run(mem, dry_run=True)
+
+        assert result.provider == "chatgpt"
+        assert result.imported == 4
+        assert result.failed == 0
+        assert mem.beam.get_working_stats()["total"] == 0
+
+    def test_writes_through_remember_only_and_recallable_from_later_session(
+        self, tmp_path
+    ):
+        from mnemosyne.core.memory import Mnemosyne
+
+        db_path = tmp_path / "test.db"
+        import_mem = Mnemosyne(session_id="import_run_session", db_path=db_path)
+        zip_path = _make_zip_export(
+            tmp_path,
+            saved_memories=[{"memory": "Favorite language is Python."}],
+        )
+
+        with patch.object(
+            import_mem, "remember", wraps=import_mem.remember
+        ) as remember_spy:
+            result = import_from_chatgpt(str(zip_path), import_mem)
+
+        assert isinstance(result, ImporterResult)
+        assert result.provider == "chatgpt"
+        assert result.imported == 5  # 4 user turns + 1 saved memory
+        assert result.failed == 0
+        assert remember_spy.call_count == 5
+
+        # Every call used scope='global' and source='chatgpt'
+        for call in remember_spy.call_args_list:
+            assert call.kwargs["source"] == "chatgpt"
+            assert call.kwargs["scope"] == "global"
+
+        # Recallable from a completely different future session
+        later_mem = Mnemosyne(session_id="future_session_42", db_path=db_path)
+        hits = later_mem.recall("pytest over unittest", top_k=5)
+        assert any("pytest over unittest" in h.get("content", "") for h in hits)
+
+        saved_hits = later_mem.recall("Favorite language is Python", top_k=5)
+        assert any("Favorite language is Python" in h.get("content", "") for h in saved_hits)
+
+
+class TestChatGPTWiring:
+    """Registration and dispatcher parity with mem0."""
+
+    def test_registered_in_providers(self):
+        assert "chatgpt" in PROVIDERS
+        assert "chatgpt" in list_providers()
+        info = get_provider_info("chatgpt")
+        assert info["class"] is ChatGPTImporter
+        assert info["env_key"] is None
+        assert info["pypi_package"] is None
+
+    def test_import_from_provider_dispatch(self, tmp_path):
+        from mnemosyne.core.memory import Mnemosyne
+
+        mem = Mnemosyne(session_id="dispatch_test", db_path=tmp_path / "test.db")
+        result = import_from_provider(
+            "chatgpt",
+            mem,
+            file_path=str(FIXTURE_PATH),
+            dry_run=True,
+        )
+        assert result.provider == "chatgpt"
+        assert result.imported == 4
+        assert result.failed == 0
