@@ -17,7 +17,7 @@ This guide walks you through setting up bidirectional memory sync between a loca
 pip install --upgrade "mnemosyne-memory[embeddings,sync]"
 ```
 
-The `[sync]` extra pulls in cryptography for encryption support. It's optional but recommended.
+On Linux, macOS, and Windows, the `[sync]` extra pulls in cryptography for encryption support. On other systems, install `cryptography` directly; the extra selects nothing there. Encryption is optional but recommended.
 
 ---
 

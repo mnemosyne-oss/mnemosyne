@@ -2057,10 +2057,10 @@ def close_thread_connection(db_path=None, *, allow_main_thread: bool = False) ->
     that module owns the logic and is the one place allowed to decide which
     caches to look at.
 
-    It is imported lazily so a cold release never touches
-    ``mnemosyne.core.memory``: importing that module runs ``init_db()``, which
-    opens a default-database connection and overwrites this module's cache
-    entry before the release could select the handle the caller asked for.
+    It is imported lazily so a cold release never imports
+    ``mnemosyne.core.memory`` or initializes the default database: a release
+    must not create or overwrite a cache entry before it can select the handle
+    the caller asked for.
     """
     from mnemosyne.core.connection_release import close_thread_connection as _close
 
@@ -2599,6 +2599,7 @@ def _init_beam_locked(db_path: Path) -> BeamInitResult:
         )
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_pref_session ON memoria_preferences(session_id)")
+    cursor.execute(f"CREATE INDEX IF NOT EXISTS idx_pref_session_topic_key ON memoria_preferences(session_id, {_PREF_TOPIC_KEY})")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS memoria_kg (
@@ -6300,12 +6301,49 @@ def _query_dim_guidance(
 _VEC_KNN_MAX_K = 4096
 
 
-def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -> List[Dict]:
+def _vec_supports_rowid_in() -> bool:
+    """Return whether SQLite supports virtual-table ``IN (SELECT ...)`` (3.38+)."""
+    return sqlite3.sqlite_version_info >= (3, 38, 0)
+
+
+def _vec_eligibility_clause(
+    eligibility_sql: Optional[str],
+    eligibility_params: Sequence[Any],
+) -> Tuple[str, Tuple[Any, ...]]:
+    """Validate and build the sqlite-vec ``rowid IN`` pre-filter clause."""
+    sql = (eligibility_sql or "").strip()
+    params = tuple(eligibility_params)
+    if params and not sql:
+        raise ValueError("eligibility_params requires non-empty eligibility_sql")
+    if not sql:
+        return "", ()
+    if not _vec_supports_rowid_in():
+        raise sqlite3.OperationalError(
+            f"SQLite {sqlite3.sqlite_version} lacks virtual-table IN support "
+            "(requires >= 3.38.0)"
+        )
+    return (
+        f" AND rowid IN (SELECT rowid FROM episodic_memory WHERE {sql})",
+        params,
+    )
+
+
+def _vec_search(
+    conn: sqlite3.Connection,
+    embedding: List[float],
+    k: int = 20,
+    *,
+    eligibility_sql: Optional[str] = None,
+    eligibility_params: Sequence[Any] = (),
+) -> List[Dict]:
     """Search sqlite-vec and return rowids with distances.
 
     Normalizes the query embedding to unit length before quantization so
     distances are commensurate with the stored int8 vectors (which are also
-    unit-normalized at insert time — see _vec_insert).
+    unit-normalized at insert time — see _vec_insert). When
+    ``eligibility_sql`` is given, it restricts candidates via a
+    ``rowid IN (SELECT rowid FROM episodic_memory WHERE ...)`` pre-filter
+    before sqlite-vec applies its KNN ``k`` limit.
     """
     vec_type = _vec_table_type_strict(conn)
     # Normalize to unit length before quantization
@@ -6321,21 +6359,25 @@ def _vec_search(conn: sqlite3.Connection, embedding: List[float], k: int = 20) -
     # can't resolve the parameter value. We inline k safely since it's
     # always an integer computed internally.
     k = min(int(k), _VEC_KNN_MAX_K)
+    filter_sql, filter_params = _vec_eligibility_clause(
+        eligibility_sql, eligibility_params
+    )
+    params = (emb_json, *filter_params)
     try:
         if vec_type == "bit":
             rows = conn.execute(
-                f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH vec_quantize_binary(?) AND k={k} ORDER BY distance",
-                (emb_json,)
+                f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH vec_quantize_binary(?){filter_sql} AND k={k} ORDER BY distance",
+                params,
             ).fetchall()
         elif vec_type == "int8":
             rows = conn.execute(
-                f'SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH vec_quantize_int8(?, "unit") AND k={k} ORDER BY distance',
-                (emb_json,)
+                f'SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH vec_quantize_int8(?, "unit"){filter_sql} AND k={k} ORDER BY distance',
+                params,
             ).fetchall()
         else:
             rows = conn.execute(
-                f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH ? AND k={k} ORDER BY distance",
-                (emb_json,)
+                f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH ?{filter_sql} AND k={k} ORDER BY distance",
+                params,
             ).fetchall()
     except sqlite3.Error as exc:
         # Degrade only on a confirmed sqlite-vec query dimension mismatch
@@ -6480,7 +6522,12 @@ def _vec_legacy_scan_with_blobs(
 
 
 def _vec_search_with_blobs(
-    conn: sqlite3.Connection, embedding: List[float], k: int = 20
+    conn: sqlite3.Connection,
+    embedding: List[float],
+    k: int = 20,
+    *,
+    eligibility_sql: Optional[str] = None,
+    eligibility_params: Sequence[Any] = (),
 ):
     """KNN search returning rowid, distance AND the stored blob per row,
     plus the quantized query blob, in one round trip per arm.
@@ -6488,6 +6535,9 @@ def _vec_search_with_blobs(
     The single-query form returns rows in KNN order with the embedding
     blob inline, eliminating the ordering hazard of a separate
     WHERE rowid IN (...) fetch (IN() returns rowid order, not KNN order).
+    When ``eligibility_sql`` is given, it pre-filters candidates inside the
+    KNN query via ``rowid IN (SELECT rowid FROM episodic_memory WHERE ...)``
+    so excluded nearer neighbors cannot crowd out eligible matches.
     The query blob comes from the same SQL quantizer the MATCH clause
     uses, so per-row scoring sees exactly the vectors the search compared.
     Falls back to (plain _vec_search results without blobs, None) on any
@@ -6504,6 +6554,10 @@ def _vec_search_with_blobs(
         emb_arr = emb_arr / norm
     emb_json = json.dumps(emb_arr.tolist())
     k = min(int(k), _VEC_KNN_MAX_K)
+    filter_sql, filter_params = _vec_eligibility_clause(
+        eligibility_sql, eligibility_params
+    )
+    params = (emb_json, *filter_params)
     try:
         if vec_type == "int8":
             q_blob = conn.execute(
@@ -6511,9 +6565,9 @@ def _vec_search_with_blobs(
             ).fetchone()[0]
             rows = conn.execute(
                 f'SELECT rowid, distance, embedding FROM vec_episodes '
-                f'WHERE embedding MATCH vec_quantize_int8(?, "unit") AND k={k} '
+                f'WHERE embedding MATCH vec_quantize_int8(?, "unit"){filter_sql} AND k={k} '
                 f'ORDER BY distance',
-                (emb_json,),
+                params,
             ).fetchall()
             return (
                 [{"rowid": r[0], "distance": r[1], "blob": r[2]} for r in rows],
@@ -6525,9 +6579,9 @@ def _vec_search_with_blobs(
             ).fetchone()[0]
             rows = conn.execute(
                 f"SELECT rowid, distance, embedding FROM vec_episodes "
-                f"WHERE embedding MATCH vec_quantize_binary(?) AND k={k} "
+                f"WHERE embedding MATCH vec_quantize_binary(?){filter_sql} AND k={k} "
                 f"ORDER BY distance",
-                (emb_json,),
+                params,
             ).fetchall()
             return (
                 [{"rowid": r[0], "distance": r[1], "blob": r[2]} for r in rows],
@@ -6536,8 +6590,8 @@ def _vec_search_with_blobs(
         # float32 arm: query passes through unquantized
         rows = conn.execute(
             f"SELECT rowid, distance, embedding FROM vec_episodes "
-            f"WHERE embedding MATCH ? AND k={k} ORDER BY distance",
-            (emb_json,),
+            f"WHERE embedding MATCH ?{filter_sql} AND k={k} ORDER BY distance",
+            params,
         ).fetchall()
         return (
             [{"rowid": r[0], "distance": r[1], "blob": r[2]} for r in rows],
@@ -6551,7 +6605,13 @@ def _vec_search_with_blobs(
             exc_info=True,
         )
         try:
-            return _vec_search(conn, embedding, k=k), None
+            return _vec_search(
+                conn,
+                embedding,
+                k=k,
+                eligibility_sql=eligibility_sql,
+                eligibility_params=eligibility_params,
+            ), None
         except sqlite3.Error:
             logger.warning(
                 "vec fallback search also failed; no vector candidates",
@@ -7861,6 +7921,10 @@ def _cross_session_verdict_ttl_days() -> int:
         return max(1, int(raw)) if raw else _CROSS_SESSION_VERDICT_TTL_DAYS_DEFAULT
     except ValueError:
         return _CROSS_SESSION_VERDICT_TTL_DAYS_DEFAULT
+
+
+# SQLite lower() only folds ASCII. Group other topics for full Python casefold comparison.
+_PREF_TOPIC_KEY = "CASE WHEN topic GLOB '*[^ -~]*' THEN '' ELSE lower(topic) END"
 
 
 class BeamMemory:
@@ -11251,10 +11315,14 @@ class BeamMemory:
                 evolution = None
                 if existing:
                     evolution = f"was: {existing[0][:120]}"
+                snippet = self._context_snippet(content, m.start())
+                # Keep the speaker marker when the context window cuts it off.
+                if content.startswith('[ASSISTANT]') and not snippet.startswith('[ASSISTANT]'):
+                    snippet = '[ASSISTANT] ' + snippet
                 self.conn.execute(
                     "INSERT INTO memoria_preferences (session_id, message_idx, preference, topic, evolution, context_snippet, source_memory_id) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (session, message_idx, pref[:200], topic, evolution, self._context_snippet(content, m.start()), source_memory_id))
+                    (session, message_idx, pref[:200], topic, evolution, snippet, source_memory_id))
                 counts["preference"] = counts.get("preference", 0) + 1
 
         self.conn.commit()
@@ -11841,7 +11909,7 @@ class BeamMemory:
         if q_words:
             for word in q_words[:5]:
                 rows = cursor.execute(
-                    "SELECT preference, topic, message_idx, evolution, context_snippet FROM memoria_preferences "
+                    "SELECT preference, topic, message_idx, evolution, context_snippet, source_memory_id FROM memoria_preferences "
                     "WHERE (preference LIKE ? OR topic LIKE ?) AND session_id = ? LIMIT ?",
                     (f'%{word}%', f'%{word}%', self.session_id, top_k)
                 ).fetchall()
@@ -11851,11 +11919,94 @@ class BeamMemory:
         if not rows:
             # Fallback: return all preferences
             rows = cursor.execute(
-                "SELECT preference, topic, message_idx, evolution, context_snippet FROM memoria_preferences "
+                "SELECT preference, topic, message_idx, evolution, context_snippet, source_memory_id FROM memoria_preferences "
                 "WHERE session_id = ? ORDER BY message_idx DESC LIMIT ?",
                 (self.session_id, top_k)
             ).fetchall()
 
+        # A search for "like" can miss a later "hate". Keep the original
+        # ranking, but refresh each direct taste from the same session.
+        taste = _re.compile(r"I (?:like|love|enjoy|hate|dislike|don't like)\s+(.+)", _re.I)
+
+        def taste_key(row):
+            # Topics can be truncated or shared with other speakers.
+            pref = row[0] or ""
+            match = taste.fullmatch(pref)
+            return match[1].casefold() if match else None
+
+        wanted = {key for row in rows if row[1] and (key := taste_key(row))}
+        if wanted:
+            # Include the Unicode bucket even for ASCII queries (STRASSE / Straße).
+            topics = {key[:60] for key in wanted} | {""}
+            placeholders = ",".join("?" for _ in topics)
+            # The copied 'was' note has no source ID to check after a deletion.
+            candidates = cursor.execute(
+                "SELECT preference, topic, message_idx, NULL AS evolution, context_snippet, source_memory_id, "
+                "COALESCE(w.timestamp, e.timestamp), COALESCE(w.content, e.content), "
+                "COALESCE(w.valid_until, e.valid_until) "
+                "FROM memoria_preferences p "
+                "LEFT JOIN working_memory w ON w.id = p.source_memory_id "
+                "LEFT JOIN episodic_memory e ON w.id IS NULL AND e.id = p.source_memory_id "
+                f"WHERE p.session_id = ? AND {_PREF_TOPIC_KEY} IN ({placeholders}) "
+                "AND w.superseded_by IS NULL AND e.superseded_by IS NULL "
+                "ORDER BY source_memory_id IS NULL, message_idx DESC, p.id DESC", (self.session_id, *topics)
+            )
+            # Indexed messages and remembered sources have different clocks.
+            # Extraction order can change during replay or concurrent writes.
+            indexed, remembered = {}, {}
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for candidate in candidates:
+                # Linked sources come first. Once all indexed matches are known,
+                # older indexed rows cannot change the result.
+                if len(indexed) == len(wanted):
+                    break
+                key = taste_key(candidate)
+                if not key or (candidate[4] or '').startswith('[ASSISTANT]'):
+                    continue
+                source, timestamp, content, expiry = candidate[5:]
+                if source is not None:
+                    if not content or content.startswith('[ASSISTANT]'):
+                        continue
+                    if expiry is not None and not _valid_until_active(expiry, now_iso):
+                        continue
+                    # A case-only edit does not withdraw the original preference.
+                    if candidate[0] not in content and candidate[0].casefold() not in content.casefold():
+                        continue
+                # A longer verb may cut the same object short at the storage limit.
+                truncated = len(candidate[0]) >= 200
+                keys = (obj for obj in wanted if obj.startswith(key)) if truncated else (key,)
+                for obj in keys:
+                    if obj not in wanted:
+                        continue
+                    value = None if truncated else candidate[:6]
+                    if source is None:
+                        indexed.setdefault(obj, value)
+                        continue
+                    when = _parse_ts_fast(timestamp)
+                    if obj not in remembered:
+                        remembered[obj] = (when, value)
+                        continue
+                    prior, previous = remembered[obj]
+                    if not when or not prior:
+                        remembered[obj] = (None, None)
+                    elif when > prior:
+                        remembered[obj] = (when, value)
+                    elif when == prior and (not previous or previous[5] != source):
+                        remembered[obj] = (when, None)
+
+            resolved = []
+            for row in rows:
+                key = taste_key(row)
+                if key in wanted:
+                    if key in remembered and key in indexed:
+                        continue  # No common chronology: do not assert either preference.
+                    row = remembered[key][1] if key in remembered else indexed.get(key)
+                    if row is None or row in resolved:
+                        continue
+                resolved.append(row)
+            rows = resolved
+
+        rows = [r[:5] for r in rows if self._derived_source_is_alive(r[5])]
         if rows:
             facts = [dict(zip(['preference', 'topic', 'msg_idx', 'evolution', 'context'], r)) for r in rows]
             ctx_lines = []
@@ -12717,14 +12868,18 @@ class BeamMemory:
                     _regime = _classify_vec_store_regime(self.conn, "vec_episodes")
                 except Exception:
                     logger.debug("vec regime classification failed", exc_info=True)
-                if _regime != "pure":
+                _used_legacy_scan = False
+                if _regime != "pure" or (
+                    _vec_available(self.conn) and not _vec_supports_rowid_in()
+                ):
                     # Only a readable normalized-format marker proves raw-L2
-                    # KNN is safe. An unreadable marker is just as uncertain
-                    # as an unmarked pre-format store, so both route through
-                    # the exact-cosine scan.
+                    # KNN is safe. On SQLite < 3.38.0 (no virtual-table IN
+                    # pre-filter), route through the same eligible-join scan
+                    # so filtered recall cannot starve past the KNN limit.
+                    _used_legacy_scan = True
                     if _regime == "legacy":
                         _warn_vec_store_legacy_once()
-                    else:
+                    elif _regime != "pure":
                         _warn_vec_store_unknown_once()
                     logger.debug(
                         "vec store regime=%s: episodic candidates via "
@@ -12750,7 +12905,11 @@ class BeamMemory:
                 elif _vec_available(self.conn):
                     try:
                         vec_rows, _q_blob = _vec_search_with_blobs(
-                            self.conn, emb_result.tolist(), k=max(top_k * 3, 20)
+                            self.conn,
+                            emb_result.tolist(),
+                            k=max(top_k * 3, 20),
+                            eligibility_sql=em_where,
+                            eligibility_params=em_params,
                         )
                         _vec_type = _vec_table_type_strict(self.conn)
                     except Exception:
@@ -12771,7 +12930,11 @@ class BeamMemory:
                             # corruption), this re-raises — degrade to no
                             # vector candidates instead of crashing recall.
                             vec_rows, _q_blob = _vec_search(
-                                self.conn, emb_result.tolist(), k=max(top_k * 3, 20)
+                                self.conn,
+                                emb_result.tolist(),
+                                k=max(top_k * 3, 20),
+                                eligibility_sql=em_where,
+                                eligibility_params=em_params,
                             ), None
                         except Exception:
                             logger.warning(
@@ -12854,7 +13017,7 @@ class BeamMemory:
                             sim = _vec_distance_sim(vr["distance"], _vec_type)
                         vec_results[vr["rowid"]] = sim
                 if explain and _explain_trace is not None:
-                    if _regime != "pure":
+                    if _used_legacy_scan:
                         _explain_trace.set_vec_mode("legacy_scan")
                     elif _vec_type == "bit":
                         _explain_trace.set_vec_mode("knn_bit")
@@ -12864,7 +13027,7 @@ class BeamMemory:
                         _explain_trace.set_vec_mode("knn_int8")
                     else:
                         _explain_trace.set_vec_mode("in_memory")
-                if _regime != "pure" and len(vec_results) > max(top_k * 3, 20):
+                if _used_legacy_scan and len(vec_results) > max(top_k * 3, 20):
                     # Conservative full-scan produced more candidates than the
                     # KNN path ever would: keep the top-k by exact cosine
                     # so downstream IN() hydration stays bounded.
@@ -13488,7 +13651,7 @@ class BeamMemory:
     # 33: Preserve relevant long notes when opt-in CJK bigram scoring is enabled.
     # 34: Apply veracity and memory_type filters across linear FTS, episodic facts, and opt-in fact recall.
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 34
+    _ENHANCED_RECALL_CACHE_VERSION = 35
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
@@ -13638,9 +13801,10 @@ class BeamMemory:
                 "embedding_query_prefix": os.environ.get("MNEMOSYNE_EMBEDDING_QUERY_PREFIX", ""),
                 "beam_optimizations": _BEAM_MODE,
                 # Invalidate cached polyphonic entries predating gated RRF
-                # fusion and weighted diversity. Keep linear keys stable.
+                # fusion, weighted diversity and the duplicate refill (#1283).
+                # Keep linear keys stable.
                 "polyphonic_recall": (
-                    "gated_memoria_weighted_rrf"
+                    "gated_memoria_weighted_rrf_refill"
                     if os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1"
                     else False
                 ),
@@ -14339,11 +14503,43 @@ class BeamMemory:
             result.content = _cap_recall_content(row["content"])
             return row["score"]
 
+        selected_rows = {}
+
+        def collect_rows(results):
+            rows = {}
+            for result in results:
+                mid = result.memory_id
+                if mid in selected_rows:
+                    continue
+                row = ranked_rows.get(mid)
+                if row is None:
+                    row = make_recall_row(result)
+                if row is not None:
+                    rows[mid] = row
+            return rows
+
+        def prune_refill(results):
+            # Only reuse slots if summary dedup exhausts the 2x reserve.
+            batch = collect_rows(results)
+            kept = self._dedup_cross_tier_summary_links(list(batch.values()))
+            # Retain the full batch for final scoring. A later, stronger
+            # source can defeat a summary and restore its earlier sources.
+            selected_rows.update(batch)
+            if len(kept) >= top_k:
+                return results
+            kept_ids = {(row["tier"], row["id"]) for row in kept}
+            return [r for r in results if (row := batch.get(r.memory_id)) is not None
+                    and (row["tier"], row["id"]) in kept_ids]
+
         try:
             polyphonic_results = engine.recall(
                 query=query,
                 query_embedding=query_embedding,
                 top_k=top_k * 2,  # over-fetch for filter dropouts
+                # ...but widen a duplicate-filled voice only when the caller's
+                # own top_k would otherwise come up short (#1283).
+                min_results=top_k,
+                prune_refill=prune_refill,
                 # Explicit source=/topic= filters must not be pre-empted by
                 # the default dense-source exclusion (dialog / honcho /
                 # consolidated rows) inside the vector voice — the caller
@@ -14387,13 +14583,8 @@ class BeamMemory:
             getattr(engine, "last_call_fallback", {"em": False, "wm": False})
         )
 
-        final = []
-        for result in polyphonic_results:
-            row = ranked_rows.get(result.memory_id)
-            if row is None:
-                row = make_recall_row(result)
-            if row is not None:
-                final.append(row)
+        selected_rows.update(collect_rows(polyphonic_results))
+        final = list(selected_rows.values())
 
         # Re-sort post-multiplier composition so the final order reflects
         # both RRF and the veracity/tier weights.
