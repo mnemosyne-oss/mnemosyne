@@ -2176,6 +2176,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             "_mnemosyne_hermes_init_state", default=None
         )
         self.__dict__["_profile_isolation_enabled_default"] = False
+        self._explicit_bank = ""
         # Seed property-backed slots on the ambient binding without resolving
         # turn-scoped HERMES_HOME — __init__ runs before initialize() exists.
         _ambient = self._bindings[self._ambient_key]
@@ -3793,12 +3794,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._session_id = f"hermes_{stable_scope}"
 
         try:
+            explicit_bank = kwargs.get("bank")
             if self._profile_isolation_enabled:
                 # A supplied Hermes home is the authoritative profile binding.
                 # Pass the concrete database path so BankManager cannot resolve
                 # the private store from process-global HERMES_HOME or
                 # MNEMOSYNE_DATA_DIR in a multiplexed Gateway process.
-                bank_name = self._resolve_profile_bank()
+                if isinstance(explicit_bank, str) and explicit_bank.strip():
+                    bank_name = self._sanitize_bank_name(explicit_bank)
+                    self._explicit_bank = bank_name
+                else:
+                    self._explicit_bank = ""
+                    bank_name = self._resolve_profile_bank()
                 private_db_path = None
                 if self._hermes_home:
                     private_data_dir = (
@@ -3830,6 +3837,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     self._session_id, bank_name, mem.db_path,
                 )
             else:
+                self._explicit_bank = ""
                 BeamMemory = _get_beam_class()
                 db_path = (
                     Path(self._hermes_home) / "mnemosyne" / "data" / "mnemosyne.db"
@@ -4591,6 +4599,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         """Return the staging target bank name ('default' when non-isolated)."""
         if not getattr(self, "_profile_isolation_enabled", False):
             return "default"
+        explicit = getattr(self, "_explicit_bank", "")
+        if explicit:
+            return explicit
         bank = self._resolve_profile_bank()
         return bank if bank else "default"
 

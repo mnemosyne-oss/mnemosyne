@@ -606,8 +606,10 @@ Do not turn approval off as an approval step: doing so re-enables agent writes
 and compatibility replay. If the approval setting cannot be read, for example
 because `config.yaml` is damaged, agent-side replay is denied as well while
 interactive operator review via `hermes mnemosyne pending` remains available.
-OS-level PTY execution under the same user account is outside this in-process
-boundary. How writes are staged in an unreadable-config state, and other durable
+This is a confirmation step, not a security boundary: it stops the agent from
+approving its own writes through the memory tools, but not an agent that can
+run shell commands or code as the same user. How writes are staged in an
+unreadable-config state, and other durable
 mutation tools, are unchanged; this does not guarantee approval of every
 persistent change.
 

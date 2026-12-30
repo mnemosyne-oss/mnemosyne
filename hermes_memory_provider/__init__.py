@@ -2169,6 +2169,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # Profile memory isolation: when enabled, each Hermes profile gets its own
         # Mnemosyne bank (separate SQLite DB). Default OFF for backward compatibility.
         self._profile_isolation_enabled = False
+        self._explicit_bank = ""
         # Default scope for remember() calls when not explicitly specified.
         # "session" (default) scopes to current session; "global" persists across sessions.
         self._default_scope = "session"
@@ -2960,11 +2961,17 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._session_id = f"hermes_{stable_scope}"
 
         try:
+            explicit_bank = kwargs.get("bank")
             if self._profile_isolation_enabled:
                 # Route through Mnemosyne(bank=...) so BankManager handles
                 # directory creation, canonical path resolution, and isolates
                 # memories per Hermes profile.
-                bank_name = self._resolve_profile_bank()
+                if isinstance(explicit_bank, str) and explicit_bank.strip():
+                    bank_name = self._sanitize_bank_name(explicit_bank)
+                    self._explicit_bank = bank_name
+                else:
+                    self._explicit_bank = ""
+                    bank_name = self._resolve_profile_bank()
                 from mnemosyne import Mnemosyne
                 # Import first: the module's import-time init_db() must run
                 # outside the private-handle scope (#1582).
@@ -2981,6 +2988,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     self._session_id, bank_name, mem.db_path,
                 )
             else:
+                self._explicit_bank = ""
                 BeamMemory = _get_beam_class()
                 with _private_core_connection():
                     beam = BeamMemory(session_id=self._session_id)
@@ -3588,6 +3596,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         """Return the staging target bank name ('default' when non-isolated)."""
         if not getattr(self, "_profile_isolation_enabled", False):
             return "default"
+        explicit = getattr(self, "_explicit_bank", "")
+        if explicit:
+            return explicit
         bank = self._resolve_profile_bank()
         return bank if bank else "default"
 

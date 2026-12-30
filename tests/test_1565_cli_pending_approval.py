@@ -1109,3 +1109,100 @@ def test_pending_apply_catches_provider_initialize_error(
     assert f"Failed: {pid}:" in out
     assert "Traceback" not in out
     assert _pending_snapshot(home / "pending" / "memory") == before
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+@pytest.mark.parametrize("target_bank", ["primary", "none"])
+def test_pending_apply_honors_literal_primary_and_none_bank_names(
+    package, target_bank, tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "workprof"
+    _install_fake_hermes(
+        monkeypatch,
+        home,
+        config_text="memory:\n  write_approval: true\n  mnemosyne:\n    profile_isolation: true\n",
+    )
+    provider_mod, cli_mod = _import_provider_and_cli(package)
+    content = f"literal bank {target_bank} entry"
+    pid = provider_mod._stage_pending_write(
+        {"tool": "mnemosyne_remember", "content": content, "scope": "global"},
+        bank_scope=target_bank,
+    )
+
+    _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    rc = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "apply", pid, "--bank", target_bank]))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert f"bank={target_bank}" in out
+
+    target_db = home / "mnemosyne" / "data" / "banks" / target_bank / "mnemosyne.db"
+    workprof_db = home / "mnemosyne" / "data" / "banks" / "workprof" / "mnemosyne.db"
+    assert target_db.exists()
+    assert not workprof_db.exists()
+    assert content in _recall_contents(target_db)
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+def test_pending_preview_falls_back_to_core_default_scope(
+    package, tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "profile"
+    _install_fake_hermes(
+        monkeypatch,
+        home,
+        config_text="memory:\n  write_approval: true\n",
+    )
+    monkeypatch.setenv("MNEMOSYNE_DEFAULT_SCOPE", "global")
+    provider_mod, cli_mod = _import_provider_and_cli(package)
+    from mnemosyne.core.config import MnemosyneConfig
+
+    MnemosyneConfig.reset_instance()
+    try:
+        pid = provider_mod._stage_pending_write(
+            {"tool": "mnemosyne_remember", "content": "core scope legacy record"},
+            bank_scope="default",
+        )
+
+        assert cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "list"])) == 0
+        list_out = capsys.readouterr().out
+        assert "scope=global" in list_out
+        assert _db_files(home) == []
+
+        _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
+        monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+        assert cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", "apply", pid])) == 1
+        apply_out = capsys.readouterr().out
+        assert "scope=global" in apply_out
+        assert _db_files(home) == []
+        assert not (home / "mnemosyne" / "config.yaml").exists()
+    finally:
+        MnemosyneConfig.reset_instance()
+
+
+@pytest.mark.parametrize("package", PACKAGES)
+@pytest.mark.parametrize("action", ["apply", "discard"])
+def test_pending_all_reports_malformed_only_directory_and_exits_nonzero(
+    package, action, tmp_path, monkeypatch, capsys
+):
+    home = tmp_path / "profile"
+    _install_fake_hermes(monkeypatch, home, approval_value=True)
+    _provider_mod, cli_mod = _import_provider_and_cli(package)
+    pending_dir = home / "pending" / "memory"
+    pending_dir.mkdir(parents=True, exist_ok=True)
+    _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+
+    # Genuinely empty directory still exits 0.
+    empty_rc = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", action, "--all"]))
+    empty_out = capsys.readouterr().out
+    assert empty_rc == 0
+    assert f"No pending Mnemosyne memory writes to {action}." in empty_out
+
+    # Malformed-only directory reports count and exits 1.
+    (pending_dir / "broken.json").write_text("{not valid json", encoding="utf-8")
+    malformed_rc = cli_mod.mnemosyne_command(_parse_cli(cli_mod, ["pending", action, "--all"]))
+    malformed_out = capsys.readouterr().out
+    assert malformed_rc == 1
+    assert "1 malformed pending file(s) skipped" in malformed_out
+    assert _db_files(home) == []

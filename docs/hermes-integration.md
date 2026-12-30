@@ -678,9 +678,11 @@ rejected and restored instead of applied. New staged proposals record their
 target bank explicitly (including `default` when `profile_isolation` is off),
 and legacy proposals without `bank_scope` require `--bank <bank>` when the
 target bank is ambiguous. Replays run through the same scope-binding,
-claim/restore, write-policy, and audit pipeline as normal replay. OS-level PTY
-execution under the same user account is outside the in-process provider
-boundary, and other durable mutation tools retain their existing gating.
+claim/restore, write-policy, and audit pipeline as normal replay. This is a
+confirmation step, not a security boundary: it stops the agent from approving
+its own writes through the memory tools, but not an agent that can run shell
+commands or code as the same user. Other durable mutation tools retain their
+existing gating.
 Disabling approval restores agent writes and compatibility replay; it must not
 be presented as a human approval action. See the integration README's
 [containment limits](../integrations/hermes/README.md#pending-write-containment).

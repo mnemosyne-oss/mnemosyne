@@ -527,16 +527,24 @@ def _pending_init_hermes_home(pending_home: Path) -> str:
 
 
 def _resolve_preview_default_scope(init_hermes_home: str) -> str:
+    configured = None
     try:
         from mnemosyne.hermes_config import read_hermes_config_key
 
         configured = read_hermes_config_key(init_hermes_home or None, "default_scope")
-        if isinstance(configured, str):
-            norm = configured.strip().lower()
-            if norm in ("session", "global"):
-                return norm
     except Exception:
-        pass
+        configured = None
+    if configured is None:
+        try:
+            from mnemosyne.core.config import get_config
+
+            configured = get_config().get("default_scope")
+        except Exception:
+            configured = None
+    if isinstance(configured, str):
+        norm = configured.strip().lower()
+        if norm in ("session", "global"):
+            return norm
     return "session"
 
 
@@ -656,9 +664,16 @@ def _handle_pending_cli(args) -> int:
 
     candidate_items: list[dict] = []
     preflight_failed: list[dict] = []
+    malformed_all_count = 0
     if use_all:
-        candidate_items, _malformed = _scan_pending_directory(pending_dir)
+        candidate_items, malformed_all_count = _scan_pending_directory(pending_dir)
         if not candidate_items:
+            if malformed_all_count > 0:
+                print(
+                    f"No valid pending Mnemosyne memory writes to {action}; "
+                    f"{malformed_all_count} malformed pending file(s) skipped."
+                )
+                return 1
             print(f"No pending Mnemosyne memory writes to {action}.")
             return 0
     else:
@@ -714,6 +729,8 @@ def _handle_pending_cli(args) -> int:
 
     for failure in preflight_failed:
         print(f"Skipping {_render_visible_text(failure['id'])}: {_render_visible_text(failure['error'])}")
+    if malformed_all_count > 0:
+        print(f"Note: {malformed_all_count} malformed pending file(s) skipped.")
     verb = "Apply" if action == "apply" else "Discard"
     print(f"{verb} the following pending Mnemosyne memory write(s):")
     for item in valid_items:
@@ -828,7 +845,7 @@ def _handle_pending_cli(args) -> int:
             init_kwargs["profile_isolation"] = False
         else:
             init_kwargs["profile_isolation"] = True
-            init_kwargs["agent_identity"] = target_bank
+            init_kwargs["bank"] = target_bank
         try:
             provider.initialize("cli_pending", **init_kwargs)
             if provider._beam is None:
