@@ -608,8 +608,12 @@ This is temporary containment for #944, not a working human approval UI. No
 authenticated human replay path is supplied here. Do not turn approval off as
 an approval step: doing so re-enables agent writes and compatibility replay.
 If the approval setting cannot be read, for example because `config.yaml` is
-damaged, replay is denied as well. How writes are staged in that state, and
-other durable mutation tools, are unchanged; this does not guarantee approval of every persistent change.
+damaged, `mnemosyne_remember` and `mnemosyne_batch` stage their writes too and
+replay is denied. The staged result then carries
+`"reason": "write_approval_unreadable"`. This also applies to hosts that never
+enabled approval: fix `config.yaml`, then the pending writes can be applied.
+Other durable mutation tools are unchanged; this does not guarantee approval of
+every persistent change.
 
 
 No required config. Everything defaults to `~/.mnemosyne/`. Optional overrides:

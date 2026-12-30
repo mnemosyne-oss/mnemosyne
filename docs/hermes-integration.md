@@ -649,8 +649,8 @@ Only add `--apply` after reviewing the report and dry-run output. Repair require
 
 ### Pending-write approval boundary
 
-When Hermes `memory.write_approval` resolves to enabled, remember/batch proposals
-stay pending. Both providers hide `mnemosyne_apply_pending` and deny even direct
+When Hermes `memory.write_approval` resolves to enabled, or cannot be read,
+remember/batch proposals stay pending. Both providers hide `mnemosyne_apply_pending` and deny even direct
 agent replay before pending files are accessed. This temporary #944 containment
 does not implement trusted human approval or cover every durable mutation tool.
 Disabling approval restores agent writes and compatibility replay; it must not

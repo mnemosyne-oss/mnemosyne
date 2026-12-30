@@ -42,8 +42,8 @@ from datetime import datetime, timedelta, timezone
 
 import uuid
 
-# Write-approval gate: when memory.write_approval is enabled, writes are
-# staged to pending/memory/<id>.json instead of committed directly.
+# Write-approval gate: when memory.write_approval is enabled or cannot be read,
+# writes are staged to pending/memory/<id>.json instead of committed directly.
 # apply_pending() replays approved records through the BEAM write path.
 _APPROVAL_ON_VALUES = frozenset({"on", "true", "yes", "1", "approve", "enabled"})
 _APPROVAL_OFF_VALUES = frozenset({"", "off", "false", "no", "0", "disabled"})
@@ -113,7 +113,8 @@ def _replay_approval_state() -> str:
         except FileNotFoundError:
             return "unknown" if path.is_symlink() else "off"
         import yaml
-        data = yaml.safe_load(text)
+        # The C loader where present, as the host uses: this now runs on every write.
+        data = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         if data is None:
             return "off"
         if not isinstance(data, dict):
@@ -128,10 +129,31 @@ def _replay_approval_state() -> str:
     except Exception as exc:
         # The type only: parser messages quote the file, which can hold keys.
         logger.warning(
-            "Cannot read memory.write_approval (%s); agent replay is denied.",
+            "Cannot read memory.write_approval (%s); writes are staged and "
+            "agent replay is denied.",
             type(exc).__name__,
         )
         return "unknown"
+
+
+def _write_approval_state() -> str:
+    """"off", "on" or "unknown". Staging and agent replay both act on this."""
+    return "on" if _write_approval_enabled() else _replay_approval_state()
+
+
+def _staged_notice(approval: str, approval_on_message: str) -> dict[str, str]:
+    """Why a write was staged, worded for what the host's setting actually says."""
+    if approval == "on":
+        return {"message": approval_on_message}
+    return {
+        "reason": "write_approval_unreadable",
+        "message": (
+            "Not saved yet. Writes are being staged because memory.write_approval "
+            "cannot be read, and they cannot be applied from inside the agent while "
+            "that lasts. Tell the user this one is pending, not saved, and to check "
+            "the Hermes config.yaml."
+        ),
+    }
 
 
 def _agent_pending_replay_error() -> Optional[str]:
@@ -141,7 +163,7 @@ def _agent_pending_replay_error() -> Optional[str]:
     Approval-OFF replay retains its existing compatibility behavior. A setting
     that cannot be read denies replay, since it may have been enabled.
     """
-    state = "on" if _write_approval_enabled() else _replay_approval_state()
+    state = _write_approval_state()
     if state == "off":
         return None
     reason = (
@@ -3813,8 +3835,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if not content:
             return json.dumps({"error": "content is required"})
 
-        # Write-approval gate: stage to pending when enabled.
-        if _write_approval_enabled():
+        # Write-approval gate: stage unless the setting is readably off.
+        approval = _write_approval_state()
+        if approval != "off":
             from mnemosyne.core.filters import admit_memory_write
 
             policy = self._current_operation_write_policy()
@@ -3837,7 +3860,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "status": "staged",
                 "pending_id": pid,
                 "content_preview": content[:100],
-                "message": "Not saved yet. This write is staged. It waits for human approval and cannot be applied from inside the agent. Tell the user it is pending, not saved.",
+                **_staged_notice(approval, "Not saved yet. This write is staged. It waits for human approval and cannot be applied from inside the agent. Tell the user it is pending, not saved."),
             })
 
         memory_id = self._beam.remember(
@@ -3897,7 +3920,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # approval replay can dispatch by action. update needs memory_id,
         # invalidate needs replacement_id; dropping them here would replay
         # every op as a content-based remember at apply time.
-        if _write_approval_enabled():
+        approval = _write_approval_state()
+        if approval != "off":
             from mnemosyne.core.filters import admit_memory_write
 
             policy = self._current_operation_write_policy()
@@ -3981,7 +4005,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "count": len(staged),
                 "filtered_count": len(results) - len(staged),
                 "results": results,
-                "message": f"Not saved yet. {len(staged)} writes are staged. They wait for human approval and cannot be applied from inside the agent. Tell the user they are pending, not saved.",
+                **_staged_notice(approval, f"Not saved yet. {len(staged)} writes are staged. They wait for human approval and cannot be applied from inside the agent. Tell the user they are pending, not saved."),
             })
 
         return json.dumps(apply_beam_batch(

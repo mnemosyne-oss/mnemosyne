@@ -107,3 +107,41 @@ def test_unreadable_approval_setting_denies_replay(tmp_path, package, how):
         "status": "approval_required", "direct": "approval_required",
         "exposed": False, "pending_unchanged": True, "contents": [],
     }
+
+
+@pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
+@pytest.mark.parametrize("how", ["raises", "malformed", "invalid_utf8", "not_mapping", "bad_section",
+                                  "scalar_section", "cfg_get_missing", "cfg_get_raises",
+                                  "submodule_missing"])
+def test_unreadable_approval_setting_stages_writes(tmp_path, package, how):
+    """A setting that cannot be read may have been on, so nothing is committed."""
+    result = run_worker(tmp_path, package, "write", how=how)
+    assert result["statuses"] == ["staged", "staged"], result
+    assert result["reasons"] == ["write_approval_unreadable"] * 2, result
+    assert result["pending"] == 2 and result["contents"] == [], result
+    for message in result["messages"]:
+        assert "cannot be read" in message and "config.yaml" in message, result
+        assert "Tell the user" in message and "not saved" in message, result
+        assert "human approval" not in message, result
+
+
+@pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
+@pytest.mark.parametrize("how", ["recovers", "file_recovers"])
+def test_setting_read_as_on_by_either_source_stages_for_approval(tmp_path, package, how):
+    """Staging follows the replay check, so one source saying "on" is enough."""
+    result = run_worker(tmp_path, package, "write", how=how)
+    assert result["statuses"] == ["staged", "staged"], result
+    assert result["reasons"] == [None, None], result
+    assert all("human approval" in message for message in result["messages"]), result
+    assert result["pending"] == 2 and result["contents"] == [], result
+
+
+@pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
+@pytest.mark.parametrize("how", ["no_host", "no_file", "empty_file", "comments_only", "no_section",
+                                  "empty_section", "off", "off_with_bom", "unrecognised_value"])
+def test_readable_off_setting_still_commits(tmp_path, package, how):
+    """Staging on "unknown" must not catch hosts that never enabled approval."""
+    result = run_worker(tmp_path, package, "write", how=how)
+    assert result["statuses"] == ["stored", "ok"], result
+    assert result["pending"] == 0, result
+    assert result["contents"] == ["nebula bronze write", "quasar cobalt write"], result
