@@ -92,7 +92,7 @@ mnemosyne sync --db-path /path/to/surface.db --remote https://192.168.1.50:8765
 ImportError: SyncEncryption requires 'cryptography>=41.0'
 ```
 
-**Cause:** No encryption backend is installed. On Linux, macOS, and Windows, the `[sync]` extra selects `cryptography>=41.0`. On other systems (including Android, FreeBSD, and OpenBSD), the extra selects nothing because `cryptography` does not publish wheels there.
+**Cause:** No encryption backend is installed. On Linux, macOS, and Windows, the `[sync]` extra selects `cryptography>=41.0`. On other systems (including FreeBSD, OpenBSD, and Android on Python 3.13 and later), the extra selects nothing because `cryptography` does not publish wheels there. Android on Python 3.12 and earlier identifies as Linux, so the extra still selects `cryptography` there and pip may try to build it from source.
 
 **Fix:**
 

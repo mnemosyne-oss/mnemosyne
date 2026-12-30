@@ -54,9 +54,10 @@ classifiers = [
 [project.optional-dependencies]
 # Extras and `all` requirements that need published binary wheels are limited
 # to the systems that publish them. This allowlist avoids source builds on
-# other systems, including Android (platform_system == 'Android' since
-# PEP 738); it does not promise that every interpreter, ABI, or architecture
-# on an allowed system has a wheel.
+# other systems, including Android on Python 3.13+ (platform_system ==
+# 'Android' since PEP 738; older builds report 'Linux' and are not excluded).
+# It does not promise that every interpreter, ABI, or architecture on an
+# allowed system has a wheel.
 llm = [
     "ctransformers>=0.2.27; platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows'",
     "llama-cpp-python>=0.2.0; platform_system == 'Linux' or platform_system == 'Darwin' or platform_system == 'Windows'",
