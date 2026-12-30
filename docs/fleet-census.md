@@ -2,11 +2,19 @@
 
 The sleep-time census discovers nonempty `*.db` candidates below the fleet
 root. A candidate is counted as a bank only if it can be read and contains a
-`conflicts` table. Below the selected root, the fixed skip list prunes child
+`conflicts` table. Census inspects local database files and does not send bank
+contents to a remote service.
+
+Below the selected root, the fixed skip list prunes child
 directories named `backups`, `cache`, `.cache`, `__pycache__`, `node_modules`,
-`.git` or `site-packages`. The selected root is not excluded merely because
-its own name is on this list; selecting `/fleet/backups` still scans its
-root-level `*.db` files.
+`.git` or `site-packages`. The walk also skips Hermes' `backup/` directly
+below the fleet root or a `profiles/<name>/` directory. A profile or bank
+named `backup` can still be discovered, including when `banks/` is the
+selected root. When discovery starts in or reaches a `profiles/` directory
+inside a profile collection, a direct `mnemosyne/data/` directory identifies it
+as a profile home. Without that directory, discovery treats it as a nested
+collection of profiles.
+Selecting `/fleet/backups` as the root still scans its root-level `*.db` files.
 A directory named `build` is not on that list and is still searched. Directories ending in `.partial` are also pruned when
 they are inside a snapshot tree: the selected root resolves to a directory
 named `state-snapshots` (including through an alias), or a `state-snapshots`
@@ -50,3 +58,28 @@ short-timeout correction to provide them. The regression suite
 `tests/test_fleet_conflict_census.py` exercises real foreign and real-bank
 locks, recovery after unlocking, read-only access and retained discovery of
 unusually located banks.
+
+### Excluding directories
+
+`MNEMOSYNE_FLEET_EXCLUDE` leaves chosen directories out of discovery, for both
+the census and the federation handshake. Use it for a subtree you know is not
+Mnemosyne's, such as a browser profile whose locked SQLite files would
+otherwise be reported as unreadable and refuse every probe. It is empty by
+default. List directories relative to the fleet root, or absolute paths under
+it, separated by `os.pathsep`
+(`:` on Linux and macOS, `;` on Windows). Entries are taken exactly,
+including any surrounding spaces:
+
+```bash
+MNEMOSYNE_FLEET_EXCLUDE="profiles/work/browser-profile:downloads"
+```
+
+Nothing under an excluded directory is inspected. A real bank there is not
+probed, so a duplicate conflict pair can be written, and the census cannot
+count it. A file symlink elsewhere that points into the directory is still
+followed. An entry is ignored with a warning if it is a glob, contains
+`..`, is not a
+directory below the root, passes through a symlink, or holds the root or
+shared bank. The census lists applied entries under `excluded`, and
+`federation_probe` audit rows carry `excluded_dirs`, a key that is left out
+when nothing was excluded. `tests/test_fleet_exclusions.py` covers this behaviour.

@@ -236,3 +236,138 @@ def test_public_identity_word_boundaries(
         "_mnemosyne_self_echo_capture" in json.loads(row[5] or "{}")
         for row in conversation
     )
+
+
+@pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
+@pytest.mark.parametrize("flag_value", ["1", " true ", "YES", "on"])
+def test_disable_identity_capture_opt_out(tmp_path, monkeypatch, package, flag_value):
+    """#1452: MNEMOSYNE_DISABLE_IDENTITY_CAPTURE disables automatic [IDENTITY] rows."""
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "integrations" / "hermes" / "src"))
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.delenv("MNEMOSYNE_DISABLE_IDENTITY_CAPTURE", raising=False)
+    module = importlib.import_module(package)
+    provider = module.MnemosyneMemoryProvider()
+    session = "identity-opt-out"
+    provider.initialize(
+        session, hermes_home=str(tmp_path / "hermes"), agent_context="primary",
+        profile_isolation=False, auto_sleep=False,
+        sync_roles=["user", "assistant"], write_classifier="off",
+    )
+    try:
+        db = provider._beam.db_path
+        # First turn with switch OFF captures an existing identity row.
+        provider.sync_turn(
+            "I'm proud of the initial milestone we shipped.",
+            "Nice milestone!",
+            session_id=session,
+        )
+        # Second turn with switch ON skips new identity capture while keeping conversation rows.
+        monkeypatch.setenv("MNEMOSYNE_DISABLE_IDENTITY_CAPTURE", flag_value)
+        provider.sync_turn(
+            "I feel like an imposter on this follow-up release.",
+            "You have got this.",
+            session_id=session,
+        )
+    finally:
+        provider.shutdown()
+
+    with sqlite3.connect("file:" + str(db) + "?mode=ro", uri=True) as conn:
+        rows = conn.execute(
+            "SELECT content, source FROM working_memory ORDER BY rowid"
+        ).fetchall()
+    identity_rows = [content for content, source in rows if source == "identity"]
+    user_rows = [content for content, source in rows if source == "conversation" and content.startswith("[USER]")]
+    assert len(identity_rows) == 1
+    assert "initial milestone" in identity_rows[0]
+    assert len(user_rows) == 2
+
+
+@pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
+@pytest.mark.parametrize("long_turn", [False, True], ids=["short-turn", "past-storage-limit"])
+def test_identity_capture_respects_write_admission_policy(tmp_path, monkeypatch, package, long_turn):
+    """#1452: _capture_identity_signals routes through normal write admission."""
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "integrations" / "hermes" / "src"))
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.delenv("MNEMOSYNE_DISABLE_IDENTITY_CAPTURE", raising=False)
+    module = importlib.import_module(package)
+    provider = module.MnemosyneMemoryProvider()
+    session = "identity-policy"
+    provider.initialize(
+        session, hermes_home=str(tmp_path / "hermes"), agent_context="primary",
+        profile_isolation=False, auto_sleep=False,
+        sync_roles=["user", "assistant"],
+        ignore_patterns=["NO_IDENTITY_MARKER"],
+        write_classifier="strict",
+    )
+    try:
+        db = provider._beam.db_path
+        padding = " while cataloguing the sample collection" * 12 if long_turn else ""
+        # Direct call with a secret must be rejected under strict write admission,
+        # including when the secret appears beyond the stored prefix.
+        secret_turn = f"I'm proud of rotating key{padding} sk-1234567890abcdefghijklmnop today"
+        if long_turn:
+            assert "sk-1234567890abcdefghijklmnop" not in secret_turn[:400]
+        provider._capture_identity_signals(secret_turn)
+        # Match ignore_patterns on the full turn, including text beyond the stored prefix.
+        blocked_turn = f"I feel like a fraud{padding} around NO_IDENTITY_MARKER details"
+        if long_turn:
+            assert "NO_IDENTITY_MARKER" not in blocked_turn[:400]
+        provider._capture_identity_signals(blocked_turn)
+        # Clean genuine identity turn is still admitted.
+        provider.sync_turn(
+            f"I'm proud of the clean architecture we shipped today.{padding}",
+            "Great architecture work!",
+            session_id=session,
+        )
+    finally:
+        provider.shutdown()
+
+    with sqlite3.connect("file:" + str(db) + "?mode=ro", uri=True) as conn:
+        identity_rows = [
+            row[0]
+            for row in conn.execute(
+                "SELECT content FROM working_memory WHERE source = 'identity' ORDER BY rowid"
+            ).fetchall()
+        ]
+    assert len(identity_rows) == 1
+    assert "clean architecture" in identity_rows[0]
+
+
+@pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
+def test_identity_capture_honors_identity_prefix_ignore_pattern(tmp_path, monkeypatch, package):
+    """#1452: ignore_patterns matching [IDENTITY] suppress identity rows without blocking [USER]."""
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "integrations" / "hermes" / "src"))
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.delenv("MNEMOSYNE_DISABLE_IDENTITY_CAPTURE", raising=False)
+    module = importlib.import_module(package)
+    provider = module.MnemosyneMemoryProvider()
+    session = "identity-prefix-ignore"
+    provider.initialize(
+        session, hermes_home=str(tmp_path / "hermes"), agent_context="primary",
+        profile_isolation=False, auto_sleep=False,
+        sync_roles=["user", "assistant"],
+        ignore_patterns=[r"^\[IDENTITY\]"],
+        write_classifier="strict",
+    )
+    try:
+        db = provider._beam.db_path
+        provider.sync_turn(
+            "I'm proud of the clean release we shipped today.",
+            "Nice release work!",
+            session_id=session,
+        )
+    finally:
+        provider.shutdown()
+
+    with sqlite3.connect("file:" + str(db) + "?mode=ro", uri=True) as conn:
+        rows = conn.execute(
+            "SELECT content, source FROM working_memory ORDER BY rowid"
+        ).fetchall()
+    assert [source for _, source in rows] == ["conversation", "conversation"]
+    assert not any(source == "identity" for _, source in rows)

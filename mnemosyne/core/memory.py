@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 from mnemosyne.core import embeddings as _embeddings
 from mnemosyne.core import beam as beam_module
 from mnemosyne.core._connection_gc import collect_connection_cycles
+from mnemosyne.core.connection_release import instance_connection
 from mnemosyne.core.beam import (
     BeamMemory,
     MemoryTransactionStateError,
@@ -277,6 +278,7 @@ def _get_connection(db_path = None) -> sqlite3.Connection:
         _thread_local.conn.execute(f"PRAGMA journal_mode={journal_mode()}")
         _thread_local.conn.execute("PRAGMA busy_timeout=5000")
         _thread_local.conn.execute("PRAGMA foreign_keys=ON")
+        _thread_local.conn.execute("PRAGMA secure_delete=ON")
         # Load sqlite-vec extension for vector search (matches beam._get_connection)
         try:
             import sqlite_vec
@@ -302,11 +304,10 @@ def close_thread_connection(db_path=None, *, allow_main_thread: bool = False) ->
     owns the contract, the caches it covers and the close-failure policy.
 
     The logic lives in that module so the release can be reached without
-    importing this one: importing this module runs the ``init_db()`` below,
-    which opens a connection for the default database and republishes it into
-    ``beam``'s thread-local cache, displacing the handle the caller asked to
-    close. A cold worker that imported this helper therefore left its original
-    handle open.
+    importing this one. This module no longer opens the default database at
+    import time, but keeping the release helper independent of this module's
+    imports still guarantees cleanup never creates or displaces a cached
+    handle before the caller has selected the one to close.
     """
     from mnemosyne.core.connection_release import close_thread_connection as _close
 
@@ -403,13 +404,28 @@ def _init_db_locked(db_path):
     beam_module._init_beam_locked(db_path)
 
 
-# Initialize on module load
-init_db()
-
-
 def generate_id(content: str) -> str:
     """Generate unique ID for memory"""
     return hashlib.sha256(f"{content}{datetime.now().isoformat()}".encode()).hexdigest()[:16]
+
+
+class _StreamRelay:
+    """BeamMemory's event emitter: forwards to the stream, if there is one.
+
+    BeamMemory holds this instead of a bound ``Mnemosyne`` method, which would
+    tie the two in a reference cycle. A dropped instance would then stay alive
+    until the cycle collector ran and keep its claim on the cached SQLite
+    handle, so every instance built meanwhile opened a new one (#1584).
+    """
+
+    __slots__ = ("stream",)
+
+    def __init__(self) -> None:
+        self.stream = None
+
+    def __call__(self, event) -> None:
+        if self.stream is not None:
+            self.stream.emit(event)
 
 
 class Mnemosyne:
@@ -443,25 +459,26 @@ class Mnemosyne:
         else:
             self.db_path = _default_db_path()
 
-        init_db(self.db_path)
-        self.conn = _get_connection(self.db_path)
+        with instance_connection(self.db_path):
+            init_db(self.db_path)
+            self.conn = _get_connection(self.db_path)
 
-        # Phase 8: Streaming + Patterns + Plugins (lazy init)
-        self._stream = None
-        self._compressor = None
-        self._pattern_detector = None
-        self._delta_sync = None
-        self._plugin_manager = None
+            # Phase 8: Streaming + Patterns + Plugins (lazy init)
+            self._stream_emit = _StreamRelay()
+            self._compressor = None
+            self._pattern_detector = None
+            self._delta_sync = None
+            self._plugin_manager = None
 
-        # Create beam with streaming emitter wired
-        self.beam = BeamMemory(session_id=session_id, db_path=self.db_path,
-                               author_id=author_id, author_type=author_type,
-                               channel_id=channel_id,
-                               event_emitter=self._stream_emit)
-        self.init_result = self.beam.init_result
-        # ``self.conn`` remains the core module cache. _get_connection
-        # coordinates it with BEAM, preserving core connection identity while
-        # direct wrappers dual-write through one transaction-capable handle.
+            # Create beam with streaming emitter wired
+            self.beam = BeamMemory(session_id=session_id, db_path=self.db_path,
+                                   author_id=author_id, author_type=author_type,
+                                   channel_id=channel_id,
+                                   event_emitter=self._stream_emit)
+            self.init_result = self.beam.init_result
+        # ``self.conn`` is ``self.beam.conn``: the wrapper and its Beam
+        # dual-write through one transaction-capable handle, which no other
+        # live instance uses.
 
     # ─── Phase 8: Streaming ─────────────────────────────────────────
 
@@ -470,8 +487,13 @@ class Mnemosyne:
         """Lazy-initialized memory event stream."""
         if self._stream is None:
             from mnemosyne.core.streaming import MemoryStream
-            self._stream = MemoryStream()
+            self._stream_emit.stream = MemoryStream()
         return self._stream
+
+    @property
+    def _stream(self):
+        """The event stream, or None while nothing has asked for it."""
+        return self._stream_emit.stream
 
     def enable_streaming(self) -> "Mnemosyne":
         """Enable event streaming for this memory instance.
@@ -484,11 +506,6 @@ class Mnemosyne:
         if self.beam._event_emitter is None:
             self.beam._event_emitter = self._stream_emit
         return self
-
-    def _stream_emit(self, event) -> None:
-        """Callback passed to BeamMemory; routes events to the lazy-init stream."""
-        if self._stream is not None:
-            self._stream.emit(event)
 
     # ─── Phase 8: Compression ───────────────────────────────────────
 
@@ -637,12 +654,22 @@ class Mnemosyne:
         write and control its id -- media ingest, importers -- should call
         BeamMemory.remember directly rather than going through here.
         """
-        from mnemosyne.core.filters import admit_memory_write, current_write_policy
+        from mnemosyne.core.filters import (
+            admit_memory_metadata,
+            admit_memory_write,
+            current_write_policy,
+        )
 
         policy = current_write_policy()
         if not admit_memory_write(
             content, write_kind=_write_kind, policy=policy
         )[0]:
+            return None
+        # Screen metadata before sanitization writes blob files; beam.remember
+        # re-checks it, but by then an orphan blob would already be on disk.
+        if not admit_memory_metadata(
+            metadata, write_kind=_write_kind, policy=policy
+        ):
             return None
 
         # BEAM write first (generates its own ID). Extract flags are passed
@@ -740,6 +767,8 @@ class Mnemosyne:
                author_id: Optional[str] = None,
                author_type: Optional[str] = None,
                channel_id: Optional[str] = None,
+               veracity: Optional[str] = None,
+               memory_type: Optional[str] = None,
                temporal_weight: float = 0.0,
                query_time: Optional[Any] = None,
                temporal_halflife: Optional[float] = None,
@@ -750,7 +779,7 @@ class Mnemosyne:
         """
         Search memories with hybrid relevance scoring.
         Uses BEAM episodic + working memory retrieval (sqlite-vec + FTS5).
-        Supports temporal filtering: from_date, to_date, source, topic.
+        Supports temporal and write-metadata filtering: from_date, to_date, source, topic, veracity, memory_type.
         Supports multi-agent identity filtering: author_id, author_type, channel_id.
         Supports temporal scoring: temporal_weight, query_time, temporal_halflife.
         Supports scoring weight overrides: vec_weight, fts_weight, importance_weight.
@@ -762,6 +791,7 @@ class Mnemosyne:
                                              source=source, topic=topic,
                                              author_id=author_id, author_type=author_type,
                                              channel_id=channel_id,
+                                             veracity=veracity, memory_type=memory_type,
                                              temporal_weight=temporal_weight,
                                              query_time=query_time,
                                              temporal_halflife=temporal_halflife,
@@ -774,6 +804,7 @@ class Mnemosyne:
                                 source=source, topic=topic,
                                 author_id=author_id, author_type=author_type,
                                 channel_id=channel_id,
+                                veracity=veracity, memory_type=memory_type,
                                 temporal_weight=temporal_weight,
                                 query_time=query_time,
                                 temporal_halflife=temporal_halflife,
@@ -897,6 +928,7 @@ class Mnemosyne:
         """Delete a memory by ID from legacy, working, or episodic storage."""
         emit_invalidation = True
         with _deferred_commits(self.conn, immediate=True):
+            self.beam._ensure_secure_delete(self.conn)
             cursor = self.conn.cursor()
             # Authorize from the authoritative BEAM row before deleting either
             # representation. A global row may be removed cross-session, but
@@ -924,8 +956,14 @@ class Mnemosyne:
                         "DELETE FROM memories WHERE id = ? AND session_id = ?",
                         (memory_id, self.session_id),
                     )
+                    legacy_deleted = cursor.rowcount > 0
                     self.conn.commit()
                     result = self.beam.forget_episodic(memory_id)
+                    if legacy_deleted and not result:
+                        if not self.beam._memory_has_surviving_parent(cursor, memory_id):
+                            self.beam._delete_memory_validation_history(cursor, memory_id)
+                            self.beam._forget_consolidated_fact_source(cursor, memory_id)
+                        self.beam._finalize_forget_after_commit("forget_legacy")
                     emit_invalidation = result
             else:
                 cursor.execute(
@@ -1515,6 +1553,7 @@ def remember(content: str, source: str = "conversation",
 def recall(query: str, top_k: int = 5, *,
            from_date: Optional[str] = None, to_date: Optional[str] = None,
            source: Optional[str] = None, topic: Optional[str] = None,
+           veracity: Optional[str] = None, memory_type: Optional[str] = None,
            temporal_weight: float = 0.0,
            query_time: Optional[Any] = None,
            temporal_halflife: Optional[float] = None,
@@ -1527,6 +1566,7 @@ def recall(query: str, top_k: int = 5, *,
     return _get_default(bank).recall(query, top_k,
                                      from_date=from_date, to_date=to_date,
                                      source=source, topic=topic,
+                                     veracity=veracity, memory_type=memory_type,
                                      temporal_weight=temporal_weight,
                                      query_time=query_time,
                                      temporal_halflife=temporal_halflife,

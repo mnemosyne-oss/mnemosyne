@@ -1,5 +1,6 @@
 import builtins
 import importlib
+import json
 import logging
 import os
 import subprocess
@@ -29,6 +30,77 @@ def _isolate_model_selection(monkeypatch):
     """
     monkeypatch.delenv("MNEMOSYNE_LLM_REPO", raising=False)
     monkeypatch.delenv("MNEMOSYNE_LLM_FILE", raising=False)
+
+
+@pytest.mark.parametrize(
+    ("yaml_flag", "env_flag", "host_registered", "host_error", "expected"),
+    [
+        (None, "true", True, False, ["Host summary.", ["host"]]),
+        (True, None, True, False, ["Host summary.", ["host"]]),
+        (True, "false", True, False, ["Host summary.", ["host"]]),
+        (False, "true", True, False, ["Remote summary.", ["remote"]]),
+        (True, "false", True, True, ["Local summary.", ["host", "local"]]),
+        (None, None, True, False, ["Remote summary.", ["remote"]]),
+        (True, None, False, False, ["Remote summary.", ["remote"]]),
+    ],
+    ids=[
+        "env", "yaml", "yaml-over-env-off", "yaml-off-over-env", "yaml-host-error",
+        "default-off-with-host", "yaml-opt-in-without-host",
+    ],
+)
+def test_consolidation_resolves_host_opt_in_before_dispatch(
+    tmp_path, yaml_flag, env_flag, host_registered, host_error, expected
+):
+    """The YAML decision must reach the real host and fallback routing paths."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("MNEMOSYNE_")}
+    env.update(
+        HOME=str(tmp_path), HERMES_HOME=str(tmp_path), MNEMOSYNE_DATA_DIR=str(tmp_path),
+        MNEMOSYNE_LLM_ENABLED="true", MNEMOSYNE_LLM_BASE_URL="http://127.0.0.1:1/v1",
+    )
+    if yaml_flag is not None:
+        (tmp_path / "config.yaml").write_text(
+            f"host_llm_enabled: {str(yaml_flag).lower()}\n", encoding="utf-8"
+        )
+    if env_flag is not None:
+        env["MNEMOSYNE_HOST_LLM_ENABLED"] = env_flag
+
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import json
+import sys
+from mnemosyne.core import local_llm
+from mnemosyne.core.llm_backends import CallableLLMBackend, set_host_llm_backend
+
+calls = []
+def complete(*args, **kwargs):
+    calls.append("host")
+    if sys.argv[1] == "1":
+        raise RuntimeError("synthetic host failure")
+    return "Host summary."
+
+def remote(*args, **kwargs):
+    calls.append("remote")
+    return "Remote summary."
+
+def local(*args, **kwargs):
+    calls.append("local")
+    return "Local summary."
+
+if sys.argv[2] == "1":
+    set_host_llm_backend(CallableLLMBackend("fixture", complete))
+local_llm._call_remote_llm = remote
+local_llm._call_local_llm = local
+summary = local_llm.summarize_memories(["The observatory will install a thermal regulator."])
+print(json.dumps([summary, calls]))
+""", str(int(host_error)), str(int(host_registered))],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert json.loads(result.stdout) == expected
 
 
 class TestLocalModelDownloadNotice:
@@ -300,7 +372,7 @@ class TestHostLLMBackend:
 
     def _enable_host(self, monkeypatch):
         monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda *_: True)
         monkeypatch.setattr(local_llm, "HOST_LLM_PROVIDER", None)
         monkeypatch.setattr(local_llm, "HOST_LLM_MODEL", None)
 
@@ -367,7 +439,7 @@ class TestHostLLMBackend:
     def test_summarize_memories_unchanged_when_HOST_LLM_ENABLED_false(self, monkeypatch):
         """REGRESSION: existing remote/local behavior is preserved when host is off."""
         monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", False)  # explicitly off
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda *_: False)  # explicitly off
         monkeypatch.setattr(local_llm, "LLM_BASE_URL", "http://remote/v1")
         # Even with a backend registered, host is gated off.
         set_host_llm_backend(CallableLLMBackend("test", lambda *a, **k: "Host summary."))
@@ -378,7 +450,7 @@ class TestHostLLMBackend:
     def test_summarize_memories_unchanged_when_LLM_ENABLED_false(self, monkeypatch):
         """A2 contract: MNEMOSYNE_LLM_ENABLED=false disables host and remote alike."""
         monkeypatch.setattr(local_llm, "LLM_ENABLED", False)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda *_: True)
         monkeypatch.setattr(local_llm, "LLM_BASE_URL", "http://remote/v1")
         set_host_llm_backend(CallableLLMBackend("test", lambda *a, **k: "Host summary."))
         with patch.object(local_llm, "_call_remote_llm", return_value="Remote summary.") as mock_remote, \
@@ -411,7 +483,7 @@ class TestLLMAvailable:
     def test_llm_available_true_when_only_host_backend_registered(self, monkeypatch):
         """A5 contract: Hermes-only users (no remote URL, no GGUF) still report available."""
         monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda *_: True)
         monkeypatch.setattr(local_llm, "LLM_BASE_URL", "")
         monkeypatch.setattr(local_llm, "_llm_available", False)
         set_host_llm_backend(CallableLLMBackend("test", lambda *a, **k: "x"))
@@ -420,7 +492,7 @@ class TestLLMAvailable:
     def test_llm_available_false_when_host_enabled_but_no_backend(self, monkeypatch):
         """HOST_LLM_ENABLED=true with no backend registered must not fake availability."""
         monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda *_: True)
         monkeypatch.setattr(local_llm, "LLM_BASE_URL", "")
         monkeypatch.setattr(local_llm, "_llm_available", False)
         # No backend registered.
@@ -429,7 +501,7 @@ class TestLLMAvailable:
     def test_llm_available_false_when_LLM_ENABLED_false(self, monkeypatch):
         """A2 contract: MNEMOSYNE_LLM_ENABLED=false makes everything unavailable."""
         monkeypatch.setattr(local_llm, "LLM_ENABLED", False)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda *_: True)
         monkeypatch.setattr(local_llm, "LLM_BASE_URL", "http://remote/v1")
         monkeypatch.setattr(local_llm, "_llm_available", False)
         set_host_llm_backend(CallableLLMBackend("test", lambda *a, **k: "x"))
@@ -441,7 +513,7 @@ class TestHostAwareChunking:
 
     def test_prompt_token_budget_uses_host_n_ctx_when_host_will_handle(self, monkeypatch):
         monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda *_: True)
         monkeypatch.setattr(local_llm, "LLM_N_CTX", 2048)
         monkeypatch.setattr(local_llm, "HOST_LLM_N_CTX", 32000)
         monkeypatch.setattr(local_llm, "LLM_MAX_TOKENS", 256)
@@ -502,7 +574,7 @@ class TestThinkTagStripping:
     def test_try_host_llm_strips_think_tags(self, monkeypatch):
         """Host LLM output with closed think tags should be cleaned."""
         monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda *_: True)
         monkeypatch.setattr(local_llm, "HOST_LLM_TIMEOUT", 5.0)
         monkeypatch.setattr(local_llm, "HOST_LLM_PROVIDER", None)
         monkeypatch.setattr(local_llm, "HOST_LLM_MODEL", None)
@@ -515,7 +587,7 @@ class TestThinkTagStripping:
     def test_try_host_llm_rejects_unclosed_think_tag(self, monkeypatch):
         """Token-truncated host reasoning must not reach a persistence caller."""
         monkeypatch.setattr(local_llm, "LLM_ENABLED", True)
-        monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True)
+        monkeypatch.setattr(local_llm, "host_llm_enabled", lambda *_: True)
         monkeypatch.setattr(local_llm, "HOST_LLM_TIMEOUT", 5.0)
         monkeypatch.setattr(local_llm, "HOST_LLM_PROVIDER", None)
         monkeypatch.setattr(local_llm, "HOST_LLM_MODEL", None)

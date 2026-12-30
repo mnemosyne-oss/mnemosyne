@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -137,6 +138,23 @@ def test_restore_writes_only_the_selected_bank(stores, monkeypatch, tmp_path, ca
     assert _labels(work_db) == ["restored"]
     assert _labels(default_db) == ["default"]
     assert default_db.read_bytes() == default_bytes
+
+
+def test_offline_restore_cleans_sidecars_on_selected_bank(stores, monkeypatch, tmp_path, capsys):
+    _, default_db, work_db = stores
+    source = _make_store(tmp_path / "snapshot" / "source.db", "restored")
+    backup = recovery.create_backup(db_path=source, backup_dir=tmp_path / "out")
+    with closing(sqlite3.connect(work_db)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    assert recovery.verify_integrity(work_db)
+    assert work_db.with_name(work_db.name + "-wal").exists()
+    monkeypatch.setenv("MNEMOSYNE_BANK", "work")
+
+    cli.cmd_restore(["--offline", backup["backup_path"]])
+
+    assert f"Database:     {work_db}" in capsys.readouterr().out
+    assert _labels(work_db) == ["restored"]
+    assert _labels(default_db) == ["default"]
 
 
 @pytest.mark.parametrize("command", ["backup", "restore"])
