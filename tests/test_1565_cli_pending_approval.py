@@ -560,7 +560,9 @@ def test_pending_confirmation_cancel_leaves_files_and_db_untouched(
     home = tmp_path / "profile"
     _install_fake_hermes(monkeypatch, home, approval_value=True)
     provider_mod, cli_mod = _import_provider_and_cli(package)
-    pid = provider_mod._stage_pending_write({"tool": "mnemosyne_remember", "content": "keep me"})
+    pid = provider_mod._stage_pending_write(
+        {"tool": "mnemosyne_remember", "content": "keep me"}, session_scope="sess-a"
+    )
     before = _pending_snapshot(home / "pending" / "memory")
 
     _set_tty(monkeypatch, stdin_tty=True, stdout_tty=True)
