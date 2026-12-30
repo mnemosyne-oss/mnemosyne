@@ -632,7 +632,9 @@ Records staged by 4.0.0b2 or older have no session. The CLI leaves their
 `forget`, `invalidate` and session-scoped `remember` operations pending. Ctrl+C
 during `apply` or `discard` leaves the record pending unless its write had
 already returned. An operation interrupted during the write can therefore still
-be listed although it took effect.
+be listed although it took effect, and a `discard` interrupted after the file
+was deleted has completed. Records staged before these fields existed carry no
+author and no database, so neither is restored or checked for them.
 
 Do not turn approval off as an approval step: doing so re-enables agent writes
 and compatibility replay. If the approval setting cannot be read, for example

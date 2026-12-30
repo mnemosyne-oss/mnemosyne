@@ -272,4 +272,5 @@ def test_explicit_bank_retargets_another_database(package, tmp_path, monkeypatch
     stored_in = [
         db for db in _db_files(tmp_path) if "embedded fact" in _authors(db)
     ]
-    assert stored_in and staged_db not in stored_in
+    assert stored_in == [home / "mnemosyne" / "data" / "mnemosyne.db"]
+    assert staged_db not in stored_in
