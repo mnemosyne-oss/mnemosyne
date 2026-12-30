@@ -459,6 +459,75 @@ def _get_beam_class():
     return BeamMemory
 
 
+# Kept in step with mnemosyne_hermes: each standalone provider ships alone.
+_CORE_CONNECTION_FIELDS = ("conn", "db_path")
+
+
+def _core_connection_states() -> list:
+    """This thread's connection-cache dicts of the core modules already imported.
+
+    Read from ``sys.modules`` so the lookup never imports
+    ``mnemosyne.core.memory``, whose import-time ``init_db()`` opens a handle.
+    """
+    states = []
+    for name in ("mnemosyne.core.beam", "mnemosyne.core.memory"):
+        cache = getattr(sys.modules.get(name), "_thread_local", None)
+        if cache is not None and all(vars(cache) is not seen for seen in states):
+            states.append(vars(cache))
+    return states
+
+
+@contextmanager
+def _private_core_connection():
+    """Build a live provider's core objects on a SQLite handle of their own (#1582).
+
+    Core caches one handle per thread and path and gives it to every instance
+    built there, so two providers initialized on one thread for one database
+    shared a connection behind separate provider locks: one provider's
+    annotation read or commit could run inside the other's open remember
+    transaction. Only ``conn`` and ``db_path`` are detached for the block, so
+    the wrapper, its Beam and their stores open one fresh handle together, and
+    are then restored exactly, present or absent. Saved handles and their
+    transactions are never touched.
+
+    On failure, a handle left in a detached cache was created by the block and
+    has no owner: it is rolled back and closed, even when a retained traceback
+    still references the half-built instance. A handle held by a cache that
+    appeared during the block (a first import of ``mnemosyne.core.memory``) is
+    that module's own and is left alone.
+    """
+    states = _core_connection_states()
+    saved = [
+        (state, {field: state[field] for field in _CORE_CONNECTION_FIELDS if field in state})
+        for state in states
+    ]
+    try:
+        for state in states:
+            for field in _CORE_CONNECTION_FIELDS:
+                state.pop(field, None)
+        yield
+    except BaseException:
+        kept = [fields.get("conn") for _, fields in saved]
+        kept += [s.get("conn") for s in _core_connection_states() if all(s is not d for d in states)]
+        created = []
+        for state in states:
+            conn = state.get("conn")
+            if conn is not None and all(conn is not other for other in kept + created):
+                created.append(conn)
+        for conn in created:
+            for release in (conn.rollback, conn.close):
+                try:
+                    release()
+                except Exception:  # close() still ends the transaction
+                    logger.debug("failed-init connection release failed", exc_info=True)
+        raise
+    finally:
+        for state, fields in saved:
+            for field in _CORE_CONNECTION_FIELDS:
+                state.pop(field, None)
+            state.update(fields)
+
+
 def _forget_with_episodic_fallback(beam: Any, memory_id: str) -> bool:
     """Forget from working memory, then episodic memory when supported."""
     ok = beam.forget_working(memory_id)
@@ -2566,11 +2635,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 # memories per Hermes profile.
                 bank_name = self._resolve_profile_bank()
                 from mnemosyne import Mnemosyne
-                mem = Mnemosyne(
-                    session_id=self._session_id,
-                    bank=bank_name,
-                    channel_id=kwargs.get("channel_id", ""),
-                )
+                # Import first: the module's import-time init_db() must run
+                # outside the private-handle scope (#1582).
+                with _private_core_connection():
+                    mem = Mnemosyne(
+                        session_id=self._session_id,
+                        bank=bank_name,
+                        channel_id=kwargs.get("channel_id", ""),
+                    )
                 self._memory = mem
                 self._beam = mem.beam
                 logger.info(
@@ -2579,7 +2651,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 )
             else:
                 BeamMemory = _get_beam_class()
-                self._beam = BeamMemory(session_id=self._session_id)
+                with _private_core_connection():
+                    beam = BeamMemory(session_id=self._session_id)
+                self._beam = beam
                 logger.info("Mnemosyne initialized: session=%s", self._session_id)
 
         except Exception as e:
@@ -3651,7 +3725,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         shared_path = self._shared_surface_path or (_mnemosyne_root / "data" / "shared" / "mnemosyne.db")
         shared_path.parent.mkdir(parents=True, exist_ok=True)
         self._shared_surface_path = shared_path
-        self._surface_beam = BeamMemory(session_id="hermes_shared_surface", db_path=shared_path)
+        with _private_core_connection():
+            surface_beam = BeamMemory(session_id="hermes_shared_surface", db_path=shared_path)
+        self._surface_beam = surface_beam
         logger.info("Mnemosyne shared surface initialized: db=%s", shared_path)
 
     def _require_surface_beam(self) -> Optional[str]:
