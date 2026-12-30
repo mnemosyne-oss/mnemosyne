@@ -625,6 +625,17 @@ their target `bank_scope` explicitly (including `default` when
 require `--bank <bank>`. If `discard` cannot delete a claimed file, it restores
 the original pending filename so the operator can retry.
 
+A `remember` record keeps the author identity of the session that staged it, if
+the provider could resolve one, and applying it stores that author. A record also records the database it was staged for: replay
+into another database is refused unless `apply` names a target with `--bank`.
+Records staged by 4.0.0b2 or older have no session. The CLI leaves their
+`forget`, `invalidate` and session-scoped `remember` operations pending. Ctrl+C
+during `apply` or `discard` leaves the record pending unless its write had
+already returned. An operation interrupted during the write can therefore still
+be listed although it took effect, and a `discard` interrupted after the file
+was deleted has completed. Records staged before these fields existed carry no
+author and no database, so neither is restored or checked for them.
+
 Do not turn approval off as an approval step: doing so re-enables agent writes
 and compatibility replay. If the approval setting cannot be read, for example
 because `config.yaml` is damaged, `mnemosyne_remember` and `mnemosyne_batch`
