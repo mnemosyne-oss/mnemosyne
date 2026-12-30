@@ -384,10 +384,12 @@ def test_public_preview_never_initializes_or_captures_write_policy(
         )
     )
     assert touched == []
-    expected = batch_tool.preview_unavailable()
-    if package == "mnemosyne_hermes":
-        expected["reason_code"] = "never_initialized"
-    assert result == expected
+    assert result == {
+        "status": "error",
+        "error": "preview_unavailable",
+        "validation": "target_eligibility_snapshot",
+        "reason_code": "never_initialized",
+    }
 
 
 def test_mcp_closed_wal_preview_does_not_create_sidecars(tmp_path, monkeypatch):
@@ -575,15 +577,16 @@ def test_mcp_preview_last_connection_close_only_recreates_reader_coordination(
         )
 
 
+@pytest.mark.parametrize("package", ["hermes_memory_provider", "mnemosyne_hermes"])
 @pytest.mark.parametrize("context", ["subagent", "cron"])
 @pytest.mark.parametrize("was_live", [False, True], ids=["direct-skip", "live-reinit"])
 def test_public_skip_preview_preserves_lifecycle_reason_without_initialization(
-    tmp_path, monkeypatch, context, was_live
+    tmp_path, monkeypatch, package, context, was_live
 ):
     """Preview preserves real lifecycle diagnostics without reviving a skipped Beam."""
     import importlib
 
-    module = importlib.import_module("mnemosyne_hermes")
+    module = importlib.import_module(package)
     provider = module.MnemosyneMemoryProvider()
     try:
         if was_live:
@@ -620,7 +623,12 @@ def test_public_skip_preview_preserves_lifecycle_reason_without_initialization(
             "dry_run": True,
             "operations": [{"action": "forget", "memory_id": "marker"}],
         }))
-        assert result == {**batch_tool.preview_unavailable(), "reason_code": expected}
+        assert result == {
+            "status": "error",
+            "error": "preview_unavailable",
+            "validation": "target_eligibility_snapshot",
+            "reason_code": expected,
+        }
         assert provider._beam is None
         assert provider._unavailable_reason_code == expected
     finally:

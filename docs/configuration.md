@@ -59,7 +59,10 @@ This path defaults to `~/.hermes/` because Hermes persists that directory across
 | Variable | Default | Description |
 |---|---|---|
 | `MNEMOSYNE_WM_MAX_ITEMS` | `10000` | Maximum **unconsolidated** items in working memory before eviction |
-| `MNEMOSYNE_WM_TTL_HOURS` | `168` | TTL in hours for **unconsolidated** working memory entries |
+| `MNEMOSYNE_WM_TTL_HOURS` | `168` | TTL in hours for working memory. `sleep()` picks up **unconsolidated** entries older than half of it |
+| `MNEMOSYNE_WM_HARD_EXPIRY` | `0` | Opt in to deleting unconsolidated entries older than the TTL. **This deletes content that was never summarised.** Ignored while `config.yaml` exists but is blank or unreadable; never copied into `config.yaml` by seeding or `config migrate` |
+
+Age alone does not delete an entry. Unconsolidated entries stay until `sleep()` summarises them, `forget()` removes them, or their session exceeds `WM_MAX_ITEMS` (oldest first).
 
 Consolidated rows (those stamped `consolidated_at` by `sleep()`) are exempt from both limits. They remain queryable through `recall()` until explicitly removed via `forget()`. This is by design — the E3 additive memory contract guarantees that consolidated content persists.
 
@@ -205,6 +208,20 @@ SELECT scope, session_id, COUNT(*) FROM working_memory GROUP BY scope, session_i
 ```
 
 Use `scope="global"` for durable facts that must be recallable everywhere.
+
+### Automatic regex extraction and identity capture
+
+These environment variables are off by default. Values of `1`, `true`, `yes`, and `on` enable each switch.
+
+| Variable | Effect |
+| --- | --- |
+| `MNEMOSYNE_DISABLE_REGEX_EXTRACTION` | Skips automatic MEMORIA instruction and preference extraction. |
+| `MNEMOSYNE_DISABLE_MEMORIA_EXTRACTION` | Skips all automatic MEMORIA regex extraction, including metrics, dates, timelines, versions, sequences, instructions, preferences, and legacy regex KG. This switch overrides `MNEMOSYNE_REGEX_KG`. |
+| `MNEMOSYNE_REGEX_KG` | Enables the legacy MEMORIA regex rules for negations, decisions, and entity-action pairs. |
+| `MNEMOSYNE_DISABLE_EPISODIC_GRAPH_FACTS` | Skips automatic pattern-based `EpisodicGraph.extract_facts()` triple extraction into `facts`, `graph_edges`, and `consolidated_facts`. |
+| `MNEMOSYNE_DISABLE_IDENTITY_CAPTURE` | Skips automatic Hermes `[IDENTITY]` turn capture (`_capture_identity_signals`). |
+
+All opt-outs affect future extraction only. Original working-memory writes still succeed, and existing derived rows remain available under the ordinary recall rules. Each switch controls its own writer independently; LLM extraction uses a separate path. When Hermes identity capture is enabled, it routes through normal write admission (`ignore_patterns` and `write_classifier`).
 
 ## Vector Compression & Embedding Model
 
@@ -432,6 +449,8 @@ Set `MNEMOSYNE_LLM_MODEL=MiniMax-M2.7` to select the non-default model.
 
 Route consolidation and fact extraction through a host-provided LLM (e.g., Hermes' authenticated `agent.auxiliary_client.call_llm`). Useful for OAuth-backed providers like `openai-codex` that don't fit the URL+API-key remote shape.
 
+For `host_llm_enabled`, a `false` in the active Hermes profile's `memory.mnemosyne` entry always applies, while a `true` there covers the Hermes adapter only. Other adapters follow Core's `config.yaml`, then the environment variable, then the default. Changes apply at the start of the next consolidation run.
+
 | Variable | Default | Description |
 |---|---|---|
 | `MNEMOSYNE_HOST_LLM_ENABLED` | `false` | Opt in to host-adapter routing |
@@ -446,7 +465,7 @@ When the host call fails, the adapter falls back to the local GGUF model rather 
 With `MNEMOSYNE_LLM_ENABLED=true`:
 
 ```text
-0. Host LLM adapter (if MNEMOSYNE_HOST_LLM_ENABLED=true AND a backend is registered)
+0. Host LLM adapter (if host_llm_enabled resolves to true AND a backend is registered)
    ↓ (on failure: skip remote, go to local)
 1. Remote LLM (if no host call was attempted, an explicit or provider-preset-resolved remote base URL is available, AND MNEMOSYNE_FORCE_LOCAL is not enabled)
    ↓ (on a retryable failure; an empty answer is not retried)
@@ -490,6 +509,12 @@ memory:
 **Type:** `bool` | **Default:** `true`
 
 When `true`, Mnemosyne automatically runs the sleep consolidation cycle (`consolidate_to_episodic()`) on session start and end. This offloads working memories into the episodic tier for long-term storage. Set to `false` if you only want to trigger sleep manually via the `mnemosyne_sleep` tool.
+
+### session_end_consolidation
+
+**Type:** `bool` | **Default:** `true` | **Env:** `MNEMOSYNE_SESSION_END_CONSOLIDATION`
+
+Set to `false` to skip the consolidation run when a Hermes session ends. Auto-sleep, the `mnemosyne_sleep` tool and the reflection budget are not affected. A value in a `config.yaml` takes precedence over the environment variable.
 
 ### sleep_threshold
 

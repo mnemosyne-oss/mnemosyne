@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime
 from pathlib import Path
 
@@ -26,7 +27,6 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 # below so the CLI entry-point tests still exercise its argparse layer.
 from mnemosyne.migrations import e6_triplestore_split as migrate_module
 from mnemosyne.core.triples import TripleStore
-from mnemosyne.core.annotations import AnnotationStore
 
 _CLI_SCRIPT_PATH = (
     Path(__file__).parent.parent / "scripts" / "migrate_triplestore_split.py"
@@ -48,7 +48,7 @@ class TestMigrateTripleStoreSplit(unittest.TestCase):
         self.logs: list[str] = []
 
     def tearDown(self):
-        for suffix in ("", ".pre_e6_backup"):
+        for suffix in ("", "-wal", "-shm", ".pre_e6_backup"):
             p = Path(str(self.tmp.name) + suffix)
             try:
                 os.unlink(p)
@@ -310,6 +310,166 @@ class TestMigrateTripleStoreSplit(unittest.TestCase):
             backup_path.exists(),
             "Backup file should be written with .pre_e6_backup suffix",
         )
+
+    def test_backup_includes_rows_still_in_the_wal(self):
+        TripleStore(db_path=self.db_path).conn.close()
+        # Keep a writer open with checkpoints off so the committed row is
+        # still only in the -wal file when migrate() takes the backup.
+        writer = sqlite3.connect(self.db_path)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO triples (subject, predicate, object, valid_from, source, confidence) "
+            "VALUES ('mem-1', 'mentions', 'Alice', '2026-12-08', 'extraction', 0.9)"
+        )
+        writer.commit()
+
+        migrate_module.migrate(
+            db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+        )
+
+        backup = sqlite3.connect(str(self.db_path) + ".pre_e6_backup")
+        self.addCleanup(backup.close)
+        self.assertEqual(
+            backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
+        )
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_backup_is_readable_by_the_owner_only(self):
+        self._seed_legacy_triples(
+            [("mem-1", "mentions", "Alice", "extraction", 0.9)]
+        )
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
+
+        migrate_module.migrate(
+            db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+        )
+
+        backup_path = Path(str(self.db_path) + ".pre_e6_backup")
+        self.assertEqual(backup_path.stat().st_mode & 0o777, 0o600)
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_backup_is_written_under_a_restrictive_umask(self):
+        self._seed_legacy_triples(
+            [("mem-1", "mentions", "Alice", "extraction", 0.9)]
+        )
+        old_umask = os.umask(0o222)
+        self.addCleanup(os.umask, old_umask)
+
+        migrate_module.migrate(
+            db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+        )
+
+        backup_path = Path(str(self.db_path) + ".pre_e6_backup")
+        backup = sqlite3.connect(str(backup_path))
+        self.addCleanup(backup.close)
+        self.assertEqual(
+            backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
+        )
+
+    def test_failed_backup_leaves_no_file_for_the_retry(self):
+        self._seed_legacy_triples(
+            [("mem-1", "mentions", "Alice", "extraction", 0.9)]
+        )
+        backup_path = Path(str(self.db_path) + ".pre_e6_backup")
+        connect = sqlite3.connect
+
+        def failing_connect(path, *args, **kwargs):
+            if str(path) == str(backup_path):
+                raise sqlite3.OperationalError("disk I/O error")
+            return connect(path, *args, **kwargs)
+
+        with mock.patch.object(migrate_module.sqlite3, "connect", failing_connect):
+            with self.assertRaises(sqlite3.OperationalError):
+                migrate_module.migrate(
+                    db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+                )
+        self.assertFalse(backup_path.exists())
+
+        migrate_module.migrate(
+            db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+        )
+        backup = sqlite3.connect(str(backup_path))
+        self.addCleanup(backup.close)
+        self.assertEqual(
+            backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
+        )
+
+    def test_partial_backup_is_removed_and_retry_is_readable(self):
+        self._seed_legacy_triples(
+            [("mem-1", "mentions", "Alice", "extraction", 0.9)]
+        )
+        backup_path = self.db_path.with_suffix(self.db_path.suffix + ".pre_e6_backup")
+        original_triples = self._triples_rows()
+        original_annotations = self._annotations_rows()
+        connect = sqlite3.connect
+
+        class PartialBackupConnection(sqlite3.Connection):
+            def backup(self, target):
+                target.execute("CREATE TABLE partial_snapshot (marker TEXT)")
+                target.execute("INSERT INTO partial_snapshot VALUES ('written')")
+                target.commit()
+                assert backup_path.stat().st_size > 0
+                raise sqlite3.OperationalError("injected snapshot write failure")
+
+        def connect_for_failed_backup(*args, **kwargs):
+            return connect(*args, factory=PartialBackupConnection, **kwargs)
+
+        with mock.patch.object(migrate_module.sqlite3, "connect", connect_for_failed_backup):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "injected snapshot write failure"):
+                migrate_module.migrate(self.db_path, log_fn=self._log)
+        self.assertFalse(backup_path.exists())
+        self.assertEqual(self._triples_rows(), original_triples)
+        self.assertEqual(self._annotations_rows(), original_annotations)
+
+        self.assertEqual(migrate_module.migrate(self.db_path, log_fn=self._log), 1)
+        backup = connect(backup_path)
+        try:
+            self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            backup.row_factory = sqlite3.Row
+            rows = backup.execute("SELECT * FROM triples ORDER BY id")
+            self.assertEqual([dict(row) for row in rows], original_triples)
+        finally:
+            backup.close()
+        self.assertEqual(self._count_annotations(), 1)
+
+    def test_locked_database_stops_the_migration_until_released(self):
+        self._seed_legacy_triples(
+            [("mem-1", "mentions", "Alice", "extraction", 0.9)]
+        )
+        backup_path = Path(str(self.db_path) + ".pre_e6_backup")
+        # A rollback-journal connection that takes an exclusive lock after
+        # the migration's preflight read blocks the backup's reads.
+        locker = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self.addCleanup(locker.close)
+        locker.execute("PRAGMA journal_mode=DELETE")
+        write_backup = migrate_module._write_backup
+
+        def lock_then_write_backup(db_path, path):
+            locker.execute("BEGIN EXCLUSIVE")
+            write_backup(db_path, path)
+
+        with mock.patch.object(migrate_module, "_write_backup", lock_then_write_backup), \
+                mock.patch.object(migrate_module, "_BACKUP_LOCK_TIMEOUT_S", 0.1):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                migrate_module.migrate(
+                    db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+                )
+        self.assertFalse(backup_path.exists())
+        locker.execute("ROLLBACK")
+        self.assertEqual(self._count_annotations(), 0)
+
+        migrate_module.migrate(
+            db_path=self.db_path, dry_run=False, backup=True, log_fn=self._log
+        )
+        backup = sqlite3.connect(str(backup_path))
+        self.addCleanup(backup.close)
+        self.assertEqual(
+            backup.execute("SELECT COUNT(*) FROM triples").fetchone()[0], 1
+        )
+        self.assertEqual(self._count_annotations(), 1)
 
     def test_backup_does_not_overwrite_existing(self):
         """If a backup already exists (e.g., earlier failed migration),
