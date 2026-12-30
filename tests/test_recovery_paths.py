@@ -1346,3 +1346,205 @@ def test_restore_backup_rollback_copy_keeps_target_inode(tmp_path, monkeypatch):
         f"rollback copy changed the target inode ({inodes['before']} -> "
         f"{inodes['after']}); the new-inode lock would NOT cover the rollback"
     )
+
+
+# ---------------------------------------------------------------------------
+# #1600: if post-replace integrity validation fails and syncing or copying the
+# rolled-back target fails with OSError, keep the integrity failure as __cause__
+# while preserving the original target/preserved copy and releasing locks.
+# ---------------------------------------------------------------------------
+
+
+def _make_target_for_rollback_test(target: Path, *, wal: bool) -> bytes:
+    """Create an existing target database with a distinguishing row."""
+    conn = sqlite3.connect(str(target))
+    try:
+        if wal:
+            assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        conn.executemany(
+            "INSERT INTO t VALUES (?, ?)",
+            [(1, "a"), (2, "b"), (77, "preserved-me")],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return target.read_bytes()
+
+
+def _assert_rollback_fsync_failure_keeps_cause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    backup_format: str,
+    offline: bool,
+) -> None:
+    """Run a restore whose post-replace check and rollback fsync both fail."""
+    src = tmp_path / "src.db"
+    bdir = tmp_path / "bk"
+    _make_db_simple(src)
+    backup = recovery.create_backup(
+        db_path=src, backup_dir=bdir, format=backup_format
+    )
+
+    target = tmp_path / "target.db"
+    original_bytes = _make_target_for_rollback_test(target, wal=offline)
+    preserved = target.with_name(target.name + ".restore_preserved")
+
+    verify_called = False
+
+    def fail_verify(path: Path) -> bool:
+        nonlocal verify_called
+        verify_called = True
+        return False
+
+    real_fsync = recovery.os.fsync
+    rollback_fsync_failed = False
+
+    def fail_rollback_fsync(fd: int) -> None:
+        nonlocal rollback_fsync_failed
+        if verify_called:
+            rollback_fsync_failed = True
+            raise OSError(_errno.EIO, "simulated rollback fsync failure")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(recovery, "verify_integrity", fail_verify)
+    monkeypatch.setattr(recovery.os, "fsync", fail_rollback_fsync)
+
+    with pytest.raises(OSError, match="simulated rollback fsync failure") as excinfo:
+        recovery.restore_backup(
+            Path(backup["backup_path"]), target, offline=offline
+        )
+
+    assert rollback_fsync_failed is True
+    assert excinfo.value.errno == _errno.EIO
+    cause = excinfo.value.__cause__
+    assert isinstance(cause, recovery._RestoreRefusedError), (
+        f"expected _RestoreRefusedError cause, got {cause!r}"
+    )
+    assert "Post-replace integrity_check failed" in str(cause)
+    expected_target = target.resolve() if offline else target
+    assert str(expected_target) in str(cause)
+    assert "was restored" not in str(cause)
+
+    assert target.read_bytes() == original_bytes
+    assert preserved.exists()
+    assert preserved.read_bytes() == original_bytes
+    assert list(target.parent.glob("*restore_staged*")) == []
+
+    # Verify the rollback handle and writer lock were released cleanly.
+    conn = sqlite3.connect(str(target), timeout=0)
+    try:
+        conn.execute("PRAGMA busy_timeout=0")
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("SELECT v FROM t WHERE id = 77").fetchone() == (
+            "preserved-me",
+        )
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO t VALUES (78, 'after-rollback-error')")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("backup_format", ["sqlite3", "sql"])
+def test_offline_restore_rollback_fsync_failure_keeps_integrity_cause(
+    tmp_path, monkeypatch, backup_format
+):
+    """Offline restore preserves the integrity failure as __cause__ when rollback fsync fails."""
+    _assert_rollback_fsync_failure_keeps_cause(
+        tmp_path, monkeypatch, backup_format=backup_format, offline=True
+    )
+
+
+@pytest.mark.parametrize("backup_format", ["sqlite3", "sql"])
+def test_restore_rollback_fsync_failure_keeps_integrity_cause(
+    tmp_path, monkeypatch, backup_format
+):
+    """Default restore preserves the integrity failure as __cause__ when rollback fsync fails."""
+    _assert_rollback_fsync_failure_keeps_cause(
+        tmp_path, monkeypatch, backup_format=backup_format, offline=False
+    )
+
+
+def test_offline_restore_rollback_copy_failure_keeps_integrity_cause(
+    tmp_path, monkeypatch
+):
+    """Offline restore preserves the integrity failure as __cause__ when rollback copy fails."""
+    src = tmp_path / "src.db"
+    bdir = tmp_path / "bk"
+    _make_db_simple(src)
+    backup = recovery.create_backup(db_path=src, backup_dir=bdir)
+
+    target = tmp_path / "target.db"
+    original_bytes = _make_target_for_rollback_test(target, wal=True)
+    preserved = target.with_name(target.name + ".restore_preserved")
+
+    monkeypatch.setattr(recovery, "verify_integrity", lambda p: False)
+    real_copy2 = _shutil.copy2
+
+    def fail_rollback_copy(src_path, dst_path, *args, **kwargs):
+        if (
+            str(src_path).endswith(".restore_preserved")
+            and Path(dst_path).resolve() == target.resolve()
+        ):
+            raise OSError(_errno.ENOSPC, "simulated rollback copy failure")
+        return real_copy2(src_path, dst_path, *args, **kwargs)
+
+    monkeypatch.setattr("mnemosyne.dr.recovery.shutil.copy2", fail_rollback_copy)
+
+    with pytest.raises(OSError, match="simulated rollback copy failure") as excinfo:
+        recovery.restore_backup(Path(backup["backup_path"]), target, offline=True)
+
+    assert excinfo.value.errno == _errno.ENOSPC
+    cause = excinfo.value.__cause__
+    assert isinstance(cause, recovery._RestoreRefusedError), (
+        f"expected _RestoreRefusedError cause, got {cause!r}"
+    )
+    assert "Post-replace integrity_check failed" in str(cause)
+    assert str(target.resolve()) in str(cause)
+    assert "was restored" not in str(cause)
+
+    assert preserved.exists()
+    assert preserved.read_bytes() == original_bytes
+    assert list(target.parent.glob("*restore_staged*")) == []
+
+    # Verify the writer lock was released cleanly despite the failed rollback copy.
+    conn = sqlite3.connect(str(target), timeout=0)
+    try:
+        conn.execute("PRAGMA busy_timeout=0")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+def test_offline_restore_post_replace_integrity_failure_restores_original(
+    tmp_path, monkeypatch
+):
+    """When rollback copy and fsync succeed, raise the integrity refusal directly."""
+    src = tmp_path / "src.db"
+    bdir = tmp_path / "bk"
+    _make_db_simple(src)
+    backup = recovery.create_backup(db_path=src, backup_dir=bdir)
+
+    target = tmp_path / "target.db"
+    original_bytes = _make_target_for_rollback_test(target, wal=True)
+    monkeypatch.setattr(recovery, "verify_integrity", lambda p: False)
+
+    with pytest.raises(
+        recovery._RestoreRefusedError, match="original target was restored"
+    ) as excinfo:
+        recovery.restore_backup(Path(backup["backup_path"]), target, offline=True)
+
+    assert excinfo.value.__cause__ is None
+    assert target.read_bytes() == original_bytes
+    conn = sqlite3.connect(str(target), timeout=0)
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("SELECT v FROM t WHERE id = 77").fetchone() == (
+            "preserved-me",
+        )
+    finally:
+        conn.close()
+
