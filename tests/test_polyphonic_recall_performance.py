@@ -13,6 +13,7 @@ import contextlib
 import json
 import os
 import platform
+import site
 import sqlite3
 import statistics
 import subprocess
@@ -71,6 +72,9 @@ def test_polyphonic_recall_stays_within_its_latency_budget(workload, tmp_path, c
 def _run_worker(workload, tmp_path):
     env = {key: value for key, value in os.environ.items()
            if not key.upper().startswith("MNEMOSYNE_")}
+    # Resolve the user package directory before changing HOME and the working directory.
+    if site.ENABLE_USER_SITE:
+        env["PYTHONUSERBASE"] = os.path.abspath(site.getuserbase())
     env.update(
         HOME=str(tmp_path), USERPROFILE=str(tmp_path), HERMES_HOME=str(tmp_path / "hermes"),
         MNEMOSYNE_DATA_DIR=str(tmp_path / "data"), MNEMOSYNE_NO_EMBEDDINGS="1",
