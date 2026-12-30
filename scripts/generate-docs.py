@@ -341,6 +341,7 @@ CONFIG_DESCRIPTIONS = {
     "session_end_consolidation": "Run consolidation when a Hermes session ends. Not written to a newly seeded `config.yaml`, so the environment variable stays effective.",
     "skip_contexts": "Comma separated host context names that should not write memories.",
     "read_only_contexts": "Comma separated host context names where Mnemosyne allows recall and prefetch but blocks writes and consolidation.",
+    "no_capture_contexts": "Comma separated host context names where Mnemosyne captures nothing automatically (turns, mirrored built-in memory writes, session-end consolidation). Recall, prefetch and explicit memory tools keep working.",
 
     # Prefetch and turn limits
     "prefetch_content_chars": "Truncate prefetched memory content to this many characters. `0` disables truncation.",
