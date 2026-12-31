@@ -70,3 +70,22 @@ def test_batch_matching_operation_author_allowed(token_env):
         assert row[0] == "token-A"
     finally:
         mem.conn.close()
+
+
+def test_batch_type_only_operation_keeps_token_author(token_env):
+    result = handle_tool_call("mnemosyne_batch", {
+        "operations": [
+            {"action": "remember", "content": "type only token row",
+             "author_type": "human"},
+        ],
+    })
+    assert result["status"] == "ok", result
+    mem = _create_instance(bank="default")
+    try:
+        row = mem.beam.conn.execute(
+            "SELECT author_id, author_type FROM working_memory WHERE content = ?",
+            ("type only token row",),
+        ).fetchone()
+        assert tuple(row) == ("token-A", "human")
+    finally:
+        mem.conn.close()

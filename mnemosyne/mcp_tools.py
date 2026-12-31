@@ -368,6 +368,16 @@ def _batch_author_conflict(normalized, token_name):
     return None
 
 
+def _apply_token_author_default(normalized, token_name):
+    """Keep the authenticated token as author_id for type-only operations."""
+    if not token_name:
+        return
+    for op in normalized:
+        payload = op.get("payload")
+        if payload and payload.get("author_type") and not payload.get("author_id"):
+            payload["author_id"] = token_name
+
+
 def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """Handle mnemosyne_batch tool call."""
     try:
@@ -386,6 +396,7 @@ def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
                 return preview_unavailable()
             if _batch_author_conflict(normalized, token):
                 return preview_unavailable()
+            _apply_token_author_default(normalized, token)
             path = get_bank_db_path_read_only(bank)
             if not path.is_file():
                 return preview_unavailable()
@@ -409,9 +420,11 @@ def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
             return preview_unavailable()
 
     from mnemosyne.runtime_context import get_request_token_name
-    conflict = _batch_author_conflict(normalized, get_request_token_name())
+    token_name = get_request_token_name()
+    conflict = _batch_author_conflict(normalized, token_name)
     if conflict:
         raise ValueError(conflict)
+    _apply_token_author_default(normalized, token_name)
 
     bank = _resolve_bank(arguments)
     mem = _create_instance(
