@@ -143,6 +143,7 @@ def _set_working_memory_limit(monkeypatch, limit: int) -> None:
 def _fake_import_target(remember_results):
     return SimpleNamespace(
         session_id="chatgpt_import",
+        conn=object(),
         beam=SimpleNamespace(
             get_working_stats=Mock(
                 return_value={"unconsolidated": 0, "pinned_unconsolidated": 0}
@@ -455,6 +456,55 @@ class TestChatGPTRunAndSafety:
         assert expanded_result.errors == []
         assert mem.beam.get_working_stats()["total"] == 9
 
+    def test_capacity_is_rechecked_atomically_after_preflight(
+        self, tmp_path, monkeypatch
+    ):
+        from mnemosyne.core.memory import Mnemosyne
+
+        _set_working_memory_limit(monkeypatch, 3)
+        db_path = tmp_path / "capacity-race.db"
+        mem = Mnemosyne(session_id="chatgpt_capacity_race", db_path=db_path)
+        concurrent_writer = Mnemosyne(
+            session_id=mem.session_id,
+            db_path=db_path,
+        )
+        export_path = _write_message_list_export(
+            tmp_path,
+            ["Race memory one.", "Race memory two.", "Race memory three."],
+            "capacity-race-export.json",
+        )
+        original_get = mem.get
+        concurrent_write_done = False
+
+        def get_with_concurrent_write(memory_id):
+            nonlocal concurrent_write_done
+            if not concurrent_write_done:
+                concurrent_write_done = True
+                concurrent_writer.remember(
+                    "Concurrent session memory",
+                    scope="global",
+                )
+            return original_get(memory_id)
+
+        monkeypatch.setattr(mem, "get", get_with_concurrent_write)
+        result = ChatGPTImporter(file_path=str(export_path)).run(mem)
+
+        assert concurrent_write_done
+        assert result.imported == 2
+        assert result.skipped == 1
+        assert result.failed == 0
+        assert "1 remaining records were not imported" in result.errors[0]
+        rows = mem.conn.execute(
+            "SELECT content FROM working_memory WHERE session_id = ?",
+            (mem.session_id,),
+        ).fetchall()
+        assert {row[0] for row in rows} == {
+            "Concurrent session memory",
+            "Race memory one.",
+            "Race memory two.",
+        }
+        assert mem.beam.get_working_stats(session_id=mem.session_id)["total"] == 3
+
     def test_no_silent_loss_aborts_when_exceeding_cap(self, tmp_path):
         from mnemosyne.core.memory import Mnemosyne
 
@@ -476,6 +526,7 @@ class TestChatGPTRunAndSafety:
         assert "import session" in err
         assert "until enough capacity is free" in err
         assert "mnemosyne sleep" not in err
+        assert "--include-assistant" not in err
         assert mem.beam.get_working_stats()["total"] == 0
 
     def test_capacity_check_reserves_existing_target_session_rows(
