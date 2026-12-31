@@ -315,7 +315,12 @@ def _apply_one(
             extract=extract,
             metadata=metadata,
             veracity=veracity,
-            **identity,
+            # Batch-level identity is the default; a per-operation
+            # author_id/author_type wins when present. An explicit
+            # null falls back to the batch default, matching the
+            # staging path.
+            author_id=payload.get("author_id") or identity.get("author_id"),
+            author_type=payload.get("author_type") or identity.get("author_type"),
         )
         if memory_id is None:
             raise BatchOperationError("write_policy_rejected")

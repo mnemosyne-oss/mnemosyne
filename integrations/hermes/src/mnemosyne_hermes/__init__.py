@@ -90,6 +90,24 @@ def _write_approval_enabled() -> bool:
         return False
 
 
+def _write_author(args: Optional[dict], identity_kwargs: dict) -> tuple[Optional[str], Optional[str]]:
+    """Resolve the per-write author stamp for Hermes provider write paths.
+
+    Resolution order mirrors ``mnemosyne.mcp_tools._create_instance``:
+    explicit tool arg > provider-resolved identity (``agent_identity`` >
+    ``MNEMOSYNE_AUTHOR_*`` env) > None. The provider never sets
+    ``beam.author_id`` from this: recall/prefetch stays session-scoped
+    (setting it would trigger the ``(1=1)`` session/channel bypass in
+    ``beam.recall``). The stamp is instead passed per-write via
+    ``remember(..., author_id=...)`` so rows carry the author while the
+    beam read identity stays unset.
+    """
+    args = args or {}
+    return (
+        args.get("author_id") or identity_kwargs.get("author_id"),
+        args.get("author_type") or identity_kwargs.get("author_type"),
+    )
+
 def _replay_approval_state() -> str:
     """Read the host's approval setting once: "off", "on" or "unknown".
 
@@ -3888,6 +3906,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._session_id = f"hermes_{stable_scope}"
 
         try:
+            # #914: identity is NOT passed to BeamMemory/Mnemosyne here.
+            # A non-empty beam.author_id would make recall() skip the
+            # session/channel scoping (the (1=1) bypass) and silently widen
+            # prefetch scope across gateway threads. The Hermes provider
+            # surfaces resolve the author per-write (env MNEMOSYNE_AUTHOR_ID
+            # / _TYPE, tool args) and pass it via remember(..., author_id=...)
+            # so rows carry the stamp while the beam read identity stays
+            # unset — mirroring mcp_tools._create_instance's interface.
             explicit_bank = kwargs.get("bank")
             if self._profile_isolation_enabled:
                 # A supplied Hermes home is the authoritative profile binding.
@@ -4431,6 +4457,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 ledger_session_id = str(session_id or "").strip()
                 if ledger_session_id and not getattr(self, "_active_session_id", ""):
                     self._active_session_id = ledger_session_id
+                identity_kwargs = self._write_identity_kwargs()
                 clean_user = _sanitize_hermes_machine_envelope(user_content)
                 if clean_user is not None:
                     if "user" in self._sync_roles and clean_user and len(clean_user) > 5:
@@ -4446,6 +4473,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                             scope=self._default_scope,
                             extract_entities=True,
                             _write_policy_content=clean_user,
+                            **identity_kwargs,
                         )
                         # Check for identity-significant signals in user content
                         if user_memory_id is not None:
@@ -4463,6 +4491,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                             scope=self._default_scope,
                             extract_entities=True,
                             _write_policy_content=assistant_content,
+                            **identity_kwargs,
                         )
                 if durable_operation:
                     self._turn_count += 1
@@ -4973,6 +5002,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         veracity = clamp_veracity(
             args.get("veracity"), context="mnemosyne_remember"
         )
+        # #914 (PR A): explicit tool args win over the provider-resolved
+        # identity (agent_identity > MNEMOSYNE_AUTHOR_* env); the beam
+        # read identity is never modified.
+        author_id, author_type = _write_author(args, self._write_identity_kwargs())
         if not content:
             return json.dumps({"error": "content is required"})
 
@@ -4992,10 +5025,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "extract_entities": extract_entities,
                 "extract": extract, "metadata": metadata,
                 "veracity": veracity,
+                "author_id": author_id, "author_type": author_type,
             }, session_scope=self._session_id,
                channel_scope=str(getattr(self._beam, "channel_id", "") or ""),
                bank_scope=self._staged_bank_scope(),
-               author=self._write_identity_kwargs(),
+               author={
+                   key: value
+                   for key, value in (
+                       ("author_id", author_id),
+                       ("author_type", author_type),
+                   )
+                   if value
+               },
                storage_path=self._staged_storage_path())
             return json.dumps({
                 "status": "staged", "pending_id": pid,
@@ -5013,8 +5054,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             extract=extract,
             metadata=metadata,
             veracity=veracity,
-            **self._write_identity_kwargs(),
             _write_policy=self._current_operation_write_policy(),
+            author_id=author_id,
+            author_type=author_type,
         )
         if memory_id is None:
             return json.dumps({"status": "filtered"})
@@ -5062,6 +5104,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             target = BatchPreviewTarget(getattr(beam, "conn", None), getattr(beam, "session_id", None))
             return json.dumps(snapshot_preview_batch(normalized, target=target))
 
+        # #914 (PR A): resolve the batch-level author once (tool args >
+        # provider identity > env); per-operation payload author_id/author_type
+        # still wins per op inside apply_beam_batch.
+        batch_author_id, batch_author_type = _write_author(args, self._write_identity_kwargs())
+
         # Write-approval gate: stage each operation to pending when enabled.
         # validate_batch_operations() normalizes each op to
         # {index, action, payload}, so per-op fields live under op["payload"].
@@ -5105,6 +5152,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             staged_actions = []
             results = []
             for op in normalized:
+                # #926 (CodeRabbit F1): validate_batch_operations() wraps each
+                # op as {"index", "action", "payload": dict(op)} — every field
+                # must be read from payload, not the top-level op, or the
+                # staged record carries content='' and _handle_apply_pending
+                # deletes it without writing (data loss). Pre-existing bug in
+                # this dict from the write_approval gate lineage, fixed here.
                 payload = op["payload"]
                 action = op.get("action")
                 if action == "remember":
@@ -5131,13 +5184,22 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         "veracity": payload.get("veracity"),
                         "memory_id": payload.get("memory_id"),
                         "replacement_id": payload.get("replacement_id"),
+                        "author_id": payload.get("author_id") or batch_author_id,
+                        "author_type": payload.get("author_type") or batch_author_type,
                     }, session_scope=str(getattr(self, "_session_id", "") or ""),
                        channel_scope=str(
                            getattr(getattr(self, "_beam", None), "channel_id", "") or ""
                        ),
                        bank_scope=self._staged_bank_scope(),
                        author=(
-                           self._write_identity_kwargs()
+                           {
+                               key: value
+                               for key, value in (
+                                   ("author_id", payload.get("author_id") or batch_author_id),
+                                   ("author_type", payload.get("author_type") or batch_author_type),
+                               )
+                               if value
+                           }
                            if action == "remember" else None
                        ),
                        storage_path=self._staged_storage_path())
@@ -5161,9 +5223,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 **_staged_notice(approval, f"Not saved yet. {len(staged)} writes are staged. They wait for human approval and cannot be applied from inside the agent. Tell the user they are pending, not saved."),
             })
 
-        identity = self._write_identity_kwargs()
-        if identity and "author_id" not in inspect.signature(apply_beam_batch).parameters:
-            identity = {}  # Core older than this adapter.
+        batch_author = {
+            "author_id": batch_author_id,
+            "author_type": batch_author_type,
+        }
+        if batch_author and "author_id" not in inspect.signature(apply_beam_batch).parameters:
+            batch_author = {}  # Core older than this adapter.
         return json.dumps(apply_beam_batch(
             self._beam,
             normalized,
@@ -5173,7 +5238,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             audit_event=self._audit_event,
             extract_defaults_global=False,
             write_policy=self._current_operation_write_policy(),
-            **identity,
+            **batch_author,
         ))
 
     def _handle_recall(self, args: Dict[str, Any]) -> str:
@@ -5337,6 +5402,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         BeamMemory = _get_beam_class()
         shared_path = self._shared_surface_path or (Path.home() / ".mnemosyne" / "data" / "shared" / "mnemosyne.db")
         shared_path.parent.mkdir(parents=True, exist_ok=True)
+        # #914: surface rows are stamped per-write via remember(..., author_id=...)
+        # in _handle_shared_remember; the beam itself stays author-less so
+        # shared-surface recall remains unscoped.
         with _private_core_connection():
             surface_beam = BeamMemory(session_id="hermes_shared_surface", db_path=shared_path)
         self._surface_beam = surface_beam
@@ -5370,6 +5438,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if not isinstance(metadata, dict):
             return json.dumps({"error": "metadata must be an object"})
         veracity = clamp_veracity(args.get("veracity"), context="mnemosyne_shared_remember")
+        # #914 (PR A): explicit tool args win over the provider identity;
+        # surface rows are stamped per-write, the beam stays author-less.
+        author_id, author_type = _write_author(args, self._write_identity_kwargs())
         surface_content = self._surface_label(content, kind)
         stable_id = "sf_" + self._surface_hash(surface_content)
         meta = dict(metadata)
@@ -5394,6 +5465,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             veracity=veracity,
             _write_policy=self._current_operation_write_policy(),
             _write_policy_content=content,
+            author_id=author_id,
+            author_type=author_type,
         )
         if memory_id is None:
             return json.dumps({"status": "filtered"})
@@ -6144,13 +6217,6 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     _restore_pending_claim(claim_path, rp)
                     continue
                 p = record.get("payload", {})
-                # Scope binding (#936 review): the record belongs to the session
-                # it was staged from. on_session_switch() durably rebinds the
-                # Beam, so without this an approval arriving after a switch
-                # would mutate/store under the NEW session. Replay is bound to
-                # the recorded scope; a differing arrival scope is reported, not
-                # silently absorbed. Legacy records (no recorded scope) replay
-                # through the active beam.
                 recorded_scope = str(record.get("session_scope") or "").strip()
                 recorded_channel = str(record.get("channel_scope") or "").strip()
                 current_scope = str(getattr(self, "_session_id", "") or "").strip()
@@ -6214,6 +6280,16 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                             failed.append({"id": pid, "error": "empty content"})
                             _restore_pending_claim(claim_path, rp)
                             continue
+                        # #914 (PR A) + upstream #999: the redirected replay
+                        # reuses the LIVE beam, so its identity is
+                        # authoritative and must survive
+                        # (tests/test_936_scope_parity_audit.py::
+                        #  test_replay_keeps_the_live_beam_identity). The stamp
+                        # recorded at stage time is the FALLBACK, so an
+                        # unstamped live beam still replays an attributed row
+                        # instead of silently landing (NULL, NULL).
+                        _live_author_id = getattr(replay_beam, "author_id", None)
+                        _live_author_type = getattr(replay_beam, "author_type", None)
                         mid = replay_beam.remember(
                             content=c,
                             importance=float(p.get("importance", 0.5)),
@@ -6985,6 +7061,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     importance=0.7 if target == "user" else 0.5,
                     scope=scope,
                     _write_policy=self._current_operation_write_policy(),
+                    **self._write_identity_kwargs(),
                 )
         except Exception as e:
             logger.debug("Mnemosyne mirror write failed: %s", type(e).__name__)

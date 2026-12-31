@@ -8405,6 +8405,7 @@ class BeamMemory:
                     raise MemoryIdConflictError("Working-memory ID is already in use")
 
         if existing_id:
+
             # Cache failures must not turn a committed dedup update into a retry.
             self._invalidate_query_cache_after_remember_commit()
             try:
@@ -10468,7 +10469,9 @@ class BeamMemory:
                                 emit_event: bool = True,
                                 _write_kind: object = "public",
                                 _write_policy=None,
-                                _claim_stamp: Optional[str] = None) -> Optional[str]:
+                                _claim_stamp: Optional[str] = None,
+                                author_id: Optional[str] = None,
+                                author_type: Optional[str] = None) -> Optional[str]:
         """
         Store a consolidated summary into episodic_memory with optional embedding.
 
@@ -10490,6 +10493,10 @@ class BeamMemory:
             event_timestamp — ingest time and event time are distinct
             contracts (see sleep()'s aggregation rule).
 
+        `author_id` / `author_type` are appended AFTER `emit_event` to keep the
+        positional slots of the pre-existing `event_*` / `emit_event` params
+        stable; every caller in-tree passes them by keyword.
+
         E4.a.1: `veracity` kwarg threads the aggregated source-row veracity
         into the episodic INSERT. Pre-fix the INSERT didn't include the
         veracity column at all, so post-sleep rows took the schema default
@@ -10498,6 +10505,21 @@ class BeamMemory:
         aggregate via `aggregate_veracity()` over the source rows' veracity
         values and pass it here. `None` falls back to 'unknown' (matches
         legacy behavior + schema default).
+
+        #914 author preservation: `author_id` / `author_type` kwargs thread
+        the aggregated source-row authorship into the episodic INSERT.
+        Pre-fix the INSERT copied `self.author_id` (the beam-level identity),
+        dropping write-side stamps at consolidation. Callers (typically
+        `sleep()`) pass the unanimous source-row author pair when every
+        source row agrees on BOTH fields; `None`/`None` falls back to the
+        beam identity pair (previous behavior).
+
+        The pair is resolved atomically (dplush review 5808202311): a caller
+        supplying only one of the two fields has supplied an identity it
+        cannot correlate with the other field's owner, so the incomplete pair
+        degrades to the beam identity pair rather than emitting a mixed
+        identity. Source attribution is inherited only when the full
+        `(author_id, author_type)` tuple is unanimous across the source rows.
 
         `tier` sets the initial degradation tier of the consolidated row
         (upstream issue #506). Pre-fix the INSERT omitted the tier column, so
@@ -10630,6 +10652,28 @@ class BeamMemory:
             row_veracity = clamp_veracity(
                 veracity, context="consolidate_to_episodic.veracity"
             )
+        # Per-write author override: the two identity fields resolve as ONE
+        # unit (dplush review 5808202311). An explicit pair wins; when
+        # NEITHER kwarg is supplied the beam identity pair is used (pre-#914
+        # the INSERT unconditionally copied self.author_id). A HALF-supplied
+        # pair -- exactly one of the two -- cannot be correlated with the
+        # other field's owner, so pairing it with the beam's remaining field
+        # would emit a mixed identity (two halves from different identities)
+        # and misattribute the record. An incomplete pair therefore degrades
+        # to the beam pair as a whole, the same way sleep() degrades non-text
+        # author values to absent.
+        if (author_id is None) != (author_type is None):
+            logger.warning(
+                "consolidate_to_episodic: incomplete author pair "
+                "(author_id=%r, author_type=%r); using the beam identity pair "
+                "(%r, %r) instead of emitting a mixed identity",
+                author_id, author_type, self.author_id, self.author_type,
+            )
+            ep_author_id, ep_author_type = self.author_id, self.author_type
+        elif author_id is not None:
+            ep_author_id, ep_author_type = author_id, author_type
+        else:
+            ep_author_id, ep_author_type = self.author_id, self.author_type
 
         # Compute the embedding BEFORE the INSERT opens the write transaction.
         # embed() can be a network call (API embeddings, 30s timeout) or a
@@ -10676,7 +10720,7 @@ class BeamMemory:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (memory_id, _sanitize_utf8(summary), source, timestamp, self.session_id, importance,
                   json.dumps(summary_metadata), summary_of, valid_until, scope,
-                  self.author_id, self.author_type, self.channel_id, ep_type, row_veracity, row_tier, row_trust_tier))
+                  ep_author_id, ep_author_type, self.channel_id, ep_type, row_veracity, row_tier, row_trust_tier))
             rowid = cursor.lastrowid
 
             # Apply post-insert field overrides inside the same transaction.
@@ -15852,7 +15896,8 @@ class BeamMemory:
         cursor.execute(f"""
             SELECT id, content, source, timestamp, importance, metadata_json, scope, valid_until, veracity, event_date, event_date_precision, superseded_by,
                    consolidated_at AS _prev_consolidated,
-                   consolidation_claimed_at AS _prev_claim
+                   consolidation_claimed_at AS _prev_claim,
+                   author_id, author_type
             FROM working_memory
             WHERE COALESCE(session_id, 'default') = ?
               AND {_SQL_CHRONO_TS} < ?
@@ -16149,6 +16194,57 @@ class BeamMemory:
                 [item.get("veracity") for item in items]
             )
 
+            # #914 + dplush review 5808202311: aggregate per-row authorship
+            # into the summary. The two identity fields are ONE unit: the
+            # source stamp is inherited ONLY when the full
+            # ``(author_id, author_type)`` tuple is identical -- unanimous --
+            # across EVERY source row. Aggregating the fields independently
+            # let a group of ``alice/human`` + ``bob/human`` emit
+            # ``<beam author_id>/human``: a pair whose halves come from
+            # different identities, misattributing the episodic record. On
+            # any tuple mismatch (including an absent field on any row) BOTH
+            # fields fall back to the beam identity together, matching the
+            # pre-fix behavior. Rows may carry non-text author values
+            # (legacy/foreign writes), so degrade those to absent.
+            def _wm_author_text(item, key):
+                v = item.get(key)
+                if v is None:
+                    return ""
+                if not isinstance(v, str):
+                    logger.warning(
+                        "sleep: group row %r has non-text %s %r; treated as absent",
+                        item.get("id"), key, v,
+                    )
+                    return ""
+                return v.strip()
+
+            _author_pairs = [
+                (
+                    _wm_author_text(item, "author_id"),
+                    _wm_author_text(item, "author_type"),
+                )
+                for item in items
+            ]
+            # Unanimous only when EVERY row carries the same COMPLETE
+            # non-empty pair. A sibling row with an absent field, or any
+            # disagreement on either field, must not be attributed to the
+            # present rows' identity: the whole pair falls back below.
+            _unanimous_pair = (
+                _author_pairs[0]
+                if _author_pairs
+                and all(pair == _author_pairs[0] for pair in _author_pairs)
+                and all(_author_pairs[0])
+                else None
+            )
+            if _unanimous_pair is not None:
+                aggregated_author_id, aggregated_author_type = _unanimous_pair
+            else:
+                # Pair-atomic fallback: never emit a source author_id beside
+                # an uncorrelated author_type. `None` for both lets
+                # consolidate_to_episodic resolve the beam identity pair.
+                aggregated_author_id = None
+                aggregated_author_type = None
+
             # --- Try LLM summarization (chunked to fit context) ---
             summary = None
             llm_succeeded = False
@@ -16346,6 +16442,8 @@ class BeamMemory:
                         _write_kind=_SYSTEM_DERIVED_WRITE_CAPABILITY,
                         _write_policy=sleep_write_policy,
                         _claim_stamp=claim_stamp,
+                        author_id=aggregated_author_id,
+                        author_type=aggregated_author_type,
                         metadata={
                             "original_count": len(items),
                             "source": source,
@@ -17298,7 +17396,8 @@ class BeamMemory:
                    metadata_json, valid_until, superseded_by, scope,
                    recall_count, last_recalled, created_at, veracity,
                    consolidated_at, consolidation_claimed_at,
-                   event_date, event_date_precision, pinned, channel_id, trust_tier
+                   event_date, event_date_precision, pinned, channel_id, trust_tier,
+                   author_id, author_type
             FROM working_memory
             ORDER BY session_id, timestamp
         """)
@@ -17309,7 +17408,8 @@ class BeamMemory:
             SELECT rowid, id, content, source, timestamp, session_id, importance,
                    metadata_json, summary_of, valid_until, superseded_by, scope,
                    recall_count, last_recalled, created_at,
-                   event_date, event_date_precision, channel_id, trust_tier
+                   event_date, event_date_precision, channel_id, trust_tier,
+                   author_id, author_type
             FROM episodic_memory
             ORDER BY session_id, timestamp
         """)
@@ -17440,8 +17540,9 @@ class BeamMemory:
                 (id, content, source, timestamp, session_id, importance, metadata_json,
                  valid_until, superseded_by, scope, recall_count, last_recalled, created_at,
                  veracity, consolidated_at, consolidation_claimed_at,
-                 event_date, event_date_precision, pinned, channel_id, trust_tier)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 event_date, event_date_precision, pinned, channel_id, trust_tier,
+                 author_id, author_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 mid, item.get("content"), item.get("source"), _ts_for_insert,
                 item.get("session_id", "default"), item.get("importance", 0.5),
@@ -17462,6 +17563,10 @@ class BeamMemory:
                 # Missing keys retain the old import defaults; explicit NULL
                 # provenance must survive without adopting the reader's channel.
                 item.get("channel_id"), item.get("trust_tier", "STATED"),
+                # author stamps survive backup/restore (per-write authorship
+                # is row data, not derived state); pre-PR exports carry no
+                # key and restore as NULL, matching the column default.
+                item.get("author_id"), item.get("author_type"),
             ))
         self.conn.commit()
         try:
@@ -17553,8 +17658,9 @@ class BeamMemory:
                 INSERT INTO episodic_memory
                 (id, content, source, timestamp, session_id, importance, metadata_json,
                  summary_of, valid_until, superseded_by, scope, recall_count, last_recalled, created_at,
-                 event_date, event_date_precision, channel_id, trust_tier)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 event_date, event_date_precision, channel_id, trust_tier,
+                 author_id, author_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 mid, item.get("content"), item.get("source"), _ts_for_insert,
                 item.get("session_id", "default"), item.get("importance", 0.5),
@@ -17564,6 +17670,9 @@ class BeamMemory:
                 item.get("last_recalled"), item.get("created_at"),
                 *_sanitize_import_event_date(item.get("event_date"), item.get("event_date_precision")),
                 item.get("channel_id"), item.get("trust_tier", "STATED"),
+                # author stamps survive backup/restore; absent keys (pre-PR
+                # exports) restore as NULL.
+                item.get("author_id"), item.get("author_type"),
             ))
             new_rowid = cursor.lastrowid
             old_to_new_rowid[item.get("rowid")] = new_rowid
