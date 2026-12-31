@@ -37,9 +37,9 @@ def test_supersede_false_allows_multivalued(tmp_path: Path):
 
 def test_explicit_valid_until_expires(tmp_path: Path):
     db = tmp_path / "triples.db"
-    add_triple("project", "status", "active", valid_until="2026-12-31", db_path=db)
+    add_triple("project", "status", "active", valid_until="2999-12-31", db_path=db)
     assert _objs(query_triples(subject="project", predicate="status", db_path=db)) == ["active"]
-    assert query_triples(subject="project", predicate="status", as_of="2027-01-15", db_path=db) == []
+    assert query_triples(subject="project", predicate="status", as_of="3000-01-15", db_path=db) == []
 
 
 def test_end_by_object_then_by_subject_predicate(tmp_path: Path):
