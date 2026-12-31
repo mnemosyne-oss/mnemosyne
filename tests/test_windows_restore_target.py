@@ -24,6 +24,15 @@ from mnemosyne.dr import recovery
 @pytest.fixture(autouse=True)
 def _on_windows(monkeypatch):
     monkeypatch.setattr(recovery, "_WINDOWS", True)
+    if sys.platform != "win32":
+        rename = os.rename
+
+        def windows_rename(source, destination):
+            if os.path.exists(destination):
+                raise FileExistsError(destination)
+            rename(source, destination)
+
+        monkeypatch.setattr(recovery.os, "rename", windows_rename)
 
 
 def _database(path, value, journal_mode="WAL"):
@@ -104,18 +113,26 @@ def _corrupt(target, tmp_path):
     target.write_bytes(b"not a database" * 100)
 
 
+def _healthy(target, tmp_path):
+    _database(target, "competing", "DELETE")
+
+
+def _files(directory):
+    return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+
 @pytest.mark.parametrize("prepare", [_hot_journal, _corrupt])
 def test_a_damaged_database_is_refused_before_sqlite_opens_it(tmp_path, prepare):
     backup = _backup(tmp_path)
     target = tmp_path / "live" / "mnemosyne.db"
     target.parent.mkdir()
     prepare(target, tmp_path)
-    before = {path.name: path.read_bytes() for path in target.parent.iterdir()}
+    before = _files(target.parent)
 
     with pytest.raises(recovery._WindowsExistingTargetError):
         recovery.restore_backup(backup, target)
 
-    assert {path.name: path.read_bytes() for path in target.parent.iterdir()} == before
+    assert _files(target.parent) == before
 
 
 def test_a_database_open_in_another_connection_gets_the_guidance(tmp_path):
@@ -129,24 +146,34 @@ def test_a_database_open_in_another_connection_gets_the_guidance(tmp_path):
     assert _value(target) == "current"
 
 
+@pytest.mark.parametrize("prepare", [_healthy, _hot_journal, _corrupt])
+@pytest.mark.parametrize("step", ["_reject_active_sidecars", "_unique_staged_path", "_fsync_path"])
 @pytest.mark.parametrize("legacy_sql", [False, True], ids=["sqlite", "legacy-sql"])
-def test_a_database_created_during_staging_survives(tmp_path, monkeypatch, legacy_sql):
+def test_a_database_created_after_the_check_survives(
+    tmp_path, monkeypatch, legacy_sql, step, prepare
+):
+    """``step`` is where in the restore the other process creates it."""
     backup = _backup(tmp_path, legacy_sql)
     target = tmp_path / "fresh" / "mnemosyne.db"
-    rename = os.rename
+    original, created = getattr(recovery, step), {}
 
-    def create_then_rename(source, destination):
-        _database(target, "competing", "DELETE")
-        if sys.platform == "win32":
-            rename(source, destination)  # the real call refuses the target
-        raise FileExistsError(destination)
+    def run_then_create(*args):
+        result = original(*args)
+        if not created:
+            before = set(target.parent.iterdir())
+            prepare(target, tmp_path)
+            created.update({
+                path.name: path.read_bytes()
+                for path in set(target.parent.iterdir()) - before
+            })
+        return result
 
-    monkeypatch.setattr(recovery.os, "rename", create_then_rename)
+    monkeypatch.setattr(recovery, step, run_then_create)
     with pytest.raises(recovery._WindowsExistingTargetError):
         recovery.restore_backup(backup, target)
 
-    assert _value(target) == "competing"
-    assert [path.name for path in target.parent.iterdir()] == [target.name]
+    assert created
+    assert _files(target.parent) == created  # nothing changed, nothing left behind
 
 
 def test_offline_restore_still_replaces_an_existing_database(tmp_path):
@@ -155,9 +182,13 @@ def test_offline_restore_still_replaces_an_existing_database(tmp_path):
     assert _value(target) == "from backup"
 
 
-def test_the_cli_says_what_to_do(tmp_path):
+@pytest.mark.parametrize("bank", [None, "work"])
+def test_the_cli_says_what_to_do_and_it_works(tmp_path, bank):
     backup = _backup(tmp_path)
-    target = _database(tmp_path / "data" / "mnemosyne.db", "current")
+    data = tmp_path / "data"
+    target = _database(
+        (data / "banks" / bank if bank else data) / "mnemosyne.db", "current"
+    )
     script = (
         "import sys\n"
         "import mnemosyne.dr.recovery as recovery\n"
@@ -165,12 +196,23 @@ def test_the_cli_says_what_to_do(tmp_path):
         "from mnemosyne.cli import cmd_restore\n"
         "cmd_restore(sys.argv[1:])\n"
     )
-    env = {**os.environ, "MNEMOSYNE_DATA_DIR": str(target.parent), "MNEMOSYNE_NO_EMBEDDINGS": "1"}
-    env.pop("MNEMOSYNE_BANK", None)
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(backup)], env=env, capture_output=True, text=True
-    )
-    assert result.returncode == 1, result.stderr
-    assert result.stdout == ""
-    assert result.stderr == f"Error: restore_failed: {recovery._WindowsExistingTargetError()}\n"
+
+    def restore(data_dir, bank):
+        env = {**os.environ, "MNEMOSYNE_DATA_DIR": str(data_dir), "MNEMOSYNE_NO_EMBEDDINGS": "1"}
+        env.pop("MNEMOSYNE_BANK", None)
+        if bank:
+            env["MNEMOSYNE_BANK"] = bank
+        return subprocess.run(
+            [sys.executable, "-c", script, str(backup)], env=env, capture_output=True, text=True
+        )
+
+    refused = restore(data, bank)
+    assert refused.returncode == 1, refused.stderr
+    assert refused.stdout == ""
+    assert refused.stderr == f"Error: restore_failed: {recovery._WindowsExistingTargetError()}\n"
+    assert "MNEMOSYNE_BANK unset" in refused.stderr
     assert _value(target) == "current"
+
+    followed = restore(tmp_path / "fresh", None)
+    assert followed.returncode == 0, followed.stderr
+    assert _value(tmp_path / "fresh" / "mnemosyne.db") == "from backup"

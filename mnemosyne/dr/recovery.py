@@ -32,7 +32,8 @@ class _RestoreTargetRefusedError(_RestoreRefusedError):
 
 
 # Windows refuses to rename over a file that is open, and the default restore
-# keeps its own writer lock on the target open through the rename (#1600).
+# has to keep its writer lock on an existing target open through the rename
+# (#1600). There, the default restore only writes to a path with no database.
 _WINDOWS = sys.platform == "win32"
 
 
@@ -47,8 +48,9 @@ class _WindowsExistingTargetError(_RestoreTargetRefusedError):
             "On Windows, restore does not replace an existing database, and "
             "this one was left unchanged. Restore to a new path instead: run "
             "'mnemosyne restore <backup>' with MNEMOSYNE_DATA_DIR set to a "
-            "fresh directory. To replace a WAL-mode database, stop every "
-            "process that uses it and run 'mnemosyne restore --offline <backup>'."
+            "fresh directory and MNEMOSYNE_BANK unset. To replace a WAL-mode "
+            "database, stop every process that uses it and run "
+            "'mnemosyne restore --offline <backup>'."
         )
 
 
@@ -723,9 +725,10 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
          report success after a failed post-replace check.
 
     On Windows the default mode restores to a new path only. An existing
-    target is refused before SQLite opens it, and so is one that appears
-    while the backup is being staged. ``offline=True`` can replace an existing
-    WAL database there, because it holds no connection during the replace.
+    target is refused, and so is one that appears while the backup is being
+    staged. SQLite never opens it, and no preserved copy is made.
+    ``offline=True`` can replace an existing WAL database there, because it
+    holds no connection during the replace.
 
     Any error before the atomic replace leaves the original target untouched.
     The held writer lock and the staged file are cleaned up in all cases.
@@ -801,14 +804,16 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
     # --- 2/3. Check and lock the target for the default restore path -------
     lock_conn = None
     if not offline:
-        # Before SQLite opens the target: opening it can replay a hot journal.
         if _WINDOWS and db_path.exists():
             raise _WindowsExistingTargetError()
         _reject_active_sidecars(db_path)
-        lock_conn = _acquire_writer_lock(db_path)
+        if not _WINDOWS:
+            # On Windows a target can only be here if it was just created.
+            # Opening it could replay its hot journal; the rename refuses it.
+            lock_conn = _acquire_writer_lock(db_path)
     staged_path = _unique_staged_path(db_path)
     preserved_path = db_path.with_name(db_path.name + ".restore_preserved")
-    preserved_existed = db_path.exists()
+    preserved_existed = (offline or not _WINDOWS) and db_path.exists()
     try:
         # --- 4. Rebuild into the staged DB and validate ------------------
         if dump_bytes.startswith(b"SQLite format 3\x00"):
@@ -1079,6 +1084,8 @@ def emergency_restore(backup_dir: Path = None, db_path: Path = None) -> Dict:
     ``source_db`` existed, stay on disk and are never selected automatically.
     ``restore_backup`` accepts one only when its metadata sidecar is present
     and checksum-verifiable; a backup without a sidecar is refused.
+
+    On Windows an existing ``db_path`` is refused, as in ``restore_backup``.
 
     Returns:
         Dict with restore status
