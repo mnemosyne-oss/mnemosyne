@@ -595,6 +595,75 @@ def _import_provider(package: str):
 # ---------------------------------------------------------------------------
 
 
+def _legacy_remember(original):
+    """Wrap BeamMemory.remember with a pre-author-stamp signature."""
+    def legacy_remember(
+        content, source="conversation", importance=0.5, metadata=None,
+        valid_until=None, scope="session", memory_id=None,
+        extract_entities=False, extract=False, veracity="unknown",
+        trust_tier=None, memory_type=None, dedupe=True, _write_kind="public",
+        _write_policy=None, _write_policy_content=None,
+    ):
+        return original(
+            content=content, source=source, importance=importance,
+            metadata=metadata, valid_until=valid_until, scope=scope,
+            memory_id=memory_id, extract_entities=extract_entities,
+            extract=extract, veracity=veracity, trust_tier=trust_tier,
+            memory_type=memory_type, dedupe=dedupe, _write_kind=_write_kind,
+            _write_policy=_write_policy,
+            _write_policy_content=_write_policy_content,
+        )
+    return legacy_remember
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
+def test_plain_remember_works_on_legacy_beam_without_author_args(
+    provider_module_name, monkeypatch
+):
+    """A Core without author-stamp args must still accept plain remembers."""
+    module = _import_provider(provider_module_name)
+    monkeypatch.delenv("MNEMOSYNE_AUTHOR_ID", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_AUTHOR_TYPE", raising=False)
+    with _make_provider(module) as (provider, db_path):
+        provider._beam.remember = _legacy_remember(provider._beam.remember)
+        payload = json.loads(provider._handle_remember({"content": "legacy plain write"}))
+        assert payload["status"] == "stored", payload
+        assert _wm_row(db_path, payload["memory_id"]) is not None
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
+def test_remember_refuses_explicit_author_on_legacy_beam(
+    provider_module_name, monkeypatch
+):
+    """An explicit stamp must not reach a Core that cannot store it."""
+    module = _import_provider(provider_module_name)
+    monkeypatch.delenv("MNEMOSYNE_AUTHOR_ID", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_AUTHOR_TYPE", raising=False)
+    with _make_provider(module) as (provider, db_path):
+        provider._beam.remember = _legacy_remember(provider._beam.remember)
+        payload = json.loads(provider._handle_remember({
+            "content": "legacy explicit write",
+            "author_id": "explicit-author",
+        }))
+        assert payload["status"] == "error", payload
+        assert payload["error"] == "author_stamp_core_upgrade_required"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM working_memory WHERE content = ?",
+                ("legacy explicit write",),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 0, "refused legacy write must not store a row"
+
+
 @pytest.mark.parametrize("provider_module_name", [
     "hermes_memory_provider",
     "mnemosyne_hermes",
