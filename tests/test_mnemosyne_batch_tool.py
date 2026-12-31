@@ -354,6 +354,27 @@ def test_batch_half_authored_op_does_not_mix_batch_default_type(tmp_path, monkey
     assert tuple(row) == ("op-author", None), tuple(row)
 
 
+def test_batch_partial_op_stamp_does_not_borrow_beam_identity(tmp_path):
+    """A populated Beam identity must not fill an explicit missing half."""
+    provider = _provider(tmp_path)
+    provider._beam.author_id = "reader"
+    provider._beam.author_type = "profile"
+    result = json.loads(provider.handle_tool_call("mnemosyne_batch", {
+        "operations": [
+            {"action": "remember", "content": "partial op stamp",
+             "author_id": "op"},
+        ],
+    }))
+    assert result["status"] == "ok"
+    memory_id = result["results"][0]["memory_id"]
+    row = provider._beam.conn.execute(
+        "SELECT author_id, author_type FROM working_memory WHERE id = ?",
+        (memory_id,),
+    ).fetchone()
+    assert tuple(row) == ("op", None), tuple(row)
+    assert (provider._beam.author_id, provider._beam.author_type) == ("reader", "profile")
+
+
 def test_batch_requires_exact_ids_for_destructive_ops(tmp_path):
     provider = _provider(tmp_path)
     for action in ("update", "forget", "invalidate"):

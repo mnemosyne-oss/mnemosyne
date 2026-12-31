@@ -353,6 +353,21 @@ def _handle_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _batch_author_conflict(normalized, token_name):
+    """Return an error for a per-op author_id that spoofs the token identity."""
+    if not token_name:
+        return None
+    for op in normalized:
+        op_author = (op.get("payload") or {}).get("author_id")
+        if op_author and op_author != token_name:
+            return (
+                f"author_id {op_author!r} conflicts with the authenticated "
+                f"identity {token_name!r}; omit author_id or match the "
+                "authenticated token name"
+            )
+    return None
+
+
 def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """Handle mnemosyne_batch tool call."""
     try:
@@ -368,6 +383,8 @@ def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
             bank = _resolve_bank(arguments)
             token = get_request_token_name()
             if token and arguments.get("author_id") and arguments["author_id"] != token:
+                return preview_unavailable()
+            if _batch_author_conflict(normalized, token):
                 return preview_unavailable()
             path = get_bank_db_path_read_only(bank)
             if not path.is_file():
@@ -390,6 +407,11 @@ def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
                 conn.close()
         except (OSError, ValueError, sqlite3.Error):
             return preview_unavailable()
+
+    from mnemosyne.runtime_context import get_request_token_name
+    conflict = _batch_author_conflict(normalized, get_request_token_name())
+    if conflict:
+        raise ValueError(conflict)
 
     bank = _resolve_bank(arguments)
     mem = _create_instance(

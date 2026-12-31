@@ -218,6 +218,51 @@ def test_standalone_batch_refuses_explicit_author_on_old_core(monkeypatch):
     "hermes_memory_provider",
     "mnemosyne_hermes",
 ])
+def test_duplicate_content_explicit_half_replaces_both_provider_fields(
+    provider_module_name, monkeypatch
+):
+    module = _import_provider(provider_module_name)
+    with _make_provider(module) as (provider, db_path):
+        first = json.loads(provider._handle_remember({
+            "content": "duplicate author content",
+            "author_id": "alice",
+            "author_type": "human",
+        }))
+        assert first["status"] == "stored", first
+        second = json.loads(provider._handle_remember({
+            "content": "duplicate author content",
+            "author_id": "bot",
+        }))
+        assert second["status"] == "stored", second
+        assert _wm_row(db_path, first["memory_id"]) == ("bot", None)
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
+def test_duplicate_content_without_stamp_preserves_provider_author(
+    provider_module_name, monkeypatch
+):
+    module = _import_provider(provider_module_name)
+    with _make_provider(module) as (provider, db_path):
+        first = json.loads(provider._handle_remember({
+            "content": "duplicate preserved content",
+            "author_id": "alice",
+            "author_type": "human",
+        }))
+        assert first["status"] == "stored", first
+        second = json.loads(provider._handle_remember({
+            "content": "duplicate preserved content",
+        }))
+        assert second["status"] == "stored", second
+        assert _wm_row(db_path, first["memory_id"]) == ("alice", "human")
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
 def test_remember_batch_env_author_stamps_rows(provider_module_name, monkeypatch):
     module = _import_provider(provider_module_name)
     monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", HERMES_AUTHOR_ID)

@@ -8241,11 +8241,13 @@ class BeamMemory:
                 and store as triples. Default False.
             veracity: Confidence level -- 'stated', 'inferred', 'tool', 'imported', 'unknown'.
                 Non-canonical labels are clamped to 'unknown' with a WARNING
-            author_id: Per-write author identity. When provided, overrides
-                self.author_id for THIS write only (issue #914). The instance
-                read identity (self.author_id, used by recall author-scoping)
-                is never mutated. None falls back to self.author_id.
-            author_type: Per-write author type, same override semantics.
+            author_id: Per-write author identity. When either author_id or
+                author_type is provided, the complete pair overrides self's
+                identity for THIS write only (issue #914), and a missing half is
+                stored as NULL rather than borrowed from the instance. The
+                instance read identity (self.author_id, used by recall
+                author-scoping) is never mutated.
+            author_type: Per-write author type, same pair-override semantics.
                 (mirrors the C12.b clamp at the hermes_memory_provider boundary).
             memory_type: Optional explicit MemoryType value (e.g. 'artifact').
                 Overrides the content classifier entirely -- the classifier is
@@ -8328,9 +8330,17 @@ class BeamMemory:
         # --- Per-write author identity (issue #914) ---
         # Resolve once: per-write args override the instance identity for
         # THIS write only. self.author_id (read identity, consulted by
-        # recall author-scoping) is never mutated.
-        _write_author_id = author_id if author_id is not None else self.author_id
-        _write_author_type = author_type if author_type is not None else self.author_type
+        # recall author-scoping) is never mutated. The pair is atomic: once
+        # either half is supplied explicitly, the other half is stored as
+        # supplied (including NULL) instead of borrowing the instance's
+        # field, so halves of two identities cannot mix.
+        _explicit_author = author_id is not None or author_type is not None
+        if _explicit_author:
+            _write_author_id = author_id
+            _write_author_type = author_type
+        else:
+            _write_author_id = self.author_id
+            _write_author_type = self.author_type
         if memory_type is None and classify_memory is not None:
             try:
                 result = classify_memory(content)
@@ -8372,8 +8382,8 @@ class BeamMemory:
                     SET importance = MAX(importance, ?), timestamp = ?, source = ?,
                         valid_until = COALESCE(?, valid_until),
                         scope = COALESCE(?, scope),
-                        author_id = COALESCE(?, author_id),
-                        author_type = COALESCE(?, author_type),
+                        author_id = CASE WHEN ? THEN ? ELSE author_id END,
+                        author_type = CASE WHEN ? THEN ? ELSE author_type END,
                         channel_id = COALESCE(?, channel_id),
                         memory_type = COALESCE(?, memory_type),
                         veracity = CASE WHEN ? != 'unknown' THEN ? ELSE veracity END,
@@ -8383,7 +8393,9 @@ class BeamMemory:
                     WHERE id = ? AND session_id = ?
                 """, (importance, datetime.now(timezone.utc).replace(tzinfo=None).isoformat(), source,
                       valid_until, scope,
-                      _write_author_id, _write_author_type, self.channel_id,
+                      _explicit_author, author_id if _explicit_author else None,
+                      _explicit_author, author_type if _explicit_author else None,
+                      self.channel_id,
                       memory_type,
                       veracity, veracity,
                       trust_tier,
