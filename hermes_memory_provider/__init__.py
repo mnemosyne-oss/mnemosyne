@@ -3671,7 +3671,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         _log_sleep_outcome("auto-sleep", started, error=inner)
                     else:
                         _log_sleep_outcome("auto-sleep", started, result)
-                sleep_thread = threading.Thread(target=_sleep_isolated, daemon=True)
+                # Hermes keeps the profile home in a ContextVar.
+                sleep_thread = threading.Thread(
+                    target=contextvars.copy_context().run, args=(_sleep_isolated,), daemon=True)
                 sleep_thread.start()
                 sleep_thread.join(timeout=self._AUTO_SLEEP_TIMEOUT_SECONDS)
                 if sleep_thread.is_alive():
@@ -5729,7 +5731,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 else:
                     _log_sleep_outcome("session-end", started, result)
 
-            sleep_thread = threading.Thread(target=_sleep_with_logging, daemon=True)
+            # Hermes keeps the profile home in a ContextVar.
+            sleep_thread = threading.Thread(
+                target=contextvars.copy_context().run, args=(_sleep_with_logging,), daemon=True)
             self._session_end_thread = sleep_thread
             sleep_thread.start()
             sleep_thread.join(timeout=timeout)
