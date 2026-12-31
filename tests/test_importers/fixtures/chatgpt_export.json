@@ -1,0 +1,212 @@
+[
+  {
+    "id": "conv-branches-001",
+    "title": "Python Tips (with edit and regenerate branches)",
+    "create_time": 1700000100.0,
+    "update_time": 1700000400.0,
+    "current_node": "n-asst-regen-v2",
+    "mapping": {
+      "n-root": {
+        "id": "n-root",
+        "parent": null,
+        "children": ["n-user-1"],
+        "message": null
+      },
+      "n-user-1": {
+        "id": "n-user-1",
+        "parent": "n-root",
+        "children": ["n-asst-1"],
+        "message": {
+          "id": "msg-user-1",
+          "author": {"role": "user"},
+          "create_time": 1700000101.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "text",
+            "parts": ["Remember that I prefer pytest over unittest."]
+          }
+        }
+      },
+      "n-asst-1": {
+        "id": "n-asst-1",
+        "parent": "n-user-1",
+        "children": ["n-user-edit-v1", "n-user-edit-v2"],
+        "message": {
+          "id": "msg-asst-1",
+          "author": {"role": "assistant"},
+          "create_time": 1700000110.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "text",
+            "parts": ["Got it, I will suggest pytest examples."]
+          }
+        }
+      },
+      "n-user-edit-v1": {
+        "id": "n-user-edit-v1",
+        "parent": "n-asst-1",
+        "children": ["n-asst-edit-v1"],
+        "message": {
+          "id": "msg-user-edit-v1",
+          "author": {"role": "user"},
+          "create_time": 1700000200.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "text",
+            "parts": ["ABANDONED EDIT: Show me a unittest example instead."]
+          }
+        }
+      },
+      "n-asst-edit-v1": {
+        "id": "n-asst-edit-v1",
+        "parent": "n-user-edit-v1",
+        "children": [],
+        "message": {
+          "id": "msg-asst-edit-v1",
+          "author": {"role": "assistant"},
+          "create_time": 1700000205.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "text",
+            "parts": ["ABANDONED EDIT REPLY: Here is a unittest.TestCase."]
+          }
+        }
+      },
+      "n-user-edit-v2": {
+        "id": "n-user-edit-v2",
+        "parent": "n-asst-1",
+        "children": ["n-asst-regen-v1", "n-asst-regen-v2"],
+        "message": {
+          "id": "msg-user-edit-v2",
+          "author": {"role": "user"},
+          "create_time": 1700000250.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "text",
+            "parts": ["Show me a minimal pytest fixture for tmp_path."]
+          }
+        }
+      },
+      "n-asst-regen-v1": {
+        "id": "n-asst-regen-v1",
+        "parent": "n-user-edit-v2",
+        "children": [],
+        "message": {
+          "id": "msg-asst-regen-v1",
+          "author": {"role": "assistant"},
+          "create_time": 1700000260.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "text",
+            "parts": ["ABANDONED REGEN: Old assistant answer."]
+          }
+        }
+      },
+      "n-asst-regen-v2": {
+        "id": "n-asst-regen-v2",
+        "parent": "n-user-edit-v2",
+        "children": [],
+        "message": {
+          "id": "msg-asst-regen-v2",
+          "author": {"role": "assistant"},
+          "create_time": 1700000300.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "text",
+            "parts": ["ACTIVE REGEN: Use the built-in tmp_path fixture directly."]
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "conv-tolerant-002",
+    "title": "Mixed Content and Edge Cases",
+    "create_time": 1700001000.0,
+    "update_time": 1700001200.0,
+    "current_node": "m-user-out-of-order",
+    "mapping": {
+      "m-root": {
+        "id": "m-root",
+        "parent": null,
+        "children": ["m-sys"],
+        "message": null
+      },
+      "m-sys": {
+        "id": "m-sys",
+        "parent": "m-root",
+        "children": ["m-placeholder"],
+        "message": {
+          "id": "msg-sys",
+          "author": {"role": "system"},
+          "create_time": null,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "text",
+            "parts": ["System prompt should be ignored."]
+          }
+        }
+      },
+      "m-placeholder": {
+        "id": "m-placeholder",
+        "parent": "m-sys",
+        "children": ["m-user-multimodal"],
+        "message": null
+      },
+      "m-user-multimodal": {
+        "id": "m-user-multimodal",
+        "parent": "m-placeholder",
+        "children": ["m-tool"],
+        "message": {
+          "id": "msg-user-mm",
+          "author": {"role": "user"},
+          "create_time": null,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "multimodal_text",
+            "parts": [
+              {
+                "content_type": "image_asset_pointer",
+                "asset_pointer": "file-service://file-img123",
+                "size_bytes": 12345
+              },
+              "This screenshot shows the dark mode terminal theme.",
+              null,
+              {"text": "I prefer high-contrast syntax colors."}
+            ]
+          }
+        }
+      },
+      "m-tool": {
+        "id": "m-tool",
+        "parent": "m-user-multimodal",
+        "children": ["m-user-out-of-order"],
+        "message": {
+          "id": "msg-tool",
+          "author": {"role": "tool"},
+          "create_time": 1700001050.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "text",
+            "parts": ["Tool output should be ignored."]
+          }
+        }
+      },
+      "m-user-out-of-order": {
+        "id": "m-user-out-of-order",
+        "parent": "m-tool",
+        "children": [],
+        "message": {
+          "id": "msg-user-ooo",
+          "author": {"role": "user"},
+          "create_time": 1700000500.0,
+          "status": "finished_successfully",
+          "content": {
+            "content_type": "text",
+            "text": "My workspace uses Linux with Python 3.11."
+          }
+        }
+      }
+    }
+  }
+]
