@@ -53,8 +53,7 @@ def _usage(message: str, exit_code: int = 2) -> NoReturn:
 def _require_value(rest, i, flag, parser):
     """Extract a value for a CLI flag at position i. Returns (parsed_value, i+2).
 
-    Raises SystemExit if the flag is at the end of the argument list (missing
-    value). Used by hygiene audit/status/restore parsers.
+    Raises SystemExit if the flag is last or followed by another long option.
     """
     if i + 1 >= len(rest) or rest[i + 1].startswith("--"):
         _fail(f"{flag} requires a value")
@@ -1337,12 +1336,16 @@ def cmd_backup(args):
 
 def cmd_restore(args):
     """Restore the database MNEMOSYNE_BANK selects from a backup file."""
-    if not args:
-        _usage("Usage: mnemosyne restore <backup_file.db.gz>")
+    offline = bool(args and args[0] == "--offline")
+    if not args or (offline and len(args) != 2):
+        _usage("Usage: mnemosyne restore [--offline] <backup_file.db.gz>")
     from mnemosyne.dr.recovery import restore_backup
     db_path = _resolve_recovery_bank_db_path(require_database=False)
     try:
-        result = restore_backup(Path(args[0]), db_path)
+        if offline:
+            result = restore_backup(Path(args[1]), db_path, offline=True)
+        else:
+            result = restore_backup(Path(args[0]), db_path)
         status = "valid" if result["integrity_check"] else "corrupt"
         if not result["integrity_check"]:
             _fail("restore_failed", exit_code=1)
@@ -1705,6 +1708,8 @@ def cmd_hygiene(args):
     """hygiene audit|clean|restore — noise detection and safe cleanup (issue #428)."""
 
     from mnemosyne.core.hygiene import (
+        ACTION_OVERRIDE_ERROR,
+        DELETE_OVERRIDE_ERROR,
         NoiseCandidate,
         audit_noise,
         clean_noise,
@@ -1843,9 +1848,8 @@ def cmd_hygiene(args):
 
         i = 0
         while i < len(rest):
-            if rest[i] == "--action" and i + 1 < len(rest):
-                action = rest[i + 1]
-                i += 2
+            if rest[i] == "--action":
+                action, i = _require_value(rest, i, "--action", lambda value, _: value)
             elif rest[i] == "--confirm":
                 confirm = True
                 dry_run = False
@@ -1919,9 +1923,9 @@ def cmd_hygiene(args):
             _fail("hygiene_clean_failed", exit_code=1)
 
         if result.errors:
-            from mnemosyne.core.hygiene import DELETE_OVERRIDE_ERROR
-            if DELETE_OVERRIDE_ERROR in result.errors:
-                _fail(DELETE_OVERRIDE_ERROR, exit_code=1)
+            for message in (DELETE_OVERRIDE_ERROR, ACTION_OVERRIDE_ERROR):
+                if message in result.errors:
+                    _fail(message, exit_code=1)
             _fail("hygiene_clean_failed", exit_code=1)
 
         mode = "DRY RUN" if dry_run else "APPLIED"
@@ -2074,7 +2078,7 @@ def cmd_config(args):
 
     sub = args[0]
     rest = args[1:]
-    from mnemosyne.core.config import get_config
+    from mnemosyne.core.config import ConfigReadError, get_config
 
     if sub == "reload":
         config = get_config()
@@ -2104,7 +2108,10 @@ def cmd_config(args):
         value = rest[1]
         config = get_config()
         config.ensure_seeded()
-        config.set(key, value)
+        try:
+            config.set(key, value)
+        except ConfigReadError as exc:
+            _fail(str(exc), exit_code=1)
         print(f"Set {key} = {value}")
         from mnemosyne.core.config import REQUIRES_RESTART
         if key in REQUIRES_RESTART:
@@ -2113,7 +2120,10 @@ def cmd_config(args):
     elif sub == "migrate":
         config = get_config()
         config.ensure_seeded()
-        migrated = config.migrate_from_env()
+        try:
+            migrated = config.migrate_from_env()
+        except ConfigReadError as exc:
+            _fail(str(exc), exit_code=1)
         print(f"Migrated {len(migrated)} env vars to config.yaml:")
         for key in migrated:
             print(f"  {key}")
@@ -2317,7 +2327,7 @@ def run_cli():
         print("                                      Rebuild vector indexes with the active model")
         print("                                      --batch-size: positive inputs per request (default 64)")
         print("  backup [output_dir]                    Back up the bank selected by MNEMOSYNE_BANK")
-        print("  restore <backup.db.gz>                 Restore the bank selected by MNEMOSYNE_BANK")
+        print("  restore [--offline] <backup.db.gz>     Restore the bank selected by MNEMOSYNE_BANK")
         print("  verify [db_path] [--quick]             Verify database integrity")
         print("  backups [backup_dir]                   List available backups")
         print("  mcp [--transport stdio|sse|streamable-http|http] [--port 8080] [--path /mcp] [--json-response]")

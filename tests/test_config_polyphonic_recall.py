@@ -183,3 +183,21 @@ with patch.object(memory, "_recall_polyphonic", return_value=poly_rows) as polyp
         "MNEMOSYNE_DATA_DIR": str(tmp_path), "MNEMOSYNE_ENHANCED_RECALL": "1",
         "MNEMOSYNE_TEST_MODE_CHANGE_AT": change_at,
     }, snippet)
+
+
+def test_yaml_polyphonic_respects_source_for_memoria(tmp_path, monkeypatch):
+    from mnemosyne.core.beam import BeamMemory
+
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("MNEMOSYNE_POLYPHONIC_RECALL", raising=False)
+    (tmp_path / "config.yaml").write_text("polyphonic_recall: true\n")
+    memory = BeamMemory(db_path=tmp_path / "beam.db")
+    try:
+        memory.remember("Zephyr response time is 42ms after cache tuning.", source="user")
+        query = "What is the response time of Zephyr?"
+        results = memory.recall(query, top_k=5)
+        assert any(r["tier"] == "memoria" and "voice_scores" in r for r in results)
+        assert not memory.recall(query, top_k=5, source="import")
+        assert any(r["source"] == "user" for r in memory.recall(query, top_k=5, source="user"))
+    finally:
+        memory.conn.close()

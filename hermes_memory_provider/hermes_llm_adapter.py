@@ -104,6 +104,15 @@ def _extract_content(response) -> Optional[str]:
     the real output. Falls back to ad-hoc shape matching for older Hermes
     builds that lack the helper.
     """
+    choices = response.get("choices") if isinstance(response, dict) else getattr(response, "choices", None)
+    if isinstance(choices, (list, tuple)) and choices:
+        choice = choices[0]
+        finish_reason = (
+            choice.get("finish_reason") if isinstance(choice, dict) else getattr(choice, "finish_reason", None)
+        )
+        if finish_reason == "length":
+            return None
+
     # 1. Hermes' canonical parser (correct for reasoning models).
     try:
         from agent.auxiliary_client import extract_content_or_reasoning  # type: ignore
@@ -143,8 +152,8 @@ def register_hermes_host_llm() -> bool:
     """Install :class:`HermesAuxLLMBackend` in the Mnemosyne host-LLM registry.
 
     Returns True on success, False if the Mnemosyne registry is unavailable.
-    Registration alone does not change Mnemosyne behavior — the user still
-    has to set ``MNEMOSYNE_HOST_LLM_ENABLED=true``.
+    Registration alone does not change Mnemosyne behavior. The user must
+    enable ``host_llm_enabled`` through configuration or the environment.
     """
     try:
         from mnemosyne.core.llm_backends import set_host_llm_backend

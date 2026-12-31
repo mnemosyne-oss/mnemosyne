@@ -57,7 +57,9 @@ RECALL_SCHEMA = {
         "50% vector similarity + 30% FTS5 text rank + 20% importance + optional "
         "temporal boost. Tune the per-query weights via vec_weight, fts_weight, "
         "importance_weight (omit or pass null to resolve config.yaml, then environment variables, "
-        "then built-in defaults). Returns ranked results."
+        "then built-in defaults). Optional write-date, source, veracity, and memory_type filters "
+        "narrow ordinary memories; structured MEMORIA supplements remain eligible alongside "
+        "filtered rows. Returns ranked results."
     ),
     "parameters": {
         "type": "object",
@@ -95,6 +97,26 @@ RECALL_SCHEMA = {
                 "type": "boolean",
                 "description": "If true, return a structured per-query recall explain trace. Default false.",
                 "default": False,
+            },
+            "from_date": {
+                "type": "string",
+                "description": "Optional YYYY-MM-DD lower bound (inclusive) on when the memory was WRITTEN (its timestamp), not on the date its content talks about.",
+            },
+            "to_date": {
+                "type": "string",
+                "description": "Optional YYYY-MM-DD upper bound (inclusive) on when the memory was WRITTEN (its timestamp).",
+            },
+            "source": {
+                "type": "string",
+                "description": "Optional exact match on the source tag given at write time, i.e. WHY it was stored (e.g. decision, preference, insight, fact, task). Not the content type.",
+            },
+            "veracity": {
+                "type": "string",
+                "description": "Optional exact match on the confidence label recorded at write time: 'stated' | 'inferred' | 'tool' | 'imported' | 'unknown'. Applies to ordinary memories; structured MEMORIA supplements remain eligible.",
+            },
+            "memory_type": {
+                "type": "string",
+                "description": "Optional exact match on WHAT the content is classified as (e.g. fact, preference, decision, commitment, goal, event, instruction, relationship, context, learning, observation, error, artifact, unknown). Distinct from source (why it was stored). Applies to ordinary memories; structured MEMORIA supplements remain eligible.",
             },
         },
         "required": ["query"],
@@ -868,10 +890,9 @@ APPLY_PENDING_SCHEMA = {
     "name": "mnemosyne_apply_pending",
     "description": (
         "Commit staged pending memory writes to Mnemosyne. "
-        "When memory.write_approval is enabled, calls to mnemosyne_remember "
-        "and mnemosyne_batch are staged to pending/memory/ instead of "
-        "written directly. This tool replays approved pending records "
-        "through the BEAM write path, committing them to the database."
+        "Available only when memory.write_approval is disabled. "
+        "When approval is enabled, agent-side replay is rejected and pending "
+        "records remain unchanged. This tool is not a trusted human approval path."
     ),
     "parameters": {
         "type": "object",

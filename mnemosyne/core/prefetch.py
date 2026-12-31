@@ -473,6 +473,7 @@ def render_bank_source(
     ledger: Any = None,
     active_session_id: str = "",
     lock: Any = None,
+    track_recall: bool = True,
 ) -> str:
     """The built-in memory-bank source: hybrid recall with temporal weighting,
     relevance + low-quality filtering, strictly session-scoped.
@@ -490,6 +491,8 @@ def render_bank_source(
         temporal_weight=profile.temporal_weight,
         temporal_halflife=profile.temporal_halflife,
     )
+    if not track_recall:
+        recall_kwargs["_track_recall"] = False
     # Pass tuning weights only when the profile sets them, so the default
     # profile still lets recall() resolve its own weights.
     if profile.importance_weight is not None:
@@ -558,7 +561,7 @@ def render_bank_source(
         ts = r.get("timestamp", "")[:16] if r.get("timestamp") else ""
         imp = r.get("importance", 0.0)
         trust = r.get("trust_tier", "STATED")
-        trust_tag = f" [{trust}]" if trust != "STATED" else ""
+        trust_tag = f" [{trust}]" if trust and trust != "STATED" else ""
         source = str(r.get("source") or "").strip()
         source_tag = f", source {source}" if source and source != "conversation" else ""
         lines.append(f"  [{ts}] (importance {imp:.2f}{source_tag}){trust_tag} {content}")

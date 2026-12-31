@@ -175,6 +175,24 @@ mnemosyne import backup.json
 mnemosyne sync --db-path /path/to/mnemosyne.db --remote https://my-vps:8765
 ```
 
+`mnemosyne diagnose` reports working-memory rows without a stored compatibility
+embedding separately from `vec_working` index coverage. `--repair-vec-working`
+copies existing embeddings into the index; it does not create embeddings for
+vectorless rows.
+
+English MEMORIA extraction skips preference matches immediately qualified by
+`if`, `unless`, `whether`, or `don't think` (including `do not think`).
+This affects new derived preferences only; the original text is preserved.
+
+MEMORIA preference retrieval, including Hermes prefetch, uses the latest direct
+English taste statement for the same object in a session. For example, after
+“I like the blue dashboard layout” followed by “I hate the blue dashboard
+layout”, the earlier preference remains in history but is not presented as
+current. This does not reconcile paraphrases or preferences across sessions.
+If an imported preference without a source link and a preference saved by
+`remember()` refer to the same object, MEMORIA shows neither as current:
+it cannot reliably compare a message index with a timestamp.
+
 Human-readable `recall` output reads the current full content of selected
 working-memory, episodic-memory and MEMORIA hits. Ranking and scores stay the
 same; public `recall()` results, JSON output and cached payloads retain their
@@ -232,6 +250,11 @@ work_mem = Mnemosyne(bank="work")
 work_mem.remember("Sprint review on Friday")
 ```
 
+English MEMORIA instruction extraction skips obligations negated by phrases
+such as `won’t need to` or `no longer need to`. A separate requirement that
+follows in the same sentence can still be stored. The original memory text is
+preserved.
+
 ### Advanced: BEAM Direct Access
 
 Direct reads with `beam.get(memory_id)`, `Mnemosyne.get()`, and MCP
@@ -285,11 +308,12 @@ results = beam.recall("editor preferences", top_k=5)
 ```
 
 **BEAM** (Bilevel Episodic-Associative Memory):
-- **Working memory** -- Hot context, auto-injected before LLM calls, TTL-based eviction
+- **Working memory** -- Hot context, auto-injected before LLM calls, size-capped
 - **Episodic memory** -- Long-term storage with sqlite-vec + FTS5 hybrid search
 - **TripleStore** -- Temporal knowledge graph with version chains
 
 **Hybrid scoring:** 50% vector similarity + 30% FTS5 rank + 20% importance, all inside SQLite.
+With a write-date or source filter, linear recall applies the filter before filling the primary FTS candidate pool.
 
 **Binary vectors:** Information-theoretic binarization (MIB) compresses 384-dim float32 embeddings into 48 bytes -- 32x reduction. Hamming distance entirely within SQLite. No ANN indices, no external vector DB.
 

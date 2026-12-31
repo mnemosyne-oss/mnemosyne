@@ -59,20 +59,67 @@ def test_polyphonic_recall_returns_full_top_k(beam, seed, tier, top_k):
     assert {r["tier"] for r in results} == {tier}
 
 
+@pytest.mark.parametrize("polyphonic", ["0", "1"], ids=["linear", "polyphonic"])
+@pytest.mark.parametrize("tier", ["working", "episodic"])
+@pytest.mark.parametrize("end_date", ["2026-09-11", "2026-12-31", "9999-12-31"])
+def test_to_date_includes_the_last_fractional_second(
+    beam, monkeypatch, polyphonic, tier, end_date,
+):
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", polyphonic)
+    if tier == "working":
+        save = beam.remember
+    else:
+        def save(content, **kwargs):
+            return beam.consolidate_to_episodic(content, [], **kwargs)
+
+    written = [
+        save("The orchid exhibition opens downtown on Tuesday with a brass quartet.", source="decision"),
+        save("A gardener moved the orchid to a new wooden shelf in the conservatory.", source="decision"),
+    ]
+    assert all(written) and len(set(written)) == 2
+    timestamps = [f"{end_date}T23:59:59.500000+00:00", f"{end_date} 23:59:59.750Z"]
+    expected = set(written)
+    if end_date != "9999-12-31":
+        following_date = "2027-01-01" if end_date == "2026-12-31" else "2026-09-12"
+        next_day = save("The museum displays an orchid cut from cedar on a velvet cushion.", source="decision")
+        assert next_day
+        written.append(next_day)
+        timestamps.append(f"{following_date} 00:00:00")
+        date_only = save("A botanical journal records each orchid in the national archive.", source="decision")
+        assert date_only
+        written.append(date_only)
+        timestamps.append(following_date)
+    if end_date == "2026-12-31":
+        week_date = save("The local orchid club keeps field observations in a red binder.", source="decision")
+        assert week_date
+        written.append(week_date)
+        # ISO week 53 of 2026 ends on January 3, 2027. Imported rows may
+        # retain this input even though the recall filters use calendar dates.
+        timestamps.append("2026-W53-7")
+    beam.conn.executemany(
+        f"UPDATE {tier}_memory SET timestamp = ? WHERE id = ?",
+        zip(timestamps, written),
+    )
+    beam.conn.commit()
+
+    assert {row["id"] for row in beam.recall("orchid", top_k=10)} == set(written)
+    assert {row["id"] for row in beam.recall("orchid", top_k=10, to_date=end_date)} == expected
+
+
 @pytest.mark.parametrize("top_k", [1, 50, ELIGIBLE])
-def test_memoria_supplement_does_not_displace_memories(beam, monkeypatch, top_k):
-    # The MEMORIA entry is added on top of the top_k memories. It has no
-    # relevance check yet, so letting it take a slot would drop a real match.
+def test_unrelated_memoria_supplement_is_dropped_and_does_not_exceed_top_k(beam, monkeypatch, top_k):
+    # An unrelated MEMORIA fact must fail the shared lexical gate and never
+    # enter polyphonic results or exceed top_k (#1299).
     _seed_working(beam)
     monkeypatch.setattr(beam, "memoria_retrieve",
                         lambda query, top_k: {"source": "facts", "context": "record0 is alpha0"})
     results = beam.recall("unrelated opaque query", top_k=top_k)
-    assert results[0]["tier"] == "memoria"
-    assert [r["tier"] for r in results[1:]] == ["working"] * top_k
+    assert len(results) == top_k
+    assert [r["tier"] for r in results] == ["working"] * top_k
     # Only memories that are returned get credited with a recall.
     credited = dict(beam.conn.execute(
         "SELECT id, recall_count FROM working_memory WHERE recall_count > 0").fetchall())
-    assert credited == {r["id"]: 1 for r in results[1:]}
+    assert credited == {r["id"]: 1 for r in results}
 
 
 def _reference_diversity_rerank(results, top_k):

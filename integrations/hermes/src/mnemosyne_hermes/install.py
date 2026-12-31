@@ -1229,15 +1229,18 @@ def check_mnemosyne_core() -> bool:
 
 
 def check_mnemosyne_core_for_hermes_python(hermes_python: Path) -> Optional[str]:
-    """Check if Hermes' Python can import Mnemosyne's operational dependencies.
+    """Check if Hermes' Python can import Mnemosyne's operational core.
+
+    sqlite-vec is optional at runtime. Requiring it here treats a working
+    lexical install as missing and retries a native extra that may have no wheel.
 
     Returns the version string if importable, None otherwise.
     """
     try:
         result = subprocess.run(
-            [str(hermes_python), "-c",
+            [str(hermes_python), "-I", "-c",
              "import mnemosyne; print(mnemosyne.__version__); "
-             "import mnemosyne.core.beam; import sqlite_vec"],
+             "import mnemosyne.core.beam"],
             capture_output=True, text=True, timeout=10,
         )
         if result.returncode == 0:
@@ -1953,15 +1956,17 @@ def activate() -> dict[str, object]:
         return True
 
     package_name = "mnemosyne_hermes"
+    # Scan a snapshot: another thread may import while we do (issue #1495).
+    loaded = list(sys.modules.items())
     cached_package = sys.modules.get(package_name)
     if cached_package is not None and not from_selected_package(cached_package):
         names_to_remove = [
-            name for name in sys.modules
+            name for name, _ in loaded
             if name == package_name or name.startswith(package_name + ".")
         ]
     else:
         names_to_remove = [
-            name for name, module in sys.modules.items()
+            name for name, module in loaded
             if name.startswith(package_name + ".") and not from_selected_package(module)
         ]
     for name in names_to_remove:

@@ -275,7 +275,7 @@ def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     )
 
 
-@pytest.mark.parametrize("previous_version", [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26])
+@pytest.mark.parametrize("previous_version", range(6, 34))
 def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     enhanced, monkeypatch, tmp_path: Path, previous_version: int
 ):
@@ -299,6 +299,13 @@ def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     expansion hits. Version 24 predates saturation based on regular FTS
     matches. Version 25 predates supplemental episodic Kana recall.
     Version 26 predates counting only visible ranked hits toward its cap.
+    Version 27 predates end-of-day inclusion in date-filtered recall.
+    Version 28 predates date and source filtering of episodic fact matches.
+    Version 29 predates date and source filtering of the opt-in fact merge.
+    Version 30 predates filtering linear FTS candidates before the pool limit.
+    Version 31 predates checking unfiltered MATCH presence when the eligible pool is empty.
+    Version 32 predates the opt-in CJK bigram query-coverage floor.
+    Version 33 predates veracity and memory_type filters across linear FTS, episodic facts, and opt-in fact recall.
     The ``v2:`` key prefix stays fixed for QueryCache.
     """
     memory, calls = enhanced
@@ -336,6 +343,35 @@ def test_raw_fact_fallback_invalidates_only_opted_in_legacy_cache(enhanced, monk
     def dump_legacy_key(payload, **options):
         # Recreate the prior Boolean with every other part of the production key fixed.
         payload["active"]["fact_recall"] = enabled
+        return json.dumps(payload, **options)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(beam_module, "json", SimpleNamespace(dumps=dump_legacy_key))
+        legacy_results = _call(memory, query)
+
+    current_results = _call(memory, query)
+    if enabled:
+        assert current_results != legacy_results
+    else:
+        assert current_results == legacy_results
+    assert _call(memory, query) == current_results
+    assert len(calls) == (2 if enabled else 1)
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["linear", "polyphonic"])
+@pytest.mark.parametrize(
+    "legacy_polyphonic_value", [True, "gated_memoria_rrf", "gated_memoria_weighted_rrf"])
+def test_polyphonic_memoria_rrf_invalidates_only_polyphonic_legacy_cache(
+    enhanced, monkeypatch, enabled, legacy_polyphonic_value,
+):
+    memory, calls = enhanced
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1" if enabled else "0")
+    query = "What is the response time of Zephyr?"
+
+    def dump_legacy_key(payload, **options):
+        # Recreate the old Boolean and the markers that predate weighted
+        # diversity and the duplicate refill (#1283).
+        payload["active"]["polyphonic_recall"] = legacy_polyphonic_value if enabled else False
         return json.dumps(payload, **options)
 
     with monkeypatch.context() as legacy:
@@ -1439,6 +1475,50 @@ def test_real_cyrillic_recall_replaces_stale_generation_18(
         _close_memory(memory)
 
 
+def test_cjk_bigram_recomputes_persisted_empty_generation_32(monkeypatch, tmp_path):
+    monkeypatch.setenv("MNEMOSYNE_ENHANCED_RECALL", "1")
+    monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "0")
+    monkeypatch.setenv("MNEMOSYNE_WM_CJK_BIGRAM", "1")
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    monkeypatch.delenv("MNEMOSYNE_LEXICAL_GATE_MIN", raising=False)
+    query = "定時実行のバッチが前回の処理と重なって二重に動かないようにするには、どんな方法がありますか？"
+    note = (
+        "cronジョブの重複実行対策として、ジョブ開始時にファイルロックを使い排他制御を行う。"
+        "ロック取得に失敗した場合は前回の実行が残っているとみなし、そのまま終了してログに警告を出力する。"
+        "実行時間が長引くケースに備え、タイムアウトは三十分に設定する。"
+        "定義は毎日二時に起動し、同一ホストで複数台が動く場合は対象ホストを限定すること。"
+    )
+    db_path = tmp_path / "memories.db"
+    previous = BeamMemory(session_id="cjk-cache", db_path=db_path)
+    try:
+        wanted = previous.remember(note, source="fact", importance=0.5)
+        with monkeypatch.context() as legacy:
+            legacy.setattr(BeamMemory, "_ENHANCED_RECALL_CACHE_VERSION", 32)
+            # Generation 32 used Jaccard without the query-coverage floor.
+            legacy.setattr(beam_module, "_cjk_lexical_terms", lambda _text: set())
+            assert _call(previous, query, _track_recall=False) == []
+        keys = previous._query_cache._conn.execute("SELECT normalized FROM query_cache").fetchall()
+        assert len(keys) == 1
+        stale_key = keys[0][0]
+    finally:
+        _close_memory(previous)
+
+    upgraded = BeamMemory(session_id="cjk-cache", db_path=db_path)
+    try:
+        upgraded._query_cache = QueryCache(db_path=tmp_path / "query_cache.db")
+        assert upgraded._query_cache.get_opaque(stale_key) == []
+        misses = upgraded._query_cache.stats()["misses"]
+        fresh = _call(upgraded, query, _track_recall=False)
+        assert [row["id"] for row in fresh] == [wanted]
+        assert fresh[0]["content"] == note
+        assert upgraded._query_cache.stats()["misses"] == misses + 1
+        hits = upgraded._query_cache.stats()["hits"]
+        assert _call(upgraded, query, _track_recall=False) == fresh
+        assert upgraded._query_cache.stats()["hits"] == hits + 1
+    finally:
+        _close_memory(upgraded)
+
+
 def test_enhanced_cache_key_version_bump_invalidates_literal_flag_ranking_change(
     enhanced, monkeypatch
 ):
@@ -2351,3 +2431,27 @@ def test_warm_persistent_cache_does_not_serve_a_pre_clamp_score(monkeypatch, tmp
         f"({calls_after_first} after the first); the second request must be a cache hit, "
         "otherwise a cache that never reads would pass this test"
     )
+
+
+@pytest.mark.parametrize(("setting", "changed", "equivalent"), [
+    ("MNEMOSYNE_WM_CJK_BIGRAM", "1", " YeS "),
+    ("MNEMOSYNE_WM_VEC_WEIGHT", "0.7", "0.70"),
+    ("MNEMOSYNE_WM_SEM_GATE", "0.95", "0.950"),
+])
+def test_working_memory_recall_settings_partition_enhanced_cache(
+    enhanced, monkeypatch, setting, changed, equivalent,
+):
+    memory, calls = enhanced
+    monkeypatch.delenv(setting, raising=False)
+    initial = _call(memory, "耐火レンガの断熱")
+    assert _call(memory, "耐火レンガの断熱") == initial
+    assert len(calls) == 1
+
+    monkeypatch.setenv(setting, changed)
+    updated = _call(memory, "耐火レンガの断熱")
+    assert updated != initial
+    assert len(calls) == 2
+
+    monkeypatch.setenv(setting, equivalent)
+    assert _call(memory, "耐火レンガの断熱") == updated
+    assert len(calls) == 2
