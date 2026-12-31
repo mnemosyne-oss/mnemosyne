@@ -169,6 +169,75 @@ def test_emergency_restore_reports_its_own_failed_attempt(tmp_path, monkeypatch)
     assert not isinstance(caught.value, recovery._WindowsExistingTargetError)
 
 
+@pytest.mark.parametrize("failure", ["checksum", "corrupt_gzip"])
+def test_emergency_restore_shows_windows_guidance_after_unwritten_failure(
+    tmp_path, monkeypatch, failure
+):
+    """A competing target created after an earlier non-writing failure still gets guidance."""
+    older = _backup(tmp_path)
+    newer = Path(
+        recovery.create_backup(tmp_path / "source" / "mnemosyne.db", older.parent)["backup_path"]
+    )
+    target = tmp_path / "live" / "mnemosyne.db"
+    target.parent.mkdir()
+    for sidecar in older.parent.glob("*.json"):
+        metadata = json.loads(sidecar.read_text())
+        metadata["source_db"] = str(target.resolve())
+        if failure == "checksum" and sidecar == newer.with_suffix(".gz.json"):
+            metadata["backup_checksum"] = "0" * len(metadata["backup_checksum"])
+        sidecar.write_text(json.dumps(metadata))
+    if failure == "corrupt_gzip":
+        raw = b"not gzip"
+        newer.write_bytes(raw)
+        sidecar = newer.with_suffix(".gz.json")
+        metadata = json.loads(sidecar.read_text())
+        metadata["backup_checksum"] = hashlib.sha256(raw).hexdigest()[:16]
+        sidecar.write_text(json.dumps(metadata))
+
+    original_restore = recovery.restore_backup
+    calls = 0
+
+    def create_before_second_candidate(backup_path, db_path, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            _healthy(target, tmp_path)
+        return original_restore(backup_path, db_path, *args, **kwargs)
+
+    monkeypatch.setattr(recovery, "restore_backup", create_before_second_candidate)
+    with pytest.raises(recovery._WindowsExistingTargetError, match="new path"):
+        recovery.emergency_restore(older.parent, target)
+
+    assert calls == 2
+    assert _value(target) == "competing"
+
+
+def test_emergency_restore_keeps_earlier_error_when_middle_attempt_published(
+    tmp_path, monkeypatch
+):
+    """If any earlier candidate wrote the target, report the refusal rather than blaming the user."""
+    first = _backup(tmp_path)
+    second = Path(
+        recovery.create_backup(tmp_path / "source" / "mnemosyne.db", first.parent)["backup_path"]
+    )
+    newest = Path(
+        recovery.create_backup(tmp_path / "source" / "mnemosyne.db", first.parent)["backup_path"]
+    )
+    assert len({first, second, newest}) == 3
+    target = tmp_path / "live" / "mnemosyne.db"
+    for sidecar in first.parent.glob("*.json"):
+        metadata = json.loads(sidecar.read_text())
+        metadata["source_db"] = str(target.resolve())
+        if sidecar == newest.with_suffix(".gz.json"):
+            metadata["backup_checksum"] = "0" * len(metadata["backup_checksum"])
+        sidecar.write_text(json.dumps(metadata))
+
+    monkeypatch.setattr(recovery, "verify_integrity", lambda path: False)
+    with pytest.raises(recovery._RestoreRefusedError, match="checksum mismatch") as caught:
+        recovery.emergency_restore(first.parent, target)
+    assert not isinstance(caught.value, recovery._WindowsExistingTargetError)
+
+
 @pytest.mark.parametrize("prepare", [_healthy, _hot_journal, _corrupt])
 @pytest.mark.parametrize("step", ["_reject_active_sidecars", "_unique_staged_path", "_fsync_path"])
 @pytest.mark.parametrize("legacy_sql", [False, True], ids=["sqlite", "legacy-sql"])
