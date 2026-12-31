@@ -15,6 +15,7 @@ import logging
 import re
 import shutil
 import sqlite3
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Dict
@@ -28,6 +29,27 @@ class _RestoreRefusedError(RuntimeError):
 
 class _RestoreTargetRefusedError(_RestoreRefusedError):
     """A target condition that an older backup cannot resolve."""
+
+
+# Windows refuses to rename over a file that is open, and the default restore
+# keeps its own writer lock on the target open through the rename (#1600).
+_WINDOWS = sys.platform == "win32"
+
+
+class _WindowsExistingTargetError(_RestoreTargetRefusedError):
+    """Default restore over an existing database on Windows.
+
+    The message is fixed and names no path, so the CLI can print it.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "On Windows, restore does not replace an existing database, and "
+            "this one was left unchanged. Restore to a new path instead, for "
+            "example with MNEMOSYNE_DATA_DIR set to a fresh directory. To "
+            "replace a WAL-mode database, stop every process that uses it and "
+            "run 'mnemosyne restore --offline'."
+        )
 
 
 def get_default_paths():
@@ -700,6 +722,11 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
          restore the preserved original in place, fsync, and raise — never
          report success after a failed post-replace check.
 
+    On Windows the default mode restores to a new path only. An existing
+    target is refused before anything is written, and so is one that appears
+    while the backup is being staged. ``offline=True`` can replace an existing
+    WAL database there, because it holds no connection during the replace.
+
     Any error before the atomic replace leaves the original target untouched.
     The held writer lock and the staged file are cleaned up in all cases.
 
@@ -776,6 +803,9 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
     if not offline:
         _reject_active_sidecars(db_path)
         lock_conn = _acquire_writer_lock(db_path)
+        if _WINDOWS and lock_conn is not None:
+            lock_conn = _release_writer_lock(lock_conn)
+            raise _WindowsExistingTargetError()
     staged_path = _unique_staged_path(db_path)
     preserved_path = db_path.with_name(db_path.name + ".restore_preserved")
     preserved_existed = db_path.exists()
@@ -973,7 +1003,15 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
             # Refuse WAL/SHM that appeared after maintenance. The caller's
             # offline window must still cover the file replacement itself.
             _reject_active_sidecars(db_path)
-        os.replace(staged_path, db_path)
+        if _WINDOWS and not offline:
+            # Unlike os.replace, os.rename on Windows fails when the target
+            # exists, so a database created since the check above survives.
+            try:
+                os.rename(staged_path, db_path)
+            except FileExistsError as exc:
+                raise _WindowsExistingTargetError() from exc
+        else:
+            os.replace(staged_path, db_path)
         staged_path = None  # consumed by replace
         # Acquire writer lock on the replacement inode BEFORE releasing the
         # old-inode lock, ensuring no window where both inodes are unlocked.
