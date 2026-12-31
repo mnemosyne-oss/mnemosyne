@@ -472,6 +472,10 @@ class TestChatGPTRunAndSafety:
         assert "4" in err
         assert "2" in err
         assert "silent row loss" in err.lower()
+        assert "sleep(force=True)" in err
+        assert "import session" in err
+        assert "until enough capacity is free" in err
+        assert "mnemosyne sleep" not in err
         assert mem.beam.get_working_stats()["total"] == 0
 
     def test_capacity_check_reserves_existing_target_session_rows(

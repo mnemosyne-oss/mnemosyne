@@ -587,8 +587,9 @@ class ChatGPTImporter(BaseImporter):
                     f"{existing_unconsolidated} unpinned, unconsolidated rows. "
                     f"Working memory retains at most {storage_limit} such rows per session. "
                     "Aborting to prevent silent row loss. Proceed by splitting the "
-                    "export into smaller batches (and running sleep() consolidation "
-                    "between batches), omitting --include-assistant if enabled, or "
+                    "export into smaller batches (and running sleep(force=True) on "
+                    "the import session between batches until enough capacity is "
+                    "free), omitting --include-assistant if enabled, or "
                     "raising MNEMOSYNE_WM_MAX_ITEMS."
                 )
                 result.finished_at = datetime.now().isoformat()
