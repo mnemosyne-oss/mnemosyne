@@ -213,6 +213,29 @@ Shared-bank reads in read-only contexts require `shared_surface_read: true`
 under `memory.mnemosyne`. This setting enables shared-result merging and
 makes the shared recall and stats tools eligible for the configured tool list.
 
+### No-capture contexts
+
+Let a scheduled run save memories on purpose without turning its transcript
+into memories.
+
+```yaml
+memory:
+  mnemosyne:
+    no_capture_contexts: cron
+```
+
+For an environment-based configuration, set
+`MNEMOSYNE_NO_CAPTURE_CONTEXTS=cron`.
+
+In a listed context the provider skips automatic turn capture, mirrored
+built-in memory writes and session-end consolidation. Recall, prefetch and
+explicit tools such as `mnemosyne_remember` work as usual, including recall
+counters. A listed context takes precedence over `skip_contexts`. A context
+that is also in `read_only_contexts` stays read-only. Unset by default.
+
+A memory saved with the default `session` scope belongs to that run's session.
+Save a checkpoint with `scope: global` when a later chat should find it.
+
 ### Machine notice filtering
 
 `sync_turn()` uses a deterministic, best-effort text filter to detect and drop
@@ -581,12 +604,49 @@ providers omit `mnemosyne_apply_pending` from tool discovery and reject normal
 or direct replay calls before accessing pending files. Proposals remain pending
 and are not available through ordinary memory recall until committed.
 
-This is temporary containment for #944, not a working human approval UI. No
-authenticated human replay path is supplied here. Do not turn approval off as
-an approval step: doing so re-enables agent writes and compatibility replay.
-If the approval setting cannot be read, for example because `config.yaml` is
-damaged, replay is denied as well. How writes are staged in that state, and
-other durable mutation tools, are unchanged; this does not guarantee approval of every persistent change.
+Operators can inspect, apply, or discard staged proposals from an interactive
+terminal:
+
+```bash
+hermes mnemosyne pending list [--json]
+hermes mnemosyne pending apply <id>... | --all [--bank <bank>]
+hermes mnemosyne pending discard <id>... | --all
+```
+
+`apply` and `discard` require interactive TTY `stdin` and `stdout` plus explicit
+`[y/N]` confirmation (no `--yes` flag), and refuse non-interactive invocations
+and in-process agent tool turns before touching pending files or databases.
+Previews show the full untruncated content and every field written on replay,
+render control, format, bidi, and Unicode tag characters visibly escaped instead
+of dropping them, and verify each record's SHA-256 digest after claiming so
+changes during confirmation are rejected and restored. Staged proposals record
+their target `bank_scope` explicitly (including `default` when
+`profile_isolation` is off), and ambiguous legacy records without `bank_scope`
+require `--bank <bank>`. If `discard` cannot delete a claimed file, it restores
+the original pending filename so the operator can retry.
+
+A `remember` record keeps the author identity of the session that staged it, if
+the provider could resolve one, and applying it stores that author. A record also records the database it was staged for: replay
+into another database is refused unless `apply` names a target with `--bank`.
+Records staged by 4.0.0b2 or older have no session. The CLI leaves their
+`forget`, `invalidate` and session-scoped `remember` operations pending. Ctrl+C
+during `apply` or `discard` leaves the record pending unless its write had
+already returned. An operation interrupted during the write can therefore still
+be listed although it took effect, and a `discard` interrupted after the file
+was deleted has completed. Records staged before these fields existed carry no
+author and no database, so neither is restored or checked for them.
+
+Do not turn approval off as an approval step: doing so re-enables agent writes
+and compatibility replay. If the approval setting cannot be read, for example
+because `config.yaml` is damaged, `mnemosyne_remember` and `mnemosyne_batch`
+stage their writes too and agent-side replay is denied, while interactive
+operator review via `hermes mnemosyne pending` remains available. The staged
+result then carries `"reason": "write_approval_unreadable"`. This also applies to
+hosts that never enabled approval. This is a confirmation step, not a security
+boundary: it stops the agent from approving its own writes through the memory
+tools, but not an agent that can run shell commands or code as the same user.
+Other durable mutation tools are unchanged; this does not guarantee approval of
+every persistent change.
 
 
 No required config. Everything defaults to `~/.mnemosyne/`. Optional overrides:

@@ -1009,6 +1009,15 @@ def test_replay_keeps_the_live_beam_identity(
                 {"action": "remember", "content": "authored from A", "scope": "session"},
             ])
 
+        # A record without a stored author (staged before #1616) takes the
+        # identity of the Beam that replays it.
+        for pid in pids:
+            path = tmp_path / "pending" / "memory" / f"{pid}.json"
+            record = json.loads(path.read_text())
+            record.pop("author_id", None)
+            record.pop("author_type", None)
+            path.write_text(json.dumps(record))
+
         with _provider(module, tmp_path, "sess-b") as prov_b:
             prov_b._beam.author_id = "bob"
             prov_b._beam.author_type = "human"
@@ -1022,7 +1031,7 @@ def test_replay_keeps_the_live_beam_identity(
             conn = sqlite3.connect(str(_db_path(prov_b)))
             try:
                 row = conn.execute(
-                    "SELECT session_id, author_id FROM working_memory "
+                    "SELECT session_id, author_id, author_type FROM working_memory "
                     "WHERE content = ?", ("authored from A",),
                 ).fetchone()
             finally:
@@ -1031,6 +1040,7 @@ def test_replay_keeps_the_live_beam_identity(
             assert row[0] == "hermes_sess-a"
             # A second BeamMemory would have written (None, None) here.
             assert row[1] == "bob", "replay must not strip the live beam's author identity"
+            assert row[2] == "human"
 
 
 @pytest.mark.parametrize("provider_module_name", PROVIDER_MODULES)

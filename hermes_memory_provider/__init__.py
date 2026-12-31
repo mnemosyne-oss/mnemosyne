@@ -25,6 +25,8 @@ if sys.platform in {"android", "emscripten"} or (
     )
 
 from contextlib import contextmanager
+import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -43,8 +45,8 @@ from datetime import datetime, timedelta, timezone
 
 import uuid
 
-# Write-approval gate: when memory.write_approval is enabled, writes are
-# staged to pending/memory/<id>.json instead of committed directly.
+# Write-approval gate: when memory.write_approval is enabled or cannot be read,
+# writes are staged to pending/memory/<id>.json instead of committed directly.
 # apply_pending() replays approved records through the BEAM write path.
 _APPROVAL_ON_VALUES = frozenset({"on", "true", "yes", "1", "approve", "enabled"})
 _APPROVAL_OFF_VALUES = frozenset({"", "off", "false", "no", "0", "disabled"})
@@ -114,7 +116,8 @@ def _replay_approval_state() -> str:
         except FileNotFoundError:
             return "unknown" if path.is_symlink() else "off"
         import yaml
-        data = yaml.safe_load(text)
+        # The C loader where present, as the host uses: this now runs on every write.
+        data = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         if data is None:
             return "off"
         if not isinstance(data, dict):
@@ -129,10 +132,31 @@ def _replay_approval_state() -> str:
     except Exception as exc:
         # The type only: parser messages quote the file, which can hold keys.
         logger.warning(
-            "Cannot read memory.write_approval (%s); agent replay is denied.",
+            "Cannot read memory.write_approval (%s); writes are staged and "
+            "agent replay is denied.",
             type(exc).__name__,
         )
         return "unknown"
+
+
+def _write_approval_state() -> str:
+    """"off", "on" or "unknown". Staging and agent replay both act on this."""
+    return "on" if _write_approval_enabled() else _replay_approval_state()
+
+
+def _staged_notice(approval: str, approval_on_message: str) -> dict[str, str]:
+    """Why a write was staged, worded for what the host's setting actually says."""
+    if approval == "on":
+        return {"message": approval_on_message}
+    return {
+        "reason": "write_approval_unreadable",
+        "message": (
+            "Not saved yet. Writes are being staged because memory.write_approval "
+            "cannot be read, and they cannot be applied from inside the agent while "
+            "that lasts. Tell the user this one is pending, not saved, and to check "
+            "the Hermes config.yaml."
+        ),
+    }
 
 
 def _agent_pending_replay_error() -> Optional[str]:
@@ -142,7 +166,7 @@ def _agent_pending_replay_error() -> Optional[str]:
     Approval-OFF replay retains its existing compatibility behavior. A setting
     that cannot be read denies replay, since it may have been enabled.
     """
-    state = "on" if _write_approval_enabled() else _replay_approval_state()
+    state = _write_approval_state()
     if state == "off":
         return None
     reason = (
@@ -160,9 +184,34 @@ def _agent_pending_replay_error() -> Optional[str]:
     })
 
 
+_HUMAN_CLI_APPROVAL_TOKEN = object()
+_active_tool_call_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "_mnemosyne_active_tool_call_depth", default=0
+)
+
+
+def _in_active_tool_call() -> bool:
+    """True while the current execution context is inside ``handle_tool_call``."""
+    return _active_tool_call_depth.get() > 0
+
+
+def _resolve_pending_hermes_home() -> Path:
+    """Resolve the Hermes home backing ``pending/memory/`` records."""
+    try:
+        from hermes_constants import get_hermes_home
+    except ModuleNotFoundError as exc:
+        if exc.name == "hermes_constants":
+            return Path(os.environ.get("HERMES_HOME") or "~/.hermes").expanduser()
+        raise
+    return Path(get_hermes_home()).expanduser()
+
+
 def _stage_pending_write(payload: Dict[str, Any],
                          session_scope: Optional[str] = None,
-                         channel_scope: Optional[str] = None) -> str:
+                         channel_scope: Optional[str] = None,
+                         bank_scope: Optional[str] = None,
+                         author: Optional[Dict[str, str]] = None,
+                         storage_path: Optional[str] = None) -> str:
     """Stage a write to the pending store and return the record ID.
 
     ``session_scope`` / ``channel_scope`` record the Hermes scope the write
@@ -171,9 +220,10 @@ def _stage_pending_write(payload: Dict[str, Any],
     approval after a session switch lands the write in the wrong session (#936
     review). The channel is recorded for the same reason: it is the other half
     of a Beam write's attribution and of the recall filters that read it back.
+    ``bank_scope`` records a non-default profile-isolated bank so CLI approval
+    replays into that bank.
     """
-    from hermes_constants import get_hermes_home
-    pending_dir = get_hermes_home() / "pending" / "memory"
+    pending_dir = _resolve_pending_hermes_home() / "pending" / "memory"
     pending_dir.mkdir(parents=True, exist_ok=True)
     record = {
         "id": "",
@@ -194,6 +244,14 @@ def _stage_pending_write(payload: Dict[str, Any],
         # Same reasoning; recorded separately because a Beam write's channel is
         # NOT always its session (explicit channel_id) and recall filters on it.
         record["channel_scope"] = channel_scope
+    if bank_scope:
+        record["bank_scope"] = bank_scope
+    if author:
+        # Identity of the writer at staging time, not of the approver (#1616).
+        record.update(author)
+    if storage_path:
+        # Database the write was meant for; replay refuses another one (#1614).
+        record["storage_path"] = storage_path
     for _ in range(10):
         pid = uuid.uuid4().hex[:8]
         record["id"] = pid
@@ -213,9 +271,7 @@ def _stage_pending_write(payload: Dict[str, Any],
 
 def _rollback_staged_writes(pending_ids: List[str]) -> None:
     """Remove records created by a batch whose later staging step failed."""
-    from hermes_constants import get_hermes_home
-
-    pending_dir = get_hermes_home() / "pending" / "memory"
+    pending_dir = _resolve_pending_hermes_home() / "pending" / "memory"
     for pending_id in pending_ids:
         (pending_dir / f"{pending_id}.json").unlink(missing_ok=True)
 
@@ -258,6 +314,10 @@ def _claim_pending_record(record_path: Path) -> Optional[Path]:
             exc,
         )
         raise PendingClaimError(str(exc)) from exc
+    except BaseException:
+        # Ctrl+C right after the rename, before the caller holds the claim.
+        _release_interrupted_claim(claim_path, record_path, False)
+        raise
     return claim_path
 
 
@@ -269,6 +329,21 @@ def _restore_pending_claim(claim_path: Path, record_path: Path) -> None:
     except Exception:
         record_path.unlink(missing_ok=True)
         raise
+
+
+def _release_interrupted_claim(
+    claim_path: Path, record_path: Path, committed: bool
+) -> None:
+    """Leave no hidden claim behind when Ctrl+C or an exit stops a replay."""
+    if not claim_path.exists():
+        return
+    try:
+        if committed:
+            claim_path.unlink()
+        else:
+            _restore_pending_claim(claim_path, record_path)
+    except Exception as exc:
+        logger.warning("Pending claim retained as %s (%s).", claim_path.name, exc)
 
 
 def _cleanup_committed_pending_claim(claim_path: Path) -> Optional[str]:
@@ -2159,6 +2234,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # Profile memory isolation: when enabled, each Hermes profile gets its own
         # Mnemosyne bank (separate SQLite DB). Default OFF for backward compatibility.
         self._profile_isolation_enabled = False
+        self._explicit_bank = ""
         # Default scope for remember() calls when not explicitly specified.
         # "session" (default) scopes to current session; "global" persists across sessions.
         self._default_scope = "session"
@@ -2464,6 +2540,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if isinstance(context, str) and context.strip()
         } if isinstance(read_only, (list, tuple, set)) else set()
 
+        no_capture = kwargs.get("no_capture_contexts")
+        if no_capture is None:
+            no_capture = self._read_config_key("no_capture_contexts")
+        if no_capture is None:
+            no_capture = os.environ.get("MNEMOSYNE_NO_CAPTURE_CONTEXTS", "")
+        if isinstance(no_capture, str):
+            no_capture = no_capture.split(",")
+        self._no_capture_contexts = {
+            context.strip().lower() for context in no_capture
+            if isinstance(context, str) and context.strip()
+        } if isinstance(no_capture, (list, tuple, set)) else set()
+
         # sync_roles: which conversation roles to autosave in sync_turn().
         # Default ["user"] avoids assistant transcript noise in automatic memory.
         # Set to ["user"] to save only user turns, [] to disable autosave.
@@ -2585,6 +2673,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _is_read_only_context(self) -> bool:
         context = str(getattr(self, "_agent_context", "") or "").strip().lower()
         return context in getattr(self, "_read_only_contexts", ())
+
+    def _is_no_capture_context(self) -> bool:
+        """Explicit tools work here, but nothing is captured automatically."""
+        context = str(getattr(self, "_agent_context", "") or "").strip().lower()
+        return context in getattr(self, "_no_capture_contexts", ())
 
     def _read_config_key(self, key: str) -> Any:
         """Read a single key, checking Hermes config first, then Mnemosyne config.
@@ -2715,6 +2808,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             {"key": "shared_surface_read", "description": "When true, mnemosyne_recall merges shared-surface results into private bank recall, tagging each result with its bank ('private' or 'surface'). Default false.", "default": False},
             {"key": "skip_contexts", "description": "Agent contexts where Mnemosyne should skip initialization. Comma-separated list. Defaults to 'cron,flush,subagent,background,skill_loop'. Set to empty string to enable all contexts. Also configurable via MNEMOSYNE_SKIP_CONTEXTS env var.", "default": "cron,flush,subagent,background,skill_loop"},
             {"key": "read_only_contexts", "description": "Comma-separated agent contexts with read-only memory access. Also configurable via MNEMOSYNE_READ_ONLY_CONTEXTS.", "default": ""},
+            {"key": "no_capture_contexts", "description": "Comma-separated agent contexts without automatic capture; explicit memory tools keep working. Also configurable via MNEMOSYNE_NO_CAPTURE_CONTEXTS.", "default": ""},
             {"key": "sync_roles", "description": "Conversation roles to autosave in sync_turn(). List of role names: 'user', 'assistant'. Default ['user'] saves user turns only to avoid assistant transcript noise. Set to ['user', 'assistant'] only if assistant transcript autosave is explicitly wanted, or [] to disable conversation autosave entirely. Does not affect explicit mnemosyne_remember calls. Identity signal capture is gated by user sync — excluding 'user' also disables identity extraction. Also configurable via MNEMOSYNE_SYNC_ROLES env var.", "default": ["user"]},
             {"key": "default_scope", "description": "Default scope for remember() calls when not explicitly specified. 'session' (default) limits memories to the current session. 'global' persists memories across sessions.", "choices": ["session", "global"], "default": "session"},
             {"key": "tools", "description": "Optional list of Mnemosyne tool names to expose to Hermes. Omit or set null to expose all tools. Set [] to expose no tools while keeping memory context/prefetch enabled. Unknown names raise a clear startup/config error.", "default": None},
@@ -2899,7 +2993,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._apply_provider_config(kwargs)
 
         read_only_context = self._is_read_only_context()
-        skip_context = self._agent_context in self._skip_contexts and not read_only_context
+        # Listing a context in either policy lifts its default skip.
+        skip_context = self._agent_context in self._skip_contexts and not (
+            read_only_context or self._is_no_capture_context()
+        )
         if skip_context:
             self._release_host_llm_backend_ownership(keep_registered=True)
 
@@ -2950,11 +3047,17 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._session_id = f"hermes_{stable_scope}"
 
         try:
+            explicit_bank = kwargs.get("bank")
             if self._profile_isolation_enabled:
                 # Route through Mnemosyne(bank=...) so BankManager handles
                 # directory creation, canonical path resolution, and isolates
                 # memories per Hermes profile.
-                bank_name = self._resolve_profile_bank()
+                if isinstance(explicit_bank, str) and explicit_bank.strip():
+                    bank_name = self._sanitize_bank_name(explicit_bank)
+                    self._explicit_bank = bank_name
+                else:
+                    self._explicit_bank = ""
+                    bank_name = self._resolve_profile_bank()
                 from mnemosyne import Mnemosyne
                 # Import first: the module's import-time init_db() must run
                 # outside the private-handle scope (#1582).
@@ -2971,6 +3074,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     self._session_id, bank_name, mem.db_path,
                 )
             else:
+                self._explicit_bank = ""
                 BeamMemory = _get_beam_class()
                 with _private_core_connection():
                     beam = BeamMemory(session_id=self._session_id)
@@ -3090,9 +3194,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         The profile selects which sources to merge (default: just the memory
         ``bank``), the recall knobs, and the filter/dedup toggles. The default
         ``general`` profile reproduces the prior single-source behavior exactly."""
-        if not self._beam or (self._agent_context in self._skip_contexts and not self._is_read_only_context()):
+        unattended = self._is_read_only_context() or self._is_no_capture_context()
+        if not self._beam or (self._agent_context in self._skip_contexts and not unattended):
             return ""
-        if self._is_read_only_context() and self._agent_context.strip().lower() == "cron":
+        if unattended and self._agent_context.strip().lower() == "cron":
             from mnemosyne.core.query_sanitize import strip_hermes_cron_envelope
 
             query = strip_hermes_cron_envelope(query)
@@ -3294,7 +3399,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "", messages=None) -> None:
         """Persist the turn to Mnemosyne episodic memory."""
-        if self._is_read_only_context() or not self._beam or self._agent_context in self._skip_contexts:
+        if (
+            self._is_read_only_context() or self._is_no_capture_context()
+            or not self._beam or self._agent_context in self._skip_contexts
+        ):
             return
         ledger_session_id = str(session_id or "").strip()
         ledger = getattr(self, "_verbatim_ledger", None)
@@ -3320,7 +3428,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._ensure_beam_access_lock():
-                if self._is_read_only_context():
+                if self._is_read_only_context() or self._is_no_capture_context():
                     return
                 ledger_session_id = str(session_id or "").strip()
                 if ledger_session_id and not getattr(self, "_active_session_id", ""):
@@ -3581,15 +3689,34 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return [schema for schema in schemas if self._read_only_tool_allowed(schema["name"])]
         return schemas
 
+    def _staged_storage_path(self) -> Optional[str]:
+        """Return the database a staged write is meant for."""
+        db_path = getattr(getattr(self, "_beam", None), "db_path", None)
+        return str(Path(db_path).resolve()) if db_path else None
+
+    def _staged_bank_scope(self) -> str:
+        """Return the staging target bank name ('default' when non-isolated)."""
+        if not getattr(self, "_profile_isolation_enabled", False):
+            return "default"
+        explicit = getattr(self, "_explicit_bank", "")
+        if explicit:
+            return explicit
+        bank = self._resolve_profile_bank()
+        return bank if bank else "default"
+
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         if tool_name == "mnemosyne_apply_pending":
             denial = _agent_pending_replay_error()
             if denial is not None:
                 return denial
-        # Keep the live Beam stable for the entire operation. In particular,
-        # callbacks must not observe the temporary scope used by pending replay.
-        with self._ensure_beam_access_lock():
-            return self._handle_tool_call_locked(tool_name, args, **kwargs)
+        depth_token = _active_tool_call_depth.set(_active_tool_call_depth.get() + 1)
+        try:
+            # Keep the live Beam stable for the entire operation. In particular,
+            # callbacks must not observe the temporary scope used by pending replay.
+            with self._ensure_beam_access_lock():
+                return self._handle_tool_call_locked(tool_name, args, **kwargs)
+        finally:
+            _active_tool_call_depth.reset(depth_token)
 
     def _handle_tool_call_locked(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         """Dispatch one tool while the provider-wide Beam lock is held."""
@@ -3791,8 +3918,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if not content:
             return json.dumps({"error": "content is required"})
 
-        # Write-approval gate: stage to pending when enabled.
-        if _write_approval_enabled():
+        # Write-approval gate: stage unless the setting is readably off.
+        approval = _write_approval_state()
+        if approval != "off":
             from mnemosyne.core.filters import admit_memory_write
 
             policy = self._current_operation_write_policy()
@@ -3810,12 +3938,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "metadata": metadata,
                 "veracity": veracity,
             }, session_scope=self._session_id,
-               channel_scope=str(getattr(self._beam, "channel_id", "") or ""))
+               channel_scope=str(getattr(self._beam, "channel_id", "") or ""),
+               bank_scope=self._staged_bank_scope(),
+               author=self._write_identity_kwargs(),
+               storage_path=self._staged_storage_path())
             return json.dumps({
                 "status": "staged",
                 "pending_id": pid,
                 "content_preview": content[:100],
-                "message": "Not saved yet. This write is staged. It waits for human approval and cannot be applied from inside the agent. Tell the user it is pending, not saved.",
+                **_staged_notice(approval, "Not saved yet. This write is staged. It waits for human approval and cannot be applied from inside the agent. Tell the user it is pending, not saved."),
             })
 
         memory_id = self._beam.remember(
@@ -3875,7 +4006,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # approval replay can dispatch by action. update needs memory_id,
         # invalidate needs replacement_id; dropping them here would replay
         # every op as a content-based remember at apply time.
-        if _write_approval_enabled():
+        approval = _write_approval_state()
+        if approval != "off":
             from mnemosyne.core.filters import admit_memory_write
 
             policy = self._current_operation_write_policy()
@@ -3940,7 +4072,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     }, session_scope=str(getattr(self, "_session_id", "") or ""),
                        channel_scope=str(
                            getattr(getattr(self, "_beam", None), "channel_id", "") or ""
-                       ))
+                       ),
+                       bank_scope=self._staged_bank_scope(),
+                       author=(
+                           self._write_identity_kwargs()
+                           if action == "remember" else None
+                       ),
+                       storage_path=self._staged_storage_path())
                 except Exception:
                     _rollback_staged_writes(staged)
                     raise
@@ -3959,9 +4097,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "count": len(staged),
                 "filtered_count": len(results) - len(staged),
                 "results": results,
-                "message": f"Not saved yet. {len(staged)} writes are staged. They wait for human approval and cannot be applied from inside the agent. Tell the user they are pending, not saved.",
+                **_staged_notice(approval, f"Not saved yet. {len(staged)} writes are staged. They wait for human approval and cannot be applied from inside the agent. Tell the user they are pending, not saved."),
             })
 
+        identity = self._write_identity_kwargs()
         return json.dumps(apply_beam_batch(
             self._beam,
             normalized,
@@ -3971,6 +4110,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             audit_event=self._audit_event,
             extract_defaults_global=False,
             write_policy=self._current_operation_write_policy(),
+            **identity,
         ))
 
     def _handle_recall(self, args: Dict[str, Any]) -> str:
@@ -4779,16 +4919,45 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         denial = _agent_pending_replay_error()
         if denial is not None:
             return denial
-        from hermes_constants import get_hermes_home
+        pending_ids = (args or {}).get("pending_ids") or []
+        return self._replay_pending_records(
+            pending_ids,
+            source_tool="mnemosyne_apply_pending",
+        )
+
+    def _replay_pending_records(
+        self,
+        pending_ids: Any,
+        *,
+        source_tool: str = "mnemosyne_apply_pending",
+        _approval_token: object = None,
+        pending_dir: Optional[Path] = None,
+        expected_digests: Optional[Dict[str, str]] = None,
+        allow_retarget: bool = False,
+    ) -> str:
+        """Replay staged pending mutations through the BEAM write path."""
+        if _approval_token is not _HUMAN_CLI_APPROVAL_TOKEN or _in_active_tool_call():
+            denial = _agent_pending_replay_error()
+            if denial is not None:
+                return denial
+            if _in_active_tool_call() and _approval_token is _HUMAN_CLI_APPROVAL_TOKEN:
+                return json.dumps({
+                    "status": "approval_required",
+                    "error": "agent_pending_replay_disabled",
+                    "message": (
+                        "Pending writes cannot be approved from inside an active "
+                        "agent tool call."
+                    ),
+                })
         from mnemosyne.core.veracity_consolidation import clamp_veracity
 
         policy = self._current_operation_write_policy()
 
-        pending_ids = args.get("pending_ids") or []
         if isinstance(pending_ids, str):
             pending_ids = [pid.strip() for pid in pending_ids.split(",") if pid.strip()]
 
-        pending_dir = get_hermes_home() / "pending" / "memory"
+        if pending_dir is None:
+            pending_dir = _resolve_pending_hermes_home() / "pending" / "memory"
         pending_dir = pending_dir.resolve()
         applied = []
         failed = []
@@ -4829,8 +4998,20 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 failed.append({"id": pid, "error": "pending record already claimed"})
                 continue
 
+            committed = False
             try:
-                record = json.loads(claim_path.read_text())
+                raw_bytes = claim_path.read_bytes()
+                if expected_digests is not None:
+                    expected_digest = expected_digests.get(pid)
+                    actual_digest = hashlib.sha256(raw_bytes).hexdigest()
+                    if not expected_digest or actual_digest != expected_digest:
+                        failed.append({
+                            "id": pid,
+                            "error": "pending record modified after preview",
+                        })
+                        _restore_pending_claim(claim_path, record_path)
+                        continue
+                record = json.loads(raw_bytes.decode("utf-8"))
                 if record.get("id") != pid:
                     failed.append({"id": pid, "error": "id mismatch"})
                     _restore_pending_claim(claim_path, record_path)
@@ -4900,6 +5081,26 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         _restore_pending_claim(claim_path, record_path)
                         continue
 
+                    staged_db = str(record.get("storage_path") or "")
+                    if (
+                        staged_db
+                        and not allow_retarget
+                        and Path(staged_db).resolve()
+                        != Path(replay_beam.db_path).resolve()
+                    ):
+                        failed.append({
+                            "id": pid,
+                            "error": (
+                                f"staged for a different database: {staged_db} "
+                                f"(this replay would write to {replay_beam.db_path}). "
+                                "Nothing was written. Point HERMES_HOME or "
+                                "MNEMOSYNE_DATA_DIR at the staged database, or pass "
+                                "--bank to the pending CLI to choose a target."
+                            ),
+                        })
+                        _restore_pending_claim(claim_path, record_path)
+                        continue
+
                     if action == "remember":
                         content = payload.get("content", "")
                         if not content:
@@ -4919,7 +5120,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                                 payload.get("veracity"), context="mnemosyne_apply_pending"
                             ),
                             _write_policy=policy,
+                            **{
+                                key: str(record[key])
+                                for key in ("author_id", "author_type")
+                                if record.get(key)
+                            },
                         )
+                        committed = memory_id is not None
                         if memory_id is None:
                             failed.append({"id": pid, "error": "filtered"})
                             _restore_pending_claim(claim_path, record_path)
@@ -4927,7 +5134,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         self._audit_event(
                             "remember", memory_id=memory_id, bank="private",
                             scope=payload.get("scope", self._default_scope),
-                            source_tool="mnemosyne_apply_pending",
+                            source_tool=source_tool,
                             session_id=recorded_scope or current_scope,
                         )
                         cleanup_error = _cleanup_committed_pending_claim(claim_path)
@@ -4975,6 +5182,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         _restore_pending_claim(claim_path, record_path)
                         continue
 
+                    committed = bool(ok)
                     if not ok:
                         failed.append({
                             "id": pid, "action": action,
@@ -5007,19 +5215,19 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     if action == "update":
                         self._audit_event(
                             "update", memory_id=memory_id, bank="private",
-                            source_tool="mnemosyne_apply_pending",
+                            source_tool=source_tool,
                             session_id=recorded_scope or current_scope,
                         )
                     elif action == "forget":
                         self._audit_event(
                             "forget", memory_id=memory_id, bank="private",
-                            source_tool="mnemosyne_apply_pending",
+                            source_tool=source_tool,
                             session_id=recorded_scope or current_scope,
                         )
                     elif action == "invalidate":
                         self._audit_event(
                             "invalidate", memory_id=memory_id, bank="private",
-                            source_tool="mnemosyne_apply_pending",
+                            source_tool=source_tool,
                             session_id=recorded_scope or current_scope,
                             metadata=(
                                 {"replacement_id": replacement_id, "invalidated": True}
@@ -5036,7 +5244,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         _entry["session_replayed_into"] = recorded_scope
                     applied.append(_entry)
 
-            except Exception as exc:
+            except BaseException as exc:
+                if not isinstance(exc, Exception):
+                    # KeyboardInterrupt / SystemExit (#1614).
+                    _release_interrupted_claim(claim_path, record_path, committed)
+                    raise
                 if claim_path.exists():
                     try:
                         _restore_pending_claim(claim_path, record_path)
@@ -5470,7 +5682,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         self._turn_count = turn_number
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
-        if self._is_read_only_context():
+        if self._is_read_only_context() or self._is_no_capture_context():
             return
         # Bound the consolidation call so a slow LLM (e.g., a Hermes-routed
         # network call) cannot block Hermes shutdown indefinitely. Mirrors
@@ -5481,7 +5693,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.info("Mnemosyne session end — running consolidation")
             timeout = self.SESSION_END_SLEEP_TIMEOUT_SECONDS
             with self._ensure_beam_access_lock():
-                if self._is_read_only_context():
+                if self._is_read_only_context() or self._is_no_capture_context():
                     return
                 if not self._session_end_consolidation:
                     logger.info("Mnemosyne session-end sleep skipped: %s", json.dumps(
@@ -5535,7 +5747,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.debug("Mnemosyne session-end sleep failed: %s", e)
 
     def on_memory_write(self, action: str, target: str, content: str) -> None:
-        if self._is_read_only_context():
+        if self._is_read_only_context() or self._is_no_capture_context():
             return
         if action not in ("add", "replace"):
             return
@@ -5546,7 +5758,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with write_policy_operation(
                 policy
             ), self._ensure_beam_access_lock():
-                if self._is_read_only_context():
+                if self._is_read_only_context() or self._is_no_capture_context():
                     return
                 beam = self._beam
                 if beam is None:
