@@ -116,8 +116,15 @@ if "hermes_cli.profiles" not in sys.modules:
     _profiles = types.ModuleType("hermes_cli.profiles")
     _profiles.get_active_profile_name = lambda: provider._canonical_owner()
     _cli.profiles = _profiles
+    # A real host also answers for its settings; an absent answer would read as
+    # "write approval unknown" and stage every write.
+    _config = types.ModuleType("hermes_cli.config")
+    _config.load_config = lambda: {}
+    _config.cfg_get = lambda cfg, *keys, default=None: default
+    _cli.config = _config
     sys.modules.setdefault("hermes_cli", _cli)
     sys.modules.setdefault("hermes_cli.profiles", _profiles)
+    sys.modules.setdefault("hermes_cli.config", _config)
 marker = os.environ.get("CONTENT") or (
     "ISSUE821 I feel like a private gateway sentinel"
     if os.environ["GATEWAY"] == "sync_identity"

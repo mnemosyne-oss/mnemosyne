@@ -157,6 +157,7 @@ def _hygiene_delete_cascade(
         if not BeamMemory._memory_has_surviving_parent(cursor, memory_id):
             BeamMemory._delete_derived_memory_rows(cursor, memory_id)
             BeamMemory._delete_orphaned_legacy_mirror(cursor, memory_id)
+            BeamMemory._delete_memory_validation_history(cursor, memory_id)
     except Exception:
         cursor.execute("ROLLBACK TO SAVEPOINT hygiene_delete")
         cursor.execute("RELEASE hygiene_delete")

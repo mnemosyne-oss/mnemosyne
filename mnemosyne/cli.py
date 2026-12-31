@@ -1339,7 +1339,7 @@ def cmd_restore(args):
     offline = bool(args and args[0] == "--offline")
     if not args or (offline and len(args) != 2):
         _usage("Usage: mnemosyne restore [--offline] <backup_file.db.gz>")
-    from mnemosyne.dr.recovery import restore_backup
+    from mnemosyne.dr.recovery import _WindowsExistingTargetError, restore_backup
     db_path = _resolve_recovery_bank_db_path(require_database=False)
     try:
         if offline:
@@ -1352,6 +1352,8 @@ def cmd_restore(args):
         print(f"Restored from: {result['backup_used']}")
         print(f"  Database:     {result['database_path']}")
         print(f"  Integrity:    {status}")
+    except _WindowsExistingTargetError as exc:
+        _fail(f"restore_failed: {exc}", exit_code=1)
     except Exception:
         _fail("restore_failed", exit_code=1)
 
@@ -2078,7 +2080,7 @@ def cmd_config(args):
 
     sub = args[0]
     rest = args[1:]
-    from mnemosyne.core.config import get_config
+    from mnemosyne.core.config import ConfigReadError, get_config
 
     if sub == "reload":
         config = get_config()
@@ -2108,7 +2110,10 @@ def cmd_config(args):
         value = rest[1]
         config = get_config()
         config.ensure_seeded()
-        config.set(key, value)
+        try:
+            config.set(key, value)
+        except ConfigReadError as exc:
+            _fail(str(exc), exit_code=1)
         print(f"Set {key} = {value}")
         from mnemosyne.core.config import REQUIRES_RESTART
         if key in REQUIRES_RESTART:
@@ -2117,7 +2122,10 @@ def cmd_config(args):
     elif sub == "migrate":
         config = get_config()
         config.ensure_seeded()
-        migrated = config.migrate_from_env()
+        try:
+            migrated = config.migrate_from_env()
+        except ConfigReadError as exc:
+            _fail(str(exc), exit_code=1)
         print(f"Migrated {len(migrated)} env vars to config.yaml:")
         for key in migrated:
             print(f"  {key}")

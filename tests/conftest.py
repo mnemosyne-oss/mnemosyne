@@ -44,6 +44,40 @@ def _clear_extraction_cache():
     _EXTRACT_CACHE.clear()
 
 
+class _NoHermesCli:
+    """Import finder that answers like a machine without Hermes installed."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] == "hermes_cli":
+            raise ModuleNotFoundError("No module named 'hermes_cli'", name="hermes_cli")
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _shared_restore_rule_on_windows(monkeypatch):
+    """Let the shared restore tests reach the checks they cover on Windows.
+
+    Windows refuses an existing restore target first (#1600).
+    test_windows_restore_target.py turns that rule back on and tests it.
+    """
+    if sys.platform == "win32":
+        from mnemosyne.dr import recovery
+
+        monkeypatch.setattr(recovery, "_WINDOWS", False)
+
+
+@pytest.fixture
+def no_host_approval_config(monkeypatch):
+    """Hide an installed Hermes, so its config cannot switch write approval on.
+
+    Stubbing ``_write_approval_enabled`` alone is not enough: the replay gate
+    also reads the setting through ``_replay_approval_state``.
+    """
+    for name in [n for n in sys.modules if n.partition(".")[0] == "hermes_cli"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [_NoHermesCli(), *sys.meta_path])
+
+
 def _close_cached_connections():
     """Close and reset thread-local SQLite connection caches in both modules."""
     for mod_path in (
@@ -287,3 +321,15 @@ def _register_cjk_bigram_for_test_connections(monkeypatch):
         return conn
 
     monkeypatch.setattr(sqlite3, "connect", _test_connect)
+
+
+@pytest.fixture(autouse=True)
+def _reset_embedding_init_failure(monkeypatch):
+    """Reset the embedding init-failure record around every test.
+
+    _MODEL_INIT_FAILURE is module state: a rate-limit test that records a
+    failed load would otherwise make the next tests raise from the 30 s
+    cooldown instead of exercising their own paths.
+    """
+    from mnemosyne.core import embeddings
+    monkeypatch.setattr(embeddings, "_MODEL_INIT_FAILURE", None, raising=False)
