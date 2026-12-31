@@ -31,6 +31,18 @@ def plain_env(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture
+def env_author(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", "env-author")
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", "env-type")
+    monkeypatch.setattr(
+        "mnemosyne.runtime_context.get_request_token_name", lambda: None
+    )
+    return tmp_path
+
+
 def _row_for(text):
     mem = _create_instance(bank="default")
     try:
@@ -169,3 +181,96 @@ def test_mcp_remember_type_only_keeps_token_author(token_env):
     })
     assert first["status"] == "stored", first
     assert tuple(_row_for("type only mcp remember")) == ("token-A", "human")
+
+
+def test_batch_valid_operation_before_conflict_writes_nothing(token_env):
+    with pytest.raises(ValueError, match="conflicts with the authenticated identity"):
+        handle_tool_call("mnemosyne_batch", {
+            "operations": [
+                {"action": "remember", "content": "valid before conflict",
+                 "author_id": "token-A"},
+                {"action": "remember", "content": "conflict after valid",
+                 "author_id": "token-B"},
+            ],
+        })
+    assert _count_rows("valid before conflict") == 0
+    assert _count_rows("conflict after valid") == 0
+    result = handle_tool_call("mnemosyne_batch", {
+        "operations": [
+            {"action": "remember", "content": "valid after rejection",
+             "author_id": "token-A"},
+        ],
+    })
+    assert result["status"] == "ok", result
+    assert _count_rows("valid after rejection") == 1
+
+
+def test_mcp_remember_explicit_half_is_null_with_env_defaults(env_author):
+    id_only = handle_tool_call("mnemosyne_remember", {
+        "content": "mcp id only env",
+        "author_id": "explicit-id",
+    })
+    assert id_only["status"] == "stored", id_only
+    assert tuple(_row_for("mcp id only env")) == ("explicit-id", None)
+    type_only = handle_tool_call("mnemosyne_remember", {
+        "content": "mcp type only env",
+        "author_type": "explicit-type",
+    })
+    assert type_only["status"] == "stored", type_only
+    assert tuple(_row_for("mcp type only env")) == (None, "explicit-type")
+
+
+def test_mcp_batch_explicit_half_is_null_with_env_defaults(env_author):
+    batch_id = handle_tool_call("mnemosyne_batch", {
+        "author_id": "batch-default-id",
+        "operations": [{"action": "remember", "content": "batch default id env"}],
+    })
+    assert batch_id["status"] == "ok", batch_id
+    assert tuple(_row_for("batch default id env")) == ("batch-default-id", None)
+    batch_type = handle_tool_call("mnemosyne_batch", {
+        "author_type": "batch-default-type",
+        "operations": [{"action": "remember", "content": "batch default type env"}],
+    })
+    assert batch_type["status"] == "ok", batch_type
+    assert tuple(_row_for("batch default type env")) == (None, "batch-default-type")
+    op_id = handle_tool_call("mnemosyne_batch", {
+        "operations": [{
+            "action": "remember", "content": "batch op id env",
+            "author_id": "batch-op-id",
+        }],
+    })
+    assert op_id["status"] == "ok", op_id
+    assert tuple(_row_for("batch op id env")) == ("batch-op-id", None)
+    op_type = handle_tool_call("mnemosyne_batch", {
+        "operations": [{
+            "action": "remember", "content": "batch op type env",
+            "author_type": "batch-op-type",
+        }],
+    })
+    assert op_type["status"] == "ok", op_type
+    assert tuple(_row_for("batch op type env")) == (None, "batch-op-type")
+
+
+def test_mcp_unstamped_duplicate_preserves_author(env_author):
+    first = handle_tool_call("mnemosyne_remember", {
+        "content": "unstamped duplicate remember",
+        "author_id": "alice",
+        "author_type": "human",
+    })
+    assert first["status"] == "stored", first
+    second = handle_tool_call("mnemosyne_remember", {
+        "content": "unstamped duplicate remember",
+    })
+    assert second["status"] == "stored", second
+    assert tuple(_row_for("unstamped duplicate remember")) == ("alice", "human")
+    first_batch = handle_tool_call("mnemosyne_batch", {
+        "author_id": "alice",
+        "author_type": "human",
+        "operations": [{"action": "remember", "content": "unstamped duplicate batch"}],
+    })
+    assert first_batch["status"] == "ok", first_batch
+    second_batch = handle_tool_call("mnemosyne_batch", {
+        "operations": [{"action": "remember", "content": "unstamped duplicate batch"}],
+    })
+    assert second_batch["status"] == "ok", second_batch
+    assert tuple(_row_for("unstamped duplicate batch")) == ("alice", "human")
