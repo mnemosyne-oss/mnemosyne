@@ -1,0 +1,30 @@
+[
+  {
+    "id": "single-conversation",
+    "title": "Single-file conversation",
+    "create_time": 1699999900.0,
+    "current_node": "single-user",
+    "mapping": {
+      "single-root": {
+        "id": "single-root",
+        "parent": null,
+        "children": ["single-user"],
+        "message": null
+      },
+      "single-user": {
+        "id": "single-user",
+        "parent": "single-root",
+        "children": [],
+        "message": {
+          "id": "single-message",
+          "author": {"role": "user"},
+          "create_time": 1699999901.0,
+          "content": {
+            "content_type": "text",
+            "parts": ["Single-file conversation turn."]
+          }
+        }
+      }
+    }
+  }
+]

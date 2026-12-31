@@ -2,6 +2,8 @@
 
 Mnemosyne is a local-first memory system built entirely on SQLite. There is no external database and no required network service: storage, indexing, and retrieval all run in-process against a single file.
 
+ChatGPT export parsing is local and requires no ChatGPT API key. That guarantee covers parsing only: configured API-served embeddings can send imported text to their endpoint, and a later configured sync can send it off-device.
+
 SQLite and lexical retrieval do not require network access. Four configured subsystems can reach out: sync (`mnemosyne sync`), remote LLM summarization (`MNEMOSYNE_LLM_BASE_URL` or `MNEMOSYNE_LLM_PROVIDER`), API-served embeddings (`MNEMOSYNE_EMBEDDING_API_URL`, including query-time embedding requests), and LLM conflict detection. In addition, the default-enabled local GGUF fallback can download its approximately 656 MB model from Hugging Face on its first uncached use. Set `MNEMOSYNE_LLM_ENABLED=false` for AAAK-only consolidation, or pre-cache the GGUF model; cached local fallback does not require network access.
 
 ## BEAM: Bilevel Episodic-Associative Memory

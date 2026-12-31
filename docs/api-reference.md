@@ -86,9 +86,13 @@ memory_id = mem.remember(
     valid_until: str = None,           # ISO timestamp when this memory expires
     scope: str = "session",            # "session" or "global"
     extract_entities: bool = False,    # Extract entity mentions as triples
-    extract: bool = False              # Extract structured facts via LLM
+    extract: bool = False,             # Extract structured facts via LLM
+    memory_id: str = None,             # Optional caller-supplied ID
+    dedupe: bool = True                # Deduplicate exact content by default
 )
 ```
+
+Use `memory_id` with `dedupe=False` when distinct records may have identical content.
 
 **Examples:**
 
@@ -742,6 +746,7 @@ Mnemosyne can import memories from supported external providers. All importers p
 | **SuperMemory** | `SuperMemoryImporter` | API key | Container tags → channel_id |
 | **Hindsight** | `HindsightImporter` | JSON file or HTTP API | **Timestamps, fact_type, session IDs, metadata, veracity** |
 | **Holographic** | `HolographicImporter` | Local SQLite DB | **Trust scores → importance, entity linking, categories, tags, timestamps** |
+| **ChatGPT** | `ChatGPTImporter` | `.zip` export, directory, or `conversations.json` | **Active branch only, original `create_time` in metadata, user turns + saved memories by default** |
 
 ### HindsightImporter
 
@@ -791,11 +796,52 @@ from mnemosyne.core.importers import import_from_provider, PROVIDERS
 
 # See all supported providers
 print(PROVIDERS.keys())
-# dict_keys(['mem0', 'letta', 'zep', 'cognee', 'honcho', 'supermemory', 'hindsight'])
+# dict_keys(['mem0', 'letta', 'zep', 'cognee', 'honcho', 'supermemory', 'hindsight', 'holographic', 'chatgpt'])
 
 # Generic import dispatcher
 result = import_from_provider("hindsight", mnemosyne, file_path="export.json")
 ```
+
+### ChatGPTImporter
+
+Imports ChatGPT data exports (`.zip` archive, extracted directory, or `conversations.json`) through `mnemosyne.remember()` only — no direct database writes.
+
+ChatGPT export parsing runs locally and does not require a ChatGPT API key. This describes parsing only: configured API-served embeddings can send imported text to their endpoint, and a configured sync can send it to a remote peer.
+
+```python
+from mnemosyne.core.importers import ChatGPTImporter, import_from_chatgpt
+
+# Default: user turns + saved memories only (active branch)
+importer = ChatGPTImporter(file_path="chatgpt-export.zip")
+result = importer.run(mnemosyne)
+
+# Opt in to assistant turns
+importer = ChatGPTImporter(
+    file_path="path/to/extracted_export",
+    include_assistant=True,
+)
+result = importer.run(mnemosyne, dry_run=True)
+
+# Convenience wrapper
+result = import_from_chatgpt("chatgpt-export.zip", mnemosyne)
+```
+
+**CLI usage:**
+```bash
+mnemosyne import --from chatgpt --file chatgpt-export.zip
+mnemosyne import --from chatgpt --input chatgpt-export.zip --include-assistant
+hermes mnemosyne import --from chatgpt --file chatgpt-export.zip
+hermes mnemosyne import --from chatgpt --file chatgpt-export.zip --include-assistant
+hermes mnemosyne import --from chatgpt --file chatgpt-export.zip --dry-run
+```
+
+**Design & behavior:**
+- **Active branch only:** Walks from `current_node` up via `parent` pointers to the root and reverses to chronological order; abandoned edit and regenerate sibling branches are ignored.
+- **Role filtering:** Imports `user` turns and saved memories (`memories.json` / `saved_memories.json` / `user_memories.json` when present) by default. Saved-memory files are read for directory or ZIP input only; passing `conversations.json` directly does not load sibling saved-memory files. The turn-filtering defaults are unchanged: pass `include_assistant=True` (`--include-assistant`) to include `assistant` turns, while `system` and `tool` turns are skipped.
+- **Recallability (`scope` + `session`):** Uses `scope="global"` by default so imported memories are recallable from future sessions via `(session_id = ? OR scope = 'global')`, rather than locked to the import run session.
+- **Timestamps in metadata:** Preserves each message's original `create_time` in `metadata["create_time"]` and as an ISO-8601 UTC string in `metadata["imported_at_original"]` (matching the `mem0` importer convention).
+- **Working-memory capacity:** Working memory trims unpinned, unconsolidated rows past `WORKING_MEMORY_MAX_ITEMS` (default `10000`, configurable via `MNEMOSYNE_WM_MAX_ITEMS`) per session. Before writing, `ChatGPTImporter` counts only incoming records that need a new row and **aborts if existing plus incoming rows exceed the actual storage limit**. Separately, the total filtered export must fit the import limit `min(max_items, WORKING_MEMORY_MAX_ITEMS)` (or `WORKING_MEMORY_MAX_ITEMS` when `max_items` is unset), regardless of which records are already stored or consolidated. An export larger than that limit aborts even if every record is already stored; `sleep(force=True)` cannot resolve this total-size limit. Split the export, omit assistant turns, increase `max_items` (up to the storage limit), or raise `MNEMOSYNE_WM_MAX_ITEMS`. For consecutive batches that exceed working-memory capacity, call `sleep(force=True)` on the import session between batches, repeating forced passes until enough capacity is available. Plain `sleep()` does not guarantee capacity becomes free: imported rows use their import timestamp, and plain consolidation excludes rows newer than half `WORKING_MEMORY_TTL_HOURS` (168 hours by default, so 84 hours). Forced consolidation is still batch-limited by `SLEEP_BATCH_SIZE` (5000 rows by default), so large backlogs may require several passes. If concurrent writes fill the session during an import, the importer stops and reports the remaining records as not imported.
+- **Idempotency:** Records with conversation/message identity use a stable memory ID and are checked through `mnemosyne.get()` before writing. This preserves distinct messages with identical text and makes re-runs idempotent. Records without source identity retain exact-content deduplication.
 
 ### HolographicImporter
 

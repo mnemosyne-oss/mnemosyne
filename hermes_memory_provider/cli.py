@@ -152,6 +152,11 @@ def register_cli(subparser):
     import_cmd.add_argument("--output-script", type=str, help="Save generated script to file")
     import_cmd.add_argument("--db-path", type=str, help="Holographic memory store path (default: ~/.hermes/memory_store.db)")
     import_cmd.add_argument("--min-trust", type=float, default=0.0, help="Minimum trust score threshold 0.0-1.0 (holographic only)")
+    import_cmd.add_argument(
+        "--include-assistant",
+        action="store_true",
+        help="Include assistant turns when importing from ChatGPT (default: user turns + saved memories only)",
+    )
 
     pending_cmd = mn_cmds.add_parser("pending", help="List, apply, or discard pending memory writes")
     pending_cmd.add_argument(
@@ -1183,6 +1188,37 @@ def mnemosyne_command(args):
                     )
                     _print_import_result(result)
                     return 0 if result.failed == 0 else 1
+                except ValueError as e:
+                    print(f"Error: {e}")
+                    return 1
+                except Exception as e:
+                    print(f"Import failed: {e}")
+                    return 1
+
+            if cross_provider == "chatgpt":
+                file_path = getattr(args, "file", None) or input_path
+                include_assistant = getattr(args, "include_assistant", False)
+                if not file_path:
+                    print("Error: ChatGPT import requires --file/--input pointing to a .zip export, directory, or conversations.json.")
+                    return 1
+
+                print("Importing from ChatGPT export...")
+                if dry_run:
+                    print("  (dry-run mode: no memories will be written)")
+
+                try:
+                    from mnemosyne.core.importers import import_from_provider
+                    result = import_from_provider(
+                        "chatgpt", mem,
+                        file_path=file_path,
+                        include_assistant=include_assistant,
+                        dry_run=dry_run,
+                        session_id=session_id,
+                        channel_id=channel_id,
+                    )
+                    _print_import_result(result)
+                    ok = result.failed == 0 and (result.imported > 0 or result.skipped > 0 or not result.errors)
+                    return 0 if ok else 1
                 except ValueError as e:
                     print(f"Error: {e}")
                     return 1
