@@ -472,8 +472,9 @@ def _mac_acl(target: Path) -> Optional[bytes]:
         libc.acl_free(acl)
 
 
-def _copy_mac_acl(source: Optional[Path], target: Path) -> None:
+def _copy_mac_acl(source: Optional[Path], target: Path) -> Optional[bytes]:
     """Give ``target`` the access list of ``source`` (macOS).
+    Returns that list as :func:`_mac_acl` reads it, or None where there is none.
 
     Without a source, or when the source has none, ``target`` ends up with
     none, which drops entries its folder passed on to it.
@@ -486,6 +487,8 @@ def _copy_mac_acl(source: Optional[Path], target: Path) -> None:
     libc.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
     libc.acl_init.argtypes = [ctypes.c_int]
     libc.acl_init.restype = ctypes.c_void_p
+    libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    libc.acl_to_text.restype = ctypes.c_void_p
     libc.acl_free.argtypes = [ctypes.c_void_p]
 
     def failed() -> OSError:
@@ -507,6 +510,15 @@ def _copy_mac_acl(source: Optional[Path], target: Path) -> None:
         if libc.acl_set_file(os.fsencode(target), _MAC_ACL_EXTENDED, acl) != 0:
             if wanted or ctypes.get_errno() != errno.ENOTSUP:
                 raise failed()
+        if not wanted:
+            return None
+        text = libc.acl_to_text(acl, None)
+        if not text:
+            raise failed()
+        try:
+            return ctypes.string_at(text)
+        finally:
+            libc.acl_free(text)
     finally:
         libc.acl_free(acl)
 
@@ -583,7 +595,14 @@ def _create_with_windows_dacl(dacl: bytes, name: str, flags: int) -> int:
     )
     if handle == wintypes.HANDLE(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
-    return msvcrt.open_osfhandle(handle, flags)
+    try:
+        return msvcrt.open_osfhandle(handle, flags)
+    except BaseException:
+        # The C runtime owns the handle only once the call succeeds.
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle(handle)
+        raise
 
 
 def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[bytes]:
@@ -606,7 +625,7 @@ def _copy_mode_and_acl(target: Path, temporary: Path, mode: int) -> Optional[byt
         os.chmod(temporary, stat.S_IMODE(mode))
         if sys.platform == "darwin":
             try:
-                _copy_mac_acl(target, temporary)
+                acl = _copy_mac_acl(target, temporary)
             except OSError as exc:
                 raise OSError(exc.errno, cannot_keep) from exc
         return acl

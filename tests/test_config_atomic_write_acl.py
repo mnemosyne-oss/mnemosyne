@@ -385,3 +385,24 @@ def test_hard_link_made_during_the_write_is_refused(config_file, tmp_path):
 
     assert alias.read_text(encoding="utf-8") == "a: 1\n"
     assert os.path.samefile(config_file, alias)
+
+
+def test_macos_grant_revoked_after_it_was_copied_is_refused(config_file, monkeypatch):
+    # The list on the draft, not the one read before the copy, is what gets
+    # published, so it is the one the last check has to compare.
+    monkeypatch.setattr(config_module, "sys", SimpleNamespace(platform="darwin"))
+    for name in ("getxattr", "setxattr", "removexattr"):
+        monkeypatch.delattr(os, name, raising=False)
+    monkeypatch.setattr(config_module, "_read_acl", lambda target: None)
+    monkeypatch.setattr(
+        config_module,
+        "_copy_mac_acl",
+        lambda source, target: None if source is None else b"short-lived grant",
+    )
+
+    with pytest.raises(OSError, match="permissions changed"):
+        with _atomic_config_write(Path(config_file)) as handle:
+            handle.write("a: 2\n")
+
+    with open(config_file, encoding="utf-8") as handle:
+        assert handle.read() == "a: 1\n"
