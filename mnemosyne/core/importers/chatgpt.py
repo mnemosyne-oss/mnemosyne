@@ -569,10 +569,17 @@ class ChatGPTImporter(BaseImporter):
             existing_unconsolidated = (
                 working_stats["unconsolidated"] - working_stats["pinned_unconsolidated"]
             )
+            new_count = 0
+            for mem_dict in memories:
+                memory_id = _memory_id_for_record(
+                    mem_dict, getattr(mnemosyne, "session_id", None)
+                )
+                if memory_id is None or mnemosyne.get(memory_id) is None:
+                    new_count += 1
 
             if (
                 len(memories) > import_limit
-                or existing_unconsolidated + len(memories) > storage_limit
+                or existing_unconsolidated + new_count > storage_limit
             ):
                 result.errors.append(
                     f"Export contains {len(memories)} records to import; the import "

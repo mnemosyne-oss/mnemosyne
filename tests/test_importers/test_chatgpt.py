@@ -102,6 +102,39 @@ def _write_single_message_export(tmp_path: Path, content: str, name: str) -> Pat
     return export_path
 
 
+def _write_message_list_export(
+    tmp_path: Path,
+    contents: list[str],
+    name: str,
+) -> Path:
+    conversations = []
+    for index, content in enumerate(contents):
+        conversations.append(
+            {
+                "id": f"capacity-conversation-{index}",
+                "current_node": f"capacity-node-{index}",
+                "mapping": {
+                    f"capacity-node-{index}": {
+                        "id": f"capacity-node-{index}",
+                        "parent": None,
+                        "message": {
+                            "id": f"capacity-message-{index}",
+                            "author": {"role": "user"},
+                            "create_time": 1700004000.0 + index,
+                            "content": {
+                                "content_type": "text",
+                                "parts": [content],
+                            },
+                        },
+                    }
+                },
+            }
+        )
+    export_path = tmp_path / name
+    export_path.write_text(json.dumps(conversations), encoding="utf-8")
+    return export_path
+
+
 def _set_working_memory_limit(monkeypatch, limit: int) -> None:
     monkeypatch.setattr(beam_module, "WORKING_MEMORY_MAX_ITEMS", limit)
     monkeypatch.setattr(chatgpt_module, "WORKING_MEMORY_MAX_ITEMS", limit)
@@ -350,6 +383,77 @@ class TestChatGPTInputFormats:
 
 class TestChatGPTRunAndSafety:
     """End-to-end run(), cap guard, remember()-only writes, and recallability."""
+
+    def test_reimported_records_do_not_consume_new_capacity(
+        self, tmp_path, monkeypatch
+    ):
+        from mnemosyne.core.memory import Mnemosyne
+
+        _set_working_memory_limit(monkeypatch, 10)
+        mem = Mnemosyne(
+            session_id="chatgpt_capacity_reimport",
+            db_path=tmp_path / "capacity-reimport.db",
+        )
+        contents = [
+            "data:text/plain;base64,aGVsbG8=",
+            "Capacity memory 2.",
+            "Capacity memory 3.",
+            "Capacity memory 4.",
+            "Capacity memory 5.",
+            "Capacity memory 6.",
+            "Capacity memory 7.",
+            "Capacity memory 8.",
+        ]
+        export_path = _write_message_list_export(
+            tmp_path, contents, "capacity-export.json"
+        )
+        importer = ChatGPTImporter(file_path=str(export_path))
+
+        first_result = importer.run(mem)
+        second_result = importer.run(mem)
+
+        assert first_result.imported == 8
+        assert first_result.failed == 0
+        assert second_result.failed == 0
+        assert second_result.errors == []
+        assert mem.beam.get_working_stats()["total"] == 8
+
+    def test_reimport_plus_one_record_counts_only_the_new_row(
+        self, tmp_path, monkeypatch
+    ):
+        from mnemosyne.core.memory import Mnemosyne
+
+        _set_working_memory_limit(monkeypatch, 10)
+        mem = Mnemosyne(
+            session_id="chatgpt_capacity_plus_one",
+            db_path=tmp_path / "capacity-plus-one.db",
+        )
+        initial_contents = [
+            "data:text/plain;base64,aGVsbG8=",
+            "Plus-one memory 2.",
+            "Plus-one memory 3.",
+            "Plus-one memory 4.",
+            "Plus-one memory 5.",
+            "Plus-one memory 6.",
+            "Plus-one memory 7.",
+            "Plus-one memory 8.",
+        ]
+        initial_export = _write_message_list_export(
+            tmp_path, initial_contents, "capacity-initial.json"
+        )
+        expanded_export = _write_message_list_export(
+            tmp_path,
+            [*initial_contents, "New ninth memory."],
+            "capacity-expanded.json",
+        )
+        initial_result = ChatGPTImporter(file_path=str(initial_export)).run(mem)
+        expanded_result = ChatGPTImporter(file_path=str(expanded_export)).run(mem)
+
+        assert initial_result.imported == 8
+        assert initial_result.failed == 0
+        assert expanded_result.failed == 0
+        assert expanded_result.errors == []
+        assert mem.beam.get_working_stats()["total"] == 9
 
     def test_no_silent_loss_aborts_when_exceeding_cap(self, tmp_path):
         from mnemosyne.core.memory import Mnemosyne
