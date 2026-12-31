@@ -340,6 +340,7 @@ def _handle_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
         scope=scope,
         valid_until=valid_until,
         veracity=veracity,
+        **_explicit_author_kwargs(arguments),
     )
 
     if memory_id is None:
@@ -376,6 +377,20 @@ def _apply_token_author_default(normalized, token_name):
         payload = op.get("payload")
         if payload and payload.get("author_type") and not payload.get("author_id"):
             payload["author_id"] = token_name
+
+
+def _explicit_author_kwargs(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """Forward explicit MCP author args as one per-write pair."""
+    from mnemosyne.runtime_context import get_request_token_name
+
+    author_id = arguments.get("author_id") or None
+    author_type = arguments.get("author_type") or None
+    if not (author_id or author_type):
+        return {}
+    return {
+        "author_id": get_request_token_name() or author_id,
+        "author_type": author_type,
+    }
 
 
 def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -441,6 +456,7 @@ def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
         default_scope=_resolve_default_scope(),
         remember_source_default="mcp",
         audit_event=lambda name, **kwargs: audit_events.append({"event": name, **kwargs}),
+        **_explicit_author_kwargs(arguments),
     )
     if result.get("status") == "ok":
         try:

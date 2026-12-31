@@ -245,6 +245,8 @@ def test_duplicate_content_without_stamp_preserves_provider_author(
     provider_module_name, monkeypatch
 ):
     module = _import_provider(provider_module_name)
+    monkeypatch.delenv("MNEMOSYNE_AUTHOR_ID", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_AUTHOR_TYPE", raising=False)
     with _make_provider(module) as (provider, db_path):
         first = json.loads(provider._handle_remember({
             "content": "duplicate preserved content",
