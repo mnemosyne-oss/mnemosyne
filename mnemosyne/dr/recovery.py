@@ -45,10 +45,10 @@ class _WindowsExistingTargetError(_RestoreTargetRefusedError):
     def __init__(self) -> None:
         super().__init__(
             "On Windows, restore does not replace an existing database, and "
-            "this one was left unchanged. Restore to a new path instead, for "
-            "example with MNEMOSYNE_DATA_DIR set to a fresh directory. To "
-            "replace a WAL-mode database, stop every process that uses it and "
-            "run 'mnemosyne restore --offline'."
+            "this one was left unchanged. Restore to a new path instead: run "
+            "'mnemosyne restore <backup>' with MNEMOSYNE_DATA_DIR set to a "
+            "fresh directory. To replace a WAL-mode database, stop every "
+            "process that uses it and run 'mnemosyne restore --offline <backup>'."
         )
 
 
@@ -723,7 +723,7 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
          report success after a failed post-replace check.
 
     On Windows the default mode restores to a new path only. An existing
-    target is refused before anything is written, and so is one that appears
+    target is refused before SQLite opens it, and so is one that appears
     while the backup is being staged. ``offline=True`` can replace an existing
     WAL database there, because it holds no connection during the replace.
 
@@ -801,11 +801,11 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
     # --- 2/3. Check and lock the target for the default restore path -------
     lock_conn = None
     if not offline:
+        # Before SQLite opens the target: opening it can replay a hot journal.
+        if _WINDOWS and db_path.exists():
+            raise _WindowsExistingTargetError()
         _reject_active_sidecars(db_path)
         lock_conn = _acquire_writer_lock(db_path)
-        if _WINDOWS and lock_conn is not None:
-            lock_conn = _release_writer_lock(lock_conn)
-            raise _WindowsExistingTargetError()
     staged_path = _unique_staged_path(db_path)
     preserved_path = db_path.with_name(db_path.name + ".restore_preserved")
     preserved_existed = db_path.exists()

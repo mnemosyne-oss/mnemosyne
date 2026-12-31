@@ -77,7 +77,7 @@ mnemosyne restore --offline <backup.db.gz>
 
 With `--offline`, restore validates the backup and staged database, then uses a bounded SQLite checkpoint to let SQLite remove the sidecars. If SQLite cannot acquire exclusive access or any sidecar remains, restore stops before replacing the target. The option assumes an offline maintenance window throughout the operation, including after the maintenance connection closes. Keep clients stopped even when the checkpoint succeeds.
 
-On Windows, ordinary `restore` and emergency restore write to a new path only, because Windows cannot replace a file that restore itself holds locked. If the database already exists, the command exits with a message and leaves it unchanged. Point `MNEMOSYNE_DATA_DIR` at a fresh directory to restore there, or use `--offline` to replace a WAL-mode database.
+On Windows, ordinary `restore` and emergency restore write to a new path only, because Windows cannot replace a file that restore itself holds locked. If the database already exists, both refuse and leave it unchanged. To restore somewhere else, run `mnemosyne restore <backup.db.gz>` with `MNEMOSYNE_DATA_DIR` set to a fresh directory and `MNEMOSYNE_BANK` unset, or pass a new `db_path` to `restore_backup`. This does not work for emergency restore, which picks only backups whose `source_db` is the database it restores. To replace a WAL-mode database, use `--offline`.
 
 For manual maintenance with the actual database path, use:
 

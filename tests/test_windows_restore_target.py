@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -86,6 +87,46 @@ def test_an_existing_database_is_refused_and_left_unchanged(tmp_path, journal_mo
     assert [path.name for path in target.parent.iterdir()] == [target.name]
     with closing(sqlite3.connect(target, timeout=0)) as conn:
         conn.execute("BEGIN IMMEDIATE")  # the restore's own lock is gone
+
+
+def _hot_journal(target, tmp_path):
+    """A rollback-journal database whose writer crashed inside a transaction."""
+    live = _database(tmp_path / "crashed" / target.name, "current", "DELETE")
+    with closing(sqlite3.connect(live)) as conn:
+        conn.execute("PRAGMA cache_size=1")
+        conn.execute("BEGIN")
+        conn.executemany("INSERT INTO marker VALUES (?)", [("x" * 500,)] * 200)
+        for suffix in ("", "-journal"):
+            shutil.copyfile(f"{live}{suffix}", f"{target}{suffix}")
+
+
+def _corrupt(target, tmp_path):
+    target.write_bytes(b"not a database" * 100)
+
+
+@pytest.mark.parametrize("prepare", [_hot_journal, _corrupt])
+def test_a_damaged_database_is_refused_before_sqlite_opens_it(tmp_path, prepare):
+    backup = _backup(tmp_path)
+    target = tmp_path / "live" / "mnemosyne.db"
+    target.parent.mkdir()
+    prepare(target, tmp_path)
+    before = {path.name: path.read_bytes() for path in target.parent.iterdir()}
+
+    with pytest.raises(recovery._WindowsExistingTargetError):
+        recovery.restore_backup(backup, target)
+
+    assert {path.name: path.read_bytes() for path in target.parent.iterdir()} == before
+
+
+def test_a_database_open_in_another_connection_gets_the_guidance(tmp_path):
+    backup = _backup(tmp_path)
+    target = _database(tmp_path / "live" / "mnemosyne.db", "current")
+    with closing(sqlite3.connect(target)) as conn:
+        conn.execute("SELECT v FROM marker").fetchone()
+        assert target.with_name(target.name + "-wal").exists()
+        with pytest.raises(recovery._WindowsExistingTargetError):
+            recovery.restore_backup(backup, target)
+    assert _value(target) == "current"
 
 
 @pytest.mark.parametrize("legacy_sql", [False, True], ids=["sqlite", "legacy-sql"])
