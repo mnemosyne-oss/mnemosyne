@@ -35,7 +35,6 @@ import threading
 import weakref
 import time
 from contextlib import nullcontext
-import contextvars
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from datetime import datetime, timedelta, timezone
