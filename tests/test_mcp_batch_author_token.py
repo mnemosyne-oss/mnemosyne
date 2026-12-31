@@ -251,6 +251,28 @@ def test_mcp_batch_explicit_half_is_null_with_env_defaults(env_author):
     assert tuple(_row_for("batch op type env")) == (None, "batch-op-type")
 
 
+def test_mcp_batch_same_call_precedence_and_isolation(env_author):
+    result = handle_tool_call("mnemosyne_batch", {
+        "author_id": "batch-default",
+        "author_type": "batch-default-type",
+        "operations": [
+            {"action": "remember", "content": "mixed batch id only",
+             "author_id": "op-id"},
+            {"action": "remember", "content": "mixed batch type only",
+             "author_type": "op-type"},
+            {"action": "remember", "content": "mixed batch unstamped"},
+        ],
+    })
+    assert result["status"] == "ok", result
+    expected = {
+        "mixed batch id only": ("op-id", None),
+        "mixed batch type only": (None, "op-type"),
+        "mixed batch unstamped": ("batch-default", "batch-default-type"),
+    }
+    for content, pair in expected.items():
+        assert tuple(_row_for(content)) == pair
+
+
 def test_mcp_unstamped_duplicate_preserves_author(env_author):
     first = handle_tool_call("mnemosyne_remember", {
         "content": "unstamped duplicate remember",
