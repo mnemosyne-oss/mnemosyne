@@ -13933,13 +13933,14 @@ class BeamMemory:
         if _os.environ.get("MNEMOSYNE_ENHANCED_RECALL", "0") != "1":
             return self.recall(query, top_k=top_k, **kwargs)
 
+        runtime = resolve_beam_runtime()
         # A caller-owned snapshot may not match the shared cache generation.
         use_cache = use_cache and not self.conn.in_transaction
         # Cached fact results do not carry the source rows needed to recheck
         # eligibility after a source expires, including expiry without a write.
         if (
             _os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED") == "1"
-            and _os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL") != "1"
+            and not runtime.polyphonic_recall
             and any(kwargs.get(name) for name in (
                 "from_date", "to_date", "source", "veracity", "memory_type",
                 "channel_id", "author_id", "author_type",
@@ -14005,7 +14006,6 @@ class BeamMemory:
 
         # 3. Query cache check.  Opaque v3 keys use QueryCache's exact-only
         # path, so no semantic tier can reuse a different effective request.
-        runtime = resolve_beam_runtime()
         explain = bool(kwargs.get("explain", False))
         cache_key = self._enhanced_recall_cache_key(
             original_query=original_query,
