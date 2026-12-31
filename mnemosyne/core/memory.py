@@ -32,6 +32,7 @@ from mnemosyne.core._connection_gc import collect_connection_cycles
 from mnemosyne.core.connection_release import instance_connection
 from mnemosyne.core.beam import (
     BeamMemory,
+    MemoryIdConflictError,
     MemoryTransactionStateError,
     _BeamConnection,
     _deferred_commits,
@@ -707,6 +708,15 @@ class Mnemosyne:
                 metadata["_durations"] = durations
 
         with _deferred_commits(self.conn, immediate=True):
+            if memory_id is not None:
+                legacy_row = self.conn.execute(
+                    "SELECT content FROM memories WHERE id = ?", (memory_id,)
+                ).fetchone()
+                if legacy_row is not None and legacy_row[0] != _content:
+                    raise MemoryIdConflictError(
+                        "Memory ID is already in use by a legacy memory"
+                    )
+
             memory_id = self.beam.remember(
                 _content, source=source,
                 importance=importance, metadata=metadata,
