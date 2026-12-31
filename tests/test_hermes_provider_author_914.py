@@ -826,6 +826,77 @@ def test_on_memory_write_implicit_identity_works_on_legacy_beam(
     "hermes_memory_provider",
     "mnemosyne_hermes",
 ])
+@pytest.mark.parametrize("entry_point", ["remember", "batch"])
+def test_legacy_implicit_identity_staging_replay_omits_author_fields(
+    provider_module_name, entry_point, monkeypatch, tmp_path
+):
+    """Staged legacy writes must not retain unsupported implicit identity."""
+    import types
+
+    module = _import_provider(provider_module_name)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", HERMES_AUTHOR_ID)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", HERMES_AUTHOR_TYPE)
+    monkeypatch.setattr(module, "_write_approval_enabled", lambda: True)
+    fake_constants = types.ModuleType("hermes_constants")
+    setattr(fake_constants, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setitem(sys.modules, "hermes_constants", fake_constants)
+    if entry_point == "batch":
+        if provider_module_name == "hermes_memory_provider":
+            monkeypatch.setattr(
+                module, "apply_beam_batch",
+                _legacy_apply_beam_batch(module.apply_beam_batch),
+            )
+        else:
+            batch_tool = importlib.import_module("mnemosyne.batch_tool")
+            monkeypatch.setattr(
+                batch_tool, "apply_beam_batch",
+                _legacy_apply_beam_batch(batch_tool.apply_beam_batch),
+            )
+            monkeypatch.setattr(module, "_batch_tool", None)
+
+    with _make_provider(module) as (provider, db_path):
+        provider._beam.remember = _legacy_remember(provider._beam.remember)
+        if entry_point == "remember":
+            staged = json.loads(provider._handle_remember({
+                "content": "legacy staged remember",
+            }))
+            assert staged["status"] == "staged", staged
+            pending_id = staged["pending_id"]
+        else:
+            staged = json.loads(provider._handle_batch({
+                "operations": [
+                    {"action": "remember", "content": "legacy staged batch"},
+                ],
+            }))
+            assert staged["status"] == "staged", staged
+            pending_id = (
+                staged["pending_ids"][0]
+                if "pending_ids" in staged
+                else staged["staged"][0]["pending_id"]
+            )
+
+        record = json.loads(
+            (tmp_path / "pending" / "memory" / f"{pending_id}.json").read_text()
+        )
+        assert "author_id" not in record, record
+        assert "author_type" not in record, record
+        assert "author_id" not in record["payload"], record
+        assert "author_type" not in record["payload"], record
+
+        monkeypatch.setattr(module, "_write_approval_state", lambda: "off")
+        applied = json.loads(provider._handle_apply_pending({
+            "pending_ids": [pending_id],
+        }))
+        assert applied["failed_count"] == 0, applied
+        assert applied["applied_count"] == 1, applied
+        mid = applied["applied"][0]["memory_id"]
+        assert _wm_row(db_path, mid) is not None
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
 @pytest.mark.parametrize("target", ["user", "session"])
 def test_on_memory_write_mirror_stamps_author(provider_module_name, target, monkeypatch):
     """The builtin-memory mirror write must carry the author on BOTH surfaces.
