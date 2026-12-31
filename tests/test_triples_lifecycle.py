@@ -39,6 +39,8 @@ def test_explicit_valid_until_expires(tmp_path: Path):
     db = tmp_path / "triples.db"
     add_triple("project", "status", "active", valid_until="2999-12-31", db_path=db)
     assert _objs(query_triples(subject="project", predicate="status", db_path=db)) == ["active"]
+    assert _objs(query_triples(subject="project", predicate="status", as_of="2999-12-30", db_path=db)) == ["active"]
+    assert query_triples(subject="project", predicate="status", as_of="2999-12-31", db_path=db) == []
     assert query_triples(subject="project", predicate="status", as_of="3000-01-15", db_path=db) == []
 
 
