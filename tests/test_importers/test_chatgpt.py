@@ -26,9 +26,7 @@ from mnemosyne.core.importers.chatgpt import (
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "chatgpt_export.json"
 SAME_CONTENT_FIXTURE_PATH = (
-    Path(__file__).parent
-    / "fixtures"
-    / "chatgpt_same_content_different_messages.json"
+    Path(__file__).parent / "fixtures" / "chatgpt_same_content_different_messages.json"
 )
 NUMBERED_FIXTURE_DIR = Path(__file__).parent / "fixtures" / "chatgpt_numbered_export"
 
@@ -71,6 +69,37 @@ def _make_numbered_export(
         memory_fixture = NUMBERED_FIXTURE_DIR / "saved_memories.json"
         (export_dir / memory_fixture.name).write_bytes(memory_fixture.read_bytes())
     return export_dir
+
+
+def _write_single_message_export(tmp_path: Path, content: str, name: str) -> Path:
+    export_path = tmp_path / name
+    export_path.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "conversation-fingerprint",
+                    "current_node": "message-node",
+                    "mapping": {
+                        "message-node": {
+                            "id": "message-node",
+                            "parent": None,
+                            "message": {
+                                "id": "message-fingerprint",
+                                "author": {"role": "user"},
+                                "create_time": 1700003001.0,
+                                "content": {
+                                    "content_type": "text",
+                                    "parts": [content],
+                                },
+                            },
+                        }
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return export_path
 
 
 def _set_working_memory_limit(monkeypatch, limit: int) -> None:
@@ -198,12 +227,16 @@ class TestChatGPTRoleFilteringAndTransform:
         meta = first["metadata"]
         assert meta["source"] == "chatgpt-import"
         assert meta["conversation_id"] == "conv-branches-001"
-        assert meta["conversation_title"] == "Python Tips (with edit and regenerate branches)"
+        assert (
+            meta["conversation_title"]
+            == "Python Tips (with edit and regenerate branches)"
+        )
         assert meta["role"] == "user"
         assert meta["create_time"] == 1700000101.0
-        assert meta["imported_at_original"] == datetime.fromtimestamp(
-            1700000101.0, tz=timezone.utc
-        ).isoformat()
+        assert (
+            meta["imported_at_original"]
+            == datetime.fromtimestamp(1700000101.0, tz=timezone.utc).isoformat()
+        )
 
     def test_string_timestamps_are_normalized_and_invalid_values_omitted(self):
         importer = ChatGPTImporter(file_path=str(FIXTURE_PATH))
@@ -382,12 +415,18 @@ class TestChatGPTRunAndSafety:
 
         assert result.imported == 2
         assert result.failed == 0
-        assert other_session.beam.get_working_stats(
-            session_id=other_session.session_id
-        )["total"] == 9
-        assert target_session.beam.get_working_stats(
-            session_id=target_session.session_id
-        )["total"] == 2
+        assert (
+            other_session.beam.get_working_stats(session_id=other_session.session_id)[
+                "total"
+            ]
+            == 9
+        )
+        assert (
+            target_session.beam.get_working_stats(session_id=target_session.session_id)[
+                "total"
+            ]
+            == 2
+        )
 
     def test_max_items_cannot_exceed_storage_limit(self, tmp_path, monkeypatch):
         from mnemosyne.core.memory import Mnemosyne
@@ -494,7 +533,9 @@ class TestChatGPTRunAndSafety:
         assert any("pytest over unittest" in h.get("content", "") for h in hits)
 
         saved_hits = later_mem.recall("Favorite language is Python", top_k=5)
-        assert any("Favorite language is Python" in h.get("content", "") for h in saved_hits)
+        assert any(
+            "Favorite language is Python" in h.get("content", "") for h in saved_hits
+        )
 
     def test_same_content_messages_keep_identity_and_reruns_dedupe(self, tmp_path):
         from mnemosyne.core.memory import Mnemosyne
@@ -537,6 +578,87 @@ class TestChatGPTRunAndSafety:
         assert later_result.imported == 2
         assert later_result.failed == 0
         assert later_result.memory_ids == first_result.memory_ids
+
+    def test_data_uri_reimport_uses_original_content_fingerprint(self, tmp_path):
+        from mnemosyne.core.memory import Mnemosyne
+
+        export_path = _write_single_message_export(
+            tmp_path,
+            "data:text/plain;base64,aGVsbG8=",
+            "data-uri-export.json",
+        )
+        mem = Mnemosyne(
+            session_id="chatgpt_data_uri_import",
+            db_path=tmp_path / "data-uri.db",
+        )
+        importer = ChatGPTImporter(file_path=str(export_path))
+
+        first_result = importer.run(mem)
+        assert first_result.imported == 1
+        assert first_result.failed == 0
+
+        second_result = importer.run(mem)
+
+        assert second_result.imported == 1
+        assert second_result.failed == 0
+        assert second_result.errors == []
+        assert second_result.memory_ids == first_result.memory_ids
+        assert mem.beam.get_working_stats()["total"] == 1
+
+    def test_same_identity_with_different_original_content_conflicts(self, tmp_path):
+        from mnemosyne.core.memory import Mnemosyne
+
+        original_export = _write_single_message_export(
+            tmp_path, "Original message.", "original-export.json"
+        )
+        changed_export = _write_single_message_export(
+            tmp_path, "Changed message.", "changed-export.json"
+        )
+        mem = Mnemosyne(
+            session_id="chatgpt_conflict_import",
+            db_path=tmp_path / "conflict.db",
+        )
+
+        first_result = ChatGPTImporter(file_path=str(original_export)).run(mem)
+        second_result = ChatGPTImporter(file_path=str(changed_export)).run(mem)
+
+        assert first_result.imported == 1
+        assert second_result.imported == 0
+        assert second_result.failed == 1
+        assert (
+            "ChatGPT message identity already exists with different content"
+            in (second_result.errors[0])
+        )
+        assert mem.beam.get_working_stats()["total"] == 1
+
+    def test_legacy_identity_without_fingerprint_is_reimported_as_noop(self, tmp_path):
+        from mnemosyne.core.memory import Mnemosyne
+
+        export_path = _write_single_message_export(
+            tmp_path, "Original message.", "legacy-export.json"
+        )
+        mem = Mnemosyne(
+            session_id="chatgpt_legacy_import",
+            db_path=tmp_path / "legacy.db",
+        )
+        importer = ChatGPTImporter(file_path=str(export_path))
+        payload = importer.transform(importer.extract())[0]
+        memory_id = chatgpt_module._memory_id_for_record(payload, mem.session_id)
+        mem.remember(
+            payload["content"],
+            source=payload["source"],
+            metadata={"conversation_id": "conversation-fingerprint"},
+            scope="global",
+            memory_id=memory_id,
+            dedupe=False,
+        )
+
+        result = importer.run(mem)
+
+        assert result.imported == 1
+        assert result.failed == 0
+        assert result.errors == []
+        assert mem.beam.get_working_stats()["total"] == 1
 
     def test_session_scope_uses_session_specific_message_ids(self, tmp_path):
         from mnemosyne.core.memory import Mnemosyne

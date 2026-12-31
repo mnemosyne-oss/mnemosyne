@@ -112,6 +112,11 @@ def _memory_id_for_record(
     return hashlib.sha256(serialized_identity.encode("utf-8")).hexdigest()[:16]
 
 
+def _content_fingerprint(content: str) -> str:
+    """Fingerprint the exact normalized content passed to ``remember()``."""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
 def _epoch_to_iso(value: Any) -> Optional[str]:
     """Convert a ChatGPT Unix timestamp (float/int) or ISO string to ISO-8601 UTC.
 
@@ -243,12 +248,7 @@ def _normalize_saved_memory_items(data: Any) -> List[Dict[str, Any]]:
                     }
                 )
         elif isinstance(item, dict):
-            text = (
-                item.get("content")
-                or item.get("memory")
-                or item.get("text")
-                or ""
-            )
+            text = item.get("content") or item.get("memory") or item.get("text") or ""
             if not isinstance(text, str):
                 continue
             text = text.strip()
@@ -277,9 +277,7 @@ def _extract_conversation_records(
 ) -> List[Dict[str, Any]]:
     """Flatten conversations (chronological) into active-branch message records."""
     indexed = [
-        (i, conv)
-        for i, conv in enumerate(conversations)
-        if isinstance(conv, dict)
+        (i, conv) for i, conv in enumerate(conversations) if isinstance(conv, dict)
     ]
     indexed.sort(
         key=lambda pair: _sort_key_for_time(pair[1].get("create_time"), pair[0])
@@ -415,9 +413,7 @@ class ChatGPTImporter(BaseImporter):
     @staticmethod
     def _find_zip_entry(names: List[str], target_filename: str) -> Optional[str]:
         """Find a zip member by exact name or basename (preferring shallowest)."""
-        matches = [
-            n for n in names if Path(n).name == target_filename
-        ]
+        matches = [n for n in names if Path(n).name == target_filename]
         if not matches:
             return None
         matches.sort(key=lambda n: (n.count("/"), len(n)))
@@ -445,14 +441,10 @@ class ChatGPTImporter(BaseImporter):
             mem_path = path / mem_filename
             if mem_path.is_file():
                 with mem_path.open("r", encoding="utf-8") as f:
-                    saved_memories.extend(
-                        _normalize_saved_memory_items(json.load(f))
-                    )
+                    saved_memories.extend(_normalize_saved_memory_items(json.load(f)))
 
         if not conv_paths and not saved_memories:
-            raise ValueError(
-                f"No conversations*.json found in directory: {path}"
-            )
+            raise ValueError(f"No conversations*.json found in directory: {path}")
 
         return conversations, saved_memories
 
@@ -519,6 +511,7 @@ class ChatGPTImporter(BaseImporter):
 
             importance = 0.7 if record_type == "saved_memory" else 0.5
 
+            metadata["chatgpt_import_content_sha256"] = _content_fingerprint(content)
             memories.append(
                 {
                     "content": content,
@@ -574,8 +567,7 @@ class ChatGPTImporter(BaseImporter):
                 session_id=mnemosyne.session_id
             )
             existing_unconsolidated = (
-                working_stats["unconsolidated"]
-                - working_stats["pinned_unconsolidated"]
+                working_stats["unconsolidated"] - working_stats["pinned_unconsolidated"]
             )
 
             if (
@@ -608,7 +600,22 @@ class ChatGPTImporter(BaseImporter):
                     if memory_id is not None:
                         existing = mnemosyne.get(memory_id)
                         if existing is not None:
-                            if existing["content"] != mem_dict["content"]:
+                            existing_metadata = existing.get("metadata", {})
+                            if isinstance(existing_metadata, str):
+                                try:
+                                    existing_metadata = json.loads(existing_metadata)
+                                except json.JSONDecodeError:
+                                    existing_metadata = {}
+                            if not isinstance(existing_metadata, dict):
+                                existing_metadata = {}
+                            existing_fingerprint = existing_metadata.get(
+                                "chatgpt_import_content_sha256"
+                            )
+                            if (
+                                existing_fingerprint is not None
+                                and existing_fingerprint
+                                != mem_dict["metadata"]["chatgpt_import_content_sha256"]
+                            ):
                                 raise ValueError(
                                     "ChatGPT message identity already exists "
                                     "with different content"
