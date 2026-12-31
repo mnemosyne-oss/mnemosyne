@@ -331,9 +331,10 @@ def test_batch_explicit_null_op_author_falls_back_to_default(tmp_path, monkeypat
     assert tuple(row) == ("batch-default-author", "profile"), tuple(row)
 
 
-def test_batch_null_op_author_type_falls_back_to_default(tmp_path, monkeypatch):
-    """#926 (F3 sibling case): a per-op author_id with an explicit null
-    author_type must keep the op author and take only the type default."""
+def test_batch_half_authored_op_does_not_mix_batch_default_type(tmp_path, monkeypatch):
+    """A per-op author stamp is atomic: an explicit ``author_id`` keeps its
+    (missing/null) type instead of borrowing the batch/env ``author_type``.
+    Mixing halves of two identities is what the consolidation path rejects."""
     provider = _provider(tmp_path)
     monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", "batch-default-author")
     monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", "profile")
@@ -350,7 +351,7 @@ def test_batch_null_op_author_type_falls_back_to_default(tmp_path, monkeypatch):
         "SELECT author_id, author_type FROM working_memory WHERE id = ?",
         (memory_id,),
     ).fetchone()
-    assert tuple(row) == ("op-author", "profile"), tuple(row)
+    assert tuple(row) == ("op-author", None), tuple(row)
 
 
 def test_batch_requires_exact_ids_for_destructive_ops(tmp_path):

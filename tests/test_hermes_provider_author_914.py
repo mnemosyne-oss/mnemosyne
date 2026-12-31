@@ -139,6 +139,85 @@ def test_remember_tool_arg_author_wins_over_env(provider_module_name, monkeypatc
     "hermes_memory_provider",
     "mnemosyne_hermes",
 ])
+@pytest.mark.parametrize("explicit,expected", [
+    ({"author_id": "only-id"}, ("only-id", None)),
+    ({"author_type": "only-type"}, (None, "only-type")),
+])
+def test_remember_explicit_author_half_does_not_mix_env_identity(
+    provider_module_name, explicit, expected, monkeypatch
+):
+    module = _import_provider(provider_module_name)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", HERMES_AUTHOR_ID)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", HERMES_AUTHOR_TYPE)
+    with _make_provider(module) as (provider, db_path):
+        payload = json.loads(provider._handle_remember({
+            "content": f"explicit half write {explicit}",
+            **explicit,
+        }))
+        mid = payload["memory_id"]
+        assert _wm_row(db_path, mid) == expected
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
+def test_batch_explicit_author_half_does_not_mix_env_identity(
+    provider_module_name, monkeypatch
+):
+    module = _import_provider(provider_module_name)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", HERMES_AUTHOR_ID)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", HERMES_AUTHOR_TYPE)
+    with _make_provider(module) as (provider, db_path):
+        payload = json.loads(provider._handle_batch({
+            "operations": [
+                {"action": "remember", "content": "batch explicit half",
+                 "author_id": "op-only-id"},
+                {"action": "remember", "content": "batch env default"},
+            ],
+        }))
+        assert payload["status"] == "ok", payload
+        ids = [r["memory_id"] for r in payload["results"]]
+        assert _wm_row(db_path, ids[0]) == ("op-only-id", None)
+        assert _wm_row(db_path, ids[1]) == (HERMES_AUTHOR_ID, HERMES_AUTHOR_TYPE)
+
+
+def test_standalone_batch_refuses_explicit_author_on_old_core(monkeypatch):
+    """An older Core cannot honor batch author stamps; refuse before writing."""
+    module = _import_provider("mnemosyne_hermes")
+    import mnemosyne.batch_tool as batch_tool
+
+    def legacy_apply_beam_batch(
+        beam, normalized, *, default_scope="session",
+        remember_source_default="user", remember_source_tool="mnemosyne_batch",
+        audit_event=None, extract_defaults_global=False, write_policy=None,
+    ):
+        raise AssertionError("legacy core path must not be reached")
+
+    monkeypatch.setattr(batch_tool, "apply_beam_batch", legacy_apply_beam_batch)
+    with _make_provider(module) as (provider, db_path):
+        payload = json.loads(provider._handle_batch({
+            "operations": [
+                {"action": "remember", "content": "must not write",
+                 "author_id": "explicit-author"},
+            ],
+        }))
+        assert payload["status"] == "error", payload
+        assert payload["error"] == "author_stamp_core_upgrade_required"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM working_memory"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 0, "refused batch must not write any row"
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
 def test_remember_batch_env_author_stamps_rows(provider_module_name, monkeypatch):
     module = _import_provider(provider_module_name)
     monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", HERMES_AUTHOR_ID)
@@ -283,6 +362,7 @@ def test_batch_staging_falls_back_to_batch_default_author(provider_module_name, 
 def test_shared_remember_env_author_stamps_surface_row(provider_module_name, monkeypatch):
     module = _import_provider(provider_module_name)
     monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", HERMES_AUTHOR_ID)
+    monkeypatch.delenv("MNEMOSYNE_AUTHOR_TYPE", raising=False)
     with _make_provider(module) as (provider, db_path):
         shared_path = Path(db_path).parent / "shared" / "mnemosyne.db"
         provider._shared_surface_path = shared_path

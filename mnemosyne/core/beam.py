@@ -16216,7 +16216,7 @@ class BeamMemory:
                         item.get("id"), key, v,
                     )
                     return ""
-                return v.strip()
+                return v if v.strip() else ""
 
             _author_pairs = [
                 (

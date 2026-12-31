@@ -151,6 +151,18 @@ GROUP_CASES = [
         BEAM_PAIR,
         id="non-text-author-values-degrade-to-absent",
     ),
+    pytest.param(
+        [("a1", "alpha fact", "conversation", " alice ", "human"),
+         ("a2", "beta fact", "conversation", " alice ", "human")],
+        (" alice ", "human"),
+        id="padded-identical-authors-retained-verbatim",
+    ),
+    pytest.param(
+        [("a1", "alpha fact", "conversation", " alice ", "human"),
+         ("a2", "beta fact", "conversation", "alice", "human")],
+        BEAM_PAIR,
+        id="padded-and-unpadded-authors-are-not-unanimous",
+    ),
 ]
 
 # The alien-session maintenance path (sleep_all_sessions) is a second

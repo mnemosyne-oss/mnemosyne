@@ -94,17 +94,24 @@ def _write_author(args: Optional[Dict[str, Any]], identity_kwargs: Dict[str, Any
 
     Resolution order: explicit tool arg > provider-resolved identity
     (#923: ``agent_identity`` > ``MNEMOSYNE_AUTHOR_*`` env) > None. The
-    provider never sets ``beam.author_id`` from this: recall/prefetch stays
-    session-scoped (setting it would trigger the ``(1=1)`` session/channel
-    bypass in ``beam.recall``). The stamp is instead passed per-write via
-    ``remember(..., author_id=...)`` so rows carry the author while the
-    beam read identity stays unset.
+    explicit pair is atomic: once either tool arg is supplied, the other
+    field is never borrowed from the provider/env identity, so halves of two
+    identities cannot mix. The provider never sets ``beam.author_id`` from
+    this: recall/prefetch stays session-scoped (setting it would trigger the
+    ``(1=1)`` session/channel bypass in ``beam.recall``). The stamp is
+    instead passed per-write via ``remember(..., author_id=...)`` so rows
+    carry the author while the beam read identity stays unset.
     """
     args = args or {}
+    explicit_id = args.get("author_id")
+    explicit_type = args.get("author_type")
+    if explicit_id or explicit_type:
+        return (explicit_id or None, explicit_type or None)
     return (
-        args.get("author_id") or identity_kwargs.get("author_id"),
-        args.get("author_type") or identity_kwargs.get("author_type"),
+        identity_kwargs.get("author_id"),
+        identity_kwargs.get("author_type"),
     )
+
 
 def _replay_approval_state() -> str:
     """Read the host's approval setting once: "off", "on" or "unknown".
@@ -4101,6 +4108,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 # this dict from the write_approval gate lineage, fixed here.
                 payload = op["payload"]
                 action = op.get("action", "")
+                explicit_author_id = payload.get("author_id")
+                explicit_author_type = payload.get("author_type")
+                if explicit_author_id or explicit_author_type:
+                    op_author_id = explicit_author_id or None
+                    op_author_type = explicit_author_type or None
+                else:
+                    op_author_id, op_author_type = batch_author_id, batch_author_type
                 if action == "remember":
                     stage_content = payload.get("content", "")
                     stage_importance = payload.get("importance", 0.5)
@@ -4125,8 +4139,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         "veracity": payload.get("veracity"),
                         "memory_id": payload.get("memory_id"),
                         "replacement_id": payload.get("replacement_id"),
-                        "author_id": payload.get("author_id") or batch_author_id,
-                        "author_type": payload.get("author_type") or batch_author_type,
+                        "author_id": op_author_id,
+                        "author_type": op_author_type,
                     }, session_scope=str(getattr(self, "_session_id", "") or ""),
                        channel_scope=str(
                            getattr(getattr(self, "_beam", None), "channel_id", "") or ""
@@ -4136,8 +4150,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                            {
                                key: value
                                for key, value in (
-                                   ("author_id", payload.get("author_id") or batch_author_id),
-                                   ("author_type", payload.get("author_type") or batch_author_type),
+                                   ("author_id", op_author_id),
+                                   ("author_type", op_author_type),
                                )
                                if value
                            }
@@ -5101,6 +5115,17 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     continue
                 payload = record.get("payload", {})
 
+                # Session binding (#936 review): a staged record belongs to the
+                # session it was staged from. Replay runs in whatever session is
+                # active when the approval arrives, so writing through the active
+                # beam would land the record in the wrong session after a switch.
+                #
+                # Replay is therefore bound to the RECORDED session, which is what
+                # makes an approval arriving from another session write to the
+                # right place rather than fail. A differing arrival session is
+                # reported in the result (not silently absorbed) so the caller can
+                # see the switch; legacy records staged before `session_scope`
+                # existed fall back to the active beam.
                 recorded_scope = str(record.get("session_scope") or "").strip()
                 recorded_channel = str(record.get("channel_scope") or "").strip()
                 current_scope = str(getattr(self, "_session_id", "") or "").strip()
@@ -5169,16 +5194,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                             failed.append({"id": pid, "error": "empty content"})
                             _restore_pending_claim(claim_path, record_path)
                             continue
-                        # #914 (PR A) + upstream #999: the redirected replay
-                        # reuses the LIVE beam, so its identity is
-                        # authoritative and must survive
-                        # (tests/test_936_scope_parity_audit.py::
-                        #  test_replay_keeps_the_live_beam_identity). The stamp
-                        # recorded at stage time is the FALLBACK, so an
-                        # unstamped live beam still replays an attributed row
-                        # instead of silently landing (NULL, NULL).
-                        _live_author_id = getattr(replay_beam, "author_id", None)
-                        _live_author_type = getattr(replay_beam, "author_type", None)
+                        # An author stamp recorded at stage time overrides the
+                        # live beam identity for this replay. The live beam
+                        # identity applies only when the staged record has no
+                        # stamp.
                         memory_id = replay_beam.remember(
                             content=content,
                             importance=float(payload.get("importance", 0.5)),
