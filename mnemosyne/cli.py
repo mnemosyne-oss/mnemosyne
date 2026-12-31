@@ -1378,7 +1378,7 @@ def cmd_restore(args):
     offline = bool(args and args[0] == "--offline")
     if not args or (offline and len(args) != 2):
         _usage("Usage: mnemosyne restore [--offline] <backup_file.db.gz>")
-    from mnemosyne.dr.recovery import restore_backup
+    from mnemosyne.dr.recovery import _WindowsExistingTargetError, restore_backup
     db_path = _resolve_recovery_bank_db_path(require_database=False)
     try:
         if offline:
@@ -1391,6 +1391,8 @@ def cmd_restore(args):
         print(f"Restored from: {result['backup_used']}")
         print(f"  Database:     {result['database_path']}")
         print(f"  Integrity:    {status}")
+    except _WindowsExistingTargetError as exc:
+        _fail(f"restore_failed: {exc}", exit_code=1)
     except Exception:
         _fail("restore_failed", exit_code=1)
 

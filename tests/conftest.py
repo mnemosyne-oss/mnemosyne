@@ -53,6 +53,19 @@ class _NoHermesCli:
         return None
 
 
+@pytest.fixture(autouse=True)
+def _shared_restore_rule_on_windows(monkeypatch):
+    """Let the shared restore tests reach the checks they cover on Windows.
+
+    Windows refuses an existing restore target first (#1600).
+    test_windows_restore_target.py turns that rule back on and tests it.
+    """
+    if sys.platform == "win32":
+        from mnemosyne.dr import recovery
+
+        monkeypatch.setattr(recovery, "_WINDOWS", False)
+
+
 @pytest.fixture
 def no_host_approval_config(monkeypatch):
     """Hide an installed Hermes, so its config cannot switch write approval on.
