@@ -128,6 +128,18 @@ def _author_stamp_kwargs(fn: Any, author_id: Optional[str], author_type: Optiona
     return kwargs
 
 
+def _caller_author_requested(args: Optional[dict]) -> bool:
+    args = args or {}
+    return bool(args.get("author_id") or args.get("author_type"))
+
+
+def _implicit_author_kwargs(fn: Any, identity_kwargs: dict) -> dict:
+    """Return implicit identity kwargs for *fn*, omitting unsupported stamps."""
+    return _author_stamp_kwargs(
+        fn, identity_kwargs.get("author_id"), identity_kwargs.get("author_type")
+    ) or {}
+
+
 def _author_stamp_core_upgrade_required(operation: str) -> Dict[str, Any]:
     return {
         "status": "error",
@@ -4491,6 +4503,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 if ledger_session_id and not getattr(self, "_active_session_id", ""):
                     self._active_session_id = ledger_session_id
                 identity_kwargs = self._write_identity_kwargs()
+                identity_kwargs = _implicit_author_kwargs(beam.remember, identity_kwargs)
                 clean_user = _sanitize_hermes_machine_envelope(user_content)
                 if clean_user is not None:
                     if "user" in self._sync_roles and clean_user and len(clean_user) > 5:
@@ -4608,7 +4621,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     importance=0.85,
                     scope="global",
                     veracity="stated",
-                    **self._write_identity_kwargs(),
+                    **_implicit_author_kwargs(
+                        self._beam.remember, self._write_identity_kwargs()
+                    ),
                     _write_policy=policy,
                     _write_policy_content=user_content,
                 )
@@ -5045,7 +5060,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._beam.remember, author_id, author_type
         )
         if author_kwargs is None:
-            return json.dumps(_author_stamp_core_upgrade_required("remember"))
+            if _caller_author_requested(args):
+                return json.dumps(_author_stamp_core_upgrade_required("remember"))
+            author_kwargs = {}
+            author_id = author_type = None
 
         # Write-approval gate: stage unless the setting is readably off.
         approval = _write_approval_state()
@@ -5063,7 +5081,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "extract_entities": extract_entities,
                 "extract": extract, "metadata": metadata,
                 "veracity": veracity,
-                "author_id": author_id, "author_type": author_type,
+                **({"author_id": author_id} if author_id is not None else {}),
+                **({"author_type": author_type} if author_type is not None else {}),
             }, session_scope=self._session_id,
                channel_scope=str(getattr(self._beam, "channel_id", "") or ""),
                bank_scope=self._staged_bank_scope(),
@@ -5145,20 +5164,20 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         # provider identity > env); per-operation payload author_id/author_type
         # still wins per op inside apply_beam_batch.
         batch_author_id, batch_author_type = _write_author(args, self._write_identity_kwargs())
-        batch_author = _author_stamp_kwargs(
-            apply_beam_batch, batch_author_id, batch_author_type
+        supports_author = _callable_accepts_keyword_params(
+            apply_beam_batch, ("author_id", "author_type")
         )
-        per_op_author = any(
+        explicit_author = _caller_author_requested(args) or any(
             op["payload"].get("author_id") or op["payload"].get("author_type")
             for op in normalized
         )
-        if batch_author is None or (
-            per_op_author
-            and not _callable_accepts_keyword_params(
-                apply_beam_batch, ("author_id", "author_type")
-            )
-        ):
+        if explicit_author and not supports_author:
             return json.dumps(_author_stamp_core_upgrade_required("batch"))
+        batch_author = _author_stamp_kwargs(
+            apply_beam_batch, batch_author_id, batch_author_type
+        ) or {}
+        if not supports_author:
+            batch_author_id = batch_author_type = None
 
         # Write-approval gate: stage each operation to pending when enabled.
         # validate_batch_operations() normalizes each op to
@@ -5242,8 +5261,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         "veracity": payload.get("veracity"),
                         "memory_id": payload.get("memory_id"),
                         "replacement_id": payload.get("replacement_id"),
-                        "author_id": op_author_id,
-                        "author_type": op_author_type,
+                        **({"author_id": op_author_id} if op_author_id is not None else {}),
+                        **({"author_type": op_author_type} if op_author_type is not None else {}),
                     }, session_scope=str(getattr(self, "_session_id", "") or ""),
                        channel_scope=str(
                            getattr(getattr(self, "_beam", None), "channel_id", "") or ""
@@ -5497,7 +5516,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             self._surface_beam.remember, author_id, author_type
         )
         if author_kwargs is None:
-            return json.dumps(_author_stamp_core_upgrade_required("shared_remember"))
+            if _caller_author_requested(args):
+                return json.dumps(_author_stamp_core_upgrade_required("shared_remember"))
+            author_kwargs = {}
         surface_content = self._surface_label(content, kind)
         stable_id = "sf_" + self._surface_hash(surface_content)
         meta = dict(metadata)
@@ -7118,7 +7139,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     importance=0.7 if target == "user" else 0.5,
                     scope=scope,
                     _write_policy=self._current_operation_write_policy(),
-                    **self._write_identity_kwargs(),
+                    **_implicit_author_kwargs(
+                        beam.remember, self._write_identity_kwargs()
+                    ),
                 )
         except Exception as e:
             logger.debug("Mnemosyne mirror write failed: %s", type(e).__name__)

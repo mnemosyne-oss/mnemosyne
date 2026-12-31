@@ -664,6 +664,164 @@ def test_remember_refuses_explicit_author_on_legacy_beam(
         assert count == 0, "refused legacy write must not store a row"
 
 
+def _legacy_apply_beam_batch(original):
+    """Wrap apply_beam_batch with a pre-author-stamp signature."""
+    def legacy_apply_beam_batch(
+        beam, normalized, *, default_scope="session",
+        remember_source_default="user", remember_source_tool="mnemosyne_batch",
+        audit_event=None, extract_defaults_global=False, write_policy=None,
+    ):
+        return original(
+            beam, normalized, default_scope=default_scope,
+            remember_source_default=remember_source_default,
+            remember_source_tool=remember_source_tool,
+            audit_event=audit_event,
+            extract_defaults_global=extract_defaults_global,
+            write_policy=write_policy,
+        )
+    return legacy_apply_beam_batch
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
+def test_remember_implicit_identity_works_on_legacy_beam(
+    provider_module_name, monkeypatch
+):
+    """Configured identity is omitted, not rejected, on a legacy Core."""
+    module = _import_provider(provider_module_name)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", HERMES_AUTHOR_ID)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", HERMES_AUTHOR_TYPE)
+    with _make_provider(module) as (provider, db_path):
+        provider._beam.remember = _legacy_remember(provider._beam.remember)
+        payload = json.loads(provider._handle_remember({
+            "content": "legacy implicit identity write",
+        }))
+        assert payload["status"] == "stored", payload
+        assert _wm_row(db_path, payload["memory_id"]) is not None
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
+def test_shared_remember_implicit_identity_works_on_legacy_beam(
+    provider_module_name, monkeypatch
+):
+    module = _import_provider(provider_module_name)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", HERMES_AUTHOR_ID)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", HERMES_AUTHOR_TYPE)
+    with _make_provider(module) as (provider, db_path):
+        shared_path = Path(db_path).parent / "shared" / "mnemosyne.db"
+        provider._shared_surface_path = shared_path
+        provider._ensure_surface_beam()
+        try:
+            provider._surface_beam.remember = _legacy_remember(
+                provider._surface_beam.remember
+            )
+            payload = json.loads(provider._handle_shared_remember({
+                "content": "legacy shared implicit identity write",
+                "kind": "preference",
+            }))
+            assert payload["status"] == "stored_shared", payload
+            conn = sqlite3.connect(str(shared_path))
+            try:
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM working_memory WHERE id = ?",
+                    (payload["memory_id"],),
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            assert count == 1
+        finally:
+            provider._surface_beam.conn.close()
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
+def test_batch_implicit_identity_works_on_legacy_core(
+    provider_module_name, monkeypatch
+):
+    module = _import_provider(provider_module_name)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", HERMES_AUTHOR_ID)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", HERMES_AUTHOR_TYPE)
+    if provider_module_name == "hermes_memory_provider":
+        monkeypatch.setattr(
+            module, "apply_beam_batch",
+            _legacy_apply_beam_batch(module.apply_beam_batch),
+        )
+    else:
+        batch_tool = importlib.import_module("mnemosyne.batch_tool")
+        monkeypatch.setattr(
+            batch_tool, "apply_beam_batch",
+            _legacy_apply_beam_batch(batch_tool.apply_beam_batch),
+        )
+        monkeypatch.setattr(module, "_batch_tool", None)
+    with _make_provider(module) as (provider, db_path):
+        payload = json.loads(provider._handle_batch({
+            "operations": [{"action": "remember", "content": "legacy batch implicit"}],
+        }))
+        assert payload["status"] == "ok", payload
+        mid = payload["results"][0]["memory_id"]
+        assert _wm_row(db_path, mid) is not None
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
+def test_sync_turn_implicit_identity_works_on_legacy_beam(
+    provider_module_name, monkeypatch
+):
+    module = _import_provider(provider_module_name)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", HERMES_AUTHOR_ID)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", HERMES_AUTHOR_TYPE)
+    with _make_provider(module) as (provider, db_path):
+        provider._beam.remember = _legacy_remember(provider._beam.remember)
+        provider._sync_roles = {"user", "assistant"}
+        provider.sync_turn(
+            "This is a long legacy user turn for sync capture.",
+            "This is a long legacy assistant response for sync capture.",
+        )
+        conn = sqlite3.connect(str(db_path))
+        try:
+            rows = conn.execute(
+                "SELECT content FROM working_memory WHERE source = 'conversation'"
+            ).fetchall()
+        finally:
+            conn.close()
+        contents = [row[0] for row in rows]
+        assert any(text.startswith("[USER] ") for text in contents), contents
+        assert any(text.startswith("[ASSISTANT] ") for text in contents), contents
+
+
+@pytest.mark.parametrize("provider_module_name", [
+    "hermes_memory_provider",
+    "mnemosyne_hermes",
+])
+def test_on_memory_write_implicit_identity_works_on_legacy_beam(
+    provider_module_name, monkeypatch
+):
+    module = _import_provider(provider_module_name)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", HERMES_AUTHOR_ID)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", HERMES_AUTHOR_TYPE)
+    with _make_provider(module) as (provider, db_path):
+        provider._beam.remember = _legacy_remember(provider._beam.remember)
+        label = f"legacy mirror implicit {provider_module_name}"
+        provider.on_memory_write("add", "user", label)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM working_memory WHERE content = ?", (label,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 1, "legacy mirror write was not stored"
+
+
 @pytest.mark.parametrize("provider_module_name", [
     "hermes_memory_provider",
     "mnemosyne_hermes",
