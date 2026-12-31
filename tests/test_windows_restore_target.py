@@ -82,20 +82,24 @@ def test_an_existing_database_is_refused_and_left_unchanged(tmp_path, journal_mo
     before = target.read_bytes()
 
     with pytest.raises(recovery._WindowsExistingTargetError, match="new path") as caught:
-        if restore == "restore_backup":
-            recovery.restore_backup(backup, target)
-        else:
-            sidecar = Path(str(backup) + ".json")
-            metadata = json.loads(sidecar.read_text())
-            metadata["source_db"] = str(target.resolve())
-            sidecar.write_text(json.dumps(metadata))
-            recovery.emergency_restore(backup.parent, target)
+        _run(restore, backup, target)
 
     assert str(tmp_path) not in str(caught.value)
     assert target.read_bytes() == before
     assert [path.name for path in target.parent.iterdir()] == [target.name]
     with closing(sqlite3.connect(target, timeout=0)) as conn:
         conn.execute("BEGIN IMMEDIATE")  # the restore's own lock is gone
+
+
+def _run(restore, backup, target):
+    if restore == "restore_backup":
+        return recovery.restore_backup(backup, target)
+    # Emergency restore only picks backups recorded for this target.
+    for sidecar in backup.parent.glob("*.json"):
+        metadata = json.loads(sidecar.read_text())
+        metadata["source_db"] = str(target.resolve())
+        sidecar.write_text(json.dumps(metadata))
+    return recovery.emergency_restore(backup.parent, target)
 
 
 def _hot_journal(target, tmp_path):
@@ -122,7 +126,8 @@ def _files(directory):
 
 
 @pytest.mark.parametrize("prepare", [_hot_journal, _corrupt])
-def test_a_damaged_database_is_refused_before_sqlite_opens_it(tmp_path, prepare):
+@pytest.mark.parametrize("restore", ["restore_backup", "emergency_restore"])
+def test_a_damaged_database_is_refused_before_sqlite_opens_it(tmp_path, restore, prepare):
     backup = _backup(tmp_path)
     target = tmp_path / "live" / "mnemosyne.db"
     target.parent.mkdir()
@@ -130,20 +135,38 @@ def test_a_damaged_database_is_refused_before_sqlite_opens_it(tmp_path, prepare)
     before = _files(target.parent)
 
     with pytest.raises(recovery._WindowsExistingTargetError):
-        recovery.restore_backup(backup, target)
+        _run(restore, backup, target)
 
     assert _files(target.parent) == before
 
 
-def test_a_database_open_in_another_connection_gets_the_guidance(tmp_path):
+@pytest.mark.parametrize("restore", ["restore_backup", "emergency_restore"])
+def test_a_database_open_in_another_connection_gets_the_guidance(tmp_path, restore):
     backup = _backup(tmp_path)
     target = _database(tmp_path / "live" / "mnemosyne.db", "current")
     with closing(sqlite3.connect(target)) as conn:
         conn.execute("SELECT v FROM marker").fetchone()
         assert target.with_name(target.name + "-wal").exists()
         with pytest.raises(recovery._WindowsExistingTargetError):
-            recovery.restore_backup(backup, target)
+            _run(restore, backup, target)
     assert _value(target) == "current"
+
+
+def test_emergency_restore_recreates_a_missing_database(tmp_path):
+    target = tmp_path / "live" / "mnemosyne.db"
+    assert _run("emergency_restore", _backup(tmp_path), target)["restored"] is True
+    assert _value(target) == "from backup"
+
+
+def test_emergency_restore_reports_its_own_failed_attempt(tmp_path, monkeypatch):
+    """The file a failed attempt left behind is not blamed on the user."""
+    backup = _backup(tmp_path)
+    recovery.create_backup(tmp_path / "source" / "mnemosyne.db", backup.parent)
+    assert len(list(backup.parent.glob("*.db.gz"))) == 2
+    monkeypatch.setattr(recovery, "verify_integrity", lambda path: False)
+    with pytest.raises(recovery._RestoreRefusedError, match="Post-replace integrity_check") as caught:
+        _run("emergency_restore", backup, tmp_path / "live" / "mnemosyne.db")
+    assert not isinstance(caught.value, recovery._WindowsExistingTargetError)
 
 
 @pytest.mark.parametrize("prepare", [_healthy, _hot_journal, _corrupt])

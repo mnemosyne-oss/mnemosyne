@@ -1112,6 +1112,8 @@ def emergency_restore(backup_dir: Path = None, db_path: Path = None) -> Dict:
 
     # A blocked target applies to all candidates. Keep the check in
     # restore_backup too, since sidecars may appear after this preflight.
+    if _WINDOWS and Path(db_path).exists():
+        raise _WindowsExistingTargetError()
     _reject_active_sidecars(Path(db_path))
 
     # Try each backup until one works. A candidate refusal (e.g. a missing or
@@ -1127,6 +1129,10 @@ def emergency_restore(backup_dir: Path = None, db_path: Path = None) -> Dict:
             result = restore_backup(backup, db_path)
             if result["integrity_check"]:
                 return {"restored": True, "backup_used": str(backup), "attempts": attempt}
+        except _WindowsExistingTargetError:
+            if last_error is None:
+                raise
+            break  # an earlier attempt may have written it: report that failure
         except _RestoreTargetRefusedError:
             raise
         except _RestoreRefusedError as exc:
