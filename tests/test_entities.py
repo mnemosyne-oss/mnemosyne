@@ -211,6 +211,16 @@ class TestRegexEntityExtraction(unittest.TestCase):
                 self.assertNotIn("NASA", extract_entities_regex(text))
                 self.assertNotIn("NET", extract_entities_regex(text))
 
+    def test_several_all_caps_tags(self):
+        for text, expected in (
+            ("@NASA and #ESA", ["ESA", "NASA"]),
+            ("@NASA and #NASA", ["NASA"]),
+            ("@NASA and #NASAL", ["NASA", "NASAL"]),
+            ("@NASA Ames", ["NASA Ames"]),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(extract_entities_regex(text), expected)
+
     def test_all_caps_tags_accepted_as_a_trade_off(self):
         """Agreed on #1128: #TODO and hex colours are kept like any other tag."""
         self.assertEqual(extract_entities_regex("#TODO fix"), ["TODO"])

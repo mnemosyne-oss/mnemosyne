@@ -163,13 +163,16 @@ class TestRememberEntityIntegration(unittest.TestCase):
             ("contact NASA", {"extract_entities": True}, []),
             ("write to me@NASA.gov", {"extract_entities": True}, []),
             ("contact @NASA", {}, []),
+            ("@NASA and #NASAL", {"extract_entities": True}, ["NASA", "NASAL"]),
         )):
             with self.subTest(text=text, options=options):
                 db_path = os.path.join(self.tmpdir, f"mentions-{i}.db")
                 memory = Mnemosyne(session_id="mentions", db_path=db_path)
-                memory.remember(text, source="user", **options)
+                memory_id = memory.remember(text, source="user", **options)
+                self.assertEqual(memory.get(memory_id)["content"], text)
                 rows = AnnotationStore(db_path=db_path).query_by_kind("mentions", filter_noise=False)
-                self.assertEqual([row["value"] for row in rows], expected)
+                self.assertEqual(sorted(row["value"] for row in rows), expected)
+                self.assertEqual({row["memory_id"] for row in rows}, {memory_id} if expected else set())
 
     def test_remember_without_entities(self):
         """remember() without extract_entities should work normally."""
