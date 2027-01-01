@@ -131,12 +131,19 @@ def test_both_hermes_clis_reject_missing_chatgpt_input(
         ),
         ImporterResult(
             provider="chatgpt",
+            total=3,
+            imported=2,
+            skipped=1,
+            errors=["capacity was reached during import"],
+        ),
+        ImporterResult(
+            provider="chatgpt",
             total=1,
             failed=1,
             errors=["write failed"],
         ),
     ],
-    ids=["capacity-abort", "write-failure"],
+    ids=["capacity-abort", "capacity-stop", "write-failure"],
 )
 def test_both_hermes_clis_return_failure_for_import_errors(
     hermes_cli, monkeypatch, result
@@ -192,12 +199,19 @@ def test_core_cli_imports_chatgpt_and_forwards_options(
         ),
         ImporterResult(
             provider="chatgpt",
+            total=3,
+            imported=2,
+            skipped=1,
+            errors=["capacity was reached during import"],
+        ),
+        ImporterResult(
+            provider="chatgpt",
             total=1,
             failed=1,
             errors=["write failed"],
         ),
     ],
-    ids=["capacity-abort", "write-failure"],
+    ids=["capacity-abort", "capacity-stop", "write-failure"],
 )
 def test_core_cli_returns_failure_for_import_errors(monkeypatch, result):
     from mnemosyne import cli

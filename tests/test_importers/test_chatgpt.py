@@ -1,6 +1,7 @@
 """Tests for the ChatGPT data export importer (issue #1602)."""
 
 import json
+import sqlite3
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -504,6 +505,84 @@ class TestChatGPTRunAndSafety:
             "Race memory two.",
         }
         assert mem.beam.get_working_stats(session_id=mem.session_id)["total"] == 3
+
+    def test_capacity_check_and_insert_hold_the_write_lock(self, tmp_path, monkeypatch):
+        from mnemosyne.core.memory import Mnemosyne
+
+        db_path = tmp_path / "write-lock.db"
+        mem = Mnemosyne(session_id="chatgpt_write_lock", db_path=db_path)
+        other = sqlite3.connect(db_path, timeout=0)
+        export_path = _write_message_list_export(
+            tmp_path, ["Locked one.", "Locked two."], "write-lock-export.json"
+        )
+        steps = []
+
+        def record_lock(step, original):
+            def wrapper(*args, **kwargs):
+                try:
+                    other.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError:
+                    steps.append((step, "locked"))
+                else:
+                    other.rollback()
+                    steps.append((step, "free"))
+                return original(*args, **kwargs)
+
+            return wrapper
+
+        monkeypatch.setattr(
+            mem.beam,
+            "get_working_stats",
+            record_lock("capacity", mem.beam.get_working_stats),
+        )
+        monkeypatch.setattr(mem, "remember", record_lock("insert", mem.remember))
+        try:
+            result = ChatGPTImporter(file_path=str(export_path)).run(mem)
+        finally:
+            other.close()
+
+        assert result.imported == 2
+        # The first count is the preflight, which runs before any transaction.
+        assert steps == [
+            ("capacity", "free"),
+            ("capacity", "locked"),
+            ("insert", "locked"),
+            ("capacity", "locked"),
+            ("insert", "locked"),
+        ]
+
+    def test_failed_commit_is_not_reported_as_imported(self, tmp_path, monkeypatch):
+        from mnemosyne.core.memory import Mnemosyne
+
+        mem = Mnemosyne(
+            session_id="chatgpt_commit_failure", db_path=tmp_path / "commit.db"
+        )
+        export_path = _write_message_list_export(
+            tmp_path,
+            ["Commit one.", "Commit two.", "Commit three."],
+            "commit-failure-export.json",
+        )
+        real_commit = beam_module._BeamConnection._real_commit
+
+        def fail_for_second_record(conn):
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM working_memory WHERE content = 'Commit two.'"
+            ).fetchone()[0]
+            if conn.in_transaction and pending:
+                raise sqlite3.OperationalError("disk I/O error")
+            real_commit(conn)
+
+        monkeypatch.setattr(
+            beam_module._BeamConnection, "_real_commit", fail_for_second_record
+        )
+        result = ChatGPTImporter(file_path=str(export_path)).run(mem)
+
+        assert (result.imported, result.failed, result.skipped) == (2, 1, 0)
+        assert "Commit two." in result.errors[0]
+        assert "disk I/O error" in result.errors[0]
+        rows = mem.conn.execute("SELECT id, content FROM working_memory").fetchall()
+        assert {row[1] for row in rows} == {"Commit one.", "Commit three."}
+        assert set(result.memory_ids) == {row[0] for row in rows}
 
     def test_no_silent_loss_aborts_when_exceeding_cap(self, tmp_path):
         from mnemosyne.core.memory import Mnemosyne

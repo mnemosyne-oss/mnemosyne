@@ -1217,8 +1217,8 @@ def mnemosyne_command(args):
                         channel_id=channel_id,
                     )
                     _print_import_result(result)
-                    ok = result.failed == 0 and (result.imported > 0 or result.skipped > 0 or not result.errors)
-                    return 0 if ok else 1
+                    # A capacity stop leaves failed at 0 and only adds an error.
+                    return 1 if result.failed or result.errors else 0
                 except ValueError as e:
                     print(f"Error: {e}")
                     return 1

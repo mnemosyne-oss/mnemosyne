@@ -319,6 +319,14 @@ def _extract_conversation_records(
     return records
 
 
+class _CapacityReachedError(Exception):
+    """The target session has no room for another unconsolidated row."""
+
+    def __init__(self, unconsolidated: int):
+        super().__init__(unconsolidated)
+        self.unconsolidated = unconsolidated
+
+
 class ChatGPTImporter(BaseImporter):
     """Import ChatGPT data exports into Mnemosyne via ``remember()``.
 
@@ -525,6 +533,62 @@ class ChatGPTImporter(BaseImporter):
 
         return memories
 
+    def _store_record(
+        self, mnemosyne, mem_dict: Dict, storage_limit: int
+    ) -> Optional[str]:
+        """Write one record inside the caller's transaction and return its memory ID.
+
+        Returns the existing ID when the record is already stored, and ``None`` when
+        ``remember()`` declines it.
+        """
+        memory_id = _memory_id_for_record(
+            mem_dict, getattr(mnemosyne, "session_id", None)
+        )
+        if memory_id is not None:
+            existing = mnemosyne.get(memory_id)
+            if existing is not None:
+                existing_metadata = existing.get("metadata", {})
+                if isinstance(existing_metadata, str):
+                    try:
+                        existing_metadata = json.loads(existing_metadata)
+                    except json.JSONDecodeError:
+                        existing_metadata = {}
+                if not isinstance(existing_metadata, dict):
+                    existing_metadata = {}
+                existing_fingerprint = existing_metadata.get(
+                    "chatgpt_import_content_sha256"
+                )
+                if (
+                    existing_fingerprint is not None
+                    and existing_fingerprint
+                    != mem_dict["metadata"]["chatgpt_import_content_sha256"]
+                ):
+                    raise ValueError(
+                        "ChatGPT message identity already exists "
+                        "with different content"
+                    )
+                return memory_id
+
+        working_stats = mnemosyne.beam.get_working_stats(
+            session_id=mnemosyne.session_id
+        )
+        current_unconsolidated = (
+            working_stats["unconsolidated"] - working_stats["pinned_unconsolidated"]
+        )
+        if current_unconsolidated >= storage_limit:
+            raise _CapacityReachedError(current_unconsolidated)
+        return mnemosyne.remember(
+            content=mem_dict["content"],
+            source=mem_dict.get("source", self.provider_name),
+            importance=mem_dict.get("importance", 0.5),
+            metadata=mem_dict.get("metadata", {}),
+            valid_until=mem_dict.get("valid_until"),
+            scope=mem_dict.get("scope", self.scope),
+            memory_id=memory_id,
+            dedupe=memory_id is None,
+            _write_kind=_RESTORE_WRITE_CAPABILITY,
+        )
+
     def run(
         self,
         mnemosyne,
@@ -601,85 +665,34 @@ class ChatGPTImporter(BaseImporter):
                 return result
 
             for index, mem_dict in enumerate(memories):
-                capacity_reached = False
                 try:
                     with _deferred_commits(mnemosyne.conn, immediate=True):
-                        memory_id = _memory_id_for_record(
-                            mem_dict, getattr(mnemosyne, "session_id", None)
+                        stored_id = self._store_record(
+                            mnemosyne, mem_dict, storage_limit
                         )
-                        if memory_id is not None:
-                            existing = mnemosyne.get(memory_id)
-                            if existing is not None:
-                                existing_metadata = existing.get("metadata", {})
-                                if isinstance(existing_metadata, str):
-                                    try:
-                                        existing_metadata = json.loads(
-                                            existing_metadata
-                                        )
-                                    except json.JSONDecodeError:
-                                        existing_metadata = {}
-                                if not isinstance(existing_metadata, dict):
-                                    existing_metadata = {}
-                                existing_fingerprint = existing_metadata.get(
-                                    "chatgpt_import_content_sha256"
-                                )
-                                if (
-                                    existing_fingerprint is not None
-                                    and existing_fingerprint
-                                    != mem_dict["metadata"][
-                                        "chatgpt_import_content_sha256"
-                                    ]
-                                ):
-                                    raise ValueError(
-                                        "ChatGPT message identity already exists "
-                                        "with different content"
-                                    )
-                                result.memory_ids.append(memory_id)
-                                result.imported += 1
-                                continue
-
-                        working_stats = mnemosyne.beam.get_working_stats(
-                            session_id=mnemosyne.session_id
-                        )
-                        current_unconsolidated = (
-                            working_stats["unconsolidated"]
-                            - working_stats["pinned_unconsolidated"]
-                        )
-                        if current_unconsolidated >= storage_limit:
-                            remaining = len(memories) - index
-                            result.skipped += remaining
-                            result.errors.append(
-                                f"Working-memory capacity was reached during import; "
-                                f"{remaining} remaining records were not imported. "
-                                f"The target session has {current_unconsolidated} "
-                                f"unpinned, unconsolidated rows and the storage limit "
-                                f"is {storage_limit}. Stopping to prevent silent row loss."
-                            )
-                            capacity_reached = True
-                        else:
-                            mid = mnemosyne.remember(
-                                content=mem_dict["content"],
-                                source=mem_dict.get("source", self.provider_name),
-                                importance=mem_dict.get("importance", 0.5),
-                                metadata=mem_dict.get("metadata", {}),
-                                valid_until=mem_dict.get("valid_until"),
-                                scope=mem_dict.get("scope", self.scope),
-                                memory_id=memory_id,
-                                dedupe=memory_id is None,
-                                _write_kind=_RESTORE_WRITE_CAPABILITY,
-                            )
-                            if mid is None:
-                                result.skipped += 1
-                            else:
-                                result.memory_ids.append(mid)
-                                result.imported += 1
+                except _CapacityReachedError as e:
+                    remaining = len(memories) - index
+                    result.skipped += remaining
+                    result.errors.append(
+                        f"Working-memory capacity was reached during import; "
+                        f"{remaining} remaining records were not imported. "
+                        f"The target session has {e.unconsolidated} "
+                        f"unpinned, unconsolidated rows and the storage limit "
+                        f"is {storage_limit}. Stopping to prevent silent row loss."
+                    )
+                    break
                 except Exception as e:
                     result.failed += 1
                     result.errors.append(
                         f"Failed to import '{mem_dict.get('content', '')[:80]}': {e}"
                     )
-                if capacity_reached:
-                    break
+                else:
+                    # Only now has the record's transaction been committed.
+                    if stored_id is None:
+                        result.skipped += 1
+                    else:
+                        result.memory_ids.append(stored_id)
+                        result.imported += 1
 
         except Exception as e:
             result.errors.append(f"ChatGPT import failed: {e}")
