@@ -814,6 +814,7 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
     staged_path = _unique_staged_path(db_path)
     preserved_path = db_path.with_name(db_path.name + ".restore_preserved")
     preserved_existed = (offline or not _WINDOWS) and db_path.exists()
+    published = False
     try:
         # --- 4. Rebuild into the staged DB and validate ------------------
         if dump_bytes.startswith(b"SQLite format 3\x00"):
@@ -1018,6 +1019,7 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
         else:
             os.replace(staged_path, db_path)
         staged_path = None  # consumed by replace
+        published = True
         # Acquire writer lock on the replacement inode BEFORE releasing the
         # old-inode lock, ensuring no window where both inodes are unlocked.
         if offline:
@@ -1046,6 +1048,13 @@ def restore_backup(backup_path: Path, db_path: Path = None, *, offline: bool = F
                 f"Post-replace integrity_check failed for {db_path}. The "
                 f"original target was restored from {preserved_path}."
             )
+    except BaseException as exc:
+        if published:
+            try:
+                exc._target_published = True  # type: ignore[attr-defined]
+            except (AttributeError, TypeError):
+                pass
+        raise
     finally:
         lock_conn = _release_writer_lock(lock_conn)
         if staged_path is not None and staged_path.exists():
@@ -1124,20 +1133,23 @@ def emergency_restore(backup_dir: Path = None, db_path: Path = None) -> Dict:
     # generic text misreporting that specific verdict).
     newest_refusal: Optional[Tuple[int, Path, _RestoreRefusedError]] = None
     last_error = None
+    target_published = False
     for attempt, backup in enumerate(backups, start=1):
         try:
             result = restore_backup(backup, db_path)
             if result["integrity_check"]:
                 return {"restored": True, "backup_used": str(backup), "attempts": attempt}
         except _WindowsExistingTargetError:
-            if last_error is None:
+            if not target_published:
                 raise
-            break  # an earlier attempt may have written it: report that failure
+            break  # an earlier attempt published the target: report that failure
         except _RestoreTargetRefusedError:
             raise
         except _RestoreRefusedError as exc:
             if newest_refusal is None:
                 newest_refusal = (attempt, backup, exc)
+            if getattr(exc, "_target_published", False):
+                target_published = True
             logger.warning(
                 "emergency_restore: candidate %s refused (%s); trying older backups",
                 backup.name, str(exc)[:120],
@@ -1145,6 +1157,8 @@ def emergency_restore(backup_dir: Path = None, db_path: Path = None) -> Dict:
             last_error = exc
             continue
         except Exception as exc:
+            if getattr(exc, "_target_published", False):
+                target_published = True
             logger.warning(
                 "emergency_restore: backup %s failed; trying older backups",
                 backup.name, exc_info=True,
