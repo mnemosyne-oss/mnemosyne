@@ -17,9 +17,9 @@ triples reach `facts`, `graph_edges` and `consolidated_facts`, from where
 
 The fix is a whole-word article group in the three affected patterns plus
 `_is_low_quality_object`, a closed word list (no suffix or shape heuristic,
-so a name can never be rejected). The patterns capture a single object
-token and this fix does not change that, so the guard is a rule about one
-word: an adjective phrase reaches it as its leading modifier ("an extremely
+so a name can never be rejected). Except for works_at, which keeps a whole
+employer name, the patterns capture a single object token, so the guard is a
+rule about one word: an adjective phrase reaches it as its leading modifier ("an extremely
 reliable editor" -> "extremely"), which is why the modifiers are listed.
 `test_the_object_is_a_single_token` pins the capture width as it stands.
 These tests pin the unit behaviour and
@@ -169,11 +169,43 @@ def test_a_leading_modifier_is_not_a_fact(graph):
 
 
 def test_the_object_is_a_single_token(graph):
-    """Pinned as it is, not endorsed: the patterns stop at the first word
-    boundary, so a multi-word value keeps only its first token. Widening the
-    capture would change every object row and is not part of this fix."""
+    """Pinned as it is, not endorsed: every pattern except works_at stops at
+    the first word boundary, so a multi-word value keeps only its first token."""
     assert _triples(graph, "Alice is a senior developer") == [("Alice", "is", "senior")]
-    assert _triples(graph, "Bob works at Acme Corp") == [("Bob", "works_at", "Acme")]
+    assert _triples(graph, "Alice has Visual Studio") == [("Alice", "has", "Visual")]
+    assert _triples(graph, "Alice uses Visual Studio") == [("Alice", "uses", "Visual")]
+
+
+@pytest.mark.parametrize("text, employer", [
+    ("Acme Corp", "Acme Corp"),
+    ("Acme \t Corp", "Acme Corp"),
+    ("United Airlines.", "United Airlines"),
+    ("United Healthcare.", "United Healthcare"),
+    ("Bank of America", "Bank of America"),
+    ("Bank of the West", "Bank of the West"),
+    ("Acme Corp in London", "Acme Corp"),
+    ("Google and lives in Paris", "Google"),
+    ("Google, London", "Google"),
+    ("Google\nLondon", "Google"),
+    ("Google I like it", "Google"),
+    ("Google The office is big", "Google"),
+])
+def test_works_at_keeps_the_whole_employer_name(graph, text, employer):
+    assert _triples(graph, f"Bob works at {text}") == [("Bob", "works_at", employer)]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Bob works at Google Alice works at Meta",
+     [("Bob", "works_at", "Google"), ("Alice", "works_at", "Meta")]),
+    ("Bob works at Google Mary Smith works at Meta",
+     [("Bob", "works_at", "Google"), ("Mary Smith", "works_at", "Meta")]),
+])
+def test_works_at_leaves_the_next_subject_alone(graph, text, expected):
+    assert _triples(graph, text) == expected
+
+
+def test_works_at_stops_before_a_clause_of_another_pattern(graph):
+    assert ("Bob", "works_at", "Meta") in _triples(graph, "Bob works at Meta Bob uses Rust")
 
 
 def test_low_value_objects_are_rejected_on_every_pattern(graph):

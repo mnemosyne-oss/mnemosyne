@@ -89,6 +89,17 @@ def _windows_overlap(
     return fa <= lb + _WINDOW_OVERLAP_TOLERANCE and fb <= la + _WINDOW_OVERLAP_TOLERANCE
 
 
+def _is_shortened_employer(obj_a: str, obj_b: str) -> bool:
+    """True if one name is the leading words of the other ("acme", "acme corp").
+
+    works_at rows written before the extractor kept whole names hold only the
+    first word, so such a pair may be one employer and is not a contradiction.
+    """
+    words_a, words_b = obj_a.split(), obj_b.split()
+    shared = min(len(words_a), len(words_b))
+    return shared > 0 and words_a[:shared] == words_b[:shared]
+
+
 def _is_non_contradicting_pair(
     obj_a: str,
     first_a: Optional[str],
@@ -96,11 +107,15 @@ def _is_non_contradicting_pair(
     obj_b: str,
     first_b: Optional[str],
     last_b: Optional[str],
+    predicate: str = "",
 ) -> bool:
-    """Exclude lifecycle state sequences and disjoint validity windows from contradictions."""
+    """Exclude lifecycle state sequences, shortened employer names and disjoint
+    validity windows from contradictions."""
     norm_a = obj_a.strip().lower()
     norm_b = obj_b.strip().lower()
     if norm_a in _EPHEMERAL_STATE_WORDS and norm_b in _EPHEMERAL_STATE_WORDS:
+        return True
+    if predicate == "works_at" and _is_shortened_employer(norm_a, norm_b):
         return True
     return not _windows_overlap(first_a, last_a, first_b, last_b)
 
@@ -731,6 +746,7 @@ class VeracityConsolidator:
                         conflict["object"],
                         conflict["first_seen"],
                         conflict["last_seen"],
+                        predicate,
                     ):
                         continue
                     already_recorded = cursor.execute(
@@ -804,6 +820,7 @@ class VeracityConsolidator:
                         conflict["object"],
                         conflict["first_seen"],
                         conflict["last_seen"],
+                        predicate,
                     ):
                         continue
                     self._enqueue_conflict_pair(
@@ -1632,6 +1649,7 @@ class VeracityConsolidator:
                         conflict["object"],
                         conflict["first_seen"],
                         conflict["last_seen"],
+                        predicate,
                     ):
                         continue
                     # Auto-resolve: higher confidence wins
