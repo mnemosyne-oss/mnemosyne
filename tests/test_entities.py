@@ -200,6 +200,12 @@ class TestRegexEntityExtraction(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(extract_entities_regex(text), ["NASA"])
 
+    def test_all_caps_tag_length_limit(self):
+        for tag in ("@", "#"):
+            with self.subTest(tag=tag):
+                self.assertEqual(extract_entities_regex(tag + "A" * 30), ["A" * 30])
+                self.assertEqual(extract_entities_regex(tag + "A" * 31), [])
+
     def test_untagged_all_caps_is_filtered(self):
         for text in ("contact NASA", "contact @ NASA"):
             with self.subTest(text=text):

@@ -402,6 +402,10 @@ def extract_entities_regex(text: str) -> List[str]:
             if len(words) == 1 and entity.isupper():
                 if not re.search(r'(?<!\w)[@#]\Z', text[max(0, match.start(1) - 2):match.start(1)]):
                     continue
+                # Tag patterns stop at 30 characters, so a longer all-caps
+                # tag would be stored cut off.
+                if re.match(r'\w', text[match.end(1):match.end(1) + 1]):
+                    continue
                 all_caps_tags.add(entity)
             # Opt-in: drop a single capitalized word capitalized by position.
             # Apply the three position checks only to this fallback pattern.
