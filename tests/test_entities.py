@@ -195,6 +195,43 @@ class TestRegexEntityExtraction(unittest.TestCase):
         # @mentions capture the word after @, not the @ itself
         self.assertIn("abdias", result)
 
+    def test_tagged_all_caps_is_kept(self):
+        for text in ("contact @NASA", "contact #NASA", "@NASA called", "(#NASA)", "ask @NASA, please"):
+            with self.subTest(text=text):
+                self.assertEqual(extract_entities_regex(text), ["NASA"])
+
+    def test_all_caps_tag_length_limit(self):
+        for tag in ("@", "#"):
+            with self.subTest(tag=tag):
+                self.assertEqual(extract_entities_regex(tag + "A" * 30), ["A" * 30])
+                self.assertEqual(extract_entities_regex(tag + "A" * 31), [])
+
+    def test_untagged_all_caps_is_filtered(self):
+        for text in ("contact NASA", "contact @ NASA"):
+            with self.subTest(text=text):
+                self.assertEqual(extract_entities_regex(text), [])
+
+    def test_all_caps_tag_inside_a_word_is_filtered(self):
+        for text in ("write to me@NASA.gov", "written in C#NET", "see x_#NASA", "room 5#NASA"):
+            with self.subTest(text=text):
+                self.assertNotIn("NASA", extract_entities_regex(text))
+                self.assertNotIn("NET", extract_entities_regex(text))
+
+    def test_several_all_caps_tags(self):
+        for text, expected in (
+            ("@NASA and #ESA", ["ESA", "NASA"]),
+            ("@NASA and #NASA", ["NASA"]),
+            ("@NASA and #NASAL", ["NASA", "NASAL"]),
+            ("@NASA Ames", ["NASA Ames"]),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(extract_entities_regex(text), expected)
+
+    def test_all_caps_tags_accepted_as_a_trade_off(self):
+        """Agreed on #1128: #TODO and hex colours are kept like any other tag."""
+        self.assertEqual(extract_entities_regex("#TODO fix"), ["TODO"])
+        self.assertEqual(extract_entities_regex("color #FFF"), ["FFF"])
+
     def test_hashtag(self):
         result = extract_entities_regex("This is #ImportantNews today.")
         # Hashtags capture the word after #, not the # itself

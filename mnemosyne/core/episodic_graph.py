@@ -188,8 +188,9 @@ def _is_low_quality_object(obj: str) -> bool:
     """True if `obj` carries no nameable value and should not become a fact
     triple: empty, or a lowercase token in _LOW_QUALITY_OBJECT_WORDS.
 
-    The extraction patterns stop at the first word boundary, so the object
-    this sees is always a single token. It makes no claim about phrases: a
+    Every pattern except works_at stops at the first word boundary, so the
+    object this sees is a single token or an employer name. It makes no
+    claim about phrases: a
     capitalised token ("Rust", "ComfyUI") and a lone common noun
     ("developer") pass, and anything the list does not name passes. The
     check is a closed list, never a suffix or shape heuristic, so it cannot
@@ -529,10 +530,24 @@ class EpisodicGraph:
                 ))
         
         # Pattern 4: "X works at Y"
-        works_pattern = r"\b([A-Z][a-zA-Z \t]+?)[ \t]+works?[ \t]+(?:at|for|with)[ \t]+([A-Z][a-zA-Z \t]+?)\b"
+        # Y keeps its following capitalised words, also through "of" or
+        # "of the" ("Bank of America"). It stops before a pronoun, article or
+        # common sentence opener ("In", "However"), or before a name followed
+        # by a verb these patterns read ("Google Mary Smith works at Meta").
+        # A name is up to eight capitalised words, which may be joined by
+        # particles ("Alice de Silva").
+        works_pattern = (
+            r"\b([A-Z][a-zA-Z \t]+?)[ \t]+works?[ \t]+(?:at|for|with)[ \t]+"
+            r"([A-Z][a-zA-Z]*\b(?:[ \t]+(?:of[ \t]+(?:the[ \t]+)?)?"
+            r"(?!(?:I|He|She|It|We|They|You|The|A|An|And|But|In|On|At|Since|However|Now|Today)\b)"
+            r"(?![A-Z][a-zA-Z]*[ \t]+"
+            r"(?:(?:(?:de|del|della|der|den|da|di|dos|du|la|le|van|von|bin|al|of|the)[ \t]+){0,3}"
+            r"[A-Z][a-zA-Z]*[ \t]+){0,7}(?:is|has|uses?|using|used|works?)\b)"
+            r"[A-Z][a-zA-Z]*\b)*)"
+        )
         for match in re.finditer(works_pattern, content):
             subject = match.group(1).strip()
-            obj = match.group(2).strip()
+            obj = " ".join(match.group(2).split())
             if (len(subject) > 2 and len(obj) > 2
                     and not _is_low_quality_subject(subject)
                     and not _is_low_quality_object(obj)):
