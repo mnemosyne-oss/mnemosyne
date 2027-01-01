@@ -189,6 +189,14 @@ def test_the_object_is_a_single_token(graph):
     ("Google\nLondon", "Google"),
     ("Google I like it", "Google"),
     ("Google The office is big", "Google"),
+    ("Google In March she moved", "Google"),
+    ("Google However she hates it", "Google"),
+    ("Google On Monday she moved", "Google"),
+    ("Google At noon she left", "Google"),
+    ("Google Since then she moved", "Google"),
+    ("Google Now she travels", "Google"),
+    ("Google Today she left", "Google"),
+    ("Now Foods", "Now Foods"),
 ])
 def test_works_at_keeps_the_whole_employer_name(graph, text, employer):
     assert _triples(graph, f"Bob works at {text}") == [("Bob", "works_at", employer)]

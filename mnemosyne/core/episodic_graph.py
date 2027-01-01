@@ -531,15 +531,15 @@ class EpisodicGraph:
         
         # Pattern 4: "X works at Y"
         # Y keeps its following capitalised words, also through "of" or
-        # "of the" ("Bank of America"). It stops before a word that opens the
-        # next clause: a pronoun or article, or a name followed by a verb
-        # these patterns read ("Google Mary Smith works at Meta"). A name is
-        # up to eight capitalised words, which may be joined by particles
-        # ("Alice de Silva").
+        # "of the" ("Bank of America"). It stops before a pronoun, article or
+        # common sentence opener ("In", "However"), or before a name followed
+        # by a verb these patterns read ("Google Mary Smith works at Meta").
+        # A name is up to eight capitalised words, which may be joined by
+        # particles ("Alice de Silva").
         works_pattern = (
             r"\b([A-Z][a-zA-Z \t]+?)[ \t]+works?[ \t]+(?:at|for|with)[ \t]+"
             r"([A-Z][a-zA-Z]*\b(?:[ \t]+(?:of[ \t]+(?:the[ \t]+)?)?"
-            r"(?!(?:I|He|She|It|We|They|You|The|A|An|And|But)\b)"
+            r"(?!(?:I|He|She|It|We|They|You|The|A|An|And|But|In|On|At|Since|However|Now|Today)\b)"
             r"(?![A-Z][a-zA-Z]*[ \t]+"
             r"(?:(?:(?:de|del|della|der|den|da|di|dos|du|la|le|van|von|bin|al|of|the)[ \t]+){0,3}"
             r"[A-Z][a-zA-Z]*[ \t]+){0,7}(?:is|has|uses?|using|used|works?)\b)"
