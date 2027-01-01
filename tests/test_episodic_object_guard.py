@@ -199,6 +199,10 @@ def test_works_at_keeps_the_whole_employer_name(graph, text, employer):
      [("Bob", "works_at", "Google"), ("Alice", "works_at", "Meta")]),
     ("Bob works at Google Mary Smith works at Meta",
      [("Bob", "works_at", "Google"), ("Mary Smith", "works_at", "Meta")]),
+    ("Bob works at Google Alice de Silva works at Meta",
+     [("Bob", "works_at", "Google"), ("Alice de Silva", "works_at", "Meta")]),
+    ("Bob works at Google Mary Jane Smith Jones works at Meta",
+     [("Bob", "works_at", "Google"), ("Mary Jane Smith Jones", "works_at", "Meta")]),
 ])
 def test_works_at_leaves_the_next_subject_alone(graph, text, expected):
     assert _triples(graph, text) == expected

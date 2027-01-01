@@ -74,3 +74,25 @@ def test_other_predicates_are_unchanged(beam):
     for value in ("Acme", "Acme Corp"):
         beam.veracity_consolidator.consolidate_fact("Alice", "owns", value, veracity="stated")
     assert _conflicts(beam) == {frozenset({"Acme", "Acme Corp"})}
+
+
+@pytest.mark.parametrize("resolution, resolved_at", [
+    (None, None),
+    ("superseded", "2026-01-02T00:00:00"),
+])
+def test_conflicts_recorded_earlier_are_left_alone(beam, resolution, resolved_at):
+    """No backfill: a conflict an older version recorded keeps its row."""
+    _remember(beam, "Alice works at Acme.", "Alice works at Acme Corp.")
+    ids = dict(beam.conn.execute(
+        "SELECT object, id FROM consolidated_facts WHERE predicate = 'works_at'"))
+    beam.conn.execute(
+        "INSERT INTO conflicts (fact_a_id, fact_b_id, conflict_type, resolution, resolved_at, created_at) "
+        "VALUES (?, ?, 'contradiction', ?, ?, '2026-01-01 00:00:00')",
+        (ids["Acme"], ids["Acme Corp"], resolution, resolved_at))
+    beam.conn.commit()
+    before = [tuple(r) for r in beam.conn.execute("SELECT * FROM conflicts")]
+
+    _remember(beam, "Alice works at Acme today.", "Alice works at Acme Corp today.")
+    assert [tuple(r) for r in beam.conn.execute("SELECT * FROM conflicts")] == before
+    beam.sleep()
+    assert [tuple(r) for r in beam.conn.execute("SELECT * FROM conflicts")] == before
