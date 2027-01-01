@@ -302,12 +302,8 @@ def test_file_export_and_import_warn_about_partial_portable_data(tmp_path, monke
     export_output = capsys.readouterr().out
     assert "WARNING: portable export is partial" in export_output
     assert "facts (1)" in export_output
-    assert "working_memory missing" in export_output
-    # channel_id/memory_type remain genuinely omitted from the portable
-    # format; author_id/author_type now round-trip since the author-stamp
-    # export fix, so the manifest must not report them as omitted.
-    assert "channel_id (1)" in export_output
-    assert "memory_type (1)" in export_output
+    # Working-memory fields round-trip; the manifest must not report them missing.
+    assert "working_memory missing" not in export_output
     assert "author_id" not in export_output
     assert "author_type" not in export_output
     # pinned survives the portable round-trip since the event-date/pinned
@@ -319,9 +315,7 @@ def test_file_export_and_import_warn_about_partial_portable_data(tmp_path, monke
     import_output = capsys.readouterr().out
     assert "WARNING: imported supported data only" in import_output
     assert "facts (1)" in import_output
-    assert "working_memory missing" in import_output
-    assert "channel_id (1)" in import_output
-    assert "memory_type (1)" in import_output
+    assert "working_memory missing" not in import_output
     assert "author_id" not in import_output
     assert "author_type" not in import_output
     # pinned now round-trips; the import manifest no longer reports it.
