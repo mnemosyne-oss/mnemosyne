@@ -154,6 +154,24 @@ class TestRememberEntityIntegration(unittest.TestCase):
         if "MNEMOSYNE_DATA_DIR" in os.environ:
             del os.environ["MNEMOSYNE_DATA_DIR"]
 
+    def test_all_caps_mentions(self):
+        from mnemosyne.core.annotations import AnnotationStore
+        from mnemosyne.core.memory import Mnemosyne
+
+        for i, (text, options, expected) in enumerate((
+            ("contact @NASA", {"extract_entities": True}, ["NASA"]),
+            ("contact #NASA", {"extract_entities": True}, ["NASA"]),
+            ("contact NASA", {"extract_entities": True}, []),
+            ("write to me@NASA.gov", {"extract_entities": True}, []),
+            ("contact @NASA", {}, []),
+        )):
+            with self.subTest(text=text, options=options):
+                db_path = os.path.join(self.tmpdir, f"mentions-{i}.db")
+                memory = Mnemosyne(session_id="mentions", db_path=db_path)
+                memory.remember(text, source="user", **options)
+                rows = AnnotationStore(db_path=db_path).query_by_kind("mentions", filter_noise=False)
+                self.assertEqual([row["value"] for row in rows], expected)
+
     def test_remember_without_entities(self):
         """remember() without extract_entities should work normally."""
         content = "Abdias founded Mnemosyne in New York."

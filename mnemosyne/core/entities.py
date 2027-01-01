@@ -395,9 +395,12 @@ def extract_entities_regex(text: str) -> List[str]:
             # Template/code junk
             if any(ch in entity for ch in ';/\\'):
                 continue
-            # Single-word ALL-CAPS tokens (emphasis/code, not names)
+            # Single-word ALL-CAPS tokens (emphasis/code, not names), unless
+            # tagged with @ or #. A tag right after a word character is part
+            # of an address or code ("me@NASA.gov", "C#NET"), not a signal.
             if len(words) == 1 and entity.isupper():
-                continue
+                if not re.search(r'(?<!\w)[@#]\Z', text[max(0, match.start(1) - 2):match.start(1)]):
+                    continue
             # Opt-in: drop a single capitalized word capitalized by position.
             # Apply the three position checks only to this fallback pattern.
             # Multi-word sequences and @/# prefixes use other patterns, which
