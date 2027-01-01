@@ -1293,6 +1293,10 @@ def _canonical_iteration_recall_match(query: str, body: str) -> bool:
     prefetch. The name still says "recall" because that is where it landed in
     #1022; the predicate itself never looked at the caller.
     """
+    # Every rejection below needs an iteration mark on one side. Skip the
+    # character scan otherwise: it would re-read the query for each row.
+    if "\u3005" not in (query or "") and "\u3005" not in (body or ""):
+        return True
     query_runs = _canonical_iteration_runs(query)
     body_runs = _canonical_iteration_runs(body)
     query_anchors = [anchors for _raw_tokens, _tokens, anchors in query_runs if anchors]
