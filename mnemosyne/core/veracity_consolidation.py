@@ -1393,11 +1393,27 @@ class VeracityConsolidator:
                         "AND max(fact_a_id, fact_b_id) = max(?, ?)",
                         (fact_a_id, fact_b_id, fact_a_id, fact_b_id),
                     ).fetchone() is not None
+                    shortened_employer = False
+                    if endpoints_exist and not recorded:
+                        # Re-read under the settlement lock: endpoints may
+                        # have changed while the federation probe ran.
+                        facts = cursor.execute(
+                            "SELECT a.predicate, a.object, b.predicate, b.object "
+                            "FROM consolidated_facts a JOIN consolidated_facts b "
+                            "ON b.id = ? WHERE a.id = ?",
+                            (fact_b_id, fact_a_id),
+                        ).fetchone()
+                        shortened_employer = (
+                            facts[0] == facts[2] == "works_at"
+                            and _is_shortened_employer(
+                                facts[1].strip().lower(), facts[3].strip().lower())
+                        )
                     if recorded:
                         decision = None
                     if endpoints_exist and decision is not None:
                         audited = self._record_federation_audit(decision)
-                    if endpoints_exist and not recorded and (decision is None or decision.proceed):
+                    if (endpoints_exist and not recorded and not shortened_employer
+                            and (decision is None or decision.proceed)):
                         cursor.execute(
                             "INSERT INTO conflicts "
                             "(fact_a_id, fact_b_id, conflict_type) "
