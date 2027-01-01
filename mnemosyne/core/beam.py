@@ -17414,7 +17414,7 @@ class BeamMemory:
                    recall_count, last_recalled, created_at, veracity,
                    consolidated_at, consolidation_claimed_at,
                    event_date, event_date_precision, pinned, channel_id, trust_tier,
-                   author_id, author_type
+                   author_id, author_type, memory_type
             FROM working_memory
             ORDER BY session_id, timestamp
         """)
@@ -17426,7 +17426,7 @@ class BeamMemory:
                    metadata_json, summary_of, valid_until, superseded_by, scope,
                    recall_count, last_recalled, created_at,
                    event_date, event_date_precision, channel_id, trust_tier,
-                   author_id, author_type
+                   author_id, author_type, memory_type, tier
             FROM episodic_memory
             ORDER BY session_id, timestamp
         """)
@@ -17558,8 +17558,8 @@ class BeamMemory:
                  valid_until, superseded_by, scope, recall_count, last_recalled, created_at,
                  veracity, consolidated_at, consolidation_claimed_at,
                  event_date, event_date_precision, pinned, channel_id, trust_tier,
-                 author_id, author_type)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 author_id, author_type, memory_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 mid, item.get("content"), item.get("source"), _ts_for_insert,
                 item.get("session_id", "default"), item.get("importance", 0.5),
@@ -17584,6 +17584,7 @@ class BeamMemory:
                 # is row data, not derived state); pre-PR exports carry no
                 # key and restore as NULL, matching the column default.
                 item.get("author_id"), item.get("author_type"),
+                item.get("memory_type", "unknown"),
             ))
         self.conn.commit()
         try:
@@ -17676,8 +17677,8 @@ class BeamMemory:
                 (id, content, source, timestamp, session_id, importance, metadata_json,
                  summary_of, valid_until, superseded_by, scope, recall_count, last_recalled, created_at,
                  event_date, event_date_precision, channel_id, trust_tier,
-                 author_id, author_type)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 author_id, author_type, memory_type, tier)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 mid, item.get("content"), item.get("source"), _ts_for_insert,
                 item.get("session_id", "default"), item.get("importance", 0.5),
@@ -17690,6 +17691,7 @@ class BeamMemory:
                 # author stamps survive backup/restore; absent keys (pre-PR
                 # exports) restore as NULL.
                 item.get("author_id"), item.get("author_type"),
+                item.get("memory_type", "unknown"), item.get("tier", 1),
             ))
             new_rowid = cursor.lastrowid
             old_to_new_rowid[item.get("rowid")] = new_rowid
