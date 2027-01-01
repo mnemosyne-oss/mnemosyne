@@ -360,6 +360,7 @@ def extract_entities_regex(text: str) -> List[str]:
         return []
 
     entities: Set[str] = set()
+    all_caps_tags: Set[str] = set()
     position_filter = _position_filter_enabled()
 
     for pattern in _ENTITY_PATTERNS:
@@ -395,9 +396,17 @@ def extract_entities_regex(text: str) -> List[str]:
             # Template/code junk
             if any(ch in entity for ch in ';/\\'):
                 continue
-            # Single-word ALL-CAPS tokens (emphasis/code, not names)
+            # Single-word ALL-CAPS tokens (emphasis/code, not names), unless
+            # tagged with @ or #. A tag right after a word character is part
+            # of an address or code ("me@NASA.gov", "C#NET"), not a signal.
             if len(words) == 1 and entity.isupper():
-                continue
+                if not re.search(r'(?<!\w)[@#]\Z', text[max(0, match.start(1) - 2):match.start(1)]):
+                    continue
+                # Tag patterns stop at 30 characters, so a longer all-caps
+                # tag would be stored cut off.
+                if re.match(r'\w', text[match.end(1):match.end(1) + 1]):
+                    continue
+                all_caps_tags.add(entity)
             # Opt-in: drop a single capitalized word capitalized by position.
             # Apply the three position checks only to this fallback pattern.
             # Multi-word sequences and @/# prefixes use other patterns, which
@@ -441,6 +450,10 @@ def extract_entities_regex(text: str) -> List[str]:
                     continue
                 # Don't remove if the containing entity starts with @ or #
                 if other.startswith('@') or other.startswith('#'):
+                    continue
+                # A tagged "NASA" is not part of "NASAL", only of a longer
+                # name that has it as a whole word ("NASA Ames").
+                if entity in all_caps_tags and entity not in other.split():
                     continue
                 is_substring = True
                 break
