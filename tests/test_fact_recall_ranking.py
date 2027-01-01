@@ -447,10 +447,18 @@ def test_malformed_mention_counts_do_not_establish_provenance(filtered_fact_memo
     ],
     ids=["source", "author", "channel", "veracity", "memory-type"],
 )
-def test_enhanced_filtered_facts_are_rechecked_after_source_expires(filtered_fact_memory, monkeypatch, filters):
+@pytest.mark.parametrize("yaml_override", [False, True], ids=["env-linear", "yaml-linear"])
+def test_enhanced_filtered_facts_are_rechecked_after_source_expires(
+    filtered_fact_memory, monkeypatch, filters, yaml_override,
+):
     from datetime import datetime, timezone
 
     import mnemosyne.core.beam as beam_module
+    from mnemosyne.core.config import get_config
+
+    if yaml_override:
+        monkeypatch.setenv("MNEMOSYNE_POLYPHONIC_RECALL", "1")
+        get_config().set("polyphonic_recall", False)
 
     class RecallClock(datetime):
         now_at = datetime(2026, 9, 10, 12, tzinfo=timezone.utc)
