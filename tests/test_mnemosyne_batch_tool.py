@@ -302,6 +302,79 @@ def test_batch_unknown_action_rejected_before_mutation(tmp_path):
     assert _count_matching(provider._beam, "should not write") == 0
 
 
+def test_batch_explicit_null_op_author_falls_back_to_default(tmp_path, monkeypatch):
+    """#926 (CodeRabbit F3): explicit null op authors must NOT defeat the
+    batch default.
+
+    ``validate_batch_operations`` copies the whole op into ``payload``, so a
+    payload carrying ``author_id: None`` used to hit
+    ``payload.get("author_id", default)`` -> None (key present, value null)
+    and clobber the resolved batch/env default. The lookup must use
+    ``payload.get("author_id") or default`` (same for author_type).
+    """
+    provider = _provider(tmp_path)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", "batch-default-author")
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", "profile")
+    result = json.loads(provider.handle_tool_call("mnemosyne_batch", {
+        "operations": [
+            {"action": "remember", "content": "explicit null op author",
+             "author_id": None, "author_type": None},
+        ],
+    }))
+
+    assert result["status"] == "ok"
+    memory_id = result["results"][0]["memory_id"]
+    row = provider._beam.conn.execute(
+        "SELECT author_id, author_type FROM working_memory WHERE id = ?",
+        (memory_id,),
+    ).fetchone()
+    assert tuple(row) == ("batch-default-author", "profile"), tuple(row)
+
+
+def test_batch_half_authored_op_does_not_mix_batch_default_type(tmp_path, monkeypatch):
+    """A per-op author stamp is atomic: an explicit ``author_id`` keeps its
+    (missing/null) type instead of borrowing the batch/env ``author_type``.
+    Mixing halves of two identities is what the consolidation path rejects."""
+    provider = _provider(tmp_path)
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_ID", "batch-default-author")
+    monkeypatch.setenv("MNEMOSYNE_AUTHOR_TYPE", "profile")
+    result = json.loads(provider.handle_tool_call("mnemosyne_batch", {
+        "operations": [
+            {"action": "remember", "content": "op author, null type",
+             "author_id": "op-author", "author_type": None},
+        ],
+    }))
+
+    assert result["status"] == "ok"
+    memory_id = result["results"][0]["memory_id"]
+    row = provider._beam.conn.execute(
+        "SELECT author_id, author_type FROM working_memory WHERE id = ?",
+        (memory_id,),
+    ).fetchone()
+    assert tuple(row) == ("op-author", None), tuple(row)
+
+
+def test_batch_partial_op_stamp_does_not_borrow_beam_identity(tmp_path):
+    """A populated Beam identity must not fill an explicit missing half."""
+    provider = _provider(tmp_path)
+    provider._beam.author_id = "reader"
+    provider._beam.author_type = "profile"
+    result = json.loads(provider.handle_tool_call("mnemosyne_batch", {
+        "operations": [
+            {"action": "remember", "content": "partial op stamp",
+             "author_id": "op"},
+        ],
+    }))
+    assert result["status"] == "ok"
+    memory_id = result["results"][0]["memory_id"]
+    row = provider._beam.conn.execute(
+        "SELECT author_id, author_type FROM working_memory WHERE id = ?",
+        (memory_id,),
+    ).fetchone()
+    assert tuple(row) == ("op", None), tuple(row)
+    assert (provider._beam.author_id, provider._beam.author_type) == ("reader", "profile")
+
+
 def test_batch_requires_exact_ids_for_destructive_ops(tmp_path):
     provider = _provider(tmp_path)
     for action in ("update", "forget", "invalidate"):

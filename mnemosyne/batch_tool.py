@@ -305,6 +305,14 @@ def _apply_one(
         metadata = payload.get("metadata") or None
         veracity = clamp_veracity(payload.get("veracity"), context="mnemosyne_batch")
         content = payload["content"]
+        explicit_author_id = payload.get("author_id")
+        explicit_author_type = payload.get("author_type")
+        if explicit_author_id or explicit_author_type:
+            author_id = explicit_author_id or None
+            author_type = explicit_author_type or None
+        else:
+            author_id = identity.get("author_id")
+            author_type = identity.get("author_type")
         memory_id = beam.remember(
             content=content,
             importance=float(payload.get("importance", 0.5)),
@@ -315,7 +323,10 @@ def _apply_one(
             extract=extract,
             metadata=metadata,
             veracity=veracity,
-            **identity,
+            # Batch-level identity is the default; a per-operation
+            # author_id/author_type wins as a complete pair when present.
+            author_id=author_id,
+            author_type=author_type,
         )
         if memory_id is None:
             raise BatchOperationError("write_policy_rejected")
