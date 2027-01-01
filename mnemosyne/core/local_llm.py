@@ -17,7 +17,8 @@ import re
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from mnemosyne.core.config import peek, peek_bool, resolve_llm_enabled
+from mnemosyne.core.config import peek, resolve_llm_enabled
+from mnemosyne.core.llm_backends import host_llm_enabled
 from mnemosyne.core.user_agent import application_user_agent
 
 # --- Config ------------------------------------------------------------------
@@ -139,7 +140,6 @@ LLM_FALLBACK_EXTRA_BODY = _parse_extra_body("MNEMOSYNE_LLM_FALLBACK_EXTRA_BODY")
 # is registered via mnemosyne.core.llm_backends.set_host_llm_backend(),
 # the host backend is consulted before the existing remote/local chain.
 # See docs/hermes-llm-integration.md for the full behavior model.
-HOST_LLM_ENABLED = peek_bool("host_llm_enabled", False)
 HOST_LLM_PROVIDER = os.environ.get("MNEMOSYNE_HOST_LLM_PROVIDER", "").strip() or None
 HOST_LLM_MODEL = os.environ.get("MNEMOSYNE_HOST_LLM_MODEL", "").strip() or None
 HOST_LLM_TIMEOUT = float(os.environ.get("MNEMOSYNE_HOST_LLM_TIMEOUT", "15"))  # Configurable via env
@@ -527,11 +527,11 @@ def _host_backend_will_handle_call() -> bool:
     Used to pick the right context budget at chunk time (HOST_LLM_N_CTX vs
     LLM_N_CTX) and to short-circuit llm_available() for Hermes-only users.
     """
-    if not LLM_ENABLED or not HOST_LLM_ENABLED:
+    if not LLM_ENABLED:
         return False
     try:
         from mnemosyne.core.llm_backends import get_host_llm_backend
-        return get_host_llm_backend() is not None
+        return get_host_llm_backend() is not None and host_llm_enabled()
     except Exception:
         return False
 
@@ -556,13 +556,15 @@ def _try_host_llm(
 
     See ``docs/hermes-llm-integration.md`` for the full behavior model.
     """
-    if not LLM_ENABLED or not HOST_LLM_ENABLED:
+    if not LLM_ENABLED:
         return (False, None)
     try:
         from mnemosyne.core.llm_backends import call_host_llm, get_host_llm_backend
     except Exception:
         return (False, None)
-    if get_host_llm_backend() is None:
+    backend = get_host_llm_backend()
+    # Check and call one object: the registry can change in between.
+    if backend is None or not host_llm_enabled(backend):
         return (False, None)
     raw = call_host_llm(
         prompt,
@@ -571,6 +573,7 @@ def _try_host_llm(
         timeout=HOST_LLM_TIMEOUT,
         provider=HOST_LLM_PROVIDER,
         model=HOST_LLM_MODEL,
+        backend=backend,
     )
     # NB: do NOT run host output through _clean_output(): that helper exists
     # to scrub local-model prompt-template echoes and bulleted prompt repeats
@@ -955,6 +958,11 @@ def last_llm_failure() -> Optional[str]:
     return _last_llm_failure
 
 
+def _force_local() -> bool:
+    """True when MNEMOSYNE_FORCE_LOCAL rules out the remote endpoint."""
+    return os.environ.get("MNEMOSYNE_FORCE_LOCAL", "").lower() in ("1", "true", "yes")
+
+
 def _call_remote_llm(prompt: str, temperature: float = 0.3) -> Optional[str]:
     """Call an OpenAI-compatible remote endpoint for summarization.
 
@@ -1010,7 +1018,7 @@ def _summarize_memories(
 
     Fallback chain:
 
-    0. Host-provided LLM backend, only if MNEMOSYNE_HOST_LLM_ENABLED=true,
+    0. Host-provided LLM backend, only if host_llm_enabled resolves to true,
        MNEMOSYNE_LLM_ENABLED=true, AND a backend is registered. When this
        path is attempted but produces no usable text, the existing remote
        URL is **skipped** — falls through to local GGUF, then None. This
@@ -1059,7 +1067,7 @@ def _summarize_memories(
             return None
 
         # 1. Remote API (skip if MNEMOSYNE_FORCE_LOCAL=1 or remote call fails).
-        if LLM_ENABLED and LLM_BASE_URL and not os.environ.get("MNEMOSYNE_FORCE_LOCAL", "").lower() in ("1", "true", "yes"):
+        if LLM_ENABLED and LLM_BASE_URL and not _force_local():
             raw = _call_remote_llm(prompt)
             if raw:
                 cleaned = _clean_output(raw, preserve_bullets=True)

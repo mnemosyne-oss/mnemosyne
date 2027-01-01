@@ -12,7 +12,6 @@ import sys
 import os
 import unittest
 import tempfile
-import sqlite3
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
@@ -153,6 +152,27 @@ class TestRememberEntityIntegration(unittest.TestCase):
         shutil.rmtree(self.tmpdir)
         if "MNEMOSYNE_DATA_DIR" in os.environ:
             del os.environ["MNEMOSYNE_DATA_DIR"]
+
+    def test_all_caps_mentions(self):
+        from mnemosyne.core.annotations import AnnotationStore
+        from mnemosyne.core.memory import Mnemosyne
+
+        for i, (text, options, expected) in enumerate((
+            ("contact @NASA", {"extract_entities": True}, ["NASA"]),
+            ("contact #NASA", {"extract_entities": True}, ["NASA"]),
+            ("contact NASA", {"extract_entities": True}, []),
+            ("write to me@NASA.gov", {"extract_entities": True}, []),
+            ("contact @NASA", {}, []),
+            ("@NASA and #NASAL", {"extract_entities": True}, ["NASA", "NASAL"]),
+        )):
+            with self.subTest(text=text, options=options):
+                db_path = os.path.join(self.tmpdir, f"mentions-{i}.db")
+                memory = Mnemosyne(session_id="mentions", db_path=db_path)
+                memory_id = memory.remember(text, source="user", **options)
+                self.assertEqual(memory.get(memory_id)["content"], text)
+                rows = AnnotationStore(db_path=db_path).query_by_kind("mentions", filter_noise=False)
+                self.assertEqual(sorted(row["value"] for row in rows), expected)
+                self.assertEqual({row["memory_id"] for row in rows}, {memory_id} if expected else set())
 
     def test_remember_without_entities(self):
         """remember() without extract_entities should work normally."""

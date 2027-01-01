@@ -30,6 +30,10 @@ def _align_turn_profile(monkeypatch):
         monkeypatch.setitem(_sys.modules, "hermes_cli", _cli)
         monkeypatch.setitem(_sys.modules, "hermes_cli.profiles", _prof)
     monkeypatch.setattr(_prof, "get_active_profile_name", lambda: _BOUND["profile"])
+    # Not about write approval, and this host has no config to ask.
+    monkeypatch.setitem(
+        MnemosyneMemoryProvider.handle_tool_call.__globals__, "_write_approval_state", lambda: "off"
+    )
 
 
 def _provider(tmp_path, profile: str = "profile_a") -> MnemosyneMemoryProvider:

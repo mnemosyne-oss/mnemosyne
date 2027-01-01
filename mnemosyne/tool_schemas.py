@@ -38,6 +38,8 @@ REMEMBER_SCHEMA = {
             "extract": {"type": "boolean", "description": "Extract subject-predicate-object fact triples via LLM for fact-aware recall. Default False.", "default": False},
             "metadata": {"type": "object", "description": "Optional dict of additional fields (source_doc, tags, page, etc.). Default empty.", "default": {}},
             "veracity": {"type": "string", "description": "Confidence label: 'stated' | 'inferred' | 'tool' | 'imported' | 'unknown'. Default 'unknown'.", "default": "unknown"},
+            "author_id": {"type": "string", "description": "Optional author identifier for this memory. author_id and author_type are written as one explicit pair; on duplicate content an explicit stamp replaces both stored author fields."},
+            "author_type": {"type": "string", "description": "Optional author type for this memory. author_id and author_type are written as one explicit pair; on duplicate content an explicit stamp replaces both stored author fields."},
         },
         "required": ["content"],
     },
@@ -50,7 +52,9 @@ RECALL_SCHEMA = {
         "50% vector similarity + 30% FTS5 text rank + 20% importance + optional "
         "temporal boost. Tune the per-query weights via vec_weight, fts_weight, "
         "importance_weight (omit or pass null to resolve config.yaml, then environment variables, "
-        "then built-in defaults). Returns ranked results."
+        "then built-in defaults). Optional write-date, source, veracity, and memory_type filters "
+        "narrow ordinary memories; structured MEMORIA supplements remain eligible alongside "
+        "filtered rows. Returns ranked results."
     ),
     "parameters": {
         "type": "object",
@@ -99,6 +103,14 @@ RECALL_SCHEMA = {
             "source": {
                 "type": "string",
                 "description": "Optional exact match on the source tag given at write time, i.e. WHY it was stored (e.g. decision, preference, insight, fact, task). Not the content type.",
+            },
+            "veracity": {
+                "type": "string",
+                "description": "Optional exact match on the confidence label recorded at write time: 'stated' | 'inferred' | 'tool' | 'imported' | 'unknown'. Applies to ordinary memories; structured MEMORIA supplements remain eligible.",
+            },
+            "memory_type": {
+                "type": "string",
+                "description": "Optional exact match on WHAT the content is classified as (e.g. fact, preference, decision, commitment, goal, event, instruction, relationship, context, learning, observation, error, artifact, unknown). Distinct from source (why it was stored). Applies to ordinary memories; structured MEMORIA supplements remain eligible.",
             },
         },
         "required": ["query"],
@@ -557,14 +569,16 @@ BATCH_SCHEMA = {
                         "extract": {"type": "boolean"},
                         "veracity": {"type": "string"},
                         "replacement_id": {"type": "string"},
+                        "author_id": {"type": "string", "description": "Optional per-operation author identifier. Operation-level author fields take precedence over batch-level defaults; author_id and author_type replace both stored fields as one pair on duplicate content."},
+                        "author_type": {"type": "string", "description": "Optional per-operation author type. Operation-level author fields take precedence over batch-level defaults; author_id and author_type replace both stored fields as one pair on duplicate content."},
                     },
                     "required": ["action"],
                 },
             },
             "dry_run": {"type": "boolean", "default": False},
             "bank": {"type": "string"},
-            "author_id": {"type": "string"},
-            "author_type": {"type": "string"},
+            "author_id": {"type": "string", "description": "Default author identifier for operations without their own author stamp. Written with author_type as one pair; replaces both stored fields on duplicate content."},
+            "author_type": {"type": "string", "description": "Default author type for operations without their own author stamp. Operation-level values take precedence."},
             "channel_id": {"type": "string"},
         },
         "required": ["operations"],

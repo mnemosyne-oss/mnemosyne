@@ -342,6 +342,54 @@ For compatible reports, negative `median_qps_change_pct` means lower throughput;
 
 ---
 
+## Polyphonic recall latency budget (#900)
+
+`tests/test_polyphonic_recall_performance.py` measures end-to-end `BeamMemory.recall()` latency on two warm polyphonic workloads. It runs in the core test suite, independently of the linear gate from #899 and the advisory linear measurement above.
+
+### Workload and path selection
+
+- Each workload runs in a fresh interpreter with every inherited `MNEMOSYNE_*` setting removed, since many are read only at import. The data directory, home directory and SQLite store are temporary. `MNEMOSYNE_NO_EMBEDDINGS=1` stays set and the embedding functions are replaced with deterministic 384-dimensional vectors, so no model, network or API is used. Retrieval, SQL, fusion, diversity selection, refill and recall tracking are real.
+- `MNEMOSYNE_POLYPHONIC_RECALL=1` with the vector and temporal voices on, and graph and fact off. The query is `recent memory` with `top_k=5`. The word `recent` activates the temporal voice. `temporal_weight` has no effect on this path.
+- The store holds 64 working-memory rows in one session. Row *i* ranks *i*-th by both similarity and recency, without ties.
+
+| Workload | Rows | Limits requested per voice | Ranks returned (from 0) |
+|---|---|---|---|
+| `ordinary` | 64 distinct | 20 | 0-4 |
+| `duplicate-heavy` | 40 near-duplicates, then 24 distinct | 20, then 160 (the refill from #1601) | 0, 40-43 |
+
+An untimed recall checks the engine, ordered IDs, contributing voices and requested limits. The test removes the call tracking before timing. Both voices rank the rows identically, so checking IDs alone would miss a silent voice. After each timed batch the test checks the ordered IDs and voice scores of every call against the untimed result.
+
+### Measurement and budgets
+
+Each configuration gets 10 warm-up calls. The test then measures 11 pairs of 5-call batches, alternating which configuration runs first. The control disables only the temporal voice. `time.perf_counter()` covers complete calls, including the recall-count commit. Each primary batch yields a mean in milliseconds per call. The **unrounded median of the 11 primary batch means** must be below the workload's budget. Up to five slow batches cannot fail the test on their own.
+
+| Workload | Provisional budget | Pilot median, Apple M1 |
+|---|---|---|
+| `ordinary` | 50 ms | about 6.33 ms |
+| `duplicate-heavy` | 100 ms | about 12.65 ms |
+
+The test reports the median of the 11 paired differences (primary minus control) as temporal overhead. It keeps negative differences because noise can exceed this small effect. This secondary measurement has no pass/fail threshold.
+
+**The budgets are provisional.** The pilot medians came from 12 processes on one Apple M1. A separate slower run on that machine measured about 38 ms and 75 ms. The budgets allow roughly 30% headroom over those observations. Calibration on GitHub Ubuntu runners is still pending.
+
+### Sensitivity and scope
+
+- Both budgets are about eight times the pilot medians. In a local experiment, adding 60 ms to every call failed the ordinary budget but left the duplicate-heavy median at about 83 ms, below its 100 ms budget.
+- The paired difference can help identify changes in the cost of the temporal voice.
+- Results describe 64 warm working-memory rows with synthetic embeddings. They do not cover episodic recall, larger stores, model inference, cold start or concurrency.
+
+### Collecting CI timings
+
+Each test prints one JSON record before checking the budget, including when the timing exceeds it. To find these records, set `run_id` to the GitHub Actions run ID and run
+
+```bash
+gh run view "$run_id" --repo mnemosyne-oss/mnemosyne --log | grep -o 'polyphonic-recall-latency {.*}' | cut -d' ' -f2-
+```
+
+Collect all valid measurements for each workload and Python version, including timings above the provisional budget. Record the revision and runner environment, and document any exclusions such as injected faults or failed workload checks. Review the distribution across repeated runs and investigate outliers before proposing revised budgets. Include the samples and rationale with any proposed change.
+
+---
+
 ## How this doc evolves
 
 When a new env var is added that affects recall ranking or benchmark behavior, update the [Environment variable reference](#environment-variable-reference) table here. When a new diagnostic counter ships, add it to [Diagnostic instrumentation](#diagnostic-instrumentation). When a new experiment runs, add a dated artifact under `docs/experiments/`.

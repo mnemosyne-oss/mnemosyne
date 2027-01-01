@@ -1,0 +1,46 @@
+[
+  {
+    "id": "conv-identity-001",
+    "title": "First conversation",
+    "create_time": 1700001000.0,
+    "current_node": "node-identity-001",
+    "mapping": {
+      "node-identity-001": {
+        "id": "node-identity-001",
+        "parent": null,
+        "children": [],
+        "message": {
+          "id": "message-identity-001",
+          "author": {"role": "user"},
+          "create_time": 1700001001.0,
+          "content": {
+            "content_type": "text",
+            "parts": ["I prefer dark mode."]
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "conv-identity-002",
+    "title": "Second conversation",
+    "create_time": 1700002000.0,
+    "current_node": "node-identity-002",
+    "mapping": {
+      "node-identity-002": {
+        "id": "node-identity-002",
+        "parent": null,
+        "children": [],
+        "message": {
+          "id": "message-identity-002",
+          "author": {"role": "user"},
+          "create_time": 1700002001.0,
+          "content": {
+            "content_type": "text",
+            "parts": ["I prefer dark mode."]
+          }
+        }
+      }
+    }
+  }
+]

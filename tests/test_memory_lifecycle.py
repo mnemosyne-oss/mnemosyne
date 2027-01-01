@@ -1,6 +1,17 @@
 """Regression coverage for the stable Mnemosyne construction contract."""
 
+import pytest
+
+from mnemosyne.core.beam import MemoryIdConflictError
 from mnemosyne.core.memory import Mnemosyne
+
+
+def _legacy_only_memory(db_path, memory_id="legacy-owned-id"):
+    owner = Mnemosyne(session_id="owner-session", db_path=db_path)
+    owner.remember("original legacy content", memory_id=memory_id, dedupe=False)
+    owner.conn.execute("DELETE FROM working_memory WHERE id = ?", (memory_id,))
+    owner.conn.commit()
+    return owner, memory_id
 
 
 def test_mnemosyne_initializes_beam_and_can_remember(tmp_path):
@@ -9,6 +20,41 @@ def test_mnemosyne_initializes_beam_and_can_remember(tmp_path):
     assert memory.beam is not None
     memory_id = memory.remember("lifecycle smoke test", source="test")
     assert isinstance(memory_id, str)
+
+
+def test_remember_rejects_different_content_for_legacy_only_id(tmp_path):
+    db_path = tmp_path / "memory.db"
+    owner, memory_id = _legacy_only_memory(db_path)
+    writer = Mnemosyne(session_id="writer-session", db_path=db_path)
+
+    with pytest.raises(MemoryIdConflictError):
+        writer.remember("different content", memory_id=memory_id, dedupe=False)
+
+    legacy_row = owner.conn.execute(
+        "SELECT content, session_id FROM memories WHERE id = ?", (memory_id,)
+    ).fetchone()
+    assert tuple(legacy_row) == ("original legacy content", "owner-session")
+    assert writer.conn.execute(
+        "SELECT 1 FROM working_memory WHERE id = ?", (memory_id,)
+    ).fetchone() is None
+
+
+def test_remember_allows_identical_content_for_legacy_only_id(tmp_path):
+    db_path = tmp_path / "memory.db"
+    owner, memory_id = _legacy_only_memory(db_path)
+    writer = Mnemosyne(session_id="writer-session", db_path=db_path)
+
+    stored_id = writer.remember(
+        "original legacy content",
+        memory_id=memory_id,
+        dedupe=False,
+    )
+
+    assert stored_id == memory_id
+    legacy_row = writer.conn.execute(
+        "SELECT content, session_id FROM memories WHERE id = ?", (memory_id,)
+    ).fetchone()
+    assert tuple(legacy_row) == ("original legacy content", "writer-session")
 
 
 def test_invalidate_emits_wrapper_event_only_after_success(tmp_path, monkeypatch):

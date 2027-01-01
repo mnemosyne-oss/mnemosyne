@@ -340,6 +340,7 @@ def _handle_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
         scope=scope,
         valid_until=valid_until,
         veracity=veracity,
+        **_explicit_author_kwargs(arguments),
     )
 
     if memory_id is None:
@@ -350,6 +351,45 @@ def _handle_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
         "memory_id": memory_id,
         "content_preview": content[:100],
         "bank": bank
+    }
+
+
+def _batch_author_conflict(normalized, token_name):
+    """Return an error for a per-op author_id that spoofs the token identity."""
+    if not token_name:
+        return None
+    for op in normalized:
+        op_author = (op.get("payload") or {}).get("author_id")
+        if op_author and op_author != token_name:
+            return (
+                f"author_id {op_author!r} conflicts with the authenticated "
+                f"identity {token_name!r}; omit author_id or match the "
+                "authenticated token name"
+            )
+    return None
+
+
+def _apply_token_author_default(normalized, token_name):
+    """Keep the authenticated token as author_id for type-only operations."""
+    if not token_name:
+        return
+    for op in normalized:
+        payload = op.get("payload")
+        if payload and payload.get("author_type") and not payload.get("author_id"):
+            payload["author_id"] = token_name
+
+
+def _explicit_author_kwargs(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """Forward explicit MCP author args as one per-write pair."""
+    from mnemosyne.runtime_context import get_request_token_name
+
+    author_id = arguments.get("author_id") or None
+    author_type = arguments.get("author_type") or None
+    if not (author_id or author_type):
+        return {}
+    return {
+        "author_id": get_request_token_name() or author_id,
+        "author_type": author_type,
     }
 
 
@@ -369,6 +409,9 @@ def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
             token = get_request_token_name()
             if token and arguments.get("author_id") and arguments["author_id"] != token:
                 return preview_unavailable()
+            if _batch_author_conflict(normalized, token):
+                return preview_unavailable()
+            _apply_token_author_default(normalized, token)
             path = get_bank_db_path_read_only(bank)
             if not path.is_file():
                 return preview_unavailable()
@@ -391,6 +434,13 @@ def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
         except (OSError, ValueError, sqlite3.Error):
             return preview_unavailable()
 
+    from mnemosyne.runtime_context import get_request_token_name
+    token_name = get_request_token_name()
+    conflict = _batch_author_conflict(normalized, token_name)
+    if conflict:
+        raise ValueError(conflict)
+    _apply_token_author_default(normalized, token_name)
+
     bank = _resolve_bank(arguments)
     mem = _create_instance(
         author_id=arguments.get("author_id"),
@@ -406,6 +456,7 @@ def _handle_batch(arguments: Dict[str, Any]) -> Dict[str, Any]:
         default_scope=_resolve_default_scope(),
         remember_source_default="mcp",
         audit_event=lambda name, **kwargs: audit_events.append({"event": name, **kwargs}),
+        **_explicit_author_kwargs(arguments),
     )
     if result.get("status") == "ok":
         try:
@@ -439,7 +490,7 @@ def _handle_recall(arguments: Dict[str, Any]) -> Dict[str, Any]:
     # Optional filters Mnemosyne.recall() already accepts; a blank string is
     # "omitted" (same convention as query_time above), never a filter on "".
     filter_kwargs = {}
-    for filter_key in ("from_date", "to_date", "source"):
+    for filter_key in ("from_date", "to_date", "source", "veracity", "memory_type"):
         value = arguments.get(filter_key)
         if isinstance(value, str) and value.strip():
             filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
@@ -735,6 +786,8 @@ def _handle_validate(arguments: Dict[str, Any]) -> Dict[str, Any]:
                 conn.execute("DELETE FROM working_memory WHERE id = ?", (memory_id,))
                 target_beam._delete_derived_memory_rows(conn, memory_id)
                 target_beam._delete_orphaned_legacy_mirror(conn, memory_id)
+                if not target_beam._memory_has_surviving_parent(conn, memory_id):
+                    target_beam._delete_memory_validation_history(conn, memory_id)
             elif action == "update":
                 conn.execute(
                     "UPDATE working_memory SET content = ?, validator = ?, "

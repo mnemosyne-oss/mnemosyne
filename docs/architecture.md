@@ -2,6 +2,8 @@
 
 Mnemosyne is a local-first memory system built entirely on SQLite. There is no external database and no required network service: storage, indexing, and retrieval all run in-process against a single file.
 
+ChatGPT export parsing is local and requires no ChatGPT API key. That guarantee covers parsing only: configured API-served embeddings can send imported text to their endpoint, and a later configured sync can send it off-device.
+
 SQLite and lexical retrieval do not require network access. Four configured subsystems can reach out: sync (`mnemosyne sync`), remote LLM summarization (`MNEMOSYNE_LLM_BASE_URL` or `MNEMOSYNE_LLM_PROVIDER`), API-served embeddings (`MNEMOSYNE_EMBEDDING_API_URL`, including query-time embedding requests), and LLM conflict detection. In addition, the default-enabled local GGUF fallback can download its approximately 656 MB model from Hugging Face on its first uncached use. Set `MNEMOSYNE_LLM_ENABLED=false` for AAAK-only consolidation, or pre-cache the GGUF model; cached local fallback does not require network access.
 
 ## BEAM: Bilevel Episodic-Associative Memory
@@ -15,7 +17,7 @@ The core storage model is **BEAM**. It has two searchable memory tiers, working 
 │  ┌─────────────────────────────────────────┐    │
 │  │  Working Memory                         │    │
 │  │  Hot context, auto-injected into prompts│    │
-│  │  TTL-based eviction (default: 168h)     │    │
+│  │  Consolidation TTL (default: 168h)      │    │
 │  │  Max items: 10,000                      │    │
 │  └───────────────────┬─────────────────────┘    │
 │                      │ sleep() consolidation     │
@@ -38,7 +40,7 @@ The core storage model is **BEAM**. It has two searchable memory tiers, working 
 
 - Stores recent, high-priority context
 - Auto-injected into LLM prompts via the `pre_llm_call` hook
-- Evicted by TTL (configurable, default 168 hours / 7 days) or item count limit
+- Unconsolidated rows are evicted by the item count limit; age-based deletion is opt-in (`wm_hard_expiry`)
 - Supports session-scoped and global-scope memories
 - Uses FTS5 for fast keyword search within the tier
 
@@ -73,7 +75,7 @@ The `sleep()` function summarizes stale working memories into episodic memory:
 5. Stamps `consolidated_at` on the source rows in `working_memory`
 6. Logs the consolidation event
 
-**Consolidation is additive, not destructive.** Step 5 marks the originals; it does not delete them. Rows with `consolidated_at` set are exempt from TTL and item-count trimming (`_trim_working_memory` in `mnemosyne/core/beam.py`) and stay recallable until an explicit `forget()`. Only *unconsolidated* rows are subject to the TTL window.
+**Consolidation is additive, not destructive.** Step 5 marks the originals; it does not delete them. Rows with `consolidated_at` set are exempt from TTL and item-count trimming (`_trim_working_memory` in `mnemosyne/core/beam.py`) and stay recallable until an explicit `forget()`. Only *unconsolidated* rows are subject to the item limit, and to the TTL if `wm_hard_expiry` is on.
 
 The one visible consequence: consolidated rows are excluded from hot prompt-injection context (`get_context()`) so they do not crowd out fresh memories. Set `MNEMOSYNE_CONTEXT_INCLUDE_CONSOLIDATED=1` to restore the older behaviour. This does not affect `recall()`, where consolidated rows are always eligible.
 

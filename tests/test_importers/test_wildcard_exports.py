@@ -17,6 +17,7 @@ from mnemosyne.core import importers
 EXPECTED_EXPORTS: frozenset[str] = frozenset({
     "AgenticImporter",
     "BaseImporter",
+    "ChatGPTImporter",
     "CogneeImporter",
     "HindsightImporter",
     "HolographicImporter",
@@ -32,6 +33,7 @@ EXPECTED_EXPORTS: frozenset[str] = frozenset({
     "generate_migration_script",
     "generate_script",
     "get_provider_info",
+    "import_from_chatgpt",
     "import_from_file",
     "import_from_hindsight",
     "import_from_holographic",

@@ -792,8 +792,47 @@ def _format_partial_omitted_field(field):
     return name
 
 
+def _cmd_import_chatgpt(args):
+    """Import a ChatGPT data export from the core CLI."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="mnemosyne import",
+        description="Import a ChatGPT data export.",
+    )
+    parser.add_argument("--from", dest="provider", required=True, choices=("chatgpt",))
+    parser.add_argument("--file", "--input", dest="file_path", required=True)
+    parser.add_argument("--include-assistant", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parsed = parser.parse_args(args)
+
+    mem = _get_memory()
+    from mnemosyne.core.importers import import_from_provider
+
+    result = import_from_provider(
+        parsed.provider,
+        mem,
+        file_path=parsed.file_path,
+        include_assistant=parsed.include_assistant,
+        dry_run=parsed.dry_run,
+    )
+    print(
+        f"ChatGPT import: {result.imported} imported, "
+        f"{result.skipped} skipped, {result.failed} failed."
+    )
+    for error in result.errors[:10]:
+        print(f"Error: {error}", file=sys.stderr)
+    if len(result.errors) > 10:
+        print(f"... and {len(result.errors) - 10} more errors", file=sys.stderr)
+    if result.failed or result.errors:
+        raise SystemExit(1)
+
+
 def cmd_import(args):
-    """Import memories from JSON."""
+    """Import memories from JSON or a supported provider."""
+    if any(arg == "--from" or arg.startswith("--from=") for arg in args):
+        _cmd_import_chatgpt(args)
+        return
     if not args:
         _usage("Usage: mnemosyne import <file.json>")
     mem = _get_memory()
@@ -1339,7 +1378,7 @@ def cmd_restore(args):
     offline = bool(args and args[0] == "--offline")
     if not args or (offline and len(args) != 2):
         _usage("Usage: mnemosyne restore [--offline] <backup_file.db.gz>")
-    from mnemosyne.dr.recovery import restore_backup
+    from mnemosyne.dr.recovery import _WindowsExistingTargetError, restore_backup
     db_path = _resolve_recovery_bank_db_path(require_database=False)
     try:
         if offline:
@@ -1352,6 +1391,8 @@ def cmd_restore(args):
         print(f"Restored from: {result['backup_used']}")
         print(f"  Database:     {result['database_path']}")
         print(f"  Integrity:    {status}")
+    except _WindowsExistingTargetError as exc:
+        _fail(f"restore_failed: {exc}", exit_code=1)
     except Exception:
         _fail("restore_failed", exit_code=1)
 
@@ -2078,7 +2119,7 @@ def cmd_config(args):
 
     sub = args[0]
     rest = args[1:]
-    from mnemosyne.core.config import get_config
+    from mnemosyne.core.config import ConfigReadError, get_config
 
     if sub == "reload":
         config = get_config()
@@ -2108,7 +2149,10 @@ def cmd_config(args):
         value = rest[1]
         config = get_config()
         config.ensure_seeded()
-        config.set(key, value)
+        try:
+            config.set(key, value)
+        except ConfigReadError as exc:
+            _fail(str(exc), exit_code=1)
         print(f"Set {key} = {value}")
         from mnemosyne.core.config import REQUIRES_RESTART
         if key in REQUIRES_RESTART:
@@ -2117,7 +2161,10 @@ def cmd_config(args):
     elif sub == "migrate":
         config = get_config()
         config.ensure_seeded()
-        migrated = config.migrate_from_env()
+        try:
+            migrated = config.migrate_from_env()
+        except ConfigReadError as exc:
+            _fail(str(exc), exit_code=1)
         print(f"Migrated {len(migrated)} env vars to config.yaml:")
         for key in migrated:
             print(f"  {key}")
@@ -2315,6 +2362,7 @@ def run_cli():
         print("  repair --report REPORT.json --select working_memory:ID [--apply]  Narrow doctor-gated repair")
         print("  export [--include-sync-events] [file.json]    Export memories")
         print("  import <file.json>                     Import memories")
+        print("  import --from chatgpt --file <export>  Import a ChatGPT export")
         print("  import-hindsight <file|url> [bank]     Import Hindsight memories")
         print("  bank list|create|delete [name]         Manage memory banks")
         print("  reindex [--db PATH|--bank NAME] [--model NAME] [--batch-size N] [--vec-type int8|float32] [--dry-run] [--yes] [--no-backup]")

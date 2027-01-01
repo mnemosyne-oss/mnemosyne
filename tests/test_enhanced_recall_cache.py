@@ -275,7 +275,7 @@ def test_unreadable_marker_bypasses_enhanced_cache_without_log_spam(
     )
 
 
-@pytest.mark.parametrize("previous_version", range(6, 33))
+@pytest.mark.parametrize("previous_version", range(6, 34))
 def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     enhanced, monkeypatch, tmp_path: Path, previous_version: int
 ):
@@ -305,6 +305,7 @@ def test_cache_version_bump_invalidates_prior_candidate_and_cap_entries(
     Version 30 predates filtering linear FTS candidates before the pool limit.
     Version 31 predates checking unfiltered MATCH presence when the eligible pool is empty.
     Version 32 predates the opt-in CJK bigram query-coverage floor.
+    Version 33 predates veracity and memory_type filters across linear FTS, episodic facts, and opt-in fact recall.
     The ``v2:`` key prefix stays fixed for QueryCache.
     """
     memory, calls = enhanced
@@ -358,7 +359,8 @@ def test_raw_fact_fallback_invalidates_only_opted_in_legacy_cache(enhanced, monk
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["linear", "polyphonic"])
-@pytest.mark.parametrize("legacy_polyphonic_value", [True, "gated_memoria_rrf"])
+@pytest.mark.parametrize(
+    "legacy_polyphonic_value", [True, "gated_memoria_rrf", "gated_memoria_weighted_rrf"])
 def test_polyphonic_memoria_rrf_invalidates_only_polyphonic_legacy_cache(
     enhanced, monkeypatch, enabled, legacy_polyphonic_value,
 ):
@@ -367,7 +369,8 @@ def test_polyphonic_memoria_rrf_invalidates_only_polyphonic_legacy_cache(
     query = "What is the response time of Zephyr?"
 
     def dump_legacy_key(payload, **options):
-        # Recreate both the old Boolean and the pre-weighted diversity marker.
+        # Recreate the old Boolean and the markers that predate weighted
+        # diversity and the duplicate refill (#1283).
         payload["active"]["polyphonic_recall"] = legacy_polyphonic_value if enabled else False
         return json.dumps(payload, **options)
 

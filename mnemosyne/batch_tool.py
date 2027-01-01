@@ -230,7 +230,14 @@ def apply_beam_batch(
     audit_event: Callable[..., Any] | None = None,
     extract_defaults_global: bool = False,
     write_policy: Any = None,
+    author_id: str | None = None,
+    author_type: str | None = None,
 ) -> dict[str, Any]:
+    identity = {
+        key: value
+        for key, value in (("author_id", author_id), ("author_type", author_type))
+        if value
+    }
     results: list[dict[str, Any]] = []
     audit_events: list[tuple[str, dict[str, Any]]] = []
     current = {"index": None, "action": None}
@@ -248,6 +255,7 @@ def apply_beam_batch(
                     remember_source_tool=remember_source_tool,
                     audit_events=audit_events,
                     extract_defaults_global=extract_defaults_global,
+                    identity=identity,
                 ))
     except Exception:
         if isinstance(current, dict):
@@ -285,6 +293,7 @@ def _apply_one(
     remember_source_tool: str,
     audit_events: list[tuple[str, dict[str, Any]]],
     extract_defaults_global: bool,
+    identity: dict[str, str],
 ) -> dict[str, Any]:
     index = op["index"]
     action = op["action"]
@@ -296,6 +305,14 @@ def _apply_one(
         metadata = payload.get("metadata") or None
         veracity = clamp_veracity(payload.get("veracity"), context="mnemosyne_batch")
         content = payload["content"]
+        explicit_author_id = payload.get("author_id")
+        explicit_author_type = payload.get("author_type")
+        if explicit_author_id or explicit_author_type:
+            author_id = explicit_author_id or None
+            author_type = explicit_author_type or None
+        else:
+            author_id = identity.get("author_id")
+            author_type = identity.get("author_type")
         memory_id = beam.remember(
             content=content,
             importance=float(payload.get("importance", 0.5)),
@@ -306,6 +323,10 @@ def _apply_one(
             extract=extract,
             metadata=metadata,
             veracity=veracity,
+            # Batch-level identity is the default; a per-operation
+            # author_id/author_type wins as a complete pair when present.
+            author_id=author_id,
+            author_type=author_type,
         )
         if memory_id is None:
             raise BatchOperationError("write_policy_rejected")

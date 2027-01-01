@@ -30,6 +30,12 @@ import pytest
 from mnemosyne.core.beam import BeamMemory
 
 
+@pytest.fixture(autouse=True)
+def _age_expiry_opted_in(monkeypatch):
+    """These tests exercise the TTL trim, which is opt-in (#1406)."""
+    monkeypatch.setenv("MNEMOSYNE_WM_HARD_EXPIRY", "1")
+
+
 def _naive_utc_now():
     """Naive-UTC "now", the shape reclaim_orphans() and the working-memory
     TTL trim build their cutoffs in. Fixtures compared against those

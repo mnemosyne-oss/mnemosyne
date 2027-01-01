@@ -186,7 +186,7 @@ class TestRecallAdmission:
         q_blob = q_arr.tobytes()
 
         seen_k = []
-        def fake_search_with_blobs(conn, emb, k=20):
+        def fake_search_with_blobs(conn, emb, k=20, **_kwargs):
             seen_k.append(k)
             rows = [{"rowid": near_rid, "distance": 1.0, "blob": near_arr.tobytes()}]
             if k > 20:
@@ -242,7 +242,7 @@ class TestDetectionFailureAbstains:
         def failing_strict(conn):
             raise RuntimeError("transient DDL lookup failure")
 
-        monkeypatch.setattr(beam_module, "_vec_search", lambda conn, emb, k=20: [
+        monkeypatch.setattr(beam_module, "_vec_search", lambda conn, emb, k=20, **_kwargs: [
             {"rowid": rid, "distance": 0.1},  # native-float32-looking distance
         ])
         monkeypatch.setattr(beam_module, "_vec_available", lambda conn: True)
@@ -701,7 +701,7 @@ class TestBitWidthFailureAndCacheIdentity:
         # KNN arm returns candidates but NO query blob (quantize failure
         # shape); the live width must then come from the table dim, which
         # fails -> abstain instead of mis-scaling by the configured dim.
-        def blobless_knn(conn, embedding, k=20):
+        def blobless_knn(conn, embedding, k=20, **_kwargs):
             return [{"rowid": 1, "distance": 0.25}], None
 
         def failing_dim(conn, table="vec_episodes"):

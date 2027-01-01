@@ -73,6 +73,35 @@ class TestPerWriteAuthorIdentity:
         ).fetchone()
         assert row[0] == "second"
 
+    def test_dedup_explicit_half_replaces_both_author_fields(self, beam):
+        """An explicit stamp replaces both columns, including a NULL half."""
+        beam.remember("dup pair", author_id="alice", author_type="human")
+        beam.remember("dup pair", author_id="bot")
+        row = beam.conn.execute(
+            "SELECT author_id, author_type FROM working_memory WHERE content='dup pair'"
+        ).fetchone()
+        assert tuple(row) == ("bot", None)
+
+    def test_dedup_without_stamp_preserves_existing_attribution(self, beam):
+        """No per-write stamp keeps the row's existing author pair."""
+        bm = BeamMemory(session_id="t", author_id="inst", author_type="agent")
+        bm.remember("dup preserve", author_id="alice", author_type="human")
+        bm.remember("dup preserve")
+        row = bm.conn.execute(
+            "SELECT author_id, author_type FROM working_memory WHERE content='dup preserve'"
+        ).fetchone()
+        assert tuple(row) == ("alice", "human")
+
+    def test_partial_per_write_stamp_does_not_borrow_instance_half(self, beam):
+        """Per-write pair is atomic even when the Beam identity is populated."""
+        bm = BeamMemory(session_id="t", author_id="reader", author_type="profile")
+        bm.remember("partial pair", author_id="op")
+        row = bm.conn.execute(
+            "SELECT author_id, author_type FROM working_memory WHERE content='partial pair'"
+        ).fetchone()
+        assert tuple(row) == ("op", None)
+        assert (bm.author_id, bm.author_type) == ("reader", "profile")
+
     def test_batch_per_write_author(self, beam):
         """remember_batch items honor per-item author_id."""
         bm = BeamMemory(session_id="t")
